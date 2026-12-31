@@ -5,6 +5,7 @@ import { z } from "zod";
 import { readCleared } from "./call-limits.ts";
 import { projectSessionChatMessages } from "./ledger-projections.ts";
 import {
+  EVENT_BEHIND,
   EVENT_TASK,
   HISTORY_EVENT_TYPES,
   isSharedEvent,
@@ -157,7 +158,10 @@ type SharedEvent = Pick<EventRow, "sequence" | "begun"> & {
 };
 export type SharedTurn = { event: SharedEvent; message: SharedMessage };
 
-/** Only what was `spoken` on calls or was not, or only what one lane was asked and answered. */
+/**
+ * Only what was `spoken` on calls or was not, or only what one lane was asked and answered. To that
+ * belong the turns that events of apps began, in either lane: neither thread has them in its context.
+ */
 export type Part = { spoken?: boolean | undefined; lane?: OperatorLane | undefined };
 /**
  * The legs that a part is read from. Only a session itself asks for one of its lanes. It can read it
@@ -176,7 +180,12 @@ export const IS_PART = (event: string, { spoken, lane }: Part) =>
   [
     "1",
     ...(spoken === undefined ? [] : [`${event}.event_id ${spoken ? "" : "NOT"} GLOB 'voice:*'`]),
-    ...(lane ? [`${event}.event_id NOT GLOB 'voice:*'`, IS_IN_LANE(event, lane)] : []),
+    ...(lane
+      ? [
+          `${event}.event_id NOT GLOB 'voice:*'`,
+          `(${IS_IN_LANE(event, lane)} OR ${EVENT_BEHIND(event)} IS NOT NULL)`,
+        ]
+      : []),
   ].join(" AND ");
 
 /** What one leg shares with the others up to an event, oldest first. A model reads it, so what a

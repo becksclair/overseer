@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { ownClock } from "@overseer/test-support/clock";
-import { eventEnvelopeSchema, type EventEnvelope } from "@overseer/protocol";
+import { eventCardId, eventEnvelopeSchema, type EventEnvelope } from "@overseer/protocol";
 import { createCaptionPresenter, createChatProjection, createHeldTasks } from "./chat-events";
 import { readable, type IdentifiedRow } from "./chat/model.ts";
 
@@ -101,6 +101,54 @@ test("only a message about a call is labelled as one, and not what the assistant
   expect(row).toMatchObject({ role: "assistant", text: "The **code** is on the door." });
   expect(row!.speaker).toBeUndefined();
   expect(row!.verbatim).toBeUndefined();
+});
+
+/** What the chat shows of these events, without the ends that say nothing. */
+const shown = (...events: EventEnvelope[]) => {
+  const rows = events.flatMap(createChatProjection().rows).filter(({ isMark }) => !isMark);
+  return rows.map(({ speaker, text }) => (speaker ? `${speaker}: ${text}` : text));
+};
+
+test("a turn that an event began shows what it was about right above her first word, and else nothing", () => {
+  const wake = { from: "WhatsApp", text: "Ilo" };
+  const accepted = () =>
+    event("TaskAccepted", { title: "An event began this turn.", queued: true, wake });
+  const work = () => [
+    event("TaskProgress", { message: "Sent to Brain", started: true }),
+    event("TaskProgress", { message: "spawn_agent", itemId: "call" }),
+    ...(["running", "completed"] as const).map((status) =>
+      event("TaskProgress", { message: "Mail", subagent: { id: "mail", title: "Mail", status } }),
+    ),
+  ];
+  const about = "Event · WhatsApp: Ilo";
+  const silent = event("TaskCompleted", { isSilent: true });
+
+  expect(shown(accepted(), ...work(), silent)).toEqual([]);
+  expect(shown(accepted(), ...work(), event("TaskCancelled", {}))).toEqual([]);
+  expect(
+    shown(
+      accepted(),
+      ...work(),
+      event("AssistantTurnFinal", { turnId: "turn", text: "Ilo asks about lunch." }),
+      event("AssistantTurnFinal", { turnId: "more", text: "At noon." }),
+      event("TaskCompleted", {}),
+    ),
+  ).toEqual([about, "Ilo asks about lunch.", "At noon."]);
+
+  const asked = { header: "", question: "Shall I say yes?", options: [] };
+  const question = { questionId: "q", prompt: asked.question, questions: [asked] };
+  expect(shown(accepted(), ...work(), event("TaskQuestion", question))).toEqual([
+    about,
+    "Shall I say yes?",
+  ]);
+  const failure = { code: "operator_failed", message: "The model is gone.", retryable: false };
+  expect(shown(accepted(), ...work(), event("TaskFailed", failure))).toEqual([
+    about,
+    "The model is gone.",
+  ]);
+  // A card is shown beside the chat, and stays the reason for the row once it is answered.
+  const card = event("TaskProgress", { message: "Waits for you" }, eventCardId("command"));
+  expect(shown(accepted(), ...work(), card, silent)).toEqual([about, "Waits for you"]);
 });
 
 const showQuestion = (text: string) => {

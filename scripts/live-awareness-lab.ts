@@ -774,6 +774,8 @@ export async function openLab(options: {
   phoneLinePersonaId?: string;
   /** Hears of each push to a phone, which goes nowhere else. Without it none can be sent. */
   pushes?: { url: string; port: number } | undefined;
+  /** Answers her own place search as Google Maps would. Without it OpenStreetMap does. */
+  places?: { url: string; port: number } | undefined;
   /** Another file of `scripts` that her daemon loads before it starts. */
   preload?: string | undefined;
 }) {
@@ -783,6 +785,7 @@ export async function openLab(options: {
     clockOffsetMs,
     spend,
     pushes,
+    places,
     refusesClaude,
     phoneLinePersonaId,
   } = options;
@@ -915,6 +918,7 @@ export async function openLab(options: {
       // After the gate, which what this one answers does not reach.
       ...(refusedKey ? ["--preload", join(import.meta.dir, "lab-refused-claude.ts")] : []),
       ...(pushes ? ["--preload", join(import.meta.dir, "lab-phone-push.ts")] : []),
+      ...(places ? ["--preload", join(import.meta.dir, "lab-places.ts")] : []),
       ...(options.preload ? ["--preload", join(import.meta.dir, options.preload)] : []),
       "apps/control/src/main.ts",
     ];
@@ -930,6 +934,7 @@ export async function openLab(options: {
         ...(rehearsal ? [Number(new URL(rehearsal.url("assistant")).port)] : []),
         ...(spend ? [spend.port] : []),
         ...(pushes ? [pushes.port] : []),
+        ...(places ? [places.port] : []),
       ],
       serves: [port],
       output: log.fd,
@@ -951,6 +956,10 @@ export async function openLab(options: {
         ...(clockOffsetMs && { OVERSEER_LAB_CLOCK_OFFSET_MS: String(clockOffsetMs) }),
         ...(spend && { OVERSEER_LAB_SPEND_URL: spend.url }),
         ...(pushes && { OVERSEER_LAB_PUSH_URL: pushes.url }),
+        ...(places && {
+          OVERSEER_LAB_PLACES_URL: places.url,
+          OVERSEER_GOOGLE_PLACES_API_KEY: "invented-for-the-lab",
+        }),
         ...(refusedKey && {
           OVERSEER_ANTHROPIC_CREDENTIALS: refusedKey,
           OVERSEER_LAB_REFUSES_CLAUDE: "1",

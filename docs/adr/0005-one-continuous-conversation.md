@@ -132,7 +132,11 @@ A paired Android phone updates the daemon’s copy of its shared calendar when t
 
 No phrase list, score or rule decides whether something matters, or which errand fits which plan. That is her judgment. Code enforces the switch, the excluded chats, the tools and the at-most-once rule.
 
-#### First cause in service code, 28 December 2026
+#### Amended on 31 December 2026: every subscribed event is an ordinary turn
+
+The owner decided that every event they have subscribed her to wakes her, and that she then has her usual tools. This replaces the read-only wake for direct messages described below, its retry and its switch. How it works is in [Connector events](../connector-events.md#every-event-wakes-her). For these turns the limits above on what a wake may do no longer hold. An event still approves nothing for the owner.
+
+#### First cause in service code, 28 December 2026 (replaced on 31 December)
 
 A signed `whatsapp.chat_activity` receipt prompts the daemon to read the named chat. Only a new incoming direct message on the normal delivery path can start a wake. It shares the inbox delivery key, so retrying the webhook or finding the same message in an overlapping read cannot start another. Groups, self chats, excluded chats, silent and badge-only deliveries stay out.
 
@@ -155,7 +159,7 @@ The owner agreed that Kate may write in the chat when work ends while nobody is 
 - **What she decides:** the words, what belongs in one message, and whether something is worth one. What she leaves out stays unread in the inbox.
 - **What code enforces:** the switch, that the owner comes first, and that each outcome is told once, also across a restart.
 
-The switch is under Settings → Chat and applies to the owner, not to one device. It covers everything she writes unasked outside a call, including direct-message wakes. It is on by default, with the note about the provider beside it. How it works is in [Worker results](../worker-results.md#what-she-writes-by-herself).
+The switch is under Settings → Chat and applies to the owner, not to one device. It covers everything she writes unasked outside a call. After an event of a connected app she still writes if she needs something from the owner. It is on by default, with the note about the provider beside it. How it works is in [Worker results](../worker-results.md#what-she-writes-by-herself).
 
 #### Opening hours come from Google Maps
 
@@ -212,7 +216,7 @@ A request therefore keeps its cards and its way to an end when a connection ends
 
 Three cases follow from that rule or depart from it. A request in the queue gets its rights when its turn comes, from the app that has the conversation then, and not from the one that sent it. Coding calls follow the same rule as other work without a card. A job that was handed over in a voice call departs from the rule: it keeps its rights after a takeover, because it is meant to outlive the call and its connection.
 
-A run can fail, or leave out a part of what was asked. Overseer then asks for the rest on the same thread, and that follow-up belongs to the request: it has the same tools and the same cards, and its rights end where those of the request end. It does not repeat what an earlier run of the request did, or put a card up again for what the owner declined there. This covers a message, a draft, a call to a plugin that is not marked as read only, and a reminder. Within one run a call can be made twice, as in any request. If the owner has said something since, only they know whether they want it again. The same call to a plugin, message or draft then gets a card, also where it would normally need none. Two things that need no card have to be named as one more: a reminder, if it is the same one or the owner has said nothing since, and a phone errand to the same number. Coding threads always run without a card. The conversation says which jobs the request already started, and whether this is other work is for her to judge. In a silent follow-up, another use of an unrelated plugin action that may destroy something or reach others needs a card even under full access. An action that the owner lets run without a card for its low risk, in other words than before, still runs. A worker that an earlier run started, and that is still at work, goes on as it was allowed to. After a restart of the daemon the follow-up has no tools, and is told so. The same holds in an outside caller's part of a phone call.
+A run can fail, or leave out a part of what was asked. Overseer then asks for the rest on the same thread, and that follow-up belongs to the request: it has the same tools and the same cards, and its rights end where those of the request end. It does not repeat what an earlier run of the request did, or put a card up again for what the owner declined there. This covers a message, a draft, a call to a plugin that is not marked as read only, and a reminder. Within one run a call can be made twice, as in any request. If the owner has said something since, only they know whether they want it again. The same call to a plugin, message or draft then gets a card, also where it would normally need none. Two things that need no card have to be named as one more: a reminder, if it is the same one or the owner has said nothing since, and a phone errand to the same number. Coding threads always run without a card. The conversation says which jobs the request already started, and whether this is other work is for her to judge. In a silent follow-up, another use of an unrelated plugin action that may destroy something or reach others needs a card even under full access. An action that the owner lets run without a card for its low risk, in other words than before, still runs. A worker that an earlier run started, and that is still at work, goes on as it was allowed to. After a restart of the daemon the follow-up has no tools, and is told so. Only a turn that an event began keeps them, because nobody can ask for that again. The same holds in an outside caller's part of a phone call.
 
 ### 7. Forgetting
 

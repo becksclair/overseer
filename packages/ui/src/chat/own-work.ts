@@ -1,5 +1,5 @@
 import type { EventEnvelope } from "@overseer/protocol";
-import { createHeldTasks, type HeldTask } from "../chat-events.ts";
+import { createHeldTasks, type HeldTask, operatorTask } from "../chat-events.ts";
 
 /**
  * What the leg of this device works on now, and which of its requests still wait. Work from a call
@@ -12,7 +12,8 @@ export function createOwnWork() {
   const newest = () => [...running].at(-1);
 
   function apply(event: EventEnvelope) {
-    const started = held.apply(event);
+    held.apply(event);
+    const started = operatorTask(event);
     if (started) running.add(started);
     if (event.taskId === undefined) return;
     switch (event.type) {

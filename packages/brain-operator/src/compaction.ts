@@ -365,6 +365,13 @@ export function withToolsInFront<T extends object>(
   ];
 }
 
+/** Of `messages` only the system prompt, with the tools as they are by then. */
+export const promptWithTools = <T extends object>(messages: readonly T[]) =>
+  withToolsInFront(messages, 0, Infinity).filter(
+    (message, index) =>
+      asMessage(message)?.role === "system" && (index === 0 || changesTools(message)),
+  );
+
 const sum = (tokens: readonly number[]) => tokens.reduce((total, more) => total + more, 0);
 
 /**

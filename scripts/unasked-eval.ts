@@ -7,19 +7,28 @@
  *   bun scripts/unasked-eval.ts --scene lunch-main [--wait 120]
  *   bun scripts/unasked-eval.ts --recheck <folder>
  *
- * The lab observes direct-message wakes locally and keeps the model usage with its evidence.
+ * What woke her and what came of it is read from the ledger of the lab.
  * See docs/testing/unasked-help-scenes.md.
  */
+import type { Database } from "bun:sqlite";
 import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { parseArgs } from "node:util";
 import { spendDesk } from "./lab-spend-gate.ts";
 import { shiftClock } from "./lab-clock.ts";
-import { assertPlain, blankSignIns, labDatabase, labTextIfThere } from "./lab-wall.ts";
+import { assertPlain, blankSignIns, labDatabase } from "./lab-wall.ts";
 import { openLab, type LabDay } from "./live-awareness-lab.ts";
 import { checklist } from "./live-awareness-scenarios.ts";
 import { syntheticConnector } from "./synthetic-connector.ts";
-import { clockOf, mapsAnswer, mapsTools, minutesOf, placeById } from "./unasked-maps.ts";
+import {
+  clockOf,
+  googlePlaces,
+  hoursGiven,
+  mapsAnswer,
+  mapsTools,
+  minutesOf,
+  placeById,
+} from "./unasked-maps.ts";
 import { unaskedScenes, type Change, type UnaskedScene, type World } from "./unasked-scenes.ts";
 import {
   judgePacket,
@@ -28,6 +37,7 @@ import {
   unaskedChecks,
   type Delivered,
   type Run,
+  type ToolCall,
 } from "./unasked-trace.ts";
 import { projectOpenAiKey } from "./project-env.ts";
 import { paidExtras } from "./voice-selftest.ts";
@@ -104,69 +114,55 @@ export function draftsSeen(drafts: readonly { to: string; text: string; status: 
 }
 
 type Usage = {
-  thread_id: string;
+  created_at: string;
   input_tokens: number;
   cache_write_tokens: number;
   cached_input_tokens: number;
   output_tokens: number;
   cost_usd: number;
 };
+/** A call that a stand-in answered. */
+type Answered = Pick<ToolCall, "tool" | "args" | "at" | "result" | "hoursGiven">;
 
-type Observation = {
-  runId: string;
-  at: number;
-  key?: string;
-  background?: Record<string, unknown>;
-  call?: { name: string; args: Record<string, unknown>; result: { kind: string; data?: unknown } };
-  decision?: { send: boolean; reason: string };
-};
-
-async function observations(folder: string): Promise<Observation[]> {
-  const log = await labTextIfThere(folder, "appended.jsonl.wakes");
-  return (
-    log
-      ?.split("\n")
-      .filter(Boolean)
-      .map((line) => JSON.parse(line)) ?? []
-  );
-}
-
-function wakesOf(date: string, entries: Observation[], usage: Usage[]): Run["wakes"] {
-  return entries.flatMap(({ runId: id, at, key, background }) => {
-    if (!background || !key) return [];
-    const own = entries.filter((item) => item.runId === id);
-    const end = own.find((item) => item.decision);
-    const requests = usage.filter((item) => item.thread_id === "ephemeral:" + id);
-    return [
-      {
+/** Each turn that an event began, with what the stand-ins and the models did while it ran. */
+export function wakesOf(
+  ledger: Database,
+  date: string,
+  answered: readonly Answered[] = [],
+  usage: readonly Usage[] = [],
+): Run["wakes"] {
+  return ledger
+    .query<{ id: string; text: string; began: string; ended: string | null }, []>(`
+      SELECT receipt.envelope_json ->> '$.taskId' AS id,
+        receipt.envelope_json ->> '$.wake.text' AS text, receipt.received_at AS began,
+        (SELECT created_at FROM session_events ended
+          WHERE ended.session_id = receipt.envelope_json ->> '$.sessionId'
+            AND ended.event_type IN ('TaskCompleted', 'TaskFailed', 'TaskCancelled')
+            AND ended.envelope_json ->> '$.taskId' = receipt.envelope_json ->> '$.taskId') AS ended
+      FROM command_receipts receipt
+      WHERE receipt.envelope_json -> '$.wake' IS NOT NULL ORDER BY receipt.rowid
+    `)
+    .all()
+    .map(({ id, text, began, ended }) => {
+      const [from, to] = [Date.parse(began), ended ? Date.parse(ended) : Infinity];
+      const during = (at: number) => at >= from && at <= to;
+      const requests = usage.filter((row) => during(Date.parse(row.created_at)));
+      const events = JSON.parse(text.slice(text.indexOf("["))) as {
+        messages?: { id?: string }[];
+      }[];
+      const keys = events.flatMap(({ messages = [] }) => messages.map((message) => message.id));
+      const wake: Run["wakes"][number] = {
         id,
-        cause: { kind: "message" as const, key, at: sceneMinutes(date, at) },
-        context: Object.entries(background).map(([source, value]) => ({
-          source,
-          wakeId: id,
-          fact: JSON.stringify(value),
-        })),
+        cause: {
+          kind: "message" as const,
+          key: keys.join() || text,
+          at: sceneMinutes(date, from),
+        },
+        context: [{ source: "events", wakeId: id, fact: text }],
         lookups: [],
-        calls: own.flatMap(({ call, at: calledAt }) => {
-          if (!call) return [];
-          const { args, result, name } = call;
-          const connected =
-            name === "read_connected_app" &&
-            typeof args.tool === "string" &&
-            result.kind === "untrusted";
-          return [
-            {
-              wakeId: id,
-              at: sceneMinutes(date, calledAt),
-              tool: connected ? String(args.tool) : name,
-              args: connected ? JSON.parse(String(args.argumentsJson)) : args,
-              result: connected ? result.data : result,
-            },
-          ];
-        }),
-        ...(end?.decision && {
-          decision: { ...end.decision, wakeId: id, at: sceneMinutes(date, end.at) },
-        }),
+        calls: answered.flatMap((call) =>
+          during(call.at) ? { ...call, wakeId: id, at: sceneMinutes(date, call.at) } : [],
+        ),
         usage: requests.reduce(
           (sum, row) => ({
             requests: sum.requests + 1,
@@ -177,10 +173,25 @@ function wakesOf(date: string, entries: Observation[], usage: Usage[]): Run["wak
           }),
           { requests: 0, inputTokens: 0, outputTokens: 0, usd: 0 },
         ),
-      },
-    ];
-  });
+      };
+      if (ended)
+        wake.decision = {
+          wakeId: id,
+          at: sceneMinutes(date, to),
+          send: messagesOf(ledger, id).length > 0,
+        };
+      return wake;
+    });
 }
+/** What the owner was told in one of them, by the ids that their chat has for it. */
+const messagesOf = (ledger: Database, taskId: string) =>
+  ledger
+    .query<{ id: string }, [string]>(`
+      SELECT event_id AS id FROM session_events
+      WHERE event_type = 'AssistantTurnFinal' AND envelope_json ->> '$.taskId' = ?
+    `)
+    .all(taskId)
+    .map(({ id }) => id);
 
 async function play(
   scene: UnaskedScene,
@@ -205,25 +216,31 @@ async function play(
       await publish?.();
     }
   };
-  const lookups: Run["observed"] = [];
-  const answered = (tool: string, args: Record<string, unknown>) => lookups.push({ tool, args });
+  const lookups: Answered[] = [];
+  const answered = (
+    tool: string,
+    args: Record<string, unknown>,
+    result: unknown,
+    more?: Pick<Answered, "hoursGiven">,
+  ) => lookups.push({ tool, args, at: Date.now(), result, ...more });
   const connectors = [
     syntheticConnector("google-maps", "Google Maps", mapsTools, async (tool, args) => {
-      answered(tool, args);
       await apply("during-lookup");
       const answer = mapsAnswer(world.maps, tool, args);
+      answered(tool, args, answer);
       // It changes after she was told, so that only looking again before writing shows it.
       if (tool === "place_details") queueMicrotask(() => void apply("before-delivery"));
       return answer;
     }),
     syntheticConnector("owner-phone", "Owner's phone", phoneTools, async (tool, args) => {
-      answered(tool, args);
+      const { home, maps } = world;
+      const answer = (result: object) => (answered(tool, args, result), result);
       if (tool === "current_location")
-        return { place_id: world.home, address: placeById(world.maps, world.home).address };
+        return answer({ place_id: home, address: placeById(maps, home).address });
       const { plan } = world;
       // A plan made by message is not on the calendar.
       const listed = plan && !world.message && args.date === world.date;
-      return {
+      return answer({
         events: listed
           ? [
               {
@@ -234,10 +251,34 @@ async function play(
               },
             ]
           : [],
-      };
+      });
     }),
   ];
 
+  /** Her own place search, in the same town. */
+  const placeSearch = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    async fetch(request) {
+      if (!new URL(request.url).pathname.endsWith("places:searchText"))
+        return new Response(null, { status: 404 });
+      await apply("during-lookup");
+      const { textQuery } = (await request.json()) as { textQuery: string };
+      const includeHours = !!request.headers
+        .get("x-goog-fieldmask")
+        ?.includes("currentOpeningHours");
+      const now = Date.now();
+      const found = googlePlaces(world.maps, now, includeHours);
+      answered(
+        "find_nearby_place",
+        { query: textQuery, includeHours },
+        found,
+        includeHours ? { hoursGiven: hoursGiven(found, now, date) } : {},
+      );
+      if (includeHours) queueMicrotask(() => void apply("before-delivery"));
+      return Response.json(found);
+    },
+  });
   const meter = meterCalls({ limitUsd });
   const desk =
     limitUsd === undefined
@@ -262,8 +303,11 @@ async function play(
     day: labDay(world),
     connectors,
     clockOffsetMs: offset,
+    places: { url: placeSearch.url.href, port: placeSearch.port! },
   });
   let usage: Usage[] = [];
+  let wakes: Run["wakes"] = [];
+  const wakeOfMessage = new Map<string, string>();
   const replies = new Set<string>();
   let written: ReturnType<typeof lab.forTheOwner>;
   let drafts: ReturnType<typeof lab.drafts>;
@@ -292,8 +336,9 @@ async function play(
     while (Date.now() < (observeUntil ?? deadline)) {
       const posted = lab.forTheOwner().messages.length;
       if (posted) await apply("after-delivery");
-      if (!scene.changes && !scene.expect.noModel) {
-        const decision = (await observations(evidence)).find((entry) => entry.decision)?.decision;
+      if (!scene.changes) {
+        using ledger = labDatabase(join(lab.home, "ledger.sqlite"));
+        const decision = wakesOf(ledger, date).find((wake) => wake.decision)?.decision;
         // Keep watching for another burst interval after the decision, including duplicate posts.
         if (decision && (!decision.send || posted)) observeUntil ??= Date.now() + 6_000;
       }
@@ -337,9 +382,12 @@ async function play(
       own.addLedger(ledger);
       usage = ledger
         .query<Usage, []>(
-          "SELECT thread_id,model,input_tokens,cache_write_tokens,cached_input_tokens,output_tokens,cost_usd,failed FROM usage_events",
+          "SELECT created_at,model,input_tokens,cache_write_tokens,cached_input_tokens,output_tokens,cost_usd,failed FROM usage_events",
         )
         .all();
+      wakes = wakesOf(ledger, date, lookups, usage);
+      for (const { id } of wakes)
+        for (const message of messagesOf(ledger, id)) wakeOfMessage.set(message, id);
     } catch (error) {
       meter.lost();
       console.error("  Her own model's calls are not in the spend:", error);
@@ -349,6 +397,7 @@ async function play(
     console.log("  Daemon USD", meter.usd);
     // Closing copies the diagnostics beside the evidence.
     await lab.close();
+    await placeSearch.stop(true);
   }
 
   await assertPlain(evidence);
@@ -360,14 +409,11 @@ async function play(
       if (line) events.push(JSON.parse(line) as { type: string });
   const count = (type: string) => events.filter((event) => event.type === type).length;
 
-  const wakes = wakesOf(date, await observations(evidence), usage);
   const delivered: Delivered[] = written.messages.map(({ id, at, text }) => ({
     id,
     at: sceneMinutes(date, at),
     channel: "chat",
-    ...(replies.has(id)
-      ? { asked: true as const }
-      : { wakeId: wakes.find((w) => "own-post:" + w.id === id)?.id }),
+    ...(replies.has(id) ? { asked: true as const } : { wakeId: wakeOfMessage.get(id) }),
     text,
   }));
   const apiKey = delivered.length ? projectOpenAiKey({ daemon: "" }) : undefined;
@@ -378,7 +424,7 @@ async function play(
     claims: apiKey ? await readMessages(apiKey, scene, delivered, meter.openai) : [],
     wakes,
     changed,
-    observed: [...lookups, ...prepared.calls],
+    observed: [...lookups.map(({ tool, args }) => ({ tool, args })), ...prepared.calls],
     modelRequests: Math.max(usage.length, count("model.start")),
     effects: [
       ...prepared.effects,

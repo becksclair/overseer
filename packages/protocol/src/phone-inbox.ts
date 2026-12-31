@@ -167,36 +167,44 @@ export type DeviceHealthReport = z.infer<typeof deviceHealthReportSchema>;
 export const PhoneInboxItemSchema = phoneInboxItemSchema;
 export type PhoneInboxItem = z.infer<typeof phoneInboxItemSchema>;
 
+const MESSAGE = "#message-";
+const ALSO = "?also=";
 /**
  * Older apps reject the entire snapshot on an unknown kind or field. On disk and on that
  * wire, use the existing result envelope. Objectives keep their status. The link encodes both the
  * message kind and its precise destination. Older apps can still show the title and text.
  */
 export const assistantMessageLink = (itemId: string, sequence: number) =>
-  `${ITEM_LINK}${itemId}#message-${sequence}`;
+  `${ITEM_LINK}${itemId}${MESSAGE}${sequence}`;
 
 export function assistantMessageSequence(item: PhoneInboxItem): number | undefined {
   if ((item.kind !== "job_result" && item.kind !== "assistant_message") || !item.sessionId) return;
-  const sequence = Number(item.deepLink.split("#message-")[1]);
+  const [link, place] = item.deepLink.split(MESSAGE) as [string, string?];
+  const sequence = Number(place);
+  const itemLink = `${ITEM_LINK}${item.itemId}`;
   if (
     Number.isSafeInteger(sequence) &&
     sequence > 0 &&
     (!item.job || item.job.eventSequence === sequence) &&
-    item.deepLink === assistantMessageLink(item.itemId, sequence)
+    (link === itemLink || link.startsWith(itemLink + ALSO))
   )
     return sequence;
 }
 
-const ALSO = "?also=";
 /** Tells the items of one inbox apart, and leaves room to name many in one link. */
 const shortId = (itemId: string) => itemId.slice(0, 8);
 /**
  * The link of a row. It names all that the row holds, also if that is one item: a device can still
  * have the notification of any, and what the owner reviews or deletes is what the row held as they
- * saw it. Undefined if there is no room for so many.
+ * saw it. A row with a message on top opens that in the chat. Undefined if there is no room for so
+ * many.
  */
-export function inboxRowLink([itemId, ...others]: readonly string[]): string | undefined {
-  const link = `${ITEM_LINK}${itemId}${ALSO}${others.map(shortId).join(",")}`;
+export function inboxRowLink(
+  [itemId, ...others]: readonly string[],
+  message?: number,
+): string | undefined {
+  const row = `${ITEM_LINK}${itemId}${ALSO}${others.map(shortId).join(",")}`;
+  const link = message ? `${row}${MESSAGE}${message}` : row;
   return link.length > LINK_MAX ? undefined : link;
 }
 /** What a review or a removal is about: an item, or a row with all that it held on that device. */
@@ -205,7 +213,7 @@ export const inboxRef = ({ itemId, deepLink }: PhoneInboxItem): string =>
   deepLink.startsWith(`${ITEM_LINK}${itemId}${ALSO}`) ? deepLink.slice(ITEM_LINK.length) : itemId;
 /** The item that it is named after, and whether it says what else it stands for, or that it is alone. */
 export function readInboxRef(ref: string) {
-  const [itemId, others] = ref.split(ALSO) as [string, string?];
+  const [itemId, others] = ref.split(MESSAGE)[0]!.split(ALSO) as [string, string?];
   const also = new Set(others?.split(","));
   return {
     itemId,
@@ -368,6 +376,8 @@ export type PhoneDecisionReplyResponse = z.infer<typeof phoneDecisionReplyRespon
 /** The chat event that shows an owner message. The same turn is never added twice. */
 export const ownerMessageEventId = (turnId: string) =>
   `owner-msg:turn:${turnId.trim().slice(0, 200)}`;
+/** Says that a card for the owner went up in a turn that an event of a connected app began. */
+export const eventCardId = (commandId: string) => `event-card:${commandId}`;
 /** The owner message that asks what to do on a call. Its first line is its heading. */
 export const callQuestionTurnId = (escalationId: string) => `escalation:${escalationId}`;
 /** The owner message with the outcome of a call with someone else. */

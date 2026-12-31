@@ -522,6 +522,19 @@ export type OperatorDispatchContext = {
    */
   isChat?: true;
   /**
+   * The model and effort that answer this run instead of those of the thread, which stay the same.
+   * Without an account for it, the thread's own model answers.
+   */
+  model?: OperatorModelSelection;
+  /**
+   * The request is answered from what belongs to it alone, also when it goes on in a later run. The
+   * thread keeps it on record, but its other requests do not get it: the host tells them what came of
+   * it. `conversation` is given with this run beside that, and the thread does not keep it.
+   */
+  ownContext?: { conversation: unknown; sources: Sources };
+  /** The commands of such requests of which this run gets all too, as when their helper is done. */
+  alsoAbout?: readonly string[];
+  /**
    * Background read when the prompt is admitted, after the credential check, and added to the
    * action's own. What was withdrawn during that wait stays out. `told` is what earlier reads
    * recorded with the prompts that this thread still has, oldest first.

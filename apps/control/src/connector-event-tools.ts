@@ -246,7 +246,7 @@ export function bindConnectorEventTools(
       {
         name: SUBSCRIBE_CONNECTOR_EVENT_TOOL_NAME,
         description:
-          "Subscribe to a webhook-capable MCP connector event on an enabled plugin server so Overseer watches for incoming events and delivers them according to hydrationMode, deliveryAction, and instructions. " +
+          "Subscribe to a webhook-capable MCP connector event on an enabled plugin server. Each event then wakes you for a turn of your own with your usual tools and these instructions. hydrationMode and deliveryAction only decide what the owner's devices show of it. " +
           NOT_A_REQUEST,
         inputSchema: subscribeConnectorEventArgsSchema,
         validateRawArguments: true as const,

@@ -67,11 +67,33 @@ export const DEFAULT_CORE_BRAIN_TOOLS: ReadonlySet<string> = new Set([
   endVoiceCallToolName,
   // Behind the search she took changing the calendar for something she cannot do.
   "read_phone_calendar",
+  // A search for it by name gave her others.
+  "read_errand_lists",
   saveAppointment.name,
   removeAppointment.name,
   // It comes with a call, as the one above does.
   callCalendarTool.name,
 ]);
+
+/**
+ * Also in sight as people write to the owner. What to look for is hers to see then, and a search
+ * finds only what she already has in mind.
+ */
+export const MESSAGE_LOOKUPS: readonly string[] = [
+  "list_connected_reads",
+  "read_connected_app",
+  "find_vault_notes",
+  "obsidian_read_note",
+  "find_files",
+  "read_file",
+  // What is worth telling can hang on where they are, their day, their notes or their mail.
+  "read_phone_location",
+  "calendar_list_upcoming",
+  "obsidian_find_notes",
+  "fastmail_search_subjects",
+  "read_phone_texts",
+  "get_call_weather",
+];
 
 const CATEGORY_NAMESPACES: readonly CodeModeDiscoveryNamespace[] = [
   {

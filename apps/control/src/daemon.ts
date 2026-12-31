@@ -2100,7 +2100,7 @@ async function startDaemon(
     ...(process.env.OVERSEER_OBJECTIVES === "1" && {
       objectiveBrain: { ...unattended, browse: localBrowse() },
     }),
-    messageBrain: unattended,
+    callNotesBrain: unattended,
     handoffPush: process.env.OVERSEER_FCM_PROJECT_ID
       ? fcmHandoffPush(process.env.OVERSEER_FCM_PROJECT_ID)
       : undefined,
@@ -2177,6 +2177,7 @@ async function startDaemon(
     pool: pluginMcpPool,
     watchRules: runtime.watchRules,
     whatsappActivity: runtime.whatsappActivity,
+    wakes: runtime.eventWakes,
     brain: brain.manager,
     resolveModel: () => defaultPluginModel,
     onError: (error) => console.error("Connector event dispatch error", errorMessage(error)),

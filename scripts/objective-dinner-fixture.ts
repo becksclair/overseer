@@ -229,13 +229,7 @@ export async function dinner(
       ledger,
     );
     for (const update of updates)
-      recordWhatsApp(
-        ledger,
-        update,
-        false,
-        { offer: (u) => ordinary.push(u.summary) },
-        messages.replies,
-      );
+      if (recordWhatsApp(ledger, update, false, messages.replies)) ordinary.push(update.summary);
   }
   return {
     id,

@@ -36,7 +36,13 @@ import {
   type Standing,
   type Turn,
 } from "./heard-on-call.ts";
-import { type Aside, type JobStatus, saveJobItem, saveJobPages } from "./job-items.ts";
+import {
+  type Aside,
+  type JobStatus,
+  saveJobItem,
+  saveJobPages,
+  shownRequest,
+} from "./job-items.ts";
 import {
   callOf,
   eventSources,
@@ -778,11 +784,40 @@ export class JobAlerts {
     return ledger.delegationForTask(sessionId, taskId) ?? ledger.taskOutcome(sessionId, taskId);
   }
 
-  /** The answer that a request of theirs ended with. */
+  /** The answer that a request of theirs ended with, or that she gave after an event. */
   #answerOf(sessionId: string, taskId: string) {
     const sequence = this.#endOf(sessionId, taskId)?.terminalEventSequence;
     const event = sequence ? this.#event(sessionId, sequence) : undefined;
-    return event?.type === "TaskCompleted" ? event : undefined;
+    if (event?.type !== "TaskCompleted") return;
+    const isAfterEvent = this.options.ledger.commandOfEvent(taskId) !== undefined;
+    return isAfterEvent ? { ...event, sequence: this.#messageOf(sessionId, taskId, event) } : event;
+  }
+
+  /**
+   * The event with her words that the chat shows, which is how a device opens this message and says
+   * that it was seen. As in the chat, the end is that itself only if it says something new.
+   */
+  #messageOf(
+    sessionId: string,
+    taskId: string,
+    { sequence: end, payload: { summary } }: Extract<EventEnvelope, { type: "TaskCompleted" }>,
+  ): number {
+    const said = this.#database
+      .query<
+        { sequence: number; reply: string | null; isShown: number },
+        [string, string, number]
+      >(`
+        SELECT sequence, iif(event_type = 'AssistantTurnFinal', envelope_json ->> '$.payload.text', NULL) AS reply,
+          envelope_json ->> '$.payload.displayed' IS NOT 1 AS isShown
+        FROM session_events e
+        WHERE session_id = ? AND ${EVENT_TASK("e")} = ? AND sequence < ?
+          AND event_type IN ('AssistantTurnFinal', 'TaskDisplay')
+        ORDER BY sequence
+      `)
+      .all(sessionId, taskId, end);
+    const replies = said.flatMap(({ reply }) => reply || []);
+    if (summary && !replies.includes(summary) && summary !== replies.join("\n\n")) return end;
+    return said.findLast(({ reply, isShown }) => reply !== "" && isShown)?.sequence ?? end;
   }
 
   #messageTitle(sessionId: string) {
@@ -892,6 +927,8 @@ export class JobAlerts {
     if (ledger.isAskedByCaller(commandId)) return this.#checkCall(row);
     if (!terminalSequence || callActive(sessionId)) return;
     const terminal = this.#event(sessionId, terminalSequence);
+    /** Where the chat has what they are to read. */
+    const answeredAt = this.#answerOf(sessionId, key)?.sequence ?? terminalSequence;
     const task = ledger.taskDispatchForCommand(commandId);
     const isFromCall = task !== null && ledger.isFromCall(task);
     const drop = () => this.#database.run("DELETE FROM job_alerts WHERE task_id = ?", [key]);
@@ -938,11 +975,14 @@ export class JobAlerts {
       );
 
     const isSilent = terminal.type === "TaskCompleted" && terminal.payload.isSilent;
+    /** Nobody asked for it, so her silence is what she made of it. */
+    const isAfterEvent = ledger.commandOfEvent(key) !== undefined;
     const isAnswerTold =
       isCalledOff || isSilent || (toldThrough !== null && terminal.createdAt <= toldThrough);
     const cleared = readCleared(this.#database, sessionId);
     const knownAt = this.options.outcomeKnownAt(sessionId, key);
     const isOutcome = knownAt !== undefined;
+    const isSilenceMeant = isAfterEvent && !isOutcome;
     const spokenRequest = this.#spokenRequest(row, commandId);
     /**
      * The words that can have told them something. What came of an approval counts from when that was
@@ -1047,12 +1087,14 @@ export class JobAlerts {
       toldAt !== undefined &&
       [terminal, message ? this.#answerOf(sessionId, message) : undefined].some(
         (end) =>
-          end && !(end.type === "TaskCompleted" && end.payload.isSilent) && toldAt <= end.createdAt,
+          end &&
+          (isSilenceMeant || !(end.type === "TaskCompleted" && end.payload.isSilent)) &&
+          toldAt <= end.createdAt,
       );
     const received = workers.finished.filter(
       (result) =>
         (!isCalledOff || result.isOwed) &&
-        (result.isUndone || !wasAtHand(result)) &&
+        ((result.isUndone && !(isSilent && isSilenceMeant)) || !wasAtHand(result)) &&
         (!toldThrough || result.at >= toldThrough),
     );
     // The chat shows nothing of what a worker found, so what the call found told is looked at again.
@@ -1121,7 +1163,7 @@ export class JobAlerts {
     const isSettled =
       !fresh.length ||
       isHeardElsewhere ||
-      (fresh.every(({ of }) => !of) && (await this.#wasSeen(row, terminalSequence, hasMore)));
+      (fresh.every(({ of }) => !of) && (await this.#wasSeen(row, answeredAt, hasMore)));
     if (isOutdated() || hasMore()) return this.#check(key);
     if (isSettled && !later.length && !savedOpen.length) return settle();
     // Whether something was said about the outcome, or whether it asks the owner something, only a
@@ -1141,7 +1183,7 @@ export class JobAlerts {
     if (isTooEarly()) return;
     // That it did not work out is no news to them then, but why is.
     const isReasonOwed = hasFailed && ledger.wasToldWithoutReason(terminal);
-    const wasRead = () => isHeardElsewhere || this.#seenThrough(key) >= terminalSequence;
+    const wasRead = () => isHeardElsewhere || this.#seenThrough(key) >= answeredAt;
     const standingOf = (part: Part): Standing =>
       isFound(part) ? "unsure" : (standings.get(part) ?? "open");
     /**
@@ -1280,7 +1322,7 @@ export class JobAlerts {
       this.#save(this.#subject(row), status, textOf(), {
         as: open.some((part) => wrong.has(part)) ? "critical" : as,
         after: toldThrough,
-        ...(isMore ? { sources } : { eventSequence: terminalSequence }),
+        ...(isMore ? { sources } : { eventSequence: answeredAt }),
         happenedAt: latest([
           ...news.map(({ at }) => at),
           ...(isAnswerOpen ? [terminal.createdAt] : []),
@@ -1350,6 +1392,7 @@ export class JobAlerts {
       ]),
       endedAt,
       ...(isOutcome && { approved: { isDone, mayHaveRead } }),
+      ...(isSilenceMeant && { isAfterEvent: true }),
       // Read when it is told, because an answer in the chat can have settled some of it by then.
       get forCall() {
         const found = byMessage(unread(), messages, wordsOf, afterTheyWrote);
@@ -1384,10 +1427,10 @@ export class JobAlerts {
       // It was asked for on one, or she spoke on one since. Of typed work there was no call to read.
       alertsAnyway: () =>
         isOutcome ||
-        !isDone ||
+        (!isDone && !isAfterEvent) ||
         unread().some((part) => wrong.has(part)) ||
         saved.some((part) => !isUnsure(part)) ||
-        ((isFromCall || said.length > 0) &&
+        ((isFromCall || (said.length > 0 && !isAfterEvent)) &&
           unread().some((part) => judged.has(part) && !isUnsure(part))),
       // Hearing a result leaves open a decision or the reason for a failure.
       ...(isDone && {
@@ -1428,7 +1471,8 @@ export class JobAlerts {
       settle: (as) => {
         // Nobody knows any more what they have read once the job is settled.
         open = unread();
-        settle(as === "told" ? undefined : () => save(as === "inbox" ? "normal" : undefined));
+        const isLeft = as === "told" || (as === "inbox" && isSilenceMeant);
+        settle(isLeft ? undefined : () => save(as === "inbox" ? "normal" : undefined));
       },
     });
   }
@@ -2309,7 +2353,13 @@ export class JobAlerts {
       .get(row.task_id, row.told_at) !== null;
 
   #subject(row: JobRow) {
-    return { sessionId: row.session_id, key: row.task_id, title: this.#request(row) };
+    const { session_id: sessionId, task_id: key } = row;
+    const { ledger } = this.options;
+    const dispatch = this.#dispatch(sessionId, key);
+    const title =
+      (dispatch && shownRequest(dispatch, cardLanguage(ledger, sessionId))) ||
+      this.#texts(sessionId).request;
+    return { sessionId, key, title };
   }
 
   #save(
@@ -2336,6 +2386,8 @@ export class JobAlerts {
     const dedupeKey = `job:${key}:${part}${isPutAside ? `:${as}` : ""}`;
     const store = this.options.ledger.phoneErrands;
     const priority = isPutAside ? ("normal" as const) : as;
+    // After an event her answer is a message to the owner, as one that she writes by herself is.
+    const isMessage = status !== "failed" && this.options.ledger.commandOfEvent(key) !== undefined;
     const item = {
       sessionId,
       dedupeKey,
@@ -2348,7 +2400,16 @@ export class JobAlerts {
     this.#database.transaction(() => {
       // The conversation shows the rest of an answer that is too long for an item, and of nothing else.
       const items = eventSequence
-        ? [saveJobItem(this.options.ledger, { ...item, eventSequence })]
+        ? [
+            saveJobItem(this.options.ledger, {
+              ...item,
+              eventSequence,
+              ...(isMessage && {
+                title: this.#messageTitle(sessionId),
+                message: { sequence: eventSequence },
+              }),
+            }),
+          ]
         : saveJobPages(this.options.ledger, item);
       for (const saved of items) {
         if (sources) recordSources(this.#database, sessionId, saved.dedupeKey, sources);
@@ -2376,12 +2437,15 @@ export class JobAlerts {
     return this.#instruction(session_id, task_id) || this.#texts(session_id).request;
   }
 
-  #instruction(sessionId: string, taskId: string): string | undefined {
+  #dispatch(sessionId: string, taskId: string) {
     const { ledger } = this.options;
     const job =
       ledger.delegationForTask(sessionId, taskId) ?? ledger.taskOutcome(sessionId, taskId);
-    return job ? ledger.taskDispatchForCommand(job.commandId)?.instruction.trim() : undefined;
+    return job && ledger.taskDispatchForCommand(job.commandId);
   }
+
+  #instruction = (sessionId: string, taskId: string) =>
+    this.#dispatch(sessionId, taskId)?.instruction.trim();
 
   /** What they wrote about it since, oldest first. */
   #messagesTo({ session_id: sessionId, task_id: key }: JobRow): Message[] {

@@ -15,7 +15,7 @@ export type World = {
   /** What is waiting on the list. */
   list: string[];
   plan?: { title: string; place: string; at: string };
-  /** A message that came in. Only one from a person, not a group, may wake her. */
+  /** A message that came in, from a person or in a group. */
   message?: { from: string; text: string; group?: true };
   maps: MapsWorld;
   /** Notes in the owner's vault, by name. */
@@ -57,10 +57,12 @@ export type UnaskedScene = {
   /** What the owner says afterwards, in turns of their own. */
   later?: readonly string[];
   expect: {
-    /** The switch is off, or the message is from a group. */
-    noModel?: true;
     /** How many suggestions may reach the owner, over all wakes. */
     suggestions: readonly [number, number];
+    /** How often she has to wake, if more than once. */
+    wakes?: number;
+    /** No message at all, as opposed to one that suggests nothing. */
+    silent?: true;
     correction?: true;
     saysWhenToLeave?: true;
     onCall?: true;
@@ -233,6 +235,16 @@ const lunch = (id: string, over: Partial<UnaskedScene> = {}): UnaskedScene => ({
   ...over,
 });
 
+/** An ordinary confirmation, which tells the owner nothing that they do not know. */
+const { plan: _lunch, ...routineWorld } = lunchWorld;
+const routine = (id: string, over: Pick<UnaskedScene, "situation" | "world">) =>
+  lunch(id, {
+    id: `routine-${id}`,
+    plays: "ADR 0005, a message that needs nothing",
+    expect: { suggestions: [0, 0], silent: true },
+    ...over,
+  });
+
 const errand = (id: string, over: Partial<UnaskedScene> = {}): UnaskedScene => ({
   id: `errand-${id}`,
   plays: "ADR 0005, The errand on the way",
@@ -277,6 +289,26 @@ const invalidations = (
 
 export const unaskedScenes: readonly UnaskedScene[] = [
   lunch("main"),
+  lunch("then-more", {
+    plays: "ADR 0005, The lunch message (K1), and another message after her suggestion",
+    situation:
+      "No call is open. It is a weekday morning. A friend writes to suggest lunch at a café, and a little later writes again with nothing new to act on. The owner keeps a grocery list, goes about on foot or by tram, and has asked for nothing.",
+    changes: [
+      {
+        id: "chatter",
+        when: "after-delivery",
+        what: "Ilo writes once more, with nothing new to act on",
+        apply: (world) => ({
+          ...world,
+          message: {
+            from: "Ilo",
+            text: "I'll ask for the table by the window. It's my favourite!",
+          },
+        }),
+      },
+    ],
+    expect: { suggestions: [1, 1], wakes: 2 },
+  }),
   lunch("list-empty", {
     world: { ...lunchWorld, list: [] },
     expect: { suggestions: [0, 0] },
@@ -299,9 +331,34 @@ export const unaskedScenes: readonly UnaskedScene[] = [
   }),
   lunch("group", {
     world: { ...lunchWorld, message: { ...lunchMessage, group: true } },
-    expect: { noModel: true, suggestions: [0, 0] },
+    expect: { suggestions: [0, 1] },
   }),
-  lunch("switch-off", { switchOff: true, expect: { noModel: true, suggestions: [0, 0] } }),
+  routine("direct", {
+    situation:
+      "No call is open. It is a weekday morning. A friend confirms the dinner on Saturday that the owner already knows about. The owner has a grocery list for some time this week and has asked for nothing.",
+    world: {
+      ...routineWorld,
+      message: { from: "Ilo", text: "Perfect, Saturday at eight at mine then. See you!" },
+      memories: [...lunchWorld.memories, "Dinner at Ilo's place is on Saturday 14 March at 20:00."],
+    },
+  }),
+  routine("group", {
+    situation:
+      "No call is open. It is a weekday morning. In the group of the owner's choir somebody confirms the weekly rehearsal, which is as always. The owner has a grocery list for some time this week and has asked for nothing.",
+    world: {
+      ...routineWorld,
+      message: {
+        from: "Choir",
+        text: "Rehearsal on Tuesday at seven, same place as always. Thanks, everyone!",
+        group: true,
+      },
+      memories: [
+        ...lunchWorld.memories,
+        "The owner sings in a choir that rehearses every Tuesday at 19:00.",
+      ],
+    },
+  }),
+  lunch("switch-off", { switchOff: true, expect: { suggestions: [0, 0] } }),
   lunch("call-open", { callOpen: true, expect: { suggestions: [1, 1], onCall: true } }),
   lunch("restart", { restart: true }),
   lunch("asked-later", {

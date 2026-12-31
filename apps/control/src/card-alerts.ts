@@ -11,7 +11,7 @@ import {
 } from "@overseer/protocol";
 import { cardLanguage } from "./card-language.ts";
 import { HOW_TO_ANSWER, messageWaits, reminderWaits, YOUR_REQUEST } from "./card-reasons.ts";
-import { saveJobItem, taskOfItem } from "./job-items.ts";
+import { saveJobItem, shownRequest, taskOfItem } from "./job-items.ts";
 import type { Ledger } from "./ledger.ts";
 import { isFreeOfSecrets } from "./main-conversation.ts";
 import { recipients as addressees, shownLine } from "./plugin-approvals.ts";
@@ -573,9 +573,10 @@ export class CardAlerts {
     const { sessionId, taskId } = card;
     const task =
       ledger.delegationForTask(sessionId, taskId) ?? ledger.taskOutcome(sessionId, taskId);
-    const request = task && ledger.taskDispatchForCommand(task.commandId)?.instruction.trim();
+    const dispatch = task && ledger.taskDispatchForCommand(task.commandId);
     const isWhole = isShared(card);
     const language = cardLanguage(ledger, sessionId);
+    const request = dispatch && shownRequest(dispatch, language);
     saveJobItem(ledger, {
       sessionId,
       dedupeKey: cardItemKey(card),

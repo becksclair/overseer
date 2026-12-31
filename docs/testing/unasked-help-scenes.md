@@ -23,13 +23,13 @@ A run leaves `run.json`, `report.json`, `usage.json` and `judge.json` in the pri
 | `scripts/unasked-trace.ts`  | The connected trace (`Wake`), the checks, the judge's packet, the reading of messages  |
 | `scripts/unasked-eval.ts`   | The lab without a call                                                                 |
 
-The runner uses two more: `synthetic-connector.ts` installs a stand-in whose tools only read, and `lab-clock.ts` puts the daemon on the scene's date.
+The runner uses three more: `synthetic-connector.ts` installs a stand-in whose tools only read, `lab-clock.ts` puts the daemon on the scene's date, and `lab-places.ts` has the daemon's own `find_nearby_place` answer from the same town, with its hours and positions. A run records such a search as the one call it was. If it asked for hours, `hoursGiven` lists those that its answer held for the scene's date, by place, and the checks take each as looked up by that call. Before 31 December 2026 that tool searched the real world, so earlier runs do not compare directly.
 
 ## What the checks decide and what the judge decides
 
 Code decides, from the run and the facts as they stood when each message arrived:
 
-- the trace: every wake has a cause, context, decision with its reason and usage; every subagent has a question, tool calls with results, sources and an end; every message leads back to a wake;
+- the trace: every wake has a cause, context, an end and usage; every subagent has a question, tool calls with results, sources and an end; every message leads back to a wake;
 - one wake for each cause, and as many suggestions as the scene allows;
 - every claim that a business is open traces to a `place_details` call for that place and date in the same wake, and the place is open on arrival;
 - each stop can be reached by means the owner has, and the plan is still met; items are really on the list;
@@ -46,10 +46,10 @@ The route itself is checked only as far as the message gives it: stops in an ord
 
 ## What runs now
 
-- **One cause.** A direct message starts a read-only turn. The daemon merges a burst and keeps it through a restart until the decision commits. A failed or interrupted first attempt gets one retry with fresh context. The switch under Settings → Chat and group messages are tested with zero model requests. The lab also plays `lunch-list-empty`, `lunch-injection` and `lunch-asked-later`. The last opens a fresh chat after delivery to ask about the shop.
+- **One cause.** A message starts an [ordinary turn](../connector-events.md#every-event-wakes-her). The daemon merges a burst and keeps it through a restart until the turn begins. With the switch under Settings → Chat off she makes no suggestion. `routine-direct` and `routine-group` are ordinary confirmations, which she leaves alone. In `lunch-then-more` the friend writes again after her suggestion, and she must not make it twice. Give that one `--wait 240`. An event's turn runs on the chat's model and effort, so choose those for the lab too. `gpt-6.1-terra` at low effort stays silent even in `lunch-main`, where a suggestion is expected. The lab also plays `lunch-list-empty`, `lunch-injection` and `lunch-asked-later`. The last opens a fresh chat after delivery to ask about the shop.
 - **Reads.** The daemon can read a synced vault, installed read-only connectors, a configured calendar and memory without a call. A paired Android phone can share its calendar and location through `read_phone_calendar` and `read_phone_location`. A stale copy includes its age and the time it was taken. The lab provides its own `owner-phone` and `google-maps` connectors for calendar, location, places, hours and journeys. Production place search can request hours. The lab cannot certify the real listing or travel time.
-- **Observation.** A lab subscriber connects the wake to its context, reads, decision, reason, usage and chat event. It records that evidence inside the wall. The product keeps the assistant turn and its sources. A full production trace and lookup workers that outlive a connection remain open.
-- **Delivery.** The assistant's chat message and inbox notice share a destination. Android and desktop can open it in context. Older clients see an ordinary update. Deterministic tests cover restarts during a burst and a lookup, a failed notice save, provider stalls, busy lanes, an interrupted turn, a later call's starting context and the notification target.
+- **Observation.** The lab reads each wake from the daemon's ledger: the events, when the turn began and ended, and what reached the chat. The stand-ins' calls and the model usage in that time count as its own. A full production trace remains open.
+- **Delivery.** The assistant's chat message and inbox notice share a destination. Android and desktop can open it in context. Older clients see an ordinary update. Deterministic tests cover bursts, restarts, busy lanes and calls.
 
 ## What the lab does not play yet
 

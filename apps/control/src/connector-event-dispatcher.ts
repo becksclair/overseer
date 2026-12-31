@@ -1,4 +1,5 @@
-import { whatsappServer } from "./whatsapp-awareness.ts";
+import { whatsappServer, type WhatsAppUpdate } from "./whatsapp-awareness.ts";
+import { type EventWakes, type WakeEvent, wakeMessage } from "./event-wakes.ts";
 import type { BrainOperatorManager } from "@overseer/brain-operator";
 import type {
   OperatorContract,
@@ -82,7 +83,13 @@ export type ConnectorEventDispatcherOptions = {
     current: () => boolean,
     eventName: string,
     subscribedAt: string,
+    settle: SettleWhatsApp,
   ) => Promise<void>;
+  /** Each event wakes her through this, whatever else is done with it. */
+  wakes?: Pick<EventWakes, "offer"> & {
+    /** Whether the owner is on a call, so that the wake comes later and the call is told now. */
+    isHeld(): boolean;
+  };
   brain?: Pick<BrainOperatorManager, "createSubagent" | "discard">;
   resolveModel?: () => OperatorModelSelection;
   pluginsRoots?: readonly string[];
@@ -93,6 +100,12 @@ export type ConnectorEventDispatcherOptions = {
   transientRetryBaseMs?: number;
   onError?: (error: unknown) => void;
 };
+
+/**
+ * Called inside the transaction that saves what was read of an event, with what is new in it.
+ * Nothing at all if this is known already, or if a goal has taken it.
+ */
+export type SettleWhatsApp = (news: readonly WhatsAppUpdate[] | undefined) => void;
 
 export type ParsedConnectorEventEnvelope = {
   eventId: string;
@@ -676,6 +689,7 @@ export class ConnectorEventDispatcher {
   readonly #pool: PortableMcpPool;
   readonly #watchRules: WatchRulesBroker;
   readonly #whatsappActivity?: ConnectorEventDispatcherOptions["whatsappActivity"];
+  readonly #wakes?: ConnectorEventDispatcherOptions["wakes"];
   readonly #brain?: Pick<BrainOperatorManager, "createSubagent" | "discard">;
   readonly #resolveModel?: () => OperatorModelSelection;
   readonly #pluginsRoots?: readonly string[];
@@ -700,6 +714,7 @@ export class ConnectorEventDispatcher {
     this.#pool = options.pool;
     this.#watchRules = options.watchRules;
     this.#whatsappActivity = options.whatsappActivity;
+    this.#wakes = options.wakes;
     this.#brain = options.brain;
     this.#resolveModel = options.resolveModel;
     this.#pluginsRoots = options.pluginsRoots;
@@ -989,6 +1004,13 @@ export class ConnectorEventDispatcher {
         for (const receipt of receipts) {
           if (!current()) return;
           const event = extractEventEnvelope(receipt, subscription);
+          let isSettled = false;
+          const settle: SettleWhatsApp = (news) => {
+            this.#store.markReceiptsDispatched(subscription.id, [receipt.webhookId], () => {
+              if (news) this.#wakeFor(subscription, [receipt], news);
+            });
+            isSettled = true;
+          };
           try {
             const signal = AbortSignal.any([
               shutdownAbort.signal,
@@ -1002,23 +1024,30 @@ export class ConnectorEventDispatcher {
               current,
               subscription.eventName,
               subscription.createdAt,
+              settle,
             );
-            signal.throwIfAborted();
-            if (!current()) return;
-            this.#store.markReceiptsDispatched(subscription.id, [receipt.webhookId]);
-          } catch {
-            if (!current()) return;
-            if (queue.retryAttempt < 3) {
+            if (!isSettled) {
+              signal.throwIfAborted();
+              if (!current()) return;
+              settle([]);
+            }
+          } catch (error) {
+            if (isSettled) this.#reportError(error);
+            else if (!current()) return;
+            else if (queue.retryAttempt < 3) {
               this.#reportError(new Error("WhatsApp activity read failed, retrying"));
               this.#scheduleRetry(queue, remainingItems);
               return;
+            } else {
+              this.#store.markReceiptsFailed(
+                subscription.id,
+                [receipt.webhookId],
+                "WhatsApp activity could not be read after retries",
+                // She can still try to read it herself.
+                () => this.#wakeFor(subscription, [receipt]),
+              );
+              this.#reportError(new Error("WhatsApp activity could not be read after retries"));
             }
-            this.#store.markReceiptsFailed(
-              subscription.id,
-              [receipt.webhookId],
-              "WhatsApp activity could not be read after retries",
-            );
-            this.#reportError(new Error("WhatsApp activity could not be read after retries"));
           }
           queue.retryAttempt = 0;
           remainingItems = remainingItems.slice(1);
@@ -1027,7 +1056,12 @@ export class ConnectorEventDispatcher {
         return;
       }
       let eventToDeliver: WatchEventInput;
-      if (subscription.hydrationMode === "read_only_summary") {
+      // Whatever there is to read, she reads in the turn that this begins. Only a call that is up
+      // needs a summary before that.
+      if (
+        subscription.hydrationMode === "read_only_summary" &&
+        (!this.#wakes || this.#wakes.isHeld())
+      ) {
         eventToDeliver = await this.#prepareReadOnlySummaryEvent(
           subscription,
           receipts,
@@ -1036,6 +1070,9 @@ export class ConnectorEventDispatcher {
       } else {
         eventToDeliver = formatPointerWatchEvent(subscription, receipts, {
           maxOutputChars: this.#maxOutputChars,
+          ...(subscription.hydrationMode === "read_only_summary" && {
+            preferredDelivery: fallbackDeliveryForSubscription(subscription),
+          }),
         });
       }
 
@@ -1046,11 +1083,12 @@ export class ConnectorEventDispatcher {
       }
 
       const webhookIds = receipts.map((receipt) => receipt.webhookId);
+      const wake = () => this.#wakeFor(subscription, receipts);
       let committedInTransaction = false;
       try {
         await this.#watchRules.ingest(eventToDeliver, {
           onCommit: () => {
-            this.#store.markReceiptsDispatched(subscription.id, webhookIds);
+            this.#store.markReceiptsDispatched(subscription.id, webhookIds, wake);
             committedInTransaction = true;
           },
         });
@@ -1062,7 +1100,7 @@ export class ConnectorEventDispatcher {
         }
         const scrubbed = scrubError(error, latestSub);
         try {
-          this.#store.markReceiptsFailed(subscription.id, webhookIds, scrubbed);
+          this.#store.markReceiptsFailed(subscription.id, webhookIds, scrubbed, wake);
         } catch (markError) {
           this.#reportError(markError);
         }
@@ -1071,7 +1109,7 @@ export class ConnectorEventDispatcher {
       }
 
       if (!committedInTransaction) {
-        this.#store.markReceiptsDispatched(subscription.id, webhookIds);
+        this.#store.markReceiptsDispatched(subscription.id, webhookIds, wake);
       }
       queue.retryAttempt = 0;
     } catch (error) {
@@ -1102,6 +1140,39 @@ export class ConnectorEventDispatcher {
       }
 
       this.#schedule();
+    }
+  }
+
+  /** Belongs in the transaction that settles the receipts. */
+  #wakeFor(
+    subscription: ConnectorEventSubscriptionRecord,
+    receipts: readonly ConnectorEventReceiptRecord[],
+    news: readonly WhatsAppUpdate[] = [],
+  ): void {
+    if (!this.#wakes) return;
+    const { id, plugin, server, eventName, instructions } = subscription;
+    const known = this.#store
+      .getCachedEvents(plugin, server)
+      ?.events.find(({ name }) => name === eventName);
+    for (const receipt of receipts) {
+      const { data, timestamp } = extractEventEnvelope(receipt, subscription);
+      const event: WakeEvent = {
+        id: `${id}:${receipt.webhookId}`,
+        plugin,
+        server,
+        event: eventName,
+        title: known?.title,
+        description: known?.description,
+        at: timestamp ?? receipt.receivedAt,
+        data,
+        subscription: {
+          arguments: subscription.arguments,
+          instructions: instructions ?? undefined,
+          delivery: subscription.deliveryAction,
+        },
+        ...(news.length > 0 && { messages: news.map(wakeMessage) }),
+      };
+      this.#wakes.offer(event);
     }
   }
 

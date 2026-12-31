@@ -886,14 +886,19 @@ export class ConnectorEventStore {
     );
   }
 
-  /** Atomically settles a batch of receipts as delivered in one SQLite transaction. */
+  /**
+   * Atomically settles a batch of receipts as delivered in one SQLite transaction, together with
+   * what `alongside` saves.
+   */
   markReceiptsDispatched(
     subscriptionId: string,
     webhookIds: readonly string[],
-    now = new Date().toISOString(),
+    alongside?: () => void,
   ): void {
     if (webhookIds.length === 0) return;
+    const now = new Date().toISOString();
     this.#transaction(() => {
+      alongside?.();
       for (const webhookId of webhookIds) {
         this.#database.run(
           `UPDATE connector_event_receipts
@@ -923,15 +928,17 @@ export class ConnectorEventStore {
     );
   }
 
-  /** Atomically settles a batch of receipts as failed in one SQLite transaction. */
+  /** The same for a batch of receipts that failed. */
   markReceiptsFailed(
     subscriptionId: string,
     webhookIds: readonly string[],
     error: string,
-    now = new Date().toISOString(),
+    alongside?: () => void,
   ): void {
     if (webhookIds.length === 0) return;
+    const now = new Date().toISOString();
     this.#transaction(() => {
+      alongside?.();
       for (const webhookId of webhookIds) {
         this.#database.run(
           `UPDATE connector_event_receipts

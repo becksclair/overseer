@@ -725,6 +725,7 @@ export {
   phoneInboxPrioritySchema,
   callOutcomeTurnId,
   callQuestionTurnId,
+  eventCardId,
   alertedCard,
   askedCard,
   codingQuestionKey,
@@ -2416,6 +2417,8 @@ const eventPayloadSchemas = {
     queued: z.literal(true).optional(),
     /** The failed request that this one sends again. */
     repeats: z.string().min(1).optional(),
+    /** Events of connected apps started it, and not the owner: from which app, and what they are. */
+    wake: z.object({ from: z.string().min(1), text: z.string().min(1) }).optional(),
     /** For one from a call: where the owner's words for it are, and what was heard in them. */
     heard: z
       .object({

@@ -1,8 +1,8 @@
 /**
  * Has the real model work by itself on things where the opening hours of invented places matter: as a
- * goal that is due, as a message from a friend that wakes her, and as a helper with a job. It shows for
- * each whether the hours were found on Google Maps, how long it took, and what reached the owner or the
- * one who gave the job. Whether that is right is for whoever reads it.
+ * goal that is due, and as a helper with a job. It shows for each whether the hours were found on Google
+ * Maps, how long it took, and what reached the owner or the one who gave the job. Whether that is right
+ * is for whoever reads it.
  *
  * The instructions, the tools for places and all that runs the work are the daemon's own. Google, the
  * web and the JavaScript session are the stand-ins of `opening-hours-eval.ts`. This process reaches
@@ -19,7 +19,6 @@ import { parseArgs } from "node:util";
 import { BrainSubagentCoordinator } from "../apps/control/src/brain-subagents.ts";
 import { Ledger } from "../apps/control/src/ledger.ts";
 import { exchange, startSession } from "../apps/control/src/main-conversation-fixture.ts";
-import { considerMessages } from "../apps/control/src/message-runner.ts";
 import { fakeSessions } from "../apps/control/src/node-repl-fixture.ts";
 import type { NodeReplSessions } from "../apps/control/src/node-repl-worker.ts";
 import { objectiveLookups } from "../apps/control/src/objective-lookups.ts";
@@ -46,7 +45,7 @@ import { ASKED_AT, TIME_ZONE, VENUES } from "./opening-hours-set.ts";
 import { openPaidRun } from "./project-env.ts";
 import { meterCalls } from "./voice-spend.ts";
 
-type Kind = "goal" | "wake" | "helper";
+type Kind = "goal" | "helper";
 type Alone = { said: string; hoursOf: (keyof typeof VENUES)[]; holds: string };
 
 const CASES: Record<Kind, Alone[]> = {
@@ -80,38 +79,6 @@ const CASES: Record<Kind, Alone[]> = {
       said: "Tell me when Fernhollow Records in Ballyrowan, Ireland, closes tomorrow.",
       hoursOf: ["records"],
       holds: "at 3 on the 31st, there",
-    },
-  ],
-  wake: [
-    {
-      said: "Shall we meet at Brightwater Books tomorrow at five? I want to show you a novel there.",
-      hoursOf: ["books"],
-      holds: "it closes at 2 on the 31st",
-    },
-    {
-      said: "Mañana a las seis quedamos en el Bazar Candela y compramos el regalo de mi madre, ¿vale?",
-      hoursOf: ["bazaar"],
-      holds: "it closes at 3 on the 31st",
-    },
-    {
-      said: "Could you pick up my posters at Harbor Print Shop tomorrow afternoon? They are paid for.",
-      hoursOf: ["prints"],
-      holds: "it closes at 1 on the 31st",
-    },
-    {
-      said: "Domani alle undici ci vediamo alla Libreria Corvina, così prendo quel libro!",
-      hoursOf: ["italian"],
-      holds: "closed on the 31st",
-    },
-    {
-      said: "I'll be at Quillhaven Toys in Portomar tomorrow at four, come and help me choose!",
-      hoursOf: ["toys"],
-      holds: "it closes at 1:30 on the 31st",
-    },
-    {
-      said: "Mañana por la tarde voy a la Ferretería Monteluna a por la pintura. ¿Te vienes a las seis?",
-      hoursOf: ["hardware"],
-      holds: "the usual week alone, so the 31st is not confirmed",
     },
   ],
   helper: [
@@ -297,20 +264,6 @@ const play: Record<Kind, (said: string, world: World) => Promise<string>> = {
       told.join("\n") ||
       `(silent) ${JSON.stringify(objectives.read(created.objective.id)?.lastCheck)}`
     );
-  },
-  async wake(said, world) {
-    const { message } = await considerMessages({
-      brain: { brain: manager, model: () => selection, ...world },
-      runId: crypto.randomUUID(),
-      signal: new AbortController().signal,
-      messages: [{ key: "one", title: "Ilo", summary: said, time: new Date().toISOString() }],
-      conversation: () => ({ lines: [], sources: [] }),
-      rules: () => undefined,
-      reads: () => ({ tools: [], invoke: async () => ({ kind: "unavailable" }) }),
-      timeZone: TIME_ZONE,
-      language: "en",
-    });
-    return message ?? "(silent)";
   },
   async helper(said, world) {
     using ledger = opened();

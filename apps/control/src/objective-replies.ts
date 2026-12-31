@@ -3,12 +3,14 @@ import { fingerprint } from "./portable-mcp-target.ts";
 import type { Ledger } from "./ledger.ts";
 import { inOneTransaction } from "./leg-reads.ts";
 import { seenByOthers } from "./objective-changes.ts";
+import { messageWake, type EventWakes } from "./event-wakes.ts";
 import { notifyWhatsApp, type WhatsAppUpdate } from "./whatsapp-awareness.ts";
 
-type Delivery = { update: WhatsAppUpdate; priority: boolean; wake: boolean; expires: number };
+type Delivery = { update: WhatsAppUpdate; priority: boolean; expires: number };
 type Candidate = { id: string };
 type Waiting = { delivery: Delivery; candidates: Candidate[] };
-type Inbox = Parameters<typeof notifyWhatsApp>[4];
+/** Where a message goes that no goal took. */
+type Inbox = Pick<EventWakes, "offer"> | undefined;
 export type RouteReply = (
   update: WhatsAppUpdate,
   goals: ReturnType<ObjectiveReplies["goals"]>,
@@ -30,7 +32,7 @@ export class ObjectiveReplies {
     CREATE INDEX IF NOT EXISTS delivered_replies ON objective_receipts(receipt_id)`);
   }
 
-  take(update: WhatsAppUpdate, priority: boolean, wake: boolean, expires: number) {
+  take(update: WhatsAppUpdate, priority: boolean, expires: number) {
     const { whatsappMessage: incoming, chatKey, key, time } = update;
     if (!incoming || !chatKey || !this.enabled()) return false;
     const { database, objectives } = this.ledger;
@@ -49,7 +51,7 @@ export class ObjectiveReplies {
         Date.parse(time),
       )
       .filter(({ id }) => !!objectives.grants.current(id));
-    const delivery = { update, priority, wake, expires };
+    const delivery = { update, priority, expires };
     if (
       candidates.length < 2 &&
       !database.query("SELECT 1 FROM objective_reply_queue WHERE chat_id=?").get(incoming.chatId)
@@ -196,7 +198,7 @@ export class ObjectiveReplies {
     this.#ordinary(JSON.parse(row.fallback) as Delivery, inbox);
   }
 
-  #ordinary({ update, priority, wake, expires }: Delivery, inbox: Inbox) {
+  #ordinary({ update, priority, expires }: Delivery, inbox: Inbox) {
     if (expires <= Date.now()) {
       expires = Date.now() + PHONE_INBOX_DEFAULT_UNREVIEWED_TTL_MS;
       this.ledger.database
@@ -204,6 +206,7 @@ export class ObjectiveReplies {
         ON CONFLICT(item_id) DO UPDATE SET expires_ms=excluded.expires_ms`)
         .run(update.key, update.chatKey ?? null, Date.parse(update.time), expires);
     }
-    notifyWhatsApp(this.ledger, update, priority, expires, wake ? inbox : undefined);
+    notifyWhatsApp(this.ledger, update, priority, expires);
+    inbox?.offer(messageWake(update));
   }
 }

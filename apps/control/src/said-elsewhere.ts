@@ -34,6 +34,7 @@ import {
 } from "./conversation-history.ts";
 import { type Opened, recordLegReads } from "./leg-reads.ts";
 import {
+  EVENT_BEHIND,
   EVENT_TASK,
   hasLegs,
   HISTORY_EVENT_TYPES,
@@ -41,6 +42,7 @@ import {
   KEEPS_TASK_OUT_OF_RECAPS,
   MainConversation,
   readableConversation,
+  STARTED_BY_EVENT,
   tableExists,
 } from "./main-conversation.ts";
 import {
@@ -168,7 +170,10 @@ type Leg = {
   archived: number;
   last: number;
   lastAt: string;
-  /** Of the reader's own session: only what the thread of this other lane was asked and answered. */
+  /**
+   * Of the reader's own session: only what the thread of this other lane was asked and answered, and
+   * the turns that events began in either.
+   */
   lane?: OperatorLane;
 };
 /** What names a leg in the marks. */
@@ -262,7 +267,16 @@ function placesOf(database: Database, { sessionId, isPhone }: Pick<Leg, "session
     if (!asked.has(taskId)) asked.set(taskId, delegation?.get(sessionId, taskId)?.call);
     return asked.get(taskId);
   };
+  const behind = database.query<{ shown: string | null }, [string, string]>(
+    `SELECT ${EVENT_BEHIND("e")} AS shown FROM session_events e WHERE session_id = ? AND event_id = ?`,
+  );
   return ({ eventId, taskId }: SharedTurn["event"]) => {
+    const shown = taskId ? behind.get(sessionId, eventId)?.shown : undefined;
+    if (shown) {
+      const { from, text }: { from: string; text: string } = JSON.parse(shown);
+      const names = scrubOwnerPointerText(text).replaceAll(/-{3,}/gu, "-");
+      return { place: `After an event of ${from}: ${names}`, isSpoken: false };
+    }
     const call = voiceTurnLeg(eventId) ?? (taskId ? callOf(taskId) : undefined);
     if (call === undefined) return { place: `Typed on ${device}`, isSpoken: false };
     let place = calls.get(call);
@@ -307,7 +321,13 @@ const STATE_NOTES = {
 };
 
 /** `code` is null for work that Overseer stopped. */
-export type Failure = { taskId: string; code: string | null; message: string };
+export type Failure = {
+  taskId: string;
+  code: string | null;
+  message: string;
+  /** The owner cancelled it. */
+  isCancelled?: number;
+};
 /** The codes of requests that Overseer ended before the Brain had anything of them. */
 const UNSENT = new Set(["operator_unavailable", "operator_rejected"]);
 export const wasSent = ({ code }: Pick<Failure, "code">) => code === null || !UNSENT.has(code);
@@ -342,7 +362,9 @@ export function endOf(
   toldOf?: ReadonlySet<string>,
   waitingCards?: WaitingCards,
 ): { text: string; sources: Sources; stated: readonly string[] } {
-  const reason = reasonOf(database, sessionId, failure);
+  const reason = failure.isCancelled
+    ? { text: "", sources: [] }
+    : reasonOf(database, sessionId, failure);
   if (!wasSent(failure)) return { ...reason, stated: [] };
   const done = workOnRecord(database, sessionId, failure.taskId, {
     timeZone,
@@ -352,9 +374,11 @@ export function endOf(
   });
   return {
     text: [
-      failure.code === null
-        ? "Overseer stopped the work before you had finished it, not the owner."
-        : "The work ended before you had finished it.",
+      failure.isCancelled
+        ? "The owner cancelled it before you had finished."
+        : failure.code === null
+          ? "Overseer stopped the work before you had finished it, not the owner."
+          : "The work ended before you had finished it.",
       "What was done by then stays done.",
       reason.text,
       done.text,
@@ -902,7 +926,7 @@ export const signedOnly = (
 
 /**
  * The legs that a thread is told of. Its own session is among them for what was spoken there, and
- * once more for the other lane, if either of the two is a chat.
+ * once more for the other lane, if either of the two is a chat, or for turns that events began.
  */
 function legsFor(
   database: Database,
@@ -916,7 +940,13 @@ function legsFor(
   const hasOther =
     lane === "chat" ||
     database
-      .query("SELECT 1 FROM task_dispatches WHERE session_id = ? AND lane = 'chat' LIMIT 1")
+      .query(`
+        SELECT 1 FROM task_dispatches WHERE session_id = ?1 AND lane = 'chat'
+        UNION ALL
+        SELECT 1 FROM command_receipts receipt
+        WHERE session_id = ?1 AND command_type = 'TaskSteer' AND ${STARTED_BY_EVENT("receipt")}
+        LIMIT 1
+      `)
       .get(sessionId) !== null;
   const other = hasOther
     ? database
@@ -1876,6 +1906,8 @@ function recentDialogue(
   }[] = [];
   const shown = new Set<string>();
   let isFull = false;
+  /** Whether older words are left out. */
+  let isCut = false;
   const reader = new Newest(database, SAID_BYTES);
   for (const leg of readLegs(database, conversationId)) {
     if (isFull && leg.lastAt < newest[0]!.at) break;
@@ -1911,10 +1943,11 @@ function recentDialogue(
     let first = all.length;
     while (first > 0 && (room -= bytes(all[first - 1]!.text)) >= 0) first -= 1;
     isFull = first > 0;
+    isCut ||= isFull;
     // A last message that is too long alone still counts.
     newest = all.slice(Math.min(first, all.length - 1));
   }
-  return { newest, shown };
+  return { newest, shown, isCut: isCut || reader.omitted !== undefined };
 }
 
 /** Resolve request identities, never the wording of potentially identical messages. */
@@ -2019,13 +2052,15 @@ export function readConversation(
   request: readonly TurnRef[] = [],
 ): {
   lines: (RuleChangeLine & { inRequest?: true })[];
+  /** When the oldest of them was said, if older ones are left out. */
+  since?: string;
   sources: () => Sources;
   shows: (taskId: string, said?: RequestWords) => boolean;
 } {
   const nothing = { lines: [], sources: () => [], shows: () => false };
   const conversationId = conversationOf(database, readerId);
   if (conversationId === undefined) return nothing;
-  const { newest, shown } = recentDialogue(database, conversationId);
+  const { newest, shown, isCut } = recentDialogue(database, conversationId);
   const since = newest[0]?.at;
   if (since === undefined) return nothing;
   const notShown = ownersWordsSince(database, conversationId, since).filter(
@@ -2052,6 +2087,7 @@ export function readConversation(
     role === "user" && sessionId === readerId ? [event] : [],
   );
   return {
+    ...(isCut && { since }),
     lines: lines
       .toSorted((a, b) => compare(a.at, b.at))
       .map(({ line }) => line)
@@ -2222,6 +2258,7 @@ function readPage(
       AND (e.created_at, e.session_id, e.sequence) < (?, ?, ?)
       AND leg.conversation_id = ? AND leg.kind <> 'objective'
       AND (e.session_id <> ? OR ? OR e.event_id GLOB 'voice:*' OR isOfOther
+        OR ${EVENT_BEHIND("e")} IS NOT NULL
         OR e.sequence IN (SELECT value FROM json_each(?)))
       AND ${isShared(database)}
     ORDER BY e.created_at DESC, e.session_id DESC, e.sequence DESC LIMIT ${HANDLE_EVENTS + 1}

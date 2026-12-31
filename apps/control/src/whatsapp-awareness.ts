@@ -461,9 +461,8 @@ export function recordWhatsApp(
   ledger: Ledger,
   update: WhatsAppUpdate,
   priority: boolean,
-  wakes?: { offer(update: WhatsAppUpdate): void },
   objective?: {
-    take(update: WhatsAppUpdate, priority: boolean, wake: boolean, expires: number): boolean;
+    take(update: WhatsAppUpdate, priority: boolean, expires: number): boolean;
   },
 ) {
   const now = Date.now();
@@ -478,8 +477,8 @@ export function recordWhatsApp(
           .run(itemId, update.chatKey ?? null, Date.parse(createdAt), expires).changes
       )
         return false;
-      if (objective?.take(update, priority, !!wakes, expires)) return false;
-      notifyWhatsApp(ledger, update, priority, expires, wakes);
+      if (objective?.take(update, priority, expires)) return false;
+      notifyWhatsApp(ledger, update, priority, expires);
       return true;
     })
     .immediate();
@@ -490,7 +489,6 @@ export function notifyWhatsApp(
   update: WhatsAppUpdate,
   priority: boolean,
   expires: number,
-  wakes?: { offer(update: WhatsAppUpdate): void },
 ) {
   const { key: itemId, time: createdAt } = update;
   const text = TEXTS[ownerLanguage(ledger)];
@@ -515,7 +513,6 @@ export function notifyWhatsApp(
     expiresAt: new Date(expires).toISOString(),
     dedupeKey: itemId,
   });
-  wakes?.offer(update);
 }
 
 export function startWhatsAppSubscriptions(

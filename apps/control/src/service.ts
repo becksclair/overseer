@@ -302,7 +302,11 @@ import {
 } from "./brain-subagents.ts";
 import { brainThreadId } from "./brain-transcript-store.ts";
 import { onlyThere } from "./only-there.ts";
-import { TOOL_SEARCH_TOOL_NAME, type DeferredToolRegistry } from "./brain-tool-search.ts";
+import {
+  DEFAULT_CORE_BRAIN_TOOLS,
+  type DeferredToolRegistry,
+  TOOL_SEARCH_TOOL_NAME,
+} from "./brain-tool-search.ts";
 import { nodeReplToolNames } from "./node-repl-worker.ts";
 import { SessionTools } from "./session-tools.ts";
 import { type NodeRepls, ScriptSessions } from "./script-sessions.ts";
@@ -2656,10 +2660,15 @@ export function createControlService(options: ControlServiceOptions = {}) {
   /**
    * Whether the app that asked was also the last to have the conversation. What a request may read
    * and do by itself needs this: a reconnect of that app keeps it, and a takeover by another one
-   * suspends it.
+   * suspends it. No app asked for what an event began, so any of the owner's can come and go.
    */
-  const heldByAsker = (expected: DaemonToolScope) =>
-    currentDispatchScope(expected)?.ownerId === expected.ownerId;
+  const heldByAsker = (expected: DaemonToolScope) => {
+    const now = currentDispatchScope(expected);
+    return (
+      now !== undefined &&
+      (now.ownerId === expected.ownerId || ledger.isStartedByEvent(expected.dispatchId))
+    );
+  };
   /**
    * Whether the owner's desktop app has the session, on the Brain. What acts on the screen or the
    * windows of the computer that the daemon runs on asks for the app that is `here`.
@@ -7659,8 +7668,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
             const tasks = ledger
               .queuedTaskDispatches()
               .filter(
-                ({ sessionId, taskId }) =>
-                  sessionId === init.sessionId && !awaitsAnswer.has(taskId),
+                ({ sessionId, taskId, wake }) =>
+                  sessionId === init.sessionId && !wake && !awaitsAnswer.has(taskId),
               )
               .map(({ taskId, instruction }) => ({ taskId, title: requestTitle(instruction) }));
             if (tasks.length) socket.send(JSON.stringify({ type: "waiting_tasks", tasks }));
@@ -8989,6 +8998,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
         objectives?: ObjectiveTool;
         fromOwnerLine?: boolean;
         skipDeferredWrap?: boolean;
+        /** Tools that this request has without a search, beside those that are always in sight. */
+        inSight?: readonly string[];
         /**
          * Told every tool the request got, also those that wait behind the tool search, and how to
          * ask later which of its rights are left. That does not depend on whether a run is under way.
@@ -10905,6 +10916,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
           ? options.deferredTools.wrap(finalBinding, {
               sessionId,
               threadGeneration: expected.threadGeneration,
+              ...(bindOptions?.inSight && {
+                coreTools: new Set([...DEFAULT_CORE_BRAIN_TOOLS, ...bindOptions.inSight]),
+              }),
               authorize: async (call) => {
                 if (readPhoneContext && isSandboxedPhoneContext(readPhoneContext())) return false;
                 if (call.signal?.aborted || !maySearch()) return false;

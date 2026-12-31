@@ -99,6 +99,7 @@ import {
   isContextOverflowError,
   nextPart,
   noteReplaced,
+  promptWithTools,
   requestTokens,
   selectCut,
   transcriptLines,
@@ -753,11 +754,6 @@ export class BrainOperatorManager implements OperatorManagerContract {
       throw new OperatorBackendError(
         "Anthropic requires a foreground Claude Brain model with a supported effort",
       );
-    const fireworks = foreground ? this.#fireworksRoute(model.model) : undefined;
-    const claude =
-      model.instanceId === ANTHROPIC_PROVIDER ? this.#claudeRoute(model.model) : undefined;
-    const keyed = fireworks ?? claude;
-    const piModel = keyed?.model ?? this.#model(model);
     let existing = this.#operators.get(threadId);
     // Wait for a closing thread, so one thread ID never has two live operators.
     while (existing?.closing) {
@@ -771,71 +767,25 @@ export class BrainOperatorManager implements OperatorManagerContract {
     }
     const { onDiagnostic } = this.#options;
     const tap = onDiagnostic && new BrainTap(threadId, onDiagnostic);
-    const models = keyed?.models ?? this.#models;
     const maxTurns =
       policy.maxTurns ??
       (policy.budget ? undefined : (this.#options.maxTurns ?? DEFAULT_BRAIN_MAX_TURNS));
     if (maxTurns !== undefined && (!Number.isInteger(maxTurns) || maxTurns < 1)) {
       throw new OperatorBackendError("maxTurns must be a positive integer");
     }
-    const speed = this.#speedOf(model);
-    const computerRoute: ComputerRoute | undefined =
-      fireworks ??
-      (piModel.input.includes("image")
-        ? bridgedComputerRoute({
-            models,
-            model: piModel,
-            fetchWhile: (send, ready) => {
-              const wanted = () => admit?.() !== false && send();
-              return claude?.fetchWhile(wanted, ready) ?? this.#chatGptFetch(tap, wanted, ready);
-            },
-            ...(claude ? { options: claude.streamOptions } : { tier: () => codexTier(speed()) }),
-          })
-        : undefined);
     // From here to the insert nothing awaits, so concurrent opens share one operator.
     const operator = new BrainOperator(
       { projectId: this.projectId, threadId, model },
       {
-        models: tap?.models(models) ?? models,
-        model: piModel,
-        ...(model.instanceId === BRAIN_PROVIDER && {
-          resolveOverrideModel: (modelId: string) => {
-            const candidate = this.#models.getModel(BRAIN_PROVIDER, modelId);
-            if (!candidate) return undefined;
-            return this.#options.baseUrl
-              ? { ...candidate, baseUrl: this.#options.baseUrl }
-              : candidate;
-          },
-        }),
-        thinkingLevel: thinkingLevel(model),
+        route: this.#runRoute(model, threadId, tap, admit),
+        routeOf: async (selection) =>
+          (await this.unavailable(selection.instanceId, selection.model))
+            ? undefined
+            : this.#runRoute(selection, threadId, tap, admit),
         systemPrompt,
         ...policy,
         ...(maxTurns !== undefined && { maxTurns }),
-        checkAuth: () => this.#checkAuth(undefined, model.instanceId, model.model),
         ...(admit && { admit }),
-        // Pi reads the credential again inside the request, so a child is admitted at the fetch.
-        fetch: keyed
-          ? admit
-            ? (claude?.fetchWhile(admit) ?? admittedFetch(admit, keyed.fetch))
-            : keyed.fetch
-          : this.#chatGptFetch(tap, admit),
-        ...(keyed && { streamOptions: keyed.streamOptions, efforts: keyed.efforts }),
-        ...(claude &&
-          this.#usualModel && { standIn: this.#claudeStandIn(this.#usualModel, threadId, tap) }),
-        ...(fireworks && { serviceTier: () => fireworksTier(speed()) }),
-        ...(model.instanceId === BRAIN_PROVIDER &&
-          usageSurfaceForThread(threadId) === "brain" && {
-            serviceTier: () => codexTier(speed()),
-          }),
-        // A worker carries its own request, so the owner's speed for chats does not reach it.
-        ...(model.instanceId === BRAIN_PROVIDER &&
-          usageSurfaceForThread(threadId) === "subagent" &&
-          model.options.some(({ id, value }) => id === "serviceTier" && value === "priority") && {
-            serviceTier: () => "priority" as const,
-          }),
-        // Attachments check their images on the Fireworks request itself.
-        ...(fireworks && { attachmentRoute: fireworks }),
-        ...(computerRoute && { computerRoute: tap?.route(computerRoute) ?? computerRoute }),
         transcripts,
         ...(tap && { tap }),
         ...(this.#options.onUsage && { onUsage: this.#options.onUsage }),
@@ -932,6 +882,74 @@ export class BrainOperatorManager implements OperatorManagerContract {
     return chatGptFetch(admit ? admittedFetch(admit, pinned, ready) : pinned, (details) =>
       tap?.note("model.refused", details),
     );
+  }
+
+  /** All that a run of `threadId` needs to be answered by this model. */
+  #runRoute(
+    model: OperatorModelSelection,
+    threadId: string,
+    tap: BrainTap | undefined,
+    admit: (() => boolean) | undefined,
+  ): RunRoute {
+    const fireworks =
+      model.instanceId === FOREGROUND_PROVIDER ? this.#fireworksRoute(model.model) : undefined;
+    const claude =
+      model.instanceId === ANTHROPIC_PROVIDER ? this.#claudeRoute(model.model) : undefined;
+    const keyed = fireworks ?? claude;
+    const piModel = keyed?.model ?? this.#model(model);
+    const models = keyed?.models ?? this.#models;
+    const speed = this.#speedOf(model);
+    const computerRoute: ComputerRoute | undefined =
+      fireworks ??
+      (piModel.input.includes("image")
+        ? bridgedComputerRoute({
+            models,
+            model: piModel,
+            fetchWhile: (send, ready) => {
+              const wanted = () => admit?.() !== false && send();
+              return claude?.fetchWhile(wanted, ready) ?? this.#chatGptFetch(tap, wanted, ready);
+            },
+            ...(claude ? { options: claude.streamOptions } : { tier: () => codexTier(speed()) }),
+          })
+        : undefined);
+    return {
+      models: tap?.models(models) ?? models,
+      model: piModel,
+      ...(model.instanceId === BRAIN_PROVIDER && {
+        resolveOverrideModel: (modelId: string) => {
+          const candidate = this.#models.getModel(BRAIN_PROVIDER, modelId);
+          if (!candidate) return undefined;
+          return this.#options.baseUrl
+            ? { ...candidate, baseUrl: this.#options.baseUrl }
+            : candidate;
+        },
+      }),
+      thinkingLevel: thinkingLevel(model),
+      checkAuth: () => this.#checkAuth(undefined, model.instanceId, model.model),
+      // Pi reads the credential again inside the request, so a child is admitted at the fetch.
+      fetch: keyed
+        ? admit
+          ? (claude?.fetchWhile(admit) ?? admittedFetch(admit, keyed.fetch))
+          : keyed.fetch
+        : this.#chatGptFetch(tap, admit),
+      ...(keyed && { streamOptions: keyed.streamOptions, efforts: keyed.efforts }),
+      ...(claude &&
+        this.#usualModel && { standIn: this.#claudeStandIn(this.#usualModel, threadId, tap) }),
+      ...(fireworks && { serviceTier: () => fireworksTier(speed()) }),
+      ...(model.instanceId === BRAIN_PROVIDER &&
+        usageSurfaceForThread(threadId) === "brain" && {
+          serviceTier: () => codexTier(speed()),
+        }),
+      // A worker carries its own request, so the owner's speed for chats does not reach it.
+      ...(model.instanceId === BRAIN_PROVIDER &&
+        usageSurfaceForThread(threadId) === "subagent" &&
+        model.options.some(({ id, value }) => id === "serviceTier" && value === "priority") && {
+          serviceTier: () => "priority" as const,
+        }),
+      // Attachments check their images on the Fireworks request itself.
+      ...(fireworks && { attachmentRoute: fireworks }),
+      ...(computerRoute && { computerRoute: tap?.route(computerRoute) ?? computerRoute }),
+    };
   }
 
   #claudeStandIn(
@@ -1222,20 +1240,22 @@ class ApiKeyChildManager {
     const operator = new BrainOperator(
       { projectId: providerId, threadId, model: selection },
       {
-        models: this.#models,
-        model: { ...model, baseUrl: this.#baseUrl },
-        thinkingLevel: level,
+        route: {
+          models: this.#models,
+          model: { ...model, baseUrl: this.#baseUrl },
+          thinkingLevel: level,
+          // Pi clamps a level the model does not map, so a run's override is held to the route's own.
+          efforts: new Set(efforts),
+          checkAuth: () => this.#checkAuth(),
+          // Admitted inside the pinned fetch, after its own awaited key read.
+          fetch: admit ? this.#route.pinnedFetch(this.#baseUrl, this.#apiKey, admit) : this.#fetch,
+          ...(this.#route.streamOptions && { streamOptions: this.#route.streamOptions }),
+        },
         systemPrompt: () => systemPrompt,
         toolless: true,
         maxTurns: resolvedMaxTurns,
-        // Pi clamps a level the model does not map, so a run's override is held to the route's own.
-        efforts: new Set(efforts),
         ...(budget && { budget }),
-        checkAuth: () => this.#checkAuth(),
         ...(admit && { admit }),
-        // Admitted inside the pinned fetch, after its own awaited key read.
-        fetch: admit ? this.#route.pinnedFetch(this.#baseUrl, this.#apiKey, admit) : this.#fetch,
-        ...(this.#route.streamOptions && { streamOptions: this.#route.streamOptions }),
         transcripts,
         ...(this.#onUsage && { onUsage: this.#onUsage }),
         ...(onFirstTextDelta && { onFirstTextDelta }),
@@ -1426,6 +1446,15 @@ const promptIds = new WeakMap<AgentMessage, readonly string[]>();
 const promptIdsOf = (messages: readonly AgentMessage[]) =>
   messages.flatMap((message) => promptIds.get(message) ?? []);
 
+/**
+ * The request that a message belongs to, if that is answered from what belongs to it alone. The
+ * records of the thread have such messages, and its context does not. The host tells the thread what
+ * came of them.
+ */
+const ownRequests = new WeakMap<AgentMessage, string>();
+const withoutOwn = (messages: readonly AgentMessage[]) =>
+  messages.filter((message) => !ownRequests.has(message));
+
 const notesOf = (lines: readonly string[], { timestamp }: AgentMessage) =>
   lines.length ? [daemonNote(lines.join(" "), timestamp)] : [];
 
@@ -1564,21 +1593,37 @@ const withServiceTier =
     service_tier: tier,
   });
 
-type OperatorDeps = {
-  standIn?: ClaudeStandIn;
-  localClock?: BrainOperatorOptions["localClock"];
-  describeSaves?: BrainOperatorOptions["describeSaves"];
-  chatSystemPrompt?: BrainOperatorOptions["chatSystemPrompt"];
-  pointerIndex?: ReturnType<NonNullable<BrainOperatorOptions["foregroundPointerIndex"]>>;
+/** What a run needs of the model that answers it, and what comes with that model. */
+type RunRoute = {
   models: MutableModels;
   model: Model<any>;
+  thinkingLevel: ThinkingLevel | undefined;
+  checkAuth: () => Promise<OperatorUnavailableReason | undefined>;
+  fetch: typeof globalThis.fetch | undefined;
+  /** Request options fixed by the route, applied over the agent's own. */
+  streamOptions?: Record<string, unknown>;
+  /** A route may restrict the run to a subset of the general effort choices. */
+  efforts?: ReadonlySet<string>;
+  /** The tier the next request pays for, when it is not the model's usual one. */
+  serviceTier?: () => BrainSpeed | undefined;
   /** Same-provider model lookup for turn-scoped skill frontmatter overrides. */
   resolveOverrideModel?: (modelId: string) => Model<any> | undefined;
   /** Checks the owner's files on the request that carries them. */
   attachmentRoute?: ComputerRoute;
   /** Checks what the model sees of the computer, and when, on each request. */
   computerRoute?: ComputerRoute;
-  thinkingLevel: ThinkingLevel | undefined;
+  standIn?: ClaudeStandIn;
+};
+
+type OperatorDeps = {
+  /** That of the thread's own model. */
+  route: RunRoute;
+  /** That of another model, which a run can bring. Undefined if it cannot be used now. */
+  routeOf?: (model: OperatorModelSelection) => Promise<RunRoute | undefined>;
+  localClock?: BrainOperatorOptions["localClock"];
+  describeSaves?: BrainOperatorOptions["describeSaves"];
+  chatSystemPrompt?: BrainOperatorOptions["chatSystemPrompt"];
+  pointerIndex?: ReturnType<NonNullable<BrainOperatorOptions["foregroundPointerIndex"]>>;
   /** Read only for a thread with no recorded messages, before anything is recorded. */
   systemPrompt: () => string;
   /** Trust tier for this generation (`owner` by default; `external_phone` fences all caller prompts). */
@@ -1589,19 +1634,11 @@ type OperatorDeps = {
   maxTurns?: number;
   /** Warn as the turn limit nears and disable tools on the final turn so the run wraps up cleanly. */
   gracefulTurnWrapUp?: boolean;
-  /** A route may restrict the run to a subset of the general effort choices. */
-  efforts?: ReadonlySet<string>;
   budget?: RoutineBudget;
   /** A routine run's `createRoutine` completion check. */
   routineCompletionFailure?: () => string | undefined;
-  checkAuth: () => Promise<OperatorUnavailableReason | undefined>;
   /** An ephemeral child's `EphemeralOptions.admit`, asked after the credential check. */
   admit?: () => boolean;
-  fetch: typeof globalThis.fetch | undefined;
-  /** The tier the next request pays for, when it is not the model's usual one. */
-  serviceTier?: () => BrainSpeed | undefined;
-  /** Request options fixed by the route, applied over the agent's own. */
-  streamOptions?: Record<string, unknown>;
   transcripts: BrainTranscripts | undefined;
   tap?: BrainTap;
   onUsage?: (event: BrainUsageEvent) => void;
@@ -1645,6 +1682,18 @@ class BrainOperator implements OperatorContract {
   readonly target: OperatorTarget;
   readonly #agent: Agent;
   readonly #deps: OperatorDeps;
+  /** Who answers now: the thread's own model, or that of the current run. */
+  #route: RunRoute;
+  /**
+   * The current run does not get just what the thread has. `earlier` stands before its `first`
+   * message: what was done for requests that the thread leaves out. If it is for such a `request`
+   * itself, it gets nothing of the thread.
+   */
+  #own: { request?: string; earlier: AgentMessage[]; first: AgentMessage } | undefined;
+  /** Such requests of which the records have something. */
+  readonly #ownOnRecord = new Set<string>();
+  /** Whether the current message belongs to such a request, and not to what was typed meanwhile. */
+  #isOwn = false;
   readonly #results = new Map<string, Promise<OperatorResult>>();
   readonly #listeners = new Set<(event?: OperatorEvent) => void>();
   #dispatching: Promise<unknown> = Promise.resolve();
@@ -1702,10 +1751,6 @@ class BrainOperator implements OperatorContract {
   /** The requests that what the current run says may answer. */
   readonly #answering = new Set<string>();
   #lastPromptId?: string;
-  /** The generation's model, which every run restores after any turn-scoped skill override. */
-  readonly #defaultModel: Model<any>;
-  /** The generation's effort, which every run without its own returns to. */
-  readonly #defaultEffort: ThinkingLevel;
   /** The current run's own effort, if its first prompt brought one. */
   #runEffort: OperatorDispatchContext["effort"];
   /** Initial skill override supplied with the run's dispatch, cleared at turn end. */
@@ -1807,6 +1852,7 @@ class BrainOperator implements OperatorContract {
     this.#isHelper = isHelperThread(target.threadId);
     this.#eventPrefix = `${target.threadId}:${crypto.randomUUID().slice(0, 8)}`;
     this.#deps = deps;
+    this.#route = deps.route;
     const restored = deps.transcripts
       ? restore(deps.transcripts.load(target.threadId), this.#isHelper)
       : undefined;
@@ -1837,13 +1883,13 @@ class BrainOperator implements OperatorContract {
     this.#agent = new Agent({
       initialState: {
         messages: restored?.messages ?? [],
-        model: deps.model,
+        model: deps.route.model,
         // A restored transcript already leads with its system message; never add a second one.
         ...(!restored?.allMessages.length && {
           systemPrompt: fencedPrompt(deps.systemPrompt(), fresh, initialTrustTier),
         }),
         tools: [],
-        ...(deps.thinkingLevel && { thinkingLevel: deps.thinkingLevel }),
+        ...(deps.route.thinkingLevel && { thinkingLevel: deps.route.thinkingLevel }),
       },
       sessionId: this.#sessionId,
       identity: { attribution: null },
@@ -1957,13 +2003,14 @@ class BrainOperator implements OperatorContract {
         }
         if (!this.#compactionEnabled()) return override;
         const thresholds = this.#compactionThresholds(override.model);
-        const condensed = this.#isBack && this.#condenseAfterAbsence(context.messages);
+        const condensed =
+          this.#isBack && !this.#own && this.#condenseAfterAbsence(context.messages);
         this.#isBack = false;
         if (condensed) {
           this.#agent.state.messages = condensed;
           return { ...override, context: { ...context, messages: condensed } };
         }
-        if (estimateMessagesTokens(context.messages) < thresholds.compactAtTokens) {
+        if (estimateMessagesTokens(this.#partOf(context.messages)) < thresholds.compactAtTokens) {
           return override;
         }
         const compacted = await this.#compactMessages(context.messages, {
@@ -1980,17 +2027,18 @@ class BrainOperator implements OperatorContract {
       streamFn: (m, ctx, options) => {
         if (deps.budget || this.#isCut) options?.signal?.throwIfAborted();
         // Read once, so a speed saved while this request streams changes neither it nor its price.
-        const serviceTier = deps.serviceTier?.();
+        const route = this.#route;
+        const serviceTier = route.serviceTier?.();
         this.#requestTier = serviceTier;
         return requestTier.run(serviceTier, () => {
           const streamOptions = {
             ...options,
             transport: "sse",
-            ...(deps.fetch && { fetch: deps.fetch }),
-            ...deps.streamOptions,
+            ...(route.fetch && { fetch: route.fetch }),
+            ...route.streamOptions,
             // The Fireworks route applies its own tier, together with the model it must name.
             ...(serviceTier &&
-              this.target.model.instanceId === BRAIN_PROVIDER && {
+              m.provider === BRAIN_PROVIDER && {
                 onPayload: withServiceTier(options?.onPayload, serviceTier),
               }),
             ...deps.budget?.request(m.maxTokens, options?.maxTokens),
@@ -2030,8 +2078,6 @@ class BrainOperator implements OperatorContract {
         });
       },
     });
-    this.#defaultModel = deps.model;
-    this.#defaultEffort = this.#agent.state.thinkingLevel;
     // A restored transcript keeps the nonce and trust tier its recorded system message established.
     // Never flip an existing owner thread into external_phone on bind/restore.
     this.#nonce = restored?.allMessages.length ? recordedNonce(restored.allMessages[0]) : fresh;
@@ -2089,6 +2135,9 @@ class BrainOperator implements OperatorContract {
         effort,
         trustTier,
         isChat,
+        model,
+        ownContext,
+        alsoAbout,
         background,
         uploads,
         callId,
@@ -2118,6 +2167,9 @@ class BrainOperator implements OperatorContract {
           continues,
           callId,
           isChat,
+          model,
+          ownContext,
+          alsoAbout,
         ),
       );
       this.#dispatching = result.catch(() => undefined);
@@ -2287,6 +2339,9 @@ class BrainOperator implements OperatorContract {
     request: string = action.commandId,
     callId?: string,
     isChat?: OperatorDispatchContext["isChat"],
+    model?: OperatorModelSelection,
+    ownContext?: OperatorDispatchContext["ownContext"],
+    alsoAbout?: OperatorDispatchContext["alsoAbout"],
   ): Promise<OperatorResult> {
     const { commandId } = action;
     if (this.#closed) return { kind: "rejected", commandId, reason: "brain thread is closed" };
@@ -2295,13 +2350,15 @@ class BrainOperator implements OperatorContract {
         if ((tools || voiceSteerTools) && this.#deps.toolless) {
           return { kind: "rejected", commandId, reason: "this brain thread takes no tools" };
         }
-        // Checked before anything is recorded: only the bound model's own efforts, never another model.
+        const own = model && (await this.#deps.routeOf?.(model));
+        const route = own ?? this.#deps.route;
+        // Checked before anything is recorded: only the efforts of the model that answers.
         if (
           effort !== undefined &&
           !(
-            this.#deps.model.reasoning &&
-            providerModelEfforts(this.#deps.model).includes(effort) &&
-            (this.#deps.efforts?.has(effort === "none" ? "off" : effort) ?? true)
+            route.model.reasoning &&
+            providerModelEfforts(route.model).includes(effort) &&
+            (route.efforts?.has(effort === "none" ? "off" : effort) ?? true)
           )
         ) {
           return { kind: "rejected", commandId, reason: "this brain model takes no such effort" };
@@ -2329,7 +2386,7 @@ class BrainOperator implements OperatorContract {
           ? fence(this.#nonce!, PHONE_CALLER_SOURCE, action.text)
           : action.text;
         // Every prompt is admitted against a usable credential, including steers and queued ones.
-        const unavailable = await this.#unavailable(isChat);
+        const unavailable = own ? undefined : await this.#unavailable(isChat);
         if (unavailable) {
           const reason = this.#isClaude
             ? CLAUDE_FAILURES.claudeNoKey
@@ -2452,8 +2509,8 @@ class BrainOperator implements OperatorContract {
                   ...(activity !== undefined && { activity }),
                 });
               },
-              this.#deps.computerRoute,
-              this.#compactionThresholds().compactAtTokens,
+              route.computerRoute,
+              this.#compactionThresholds(route.model).compactAtTokens,
               canPeek ? (args) => this.#reopen(args) : undefined,
             );
           } catch {
@@ -2517,11 +2574,14 @@ class BrainOperator implements OperatorContract {
               cutOff,
             ),
           );
-        const tail =
-          effectiveTrustTier === "owner" &&
-          !tools?.desktop &&
-          this.#nonce &&
-          action.transcriptTail?.items.length
+        const ownPart =
+          effectiveTrustTier === "owner" && !tools?.desktop && this.#nonce && ownContext;
+        const tail = ownPart
+          ? `The latest of the conversation with the owner, oldest first, and what you are looking into for them. Turns of yours that broke off before, and their lists and calendars as they stood when this turn began, are there if there are any. It is a record for you to know what is going on, and no new request.${canPeek ? ` ${PEEK} opens what came before.` : ""}\n${fence(this.#nonce!, "transcript", ownPart.conversation)}`
+          : effectiveTrustTier === "owner" &&
+              !tools?.desktop &&
+              this.#nonce &&
+              action.transcriptTail?.items.length
             ? (action.isTyped
                 ? ""
                 : "On this live call, answer a quick web lookup in one or two spoken sentences. For a recommendation, give one pick and a personal reason based on a listed detail. A menu cannot establish popularity, signature status or how well they cook. No unsolicited follow-up offers. A listening sound alone asks for nothing new. The voice in the transcript is what the owner heard. A choice refers to the order actually spoken there, even if a written result listed the options differently. The owner takes the voice in the lines below for you: where their words accept or go ahead with something it offered or asked about doing, they expect it done, or to be told that it was not.\n") +
@@ -2543,7 +2603,7 @@ class BrainOperator implements OperatorContract {
             : [asCarried(action.backgroundSources ?? "unknown")]),
           ...(late ? [late.sources] : []),
           ...(listed || attachments ? [[{ kind: "files" as const }]] : []),
-          ...(tail ? [asCarried(action.transcriptTail?.sources ?? "unknown")] : []),
+          ...(tail ? [asCarried((ownPart || action.transcriptTail)?.sources ?? "unknown")] : []),
         ]);
         if (effectiveTrustTier === "external_phone") this.#drawnOn.add("kept-out");
         const idle = !this.#running;
@@ -2551,6 +2611,7 @@ class BrainOperator implements OperatorContract {
           request,
           ...(callId && { callId }),
           ...(canPeek && { stubs: true }),
+          ...(ownPart && { own: true }),
         };
         try {
           // Admitted durably before anything is accepted or sent, with whether memory may keep it.
@@ -2571,6 +2632,7 @@ class BrainOperator implements OperatorContract {
             // Rebuild task boundaries after a restart without persisting the tool binding.
             ...(runTools?.observation?.binding.desktop && { desktop: true }),
             message,
+            ...(ownPart && { own: true }),
             ...(idle && { run: this.#runs + 1, ...reading }),
           });
         } catch {
@@ -2591,8 +2653,10 @@ class BrainOperator implements OperatorContract {
           attachments,
           tools: runTools,
           reading,
+          ...(alsoAbout && { alsoAbout }),
           ...(standingInstructions && { standingInstructions }),
           ...(effectiveTrustTier === "owner" && isChat && { isChat }),
+          ...(own && { route: own }),
           effort,
           ...(skillOverride && { skillOverride }),
           ...(tail && { transcript: { message, text: tail, recall } }),
@@ -2731,12 +2795,24 @@ class BrainOperator implements OperatorContract {
     transcript,
     standingInstructions,
     isChat,
+    route = this.#deps.route,
     attachments,
     reading,
+    alsoAbout = [],
   }: Batch) {
+    this.#route = route;
+    const first = messages[0]!;
+    const request = reading.own && this.#requests.get(first);
+    const earlier = this.#earlierFor(request ? [request] : alsoAbout);
+    this.#own = request
+      ? { request, earlier, first }
+      : earlier.length
+        ? { earlier, first }
+        : undefined;
+    this.#isOwn = false;
     this.#endAbsence();
     this.#isBack = this.#awayForMs() >= this.#awayTimes.applyAfterMs;
-    this.#stub(this.#inFull.begin(reading));
+    if (!request) this.#stub(this.#inFull.begin(reading));
     this.#answering.clear();
     for (const message of messages) this.#answering.add(this.#requests.get(message)!);
     this.#standingInstructions = standingInstructions;
@@ -2859,7 +2935,7 @@ class BrainOperator implements OperatorContract {
     const active = this.#readToolSkillOverride?.() ?? this.#runSkillOverride;
     let model = this.#defaultModel;
     if (active?.model && active.model !== this.#defaultModel.id) {
-      const candidate = this.#deps.resolveOverrideModel?.(active.model);
+      const candidate = this.#route.resolveOverrideModel?.(active.model);
       if (candidate) {
         model = candidate;
       } else {
@@ -2873,7 +2949,7 @@ class BrainOperator implements OperatorContract {
     const isSupportedEffort = (candidate: ThinkingLevel): boolean =>
       THINKING_LEVELS.includes(candidate) &&
       modelSupported.has(candidate) &&
-      (this.#deps.efforts?.has(candidate) ?? true);
+      (this.#route.efforts?.has(candidate) ?? true);
 
     let level: ThinkingLevel =
       this.#runEffort === "none" ? "off" : (this.#runEffort ?? this.#defaultEffort);
@@ -2936,6 +3012,9 @@ class BrainOperator implements OperatorContract {
     this.#transcript = undefined;
     this.#attachments = undefined;
     this.#opened = undefined;
+    const route = this.#route;
+    this.#route = this.#deps.route;
+    this.#own = undefined;
     this.#agent.state.model = this.#defaultModel;
     this.#agent.state.thinkingLevel = this.#defaultEffort;
     const effort = this.#runEffort;
@@ -2965,6 +3044,7 @@ class BrainOperator implements OperatorContract {
           effort,
           standingInstructions,
           isChat,
+          ...(route !== this.#deps.route && { route }),
         });
       this.#steered.clear();
       if (this.#terminal)
@@ -2976,10 +3056,12 @@ class BrainOperator implements OperatorContract {
         );
       // The records say how the run ended, so the context follows them only now.
       this.#settleCut();
+      this.#agent.state.messages = withoutOwn(this.#agent.state.messages);
     }
     // Still "running" while the credential is checked, so new prompts queue behind this work.
     while (this.#queued.length && !this.#closed && !this.#storageLost) {
-      const unavailable = await this.#unavailable(this.#queued[0]?.isChat);
+      const [waiting] = this.#queued;
+      const unavailable = waiting?.route ? undefined : await this.#unavailable(waiting?.isChat);
       this.#settleCut();
       if (this.#storageLost) break;
       // Taken only now: an abort or close during the check has already emptied the queue.
@@ -3156,10 +3238,15 @@ class BrainOperator implements OperatorContract {
               ? captureOf(message.role, text, sources)
               : undefined;
           const request = this.#requests.get(message);
+          if (request) this.#isOwn = request === this.#own?.request;
+          // The tools that it brought go with it.
+          const ownRequest =
+            this.#isOwn || message.role === "system" ? this.#own?.request : undefined;
           this.#record(
             "message",
             {
               message: withoutPictures(message),
+              ...(ownRequest && { ownRequest }),
               ...(commandId !== undefined && { commandId }),
               ...(this.#untold.has(message) && { untold: true }),
               ...((isRefused || isLastTurn) && { neverRan: true }),
@@ -3168,6 +3255,10 @@ class BrainOperator implements OperatorContract {
             },
             capture,
           );
+          if (ownRequest) {
+            ownRequests.set(message, ownRequest);
+            this.#ownOnRecord.add(ownRequest);
+          }
         } catch (error) {
           // Pi fails the run on this throw, so an unrecorded user turn is never sent.
           this.#internalThrowInMessageEnd = true;
@@ -3176,7 +3267,7 @@ class BrainOperator implements OperatorContract {
         }
         this.#trackMessage(message);
         if (commandId !== undefined) promptIds.set(message, [commandId]);
-        this.#inFull.add(message, this.#nonce);
+        if (!ownRequests.has(message)) this.#inFull.add(message, this.#nonce);
         if (this.#steered.delete(message)) this.#lastPromptId = commandId;
         if (message.role === "user") this.#drawnOn.add(this.#sourcesOf(message));
         this.#drawnOn.add(messageSources(message));
@@ -3214,8 +3305,8 @@ class BrainOperator implements OperatorContract {
         }
         // Narration before a tool can't stand in for a missing final answer.
         this.#hasReply =
-          this.#deps.model.provider === FOREGROUND_PROVIDER ||
-          this.#deps.model.provider === ANTHROPIC_PROVIDER
+          this.#route.model.provider === FOREGROUND_PROVIDER ||
+          this.#route.model.provider === ANTHROPIC_PROVIDER
             ? message.stopReason === "stop" && !!text
             : this.#hasReply || !!text;
         if (!this.#observation && !this.#closed) {
@@ -3308,8 +3399,8 @@ class BrainOperator implements OperatorContract {
       reportedCostUsd,
       threadId: this.target.threadId,
       surface,
-      provider: message.provider || this.#deps.model.provider,
-      model: message.model || this.#deps.model.id,
+      provider: message.provider || this.#route.model.provider,
+      model: message.model || this.#route.model.id,
       ...(message.responseModel ? { servedModel: message.responseModel } : {}),
       ...(serviceTier && { serviceTier }),
       ...(surface !== "compaction" && {
@@ -3347,6 +3438,8 @@ class BrainOperator implements OperatorContract {
     this.#messageCount = 0;
     for (const message of allMessages) {
       this.#trackMessage(message);
+      const request = ownRequests.get(message);
+      if (request) this.#ownOnRecord.add(request);
     }
     this.#placeStubs(stubs);
   }
@@ -3389,7 +3482,7 @@ class BrainOperator implements OperatorContract {
     return !this.#deps.budget && this.#deps.compaction?.enabled !== false;
   }
 
-  #compactionThresholds(model: Model<any> = this.#deps.model): CompactionThresholds {
+  #compactionThresholds(model: Model<any> = this.#route.model): CompactionThresholds {
     return effectiveCompactionThresholds(
       model.id,
       model.contextWindow,
@@ -3413,7 +3506,9 @@ class BrainOperator implements OperatorContract {
       this.#isRefused ||
       this.#closed ||
       this.#storageLost ||
-      this.#observation
+      this.#observation ||
+      // The model of such a run does not get the rest of the thread for this either.
+      this.#own
     ) {
       return;
     }
@@ -3674,7 +3769,7 @@ class BrainOperator implements OperatorContract {
     let isRetry = false;
     while (place.index < lines.length) {
       // The model in Claude's place writes it once that has the run, and can take much less.
-      const { contextWindow, maxTokens } = this.#standingIn?.model ?? this.#deps.model;
+      const { contextWindow, maxTokens } = this.#standingIn?.model ?? this.#route.model;
       const room =
         contextWindow -
         Math.min(maxTokens, contextWindow / 2) -
@@ -3725,7 +3820,7 @@ class BrainOperator implements OperatorContract {
     summary: string | undefined,
     signal: AbortSignal,
   ): Promise<{ text?: string; error?: unknown; isPutOff?: true }> {
-    const standIn = this.#isChat ? this.#deps.standIn : undefined;
+    const standIn = this.#standIn;
     let route = standIn && this.#standingIn;
     let answer = await this.#summaryBy(route, system, turns, summary, signal);
     if (answer.text || !this.#isClaude) return answer;
@@ -3772,8 +3867,8 @@ class BrainOperator implements OperatorContract {
           },
         ],
       });
-      const tier = route ? route.tier() : this.#deps.serviceTier?.();
-      const model = route?.model ?? this.#deps.model;
+      const tier = route ? route.tier() : this.#route.serviceTier?.();
+      const model = route?.model ?? this.#route.model;
       const summaryOptions: SimpleStreamOptions = {
         ...(route
           ? this.#standInOptions(route, tier, { sessionId: this.#sessionId })
@@ -3781,8 +3876,8 @@ class BrainOperator implements OperatorContract {
               transport: "sse",
               ...(this.#defaultEffort !== "off" && { reasoning: this.#defaultEffort }),
               sessionId: this.#sessionId,
-              ...(this.#deps.fetch && { fetch: this.#deps.fetch }),
-              ...(this.#deps.streamOptions as Partial<SimpleStreamOptions>),
+              ...(this.#route.fetch && { fetch: this.#route.fetch }),
+              ...(this.#route.streamOptions as Partial<SimpleStreamOptions>),
             }),
         signal,
       };
@@ -3791,7 +3886,7 @@ class BrainOperator implements OperatorContract {
         fee = usd;
       });
       const stream = requestTier.run(tier, () =>
-        (route?.models ?? this.#deps.models).streamSimple(model, summaryContext, summaryOptions),
+        (route?.models ?? this.#route.models).streamSimple(model, summaryContext, summaryOptions),
       );
       const reply = await stream.result();
       if (model.provider === FOREGROUND_PROVIDER) {
@@ -3806,13 +3901,28 @@ class BrainOperator implements OperatorContract {
     }
   }
 
+  /** The model of the run, to which it returns after any turn-scoped skill override. */
+  get #defaultModel(): Model<any> {
+    return this.#route.model;
+  }
+
+  /** The effort of a run without its own. */
+  get #defaultEffort(): ThinkingLevel {
+    return this.#route.thinkingLevel ?? "off";
+  }
+
+  /** Who answers if Claude does not. Other work of a thread waits for its own model. */
+  get #standIn(): ClaudeStandIn | undefined {
+    return this.#isChat || this.#route !== this.#deps.route ? this.#route.standIn : undefined;
+  }
+
   get #isClaude(): boolean {
-    return this.#deps.model.provider === ANTHROPIC_PROVIDER;
+    return this.#route.model.provider === ANTHROPIC_PROVIDER;
   }
 
   /** Whether this thread's model can be given the owner's files. */
   get #takesFiles(): boolean {
-    return !!this.#deps.attachmentRoute || this.#isClaude;
+    return !!this.#route.attachmentRoute || this.#isClaude;
   }
 
   /** Whether this thread can open a result of its own again by its pointer. */
@@ -3958,7 +4068,7 @@ class BrainOperator implements OperatorContract {
       tokensBefore,
       tokensAfter,
       compactedAt,
-      model: this.#deps.model.id,
+      model: this.#route.model.id,
       ...(whole !== undefined && { told: whole }),
     };
     try {
@@ -4085,10 +4195,35 @@ class BrainOperator implements OperatorContract {
     };
   }
 
+  /**
+   * What the model gets of the thread, or only what belongs to its request. If even that has to be
+   * condensed, the summary is of the thread, with the run in it.
+   */
+  #partOf(messages: readonly AgentMessage[]): readonly AgentMessage[] {
+    const own = this.#own;
+    const start = own ? messages.indexOf(own.first) : -1;
+    if (!own || start < 0) return messages;
+    const before = messages.slice(0, start);
+    return [
+      ...(own.request ? promptWithTools(before) : before),
+      ...own.earlier,
+      ...messages.slice(start),
+    ];
+  }
+
+  /** What earlier runs did for requests with a context of their own, one of which had a card. */
+  #earlierFor(requests: readonly string[]): AgentMessage[] {
+    if (!requests.some((request) => this.#ownOnRecord.has(request))) return [];
+    const { allMessages } = restore(this.#deps.transcripts?.load(this.target.threadId) ?? []);
+    return allMessages.filter(
+      (message) => requests.includes(ownRequests.get(message)!) && message.role !== "system",
+    );
+  }
+
   /** The context with what only the request has: the dialogue, and the files the owner attached. */
   #asSent(model: Model<any>, context: Parameters<MutableModels["streamSimple"]>[1]) {
     const messages = withToolsInFront<AgentMessage>(
-      context.messages,
+      this.#partOf(context.messages),
       model.provider === ANTHROPIC_PROVIDER ? CLAUDE_FORGETS_MS : undefined,
     );
     const said = this.#withDialogue(model, { ...context, messages: [...messages] });
@@ -4113,8 +4248,8 @@ class BrainOperator implements OperatorContract {
 
   /** Why a prompt cannot be sent now. For what the owner typed, another model can stand in. */
   async #unavailable(isChat: OperatorDispatchContext["isChat"]) {
-    const unavailable = await this.#deps.checkAuth();
-    return unavailable && isChat && (await this.#deps.standIn?.route()) ? undefined : unavailable;
+    const unavailable = await this.#route.checkAuth();
+    return unavailable && isChat && (await this.#route.standIn?.route()) ? undefined : unavailable;
   }
 
   /** What a request to the stand-in is sent with, from what was asked for before any route's own. */
@@ -4156,7 +4291,7 @@ class BrainOperator implements OperatorContract {
       MAX_PICTURE_CHARS - attached,
     );
     // The Fireworks route checks each image on the request itself.
-    const checked = ({ attachmentRoute }: Pick<OperatorDeps, "attachmentRoute">) =>
+    const checked = ({ attachmentRoute }: Pick<RunRoute, "attachmentRoute">) =>
       files &&
       attachmentRoute && {
         fetch: attachmentRoute.fetchFor({
@@ -4169,7 +4304,7 @@ class BrainOperator implements OperatorContract {
       this.#sendTo(
         model,
         { ...context, messages },
-        { ...options, ...checked(this.#deps) },
+        { ...options, ...checked(this.#route) },
         asked,
         checked,
         canCondense,
@@ -4208,8 +4343,8 @@ class BrainOperator implements OperatorContract {
     more: (route: StandInRoute) => object | undefined,
     canCondense: boolean,
   ) {
-    const direct = () => this.#deps.models.streamSimple(model, context, options);
-    const standIn = this.#isChat ? this.#deps.standIn : undefined;
+    const direct = () => this.#route.models.streamSimple(model, context, options);
+    const standIn = this.#standIn;
     if (!standIn) return direct();
     const instead = (route: StandInRoute) => {
       const tier = route.tier();
@@ -4233,7 +4368,7 @@ class BrainOperator implements OperatorContract {
     };
     void (async () => {
       while (!this.#standingIn) {
-        const answer = this.#deps.models.streamSimple(model, context, watched ?? options);
+        const answer = this.#route.models.streamSimple(model, context, watched ?? options);
         let started = false;
         let isRefused = false;
         for await (const event of answer) {
@@ -4309,7 +4444,7 @@ class BrainOperator implements OperatorContract {
     // A key that went missing fails before Anthropic is asked.
     return (
       claudeFailure(errorMessage) ??
-      ((await this.#deps.checkAuth()) ? CLAUDE_FAILURES.claudeNoKey : undefined)
+      ((await this.#route.checkAuth()) ? CLAUDE_FAILURES.claudeNoKey : undefined)
     );
   }
 
@@ -4393,7 +4528,7 @@ class BrainOperator implements OperatorContract {
         const context = this.#asSent(model, activeContext);
         // Another model that takes over has nothing of it cached, and files are sent only once.
         this.#lastSent =
-          this.#isChat && !this.#standingIn && !this.#opened && !this.#attachments
+          this.#isChat && !this.#own && !this.#standingIn && !this.#opened && !this.#attachments
             ? {
                 model,
                 context,
@@ -4706,9 +4841,11 @@ class BrainOperator implements OperatorContract {
         messages: restored.undelivered.map(({ commandId, message }) => ({ commandId, message })),
       });
       const added = restored.undelivered.map(({ message }) => message);
-      this.#agent.state.messages = [...this.#agent.state.messages, ...added];
+      this.#agent.state.messages = [...this.#agent.state.messages, ...withoutOwn(added)];
       for (const { commandId, message } of restored.undelivered) {
         this.#trackMessage(message);
+        const own = ownRequests.get(message);
+        if (own) this.#ownOnRecord.add(own);
         if (restored.desktop.has(commandId)) this.#abandonedDesktop.add(message);
         const told = restored.toldOf(commandId);
         if (told !== undefined) this.#told.set(commandId, told);
@@ -4741,8 +4878,11 @@ type Batch = {
   attachments?: AttachmentInput;
   standingInstructions?: OperatorDispatchContext["standingInstructions"];
   isChat?: OperatorDispatchContext["isChat"];
+  /** That of the model this run brought. */
+  route?: RunRoute;
   messages: AgentMessage[];
   reading: Reading;
+  alsoAbout?: OperatorDispatchContext["alsoAbout"];
   tools?: ReturnType<typeof agentTools>;
   transcript?: {
     message: AgentMessage;
@@ -5036,7 +5176,7 @@ type ToolResult = Extract<AgentMessage, { role: "toolResult" }>;
  * What a run says about reading: the call and the request it belongs to, and whether it can open a
  * stub.
  */
-type Reading = { callId?: string; request?: string; stubs?: true };
+type Reading = { callId?: string; request?: string; stubs?: true; own?: true };
 
 const PEEK = "peek_context";
 /** Pointers with this prefix are to a result in the records of the thread itself. */
@@ -6031,7 +6171,7 @@ export function cutRecords(records: readonly BrainTranscriptRecord[], count: num
             result: resultOf(message, record.neverRan === true),
           }),
         };
-        return { removed };
+        return { removed, ownRequest: record.ownRequest };
       }
       case "admission":
         return record.message
@@ -6101,7 +6241,7 @@ export function continuedRecords(
     throw new Error("The thread of a phone call with somebody else cannot go on in another one");
 
   const first = compaction ? firstKept(compaction, allMessages) : 1;
-  const covered = allMessages.slice(1, first);
+  const covered = withoutOwn(allMessages.slice(1, first));
   const abandoned = new Set(restored.abandonedDesktop);
   // Its first record has the same of the thread that it went on from itself.
   const begun = JSON.parse(records[0]!.payload) as Begun;
@@ -6129,8 +6269,9 @@ export function continuedRecords(
     ...(Object.keys(toldBefore).length && { toldBefore }),
   });
 
-  const writeTrace = ({ calls, isStopped, isMoved }: Trace) =>
+  const writeTrace = ({ calls, isStopped, isMoved }: Trace, ownRequest?: string) =>
     write("message", {
+      ownRequest,
       removed: {
         calls,
         ...(isStopped && { isStopped }),
@@ -6150,7 +6291,8 @@ export function continuedRecords(
   }
   for (const message of allMessages.slice(first)) {
     const trace = traces.get(message);
-    if (trace) writeTrace(trace);
+    const ownRequest = ownRequests.get(message);
+    if (trace) writeTrace(trace, ownRequest);
     const origin = origins.get(message);
     if (!origin || message.role === "system") continue;
     const { record, commandId, neverRan } = origin;
@@ -6159,6 +6301,7 @@ export function continuedRecords(
         "message",
         {
           message,
+          ownRequest,
           isCarried: true,
           commandId,
           told: commandId === undefined ? undefined : told.get(commandId),
@@ -6178,6 +6321,7 @@ export function continuedRecords(
       write(
         "message",
         {
+          ownRequest,
           ...(said && { message: said }),
           ...(said && abandoned.has(message) && { isAbandoned: true }),
           ...(Object.keys(removed).length && { removed }),
@@ -6311,14 +6455,19 @@ function restore(
     );
   /** What was removed since the last answer or request, until it is clear how that turn ended. */
   let trace = noTrace();
+  /** The request that it belongs to, if that has a context of its own. */
+  let traceOwn: string | undefined;
   const hasTrace = { moved: false, removed: false };
   const settleTrace = () => {
     if (!trace.calls.length && !trace.isStopped) return;
     const timestamp = allMessages.at(-1)?.timestamp ?? 0;
     const kind = trace.isMoved ? "moved" : "removed";
-    allMessages.push(traceMessage(trace, hasTrace[kind] ? "again" : "turn", timestamp));
+    const message = traceMessage(trace, hasTrace[kind] ? "again" : "turn", timestamp);
+    allMessages.push(message);
     trace = noTrace();
-    hasTrace[kind] = true;
+    if (traceOwn) ownRequests.set(message, traceOwn);
+    else hasTrace[kind] = true;
+    traceOwn = undefined;
   };
   // Recovery reconstructs new objects. Apply the same exclusion as a live
   // cancellation, including prompts never sent before the process stopped.
@@ -6331,13 +6480,19 @@ function restore(
   const deliver = (
     message: AgentMessage,
     commandId: unknown,
-    { isUntold = false, isCarried = false, outside = outsideText.current } = {},
+    {
+      isUntold = false,
+      isCarried = false,
+      outside = outsideText.current,
+      own = undefined as string | undefined,
+    } = {},
   ) => {
+    if (own) ownRequests.set(message, own);
     if (!allMessages.length) nonce = recordedNonce(message);
     allMessages.push(message);
     rememberSource(outside, message, nonce);
     drawnOn.add(messageSources(message));
-    inFull.add(message, nonce);
+    if (!own) inFull.add(message, nonce);
     if (typeof commandId !== "string") {
       // A user turn with no receipt has no policy that lets memory keep it.
       if (message.role === "user" && !onRecord && !isCarried) drawnOn.add("kept-out");
@@ -6362,7 +6517,7 @@ function restore(
     lastPromptId = commandIds.at(-1);
     drawnOn.carry();
     outsideText.begin(reading.request);
-    const taken = inFull.begin(reading);
+    const taken: Stubs = reading.own ? new Map() : inFull.begin(reading);
     if (taken.size) {
       // Answers since the last summary never counted what that covers.
       const from = latestCompaction ? firstKept(latestCompaction, allMessages) : 0;
@@ -6377,6 +6532,7 @@ function restore(
     if (payload.isRunCut) cutAt = index + 1;
     const removed = payload.removed as Removed | undefined;
     if (removed) {
+      traceOwn = payload.ownRequest as string | undefined;
       if (removed.personal) drawnOn.add("kept-out");
       drawnOn.add(fromStored(removed.labels ?? []));
       for (const source of removed.sources ?? []) addSource(outsideText.current, source);
@@ -6407,7 +6563,11 @@ function restore(
         if (isCarried && payload.told !== undefined) toldWith.set(commandId!, payload.told);
         for (const [id, what] of Object.entries(payload.toldBefore ?? {})) told.set(id, what);
         origins.set(message, { record: index + 1, commandId, neverRan: payload.neverRan === true });
-        deliver(message, commandId, { isUntold: payload.untold === true, isCarried });
+        deliver(message, commandId, {
+          isUntold: payload.untold === true,
+          isCarried,
+          own: payload.ownRequest as string | undefined,
+        });
         return;
       }
       case "compaction":
@@ -6434,6 +6594,8 @@ function restore(
         });
         historyBefore.set(commandId, history.length);
         if (typeof payload.request === "string") requests.set(commandId, payload.request);
+        const { message, own, request } = payload as Reading & { message?: AgentMessage };
+        if (message && own && request) ownRequests.set(message, request);
         if (payload.eligible === true) eligible.add(commandId);
         if (payload.desktop === true) desktop.add(commandId);
         if (payload.told !== undefined) toldWith.set(commandId, payload.told);
@@ -6528,8 +6690,10 @@ function restore(
           }
           settleTrace();
           origins.set(item.message, { record: index + 1, commandId: item.commandId });
+          const waited = admitted.get(item.commandId)?.message;
           deliver(item.message, item.commandId, {
             isUntold: item.untold,
+            own: waited && ownRequests.get(waited),
             outside: outsideTextOf(item.commandId),
           });
         }
@@ -6552,7 +6716,7 @@ function restore(
   let lastCompactedMs = 0;
   if (latestCompaction && allMessages.length > 0) {
     const firstKeptIndex = firstKept(latestCompaction, allMessages);
-    const covered = allMessages.slice(0, firstKeptIndex);
+    const covered = withoutOwn(allMessages.slice(0, firstKeptIndex));
     const prefixSystem = getCurrentSystemMessage(covered);
     const parsedTs = Date.parse(latestCompaction.compactedAt);
     const summaryTs = Number.isFinite(parsedTs) ? parsedTs : Date.now();
@@ -6575,7 +6739,7 @@ function restore(
   const open = Math.min(openRun || Infinity, ...unstarted.map(([, { at }]) => at));
   const closing = Number.isFinite(open);
   return {
-    messages: stubs.size ? withStubs(messages, stubs) : messages,
+    messages: withStubs(withoutOwn(messages), stubs),
     allMessages,
     origins,
     compaction: latestCompaction,

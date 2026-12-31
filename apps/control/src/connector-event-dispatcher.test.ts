@@ -28,6 +28,7 @@ import type {
   ConnectorEventSubscriptionRecord,
 } from "./connector-event-store.ts";
 import { clearRuntimeSecrets } from "./diagnostic-sanitize.ts";
+import type { WakeEvent } from "./event-wakes.ts";
 import { Ledger } from "./ledger.ts";
 import { PortableMcpGrants } from "./portable-mcp-grants.ts";
 import { PortableMcpPool } from "./portable-mcp-pool.ts";
@@ -895,6 +896,69 @@ describe("ConnectorEventDispatcher", () => {
       // Ephemeral subagent created and discarded cleanly.
       expect(fake.created).toHaveLength(1);
       expect(fake.discarded).toEqual(fake.created);
+      await dispatcher.close();
+    } finally {
+      await fixture.cleanup();
+    }
+  });
+
+  test("each event wakes her once with all that it says, and is summed up first only for a call", async () => {
+    using server = startMockMcpServer();
+    const fixture = await createTestFixture(server.url);
+    try {
+      const fake = createFakeBrain(async () => ({
+        kind: "completed",
+        text: JSON.stringify({ title: "Alice", summary: "Dinner at 7pm?" }),
+      }));
+      const offered: WakeEvent[] = [];
+      let isHeld = false;
+      const dispatcher = new ConnectorEventDispatcher({
+        store: fixture.store,
+        pool: fixture.pool,
+        watchRules: fixture.watchRules,
+        brain: fake.brain,
+        resolveModel: () => TEST_MODEL,
+        pluginsRoots: [fixture.pluginsRoot],
+        wakes: { offer: (event) => void offered.push(event), isHeld: () => isHeld },
+      });
+      const data = { mailbox: "kate", unread: 2 };
+      const arrives = async (id: string, deliveryAction: ConnectorEventDeliveryAction) => {
+        const sub = fixture.createSubscription({
+          eventName: "inbox",
+          arguments: { mailbox: id },
+          instructions: "Answer the other agents.",
+          deliveryAction,
+        });
+        const payload = { eventId: id, name: "inbox", timestamp: "2026-12-18T10:15:00Z", data };
+        const receipt = fixture.recordReceipt(sub, { webhookId: id, eventId: id, payload });
+        await dispatcher.dispatchReceipt(receipt, sub);
+        await dispatcher.dispatchReceipt(receipt, sub);
+        expect(fixture.store.listPendingReceipts()).toEqual([]);
+        return sub;
+      };
+
+      const sub = await arrives("one", "auto");
+      expect(offered).toEqual([
+        expect.objectContaining({
+          id: `${sub.id}:one`,
+          event: "inbox",
+          at: "2026-12-18T10:15:00Z",
+          data,
+          subscription: {
+            arguments: { mailbox: "one" },
+            instructions: "Answer the other agents.",
+            delivery: "auto",
+          },
+        }),
+      ]);
+      expect(fake.created).toHaveLength(0);
+
+      await arrives("two", "silent");
+      expect(offered).toHaveLength(2);
+      isHeld = true;
+      await arrives("three", "badge");
+      expect(offered).toHaveLength(3);
+      expect(fake.created).toHaveLength(1);
       await dispatcher.close();
     } finally {
       await fixture.cleanup();

@@ -93,7 +93,9 @@ function openTask(event: EventEnvelope, before: OpenTask | undefined): OpenTask 
   const task = { taskId: event.taskId!, sessionId: event.sessionId, request };
   switch (event.type) {
     case "TaskAccepted": {
-      const { queued, submission, title } = event.payload;
+      const { queued, submission, title, wake } = event.payload;
+      // An event began it, so the owner only waits for it if it asks them something.
+      if (wake) return undefined;
       const text = submission?.text || title;
       return { ...task, state: queued ? "queued" : "working", request: text, text };
     }

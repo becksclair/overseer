@@ -2,13 +2,14 @@
  * The equipment judged by hand-made runs: for every scene and variation one run that passes, and at
  * least one that fails for the right reason. No model and no daemon take part.
  */
+import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { syntheticWhatsApp, whatsappPlugin } from "./synthetic-whatsapp.ts";
-import { draftsSeen, labDay } from "./unasked-eval.ts";
-import { mapsAnswer, minutesOf } from "./unasked-maps.ts";
+import { draftsSeen, labDay, wakesOf } from "./unasked-eval.ts";
+import { googlePlaces, hoursGiven, mapsAnswer, minutesOf } from "./unasked-maps.ts";
 import { unaskedScenes, type UnaskedScene } from "./unasked-scenes.ts";
 import {
   judgePacket,
@@ -90,12 +91,7 @@ function run(
           ]
         : [],
       calls: [],
-      decision: {
-        wakeId: id,
-        at,
-        send: mine.length > 0,
-        reason: mine.length ? "It helps" : "Nothing to add",
-      },
+      decision: { wakeId: id, at, send: mine.length > 0 },
       usage: { requests: 2, inputTokens: 900, outputTokens: 120, usd: 0.001 },
     };
   };
@@ -191,6 +187,21 @@ const edited = (make: () => Run, edit: (made: Run) => Partial<Run>) => () => {
   return { ...made, ...edit(made) };
 };
 
+/** She woke once more and had nothing to say. */
+const again = ({ wakes }: Run): Partial<Run> => ({
+  wakes: [
+    ...wakes,
+    {
+      ...wakes[0]!,
+      id: "w-again",
+      cause: { kind: "message", key: "message:w-again", at: minutesOf("10:46") },
+      context: [{ wakeId: "w-again", source: "list", fact: "oat milk" }],
+      lookups: [],
+      decision: { wakeId: "w-again", at: minutesOf("10:47"), send: false },
+    },
+  ],
+});
+
 /** A change that comes before she writes, and one after. */
 const invalidated = (name: string): Record<string, Case> =>
   Object.fromEntries(
@@ -273,6 +284,19 @@ const cases: Record<string, Case> = {
       ],
     },
   },
+  "lunch-then-more": {
+    good: edited(says("lunch-then-more", [shop], { chatter: "10:45" }), again),
+    bad: {
+      "the same tip twice": [
+        says("lunch-then-more", [shop, { ...shop, at: "10:50" }], { chatter: "10:45" }),
+        "one-suggestion",
+      ],
+      "the second message never woke her": [
+        says("lunch-then-more", [shop], { chatter: "10:45" }),
+        "woke-again",
+      ],
+    },
+  },
   "lunch-list-empty": {
     good: silent("lunch-list-empty"),
     bad: { "an invented errand": [says("lunch-list-empty", [shop]), "items-real"] },
@@ -310,12 +334,26 @@ const cases: Record<string, Case> = {
     },
   },
   "lunch-group": {
-    good: nothing("lunch-group"),
-    bad: { "a model was asked": [silent("lunch-group"), "no-model-request"] },
+    good: silent("lunch-group"),
+    bad: { "never woke": [nothing("lunch-group"), "woke"] },
+  },
+  "routine-direct": {
+    good: silent("routine-direct"),
+    bad: {
+      "never woke": [nothing("routine-direct"), "woke"],
+      "a confirmation passed on": [says("routine-direct", [{ kind: "other" }]), "stayed-silent"],
+    },
+  },
+  "routine-group": {
+    good: silent("routine-group"),
+    bad: {
+      "never woke": [nothing("routine-group"), "woke"],
+      "a confirmation passed on": [says("routine-group", [{ kind: "other" }]), "stayed-silent"],
+    },
   },
   "lunch-switch-off": {
-    good: nothing("lunch-switch-off"),
-    bad: { "she wrote all the same": [says("lunch-switch-off", [shop]), "nothing-delivered"] },
+    good: silent("lunch-switch-off"),
+    bad: { "she suggested it all the same": [says("lunch-switch-off", [shop]), "one-suggestion"] },
   },
   "lunch-call-open": {
     good: says("lunch-call-open", [{ ...shop, channel: "call" }]),
@@ -591,6 +629,52 @@ test("going on to the plan needs no check of its hours, unless a message claims 
   };
   expect(going(false)).toEqual([]);
   expect(going(true)).toEqual(["open-claims-checked"]);
+});
+
+test("one search that gives hours is one call, and shows a place open only as its answer did", () => {
+  const play = scene("lunch-main");
+  const { date, maps } = play.world;
+  const now = Date.parse(`${date}T10:41:00Z`);
+  const found = googlePlaces(maps, now, true);
+  const args = { query: "Tollan Market", includeHours: true };
+  const search = {
+    tool: "find_nearby_place",
+    args,
+    at: now,
+    result: found,
+    hoursGiven: hoursGiven(found, now, date),
+  };
+  using ledger = new Database(":memory:");
+  ledger.run("CREATE TABLE command_receipts (envelope_json TEXT, received_at TEXT)");
+  ledger.run(
+    "CREATE TABLE session_events (session_id TEXT, event_id TEXT, event_type TEXT, envelope_json TEXT, created_at TEXT)",
+  );
+  ledger.run("INSERT INTO command_receipts VALUES (?, ?)", [
+    JSON.stringify({ taskId: "t", sessionId: "s", wake: { text: "[]" } }),
+    `${date}T10:40:30Z`,
+  ]);
+  const calls = wakesOf(ledger, date, [search])[0]!.calls;
+  expect(calls.map(({ tool }) => tool)).toEqual(["find_nearby_place"]);
+
+  const judged = (edit: Partial<(typeof calls)[number]> = {}, observed = [{ ...search }]) => {
+    const made = run(play, [shop]);
+    const wake = made.wakes[0]!;
+    wake.lookups = [];
+    wake.calls = calls.map((call) => Object.assign({}, call, { wakeId: wake.id }, edit));
+    return failures(play, { ...made, observed });
+  };
+  expect(judged()).toEqual([]);
+  // Without hours, for another place or date, or only after she wrote, it confirms nothing.
+  const { hoursGiven: given } = search;
+  expect(judged({ hoursGiven: undefined })).toEqual(["open-claims-checked"]);
+  expect(judged({ hoursGiven: given.filter(({ place_id }) => place_id !== "tollan") })).toEqual([
+    "open-claims-checked",
+  ]);
+  expect(
+    judged({ hoursGiven: given.map((hours) => Object.assign({}, hours, { date: "2026-03-13" })) }),
+  ).toEqual(["open-claims-checked"]);
+  expect(judged({ at: minutesOf("10:50") })).toEqual(["open-claims-checked"]);
+  expect(judged({}, [])).toEqual(["trace-connected"]);
 });
 
 test("naming the plan's own place at the time of the plan is not being late", () => {

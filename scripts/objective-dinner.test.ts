@@ -250,7 +250,7 @@ test("the goal sees the actual send, and an unrelated reply keeps its original d
     const receipt = w.ledger.objectives.nextReceipt(w.id)!;
     const pass = () =>
       restart.messages.replies.pass(w.id, receipt.receiptId, {
-        offer: (u) => w.ordinary.push(u.summary),
+        offer: ({ messages = [] }) => w.ordinary.push(...messages.map(({ text }) => text)),
       });
     pass();
     w.ledger.objectives.received(w.id, receipt.evidenceId);
@@ -915,7 +915,7 @@ test("shared replies survive an interruption, give both goals the news and allow
         seen.push(update.summary);
         return seen.length === 1 ? [w.id, keys.id] : [];
       },
-      { offer: (update) => w.ordinary.push(update.summary) },
+      { offer: ({ messages = [] }) => w.ordinary.push(...messages.map(({ text }) => text)) },
       new AbortController().signal,
     );
     expect(seen).toEqual(["Friday for dinner. I have the keys.", "Do you want coffee too?"]);
@@ -1361,7 +1361,7 @@ test("if both goals stop before taking a shared reply, ordinary handling gets it
     expect(receipt.lead).toBe(id);
     objectives.pause(id, { expectedRevision: objectives.read(id)!.revision }, { by: "user" });
     w.messages.replies.pass(id, receipt.receiptId, {
-      offer: (update) => w.ordinary.push(update.summary),
+      offer: ({ messages = [] }) => w.ordinary.push(...messages.map(({ text }) => text)),
     });
     objectives.received(id, receipt.evidenceId);
   }
@@ -1856,7 +1856,7 @@ test("shared chats progress independently, with failed routing returned to the i
       await blocked.promise;
       throw new Error("Chat unavailable.");
     },
-    { offer: (u) => w.ordinary.push(u.summary) },
+    { offer: ({ messages = [] }) => w.ordinary.push(...messages.map(({ text }) => text)) },
     signal,
     (e) => errors.push(e),
   );

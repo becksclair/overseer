@@ -33,6 +33,18 @@ test("the work of the leg is known from its events, live and when the chat is re
   expect([work.running, work.stopTarget()]).toEqual([undefined, undefined]);
 });
 
+test("a turn that an event began can be stopped, and is never a message that waits", () => {
+  const daemon = createFakeConversation({ leg: { sessionId: "phone" } });
+  const work = createOwnWork();
+  const wake = { from: "WhatsApp", text: "Ilo" };
+  const accepted = { title: "An event", queued: true, wake };
+  work.apply(daemon.add("phone", "TaskAccepted", accepted, { taskId: "Event" }));
+  expect([work.waiting(), work.stopTarget()]).toEqual([[], undefined]);
+  const started = { message: "Started", started: true };
+  work.apply(daemon.add("phone", "TaskProgress", started, { taskId: "Event" }));
+  expect(work.stopTarget()).toBe("Event");
+});
+
 /** Work from a call, and then a typed request. */
 function both() {
   const daemon = createFakeConversation({ leg: { sessionId: "phone" } });
