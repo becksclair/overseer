@@ -26,8 +26,10 @@ export function OwnWritingSetting({ api }: { api: OwnWritingApi }) {
     let active = true;
     let asked = 0;
     let shown = 0;
+    const root = document.documentElement;
+    const visible = () => !document.hidden && root.dataset.settingsPage === "chat";
     async function refresh() {
-      if (document.hidden) return;
+      if (!visible()) return;
       const turn = ++asked;
       try {
         const saved = await read(api);
@@ -39,13 +41,22 @@ export function OwnWritingSetting({ api }: { api: OwnWritingApi }) {
         // The last known choice stays. Without one there is nothing to show, as on an older daemon.
       }
     }
-    void refresh();
-    const timer = setInterval(refresh, 10_000);
-    document.addEventListener("visibilitychange", refresh);
+    let timer: ReturnType<typeof setInterval> | undefined;
+    function sync() {
+      clearInterval(timer);
+      if (!visible()) return;
+      void refresh();
+      timer = setInterval(refresh, 10_000);
+    }
+    const observer = new MutationObserver(sync);
+    observer.observe(root, { attributeFilter: ["data-settings-page"] });
+    document.addEventListener("visibilitychange", sync);
+    sync();
     return () => {
       active = false;
+      observer.disconnect();
       clearInterval(timer);
-      document.removeEventListener("visibilitychange", refresh);
+      document.removeEventListener("visibilitychange", sync);
     };
   }, [api, busy]);
 
