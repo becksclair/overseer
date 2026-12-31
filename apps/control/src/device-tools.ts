@@ -192,7 +192,7 @@ export const deviceTools = [
     description:
       "Have an app on their Android phone do something. Say what in Android's own terms: an action such as VIEW, EDIT, SEND, SET_TIMER or android.settings.WIFI_SETTINGS, with a link in data or a file, and whatever else that action takes in extras. Android finds the app, or asks the owner if several can. Name app only if it matters which one. If none takes it, apps lists those that could. VIEW shows a file and uploads nothing. SEND hands a text or file to an app that is ready to send it, or to upload it as Drive does, and the owner does the rest. " +
       "Or give a candidateId from find_android_intents. For play_from_search, query is the media name. Optionally set mediaType and, for a track, artist. " +
-      "It opens at once, also over another app and while a call goes on. Receipts distinguish an activity opened, a request sent, playback scheduled for after_call, or a notification awaiting a tap.",
+      "It opens at once, also over another app and while a call goes on. opened means Android opened what you asked for. A timer given its length is running and an alarm given its time is set, unless Android is still asking which app to use. When the action opens a draft, form, dialler or chooser, report what is ready for the owner to finish. Nothing has been sent, saved or dialled yet. Other receipts tell of a request sent, playback scheduled for after_call, or a notification awaiting a tap.",
     validateRawArguments: true as const,
     inputSchema: z.strictObject({
       action: boundedText
