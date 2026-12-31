@@ -7,7 +7,12 @@ import {
 } from "@overseer/protocol";
 import { until } from "@overseer/test-support";
 import { z } from "zod";
-import type { AppointmentChange, AppointmentReader, AppointmentReading } from "./booking-reader.ts";
+import type {
+  AppointmentChange,
+  AppointmentReader,
+  AppointmentReading,
+  EarlierEntryMatch,
+} from "./booking-reader.ts";
 import { connect, enrollPhone, onCleanup, useBrainDaemon } from "./brain-driver-daemon.ts";
 import { isInCallersReport } from "./caller-messages.ts";
 import {
@@ -662,45 +667,51 @@ function sharesCalendar(entry: object) {
   return {
     changed,
     options: {
-      phoneAppointments: { isThere: () => true, save: change("saved"), remove: change("removed") },
+      phoneAppointments: {
+        isThere: () => true,
+        waiting: () => [],
+        save: change("saved"),
+        remove: change("removed"),
+      },
       phoneReadings: { bind: () => ({ tools: [], invoke: async () => ({ data }) }) },
     } as unknown as Partial<OperatorRuntimeOptions>,
   };
 }
 
-test.each<[string, AppointmentChange, number | "missing" | "unclear", object[], string]>([
+test.each<[string, AppointmentChange, EarlierEntryMatch, object[], string]>([
   [
     "moves",
     {
       change: "moved",
       earlier: "The check-up on Thursday",
+      title: "Dentist",
       start: "2099-01-20T09:30:00+01:00",
       end: "2099-01-20T10:15:00+01:00",
     },
-    1,
+    { old: [1], isClear: true, new: [] },
     [{ what: "saved", event: "7@1@abcdef01", which: "this", start: "2099-01-20T09:30:00+01:00" }],
     '"Teeth" has moved in your calendar, from Wednesday, 14 January 2099, 10:00–10:45 to Tuesday, 20 January 2099, 09:30–10:15.',
   ],
   [
     "cancels",
     { change: "cancelled", earlier: "The check-up on Thursday" },
-    1,
+    { old: [1], isClear: true, new: [] },
     [{ what: "removed", event: "7@1@abcdef01", which: "this" }],
     '"Teeth" on Wednesday, 14 January 2099, 10:00–10:45 has been taken out of your calendar.',
   ],
   [
     "cancels something that fits nothing",
     { change: "cancelled", earlier: "A massage" },
-    "missing",
+    { old: [], isClear: false, new: [] },
     [],
-    "no entry in your calendar fits it, so I changed nothing there.",
+    "I found no entry for that in your calendar.",
   ],
   [
     "cancels one of two",
     { change: "cancelled", earlier: "A check-up" },
-    "unclear",
+    { old: [1], isClear: false, new: [] },
     [],
-    "it is not clear which entry in your calendar that is, so I changed nothing there.",
+    'it is not certain which one it is: "Teeth" on Wednesday, 14 January 2099, 10:00–10:45.',
   ],
 ])("somebody who rings and %s has the calendar follow", async (_what, change, found, did, told) => {
   const { changed, options } = sharesCalendar({

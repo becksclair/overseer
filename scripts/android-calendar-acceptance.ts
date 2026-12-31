@@ -312,8 +312,10 @@ try {
     researchSources: {},
     ownerCalendar: () => ownerCalendar(phoneReadings, phoneAppointments),
     readAppointmentChange: async () => heard,
-    readEarlierEntry: async ({ entries }) =>
-      entries.find(({ title }) => title === "Dentist")?.entry ?? "missing",
+    readEarlierEntry: async ({ entries }) => {
+      const old = entries.flatMap(({ title, entry }) => (title === "Dentist" ? entry : []));
+      return { old, isClear: old.length === 1, new: [] };
+    },
   });
   const rang = (change: AppointmentChange) => {
     heard = change;
@@ -327,14 +329,14 @@ try {
   const dentist = async () => (await inCalendar("Dentist")).map(({ start: on }) => on);
   const earlier = "the dentist";
   const toLater = { start: at(23, 12), end: at(23, 13) };
-  const calledOn = await rang({ change: "moved", earlier, ...toLater });
-  check("The entry moved with the call", calledOn?.state === "moved", calledOn);
+  const calledOn = await rang({ change: "moved", earlier, title: "Dentist", ...toLater });
+  check("The entry moved with the call", calledOn?.now?.state === "saved", calledOn);
   check("On the phone too", (await dentist()).join() === `${Date.parse(at(23, 12))}`, calledOn);
   const calledOff = await rang({ change: "cancelled", earlier });
-  check("It is out after a call", calledOff?.state === "removed", calledOff);
+  check("It is out after a call", calledOff?.old?.state === "gone", calledOff);
   check("On the phone too", !(await dentist()).length, calledOff);
   const noneFits = await rang({ change: "cancelled", earlier });
-  check("Nothing fits any more", noneFits?.state === "missing", noneFits);
+  check("Nothing fits any more", noneFits?.old?.state === "missing", noneFits);
   calls.close();
   console.log("after calls:", JSON.stringify([calledOn, calledOff, noneFits]));
 

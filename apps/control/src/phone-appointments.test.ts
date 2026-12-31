@@ -158,7 +158,7 @@ test("a call finds and changes what the owner had in their calendar", async () =
   expect(isWhole).toBe(true);
 
   const start = "2026-03-20T09:00:00Z";
-  expect(await calendar.change(event, start)).toMatchObject({ became: "done", end: now.end });
+  expect(await calendar.change(event, { start })).toMatchObject({ became: "done", end: now.end });
   expect(await calendar.change(event)).toMatchObject({ became: "done" });
   expect(f.phone.asked).toMatchObject([
     { event: now.event, which: "this", appointment: { start } },
@@ -166,7 +166,45 @@ test("a call finds and changes what the owner had in their calendar", async () =
   ]);
   // A phone that is off keeps it, and says nothing about what is in its calendar.
   f.phone.isOn = false;
-  expect(await calendar.change(event, "2026-03-21T09:00:00Z")).toMatchObject({ became: "kept" });
+  expect(await calendar.change(event, { start: "2026-03-21T09:00:00Z" })).toMatchObject({
+    became: "kept",
+  });
+});
+
+const dayOf = (index: number) => new Date(Date.UTC(2026, 2, 6 + index)).toISOString().slice(0, 10);
+test("a call sees all that the owner has, also what does not fit in one answer or still waits", async () => {
+  await using f = fixture();
+  f.phone.has = Array.from({ length: 180 }, (_, index) => ({
+    event: `${index}@1`,
+    title: `Meeting ${index} ${"about the garden ".repeat(9)}`.trim(),
+    start: `${dayOf(index)}T16:00:00Z`,
+    endExclusive: `${dayOf(index)}T16:30:00Z`,
+    allDay: false,
+  }));
+  await f.upload();
+  const calendar = ownerCalendar(f.readings, f.appointments)!;
+  const all = await calendar.entries(dayOf(0), dayOf(182));
+  expect(all.isWhole).toBe(true);
+  expect(all.entries.map(({ title }) => title.split(" ")[1])).toEqual(
+    f.phone.has.map((_, index) => `${index}`),
+  );
+
+  // It has not answered whether it added this one.
+  f.phone.isOn = false;
+  const added = await calendar.add(optician);
+  expect(added).toMatchObject({ became: "kept" });
+  const [waiting] = f.appointments.waiting();
+  expect(waiting).toMatchObject({ title: "Optician", start: optician.start });
+  expect(await calendar.change(waiting!.event, { start: "2026-03-20T09:00:00Z" })).toMatchObject({
+    became: "kept",
+  });
+  f.phone.isOn = true;
+  f.phone.app = "?days=1";
+  const { entries, isWhole } = await calendar.entries(dayOf(0), dayOf(182));
+  expect(isWhole).toBe(true);
+  expect(entries.filter((one) => one.isWaiting)).toMatchObject([
+    { title: "Optician", start: "2026-03-20T09:00:00Z" },
+  ]);
 });
 
 test("a day that left its series comes with an event for the others", async () => {

@@ -32,13 +32,15 @@ type Case = {
   goal: string;
   /** The venue speaks first, and then they take turns. */
   said: string[];
-  entries?: typeof ENTRIES;
+  entries?: ((typeof ENTRIES)[number] & { isFromCall?: boolean })[];
   /** The start of what the call settled, if anything. */
   settles?: string;
   /** One that stands as it was, which the reader can name or leave out. */
   stands?: string;
   /** The title of the entry, or why there is none. Left out if the call changed nothing that stood. */
   entry?: string;
+  /** The titles of those that are the same appointment again, at its new time or a corrected one. */
+  again?: string[];
 };
 
 const PLACED: Case[] = [
@@ -152,6 +154,7 @@ const PLACED: Case[] = [
     ],
     settles: at("19", "12:00", "").start,
     entry: "Teeth",
+    again: ["Dentist, Example Dental"],
   },
 ];
 
@@ -216,6 +219,53 @@ const CAME_IN: (Omit<Case, "venueName" | "goal"> & Partial<Pick<Case, "venueName
     entry: "missing",
   },
   {
+    id: "en: the time was corrected after it was saved",
+    said: [
+      "Hello, this is Dana's assistant.",
+      "Hi, Example Dental. The check-up on Thursday at ten has to move. Wednesday the twentieth at nine?",
+      "Wednesday the twentieth at nine is fine. I've put it in the calendar.",
+      "Oh, sorry, nine is gone. Half past eleven the same day?",
+      "Half past eleven then, that's fine.",
+      "Great, half past eleven on the twentieth. Bye.",
+    ],
+    entries: [
+      ...ENTRIES,
+      { title: "Example Dental: check-up", ...at("20", "09:00", "09:30"), isFromCall: true },
+    ],
+    settles: at("20", "11:30", "").start,
+    entry: "Teeth",
+    again: ["Example Dental: check-up"],
+  },
+  {
+    id: "it: saved on the call, and something else is at that time",
+    said: [
+      "Buongiorno, sono l'assistente di Dana.",
+      "Buongiorno, Studio Dentistico Esempio. Dobbiamo spostare il controllo di giovedì alle dieci. Va bene mercoledì venti alle nove e mezza?",
+      "Sì, mercoledì venti alle nove e mezza va bene.",
+      "Perfetto, a mercoledì venti. Arrivederci.",
+    ],
+    entries: [
+      ...ENTRIES,
+      { title: "Call the bank", ...at("20", "09:30", "09:45") },
+      { title: "Controllo dal dentista", ...at("20", "09:30", "10:15"), isFromCall: true },
+    ],
+    settles: at("20", "09:30", "").start,
+    entry: "Teeth",
+    again: ["Controllo dal dentista"],
+  },
+  {
+    id: "en: moved, and something else is at that time",
+    said: [
+      "Hello, this is Dana's assistant.",
+      "Example Dental here. Could the check-up on Thursday at ten be on Wednesday the twentieth at half past nine instead?",
+      "Wednesday the twentieth at half past nine works.",
+      "Lovely, changed. Goodbye.",
+    ],
+    entries: [...ENTRIES, { title: "Call the bank", ...at("20", "09:30", "09:45") }],
+    settles: at("20", "09:30", "").start,
+    entry: "Teeth",
+  },
+  {
     id: "es: the owner still has to decide",
     said: [
       "Hola, soy la asistente de Dana.",
@@ -236,7 +286,7 @@ const CAME_IN: (Omit<Case, "venueName" | "goal"> & Partial<Pick<Case, "venueName
 ];
 
 const time = (start?: string) => (start ? Date.parse(start) : undefined);
-type Answer = { start?: string | undefined; entry?: string | undefined };
+type Answer = { start?: string | undefined; entry?: string | undefined; again?: string[] };
 if (import.meta.main)
   await evalReader(import.meta.path, {
     cases: [...PLACED, ...CAME_IN],
@@ -253,7 +303,7 @@ if (import.meta.main)
         ...(goal && { goal }),
       };
       let earlier: string | null | undefined;
-      let settled: { title?: string; start: string; end: string } | undefined;
+      let settled: { title: string; start: string; end: string } | undefined;
       if (isPlaced) {
         const reading = await createBookingReader(reader)(call as BookingCall, "eval");
         earlier = reading?.earlier;
@@ -274,15 +324,20 @@ if (import.meta.main)
         },
         "eval",
       );
+      if (!found) throw new Error("No answer");
+      const titles = (numbers: number[]) => numbers.map((entry) => entries[entry - 1]!.title);
+      const { old, isClear, new: again } = found;
       return {
         start: settled?.start,
-        entry: typeof found === "number" ? entries[found - 1]?.title : found,
+        entry: isClear ? titles(old).join() : old.length ? "unclear" : "missing",
+        again: titles(again),
       };
     },
-    fault(answer, { settles, stands, entry }) {
-      const { start, entry: got } = answer as Answer;
+    fault(answer, { settles, stands, entry, again = [] }) {
+      const { start, entry: got, again: also = [] } = answer as Answer;
       if (time(start) !== time(settles) && (!start || time(start) !== time(stands)))
         return `settled ${start}, not ${settles}`;
       if (got !== entry) return `the entry is ${got}, not ${entry}`;
+      if (also.join() !== again.join()) return `again is ${also.join()}, not ${again.join()}`;
     },
   });

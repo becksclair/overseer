@@ -264,6 +264,21 @@ export class PhoneAppointments {
     return this.phones().length > 0;
   }
 
+  /** The events that a phone still has to add, by the ID that changes them. */
+  waiting() {
+    return this.database
+      .query<{ id: string; change: string }, []>(
+        "SELECT id, change FROM phone_appointments WHERE change IS NOT NULL AND state != 'withdrawn'",
+      )
+      .all()
+      .flatMap(({ id, change }) => {
+        const { appointment: wanted, event: known } = JSON.parse(change) as Change;
+        const { title, start, end, location, calendar } = wanted ?? {};
+        if (known || !title || !start) return [];
+        return { event: id, title, start, endExclusive: end ?? start, location, calendar };
+      });
+  }
+
   /** What the phone still has to do, now that it asks. */
   open(device: string) {
     // It shares again, so nothing more comes of what it was at when it stopped.

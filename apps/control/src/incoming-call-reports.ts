@@ -497,13 +497,10 @@ export class IncomingCallReports {
     const asked = appointmentsIn(appointments);
     const entry = isHeard && !isUnspoken ? await this.#changedEntry(call, turns, asked) : undefined;
     if (isClosing()) return;
-    const movedTo = entry && "to" in entry ? entry.to?.start : undefined;
+    // The entry says what stands at these times, or that nothing does.
+    const told = new Set([entry?.now?.start ?? [], entry?.replaced ?? []].flat().map(Date.parse));
     const saves = asked
-      // The entry that was moved has that time now, so it is not missing.
-      .filter(
-        ({ start, state }) =>
-          !movedTo || state === "unconfirmed" || Date.parse(start) !== Date.parse(movedTo),
-      )
+      .filter(({ start, state }) => state === "unconfirmed" || !told.has(Date.parse(start)))
       .map((appointment) => {
         const { start, end } = appointment;
         const at = `${clock(start, { dateStyle: "full" })}–${clock(end, {})}`;
