@@ -562,6 +562,7 @@ export type ActiveOutboundErrandSession = Omit<
     keysPressed?: number;
     keypad?: CallEnding["keypad"];
     hangup?: CallEnding["hangup"];
+    assistantHangupReason?: string;
     /** Tries in a row that a phone menu had not taken when the call ended. */
     keysNotTaken?: number;
     /** They ended it from the live view of the call. */
@@ -6490,13 +6491,16 @@ export class OutboundErrandOrchestrator {
     if (active) active.isEndedByOwner = true;
   }
 
-  /** Keep the phone's results without the keys themselves or free text that could repeat them. */
+  /** Keep the keypad results without the keys themselves or free text that could repeat them. */
   recordCallAction(event: PhoneCallToolEvent): void {
     const { sessionId, name, outcome, digits, purpose, sentAs } = event;
     const active = this.#endingOrActive().find((call) => call.phoneSessionId === sessionId);
     if (!active || outcome === "idempotent") return;
     if (name === "end_phone_call") {
-      if (event.reason && !active.isEndedByOwner) active.hangup = outcome;
+      if (event.reason && !active.isEndedByOwner) {
+        active.hangup = outcome;
+        if (outcome === "completed" && !active.keypad) active.assistantHangupReason = event.reason;
+      }
       return;
     }
     if (!digits) return;
@@ -8189,6 +8193,10 @@ export class OutboundErrandOrchestrator {
             noticeRequested: active.brief.mandate?.requested?.includes("notice"),
             keysPressed,
             actions,
+            assistantHangupReason:
+              actions?.endedBy === "assistant" && active.assistantHangupReason
+                ? await scrubStrict(active.assistantHangupReason, reportOpts)
+                : undefined,
             privateObjective: await scrubObjective(snapshot, scrubOpts),
             codesForVenue: active.brief.mandate?.codes,
             details: active.brief.orderOrDetails,

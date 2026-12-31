@@ -5998,6 +5998,7 @@ export type CallActions = Readonly<{
 
 export type ErrandJudge = (input: {
   actions?: CallActions | undefined;
+  assistantHangupReason?: string | undefined;
   /** Local day and time of the call, so relative days can be checked against dates. */
   callDate?: string;
   partySize?: number;
@@ -6200,6 +6201,7 @@ export function createErrandJudge(options: DecisionsOptions): ErrandJudge {
     venueRangBack,
     keysPressed,
     actions,
+    assistantHangupReason,
     privateObjective,
   }) => {
     if (!turns.length && !actions) return undefined;
@@ -6284,6 +6286,9 @@ export function createErrandJudge(options: DecisionsOptions): ErrandJudge {
             (foundOnCall
               ? " The details were written before the call. foundOnCall is what the assistant looked up while it went on, so where the two differ, it counts. It shows what is so, not what the owner allows."
               : "") +
+            (assistantHangupReason
+              ? " The assistant heard the audio. Use assistantHangupReason to distinguish voicemail from other recordings when a greeting cuts off, unless the dialogue contradicts her."
+              : "") +
             (actions
               ? " The phone recorded actions independently of speech. network_key means the normal keypad. audio_tone means sound played instead of pressing the normal keys. With sentAs unknown the method cannot be verified. A failed or held attempt does not establish delivery. endedBy says who ended the call even when someone else also tried to hang up. A menu can reject a key that was successfully sent. Judge against what the owner asked to accomplish."
               : "") +
@@ -6302,6 +6307,7 @@ export function createErrandJudge(options: DecisionsOptions): ErrandJudge {
             partySize,
             authority,
             privateObjective,
+            assistantHangupReason,
             actions,
             ...((keysPressed || saidNothing) && {
               assistantOnTheCall: {
@@ -6358,7 +6364,12 @@ export function createErrandJudge(options: DecisionsOptions): ErrandJudge {
               description:
                 "A requested fact is actually missing. Do not select solely because of an unfinished sentence after the requested facts were given.",
             },
-            { value: "voicemail", description: "Voicemail rather than a live exchange." },
+            {
+              value: "voicemail",
+              description: assistantHangupReason
+                ? "A voicemail greeting, even if cut off before the invitation to leave a message. The assistant may have heard more than was transcribed."
+                : "Voicemail rather than a live exchange.",
+            },
             {
               value: "menu",
               description:

@@ -141,7 +141,46 @@ test("a completed hangup request does not override the phone when the other side
   await line.cellular("ended", "outbound", { callEnd: { cause: "remote", hungUpBy: "service" } });
   await reported(line);
   expect(read[0]?.actions).toMatchObject({ endedBy: "other_side", hangup: "completed" });
+  expect(read[0]?.assistantHangupReason).toBeUndefined();
   expect(ending(line, errand.errandId)?.by).toBe("other_side");
+});
+
+test("the reviewer gets her account of a cut-off greeting separately from what was said", async () => {
+  const reason = "Reached voicemail. The owner asked me to hang up.";
+  const greeting = "You've reached Bar Alba. We're away from the phone";
+  let evidence: unknown;
+  const judge = createErrandJudge({
+    apiKey: "fixture",
+    fetch: (async (_, opts) => {
+      const { input, questions } = JSON.parse(String(opts?.body));
+      evidence = JSON.parse(input.at(-1).content[0].text);
+      return Response.json({
+        answers: questions.map(({ name }: { name: string }) => ({
+          choice: name === "outcome" ? "voicemail" : "none",
+          confidence: 1,
+        })),
+      });
+    }) as typeof fetch,
+  });
+  const line = await voiceLine({ judge });
+  const { errand, voice } = await pickedUp(line);
+  voice.said("they", greeting);
+  await line.runtime.invokePhoneCallTool({
+    sessionId: voice.sessionId,
+    name: "end_phone_call",
+    arguments: { reason },
+  });
+  await line.cellular("ended", "outbound", { callEnd: { cause: "local", hungUpBy: "service" } });
+  const report = await reported(line);
+  expect(evidence).toMatchObject({
+    assistantHangupReason: reason,
+    actions: { endedBy: "assistant", hangup: "completed" },
+    assistantOnTheCall: { turnsSpoken: 0 },
+    turns: [{ index: 0, speaker: "venue", text: greeting }],
+  });
+  expect(report.summary).toContain("Reached voicemail");
+  expect(report.summary).not.toContain(reason);
+  expect(JSON.stringify(ending(line, errand.errandId))).not.toContain(reason);
 });
 
 test("a person who came on after the menu and heard nothing is not reported as a menu", async () => {

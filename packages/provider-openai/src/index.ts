@@ -14885,6 +14885,14 @@ export class OpenAiLiveGateway {
     setImmediate(() => void this.giveHeld(call));
   }
 
+  /** A recording can still be speaking when she hangs up. Save it before the errand review. */
+  finishPhoneTranscript(of: { voiceSessionId: string; providerSessionId: string }): void {
+    const call = this.calls.get(of.voiceSessionId);
+    if (call?.providerSessionId !== of.providerSessionId || !this.isExternalPhone(call)) return;
+    this.finishTurn(call, "user", "interrupted");
+    this.finishTurn(call, "assistant", "interrupted");
+  }
+
   /** The line could not be closed, though all was said. */
   hangUpFailed(of: { voiceSessionId: string; providerSessionId: string }): void {
     const call = this.calls.get(of.voiceSessionId);
