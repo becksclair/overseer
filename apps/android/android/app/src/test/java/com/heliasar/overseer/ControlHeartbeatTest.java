@@ -73,6 +73,27 @@ public class ControlHeartbeatTest {
         assertEquals(14, sent.size());
     }
 
+    @Test public void theReplyQueuedBehindAPhotoCanStillArriveAndTheNextCheckIsFastAgain() {
+        var control = start(true);
+        control.busy(true);
+        pass(5000);
+        control.uploading(true);
+        pass(6600);
+        assertFalse(disconnected);
+        assertTrue(control.received("control.alive", ""));
+        control.uploading(false);
+        pass(10_000);
+        assertTrue(disconnected);
+    }
+
+    @Test public void evenDuringAnUploadAMissingReplyEndsTheConnection() {
+        var control = start(true);
+        control.busy(true);
+        control.uploading(true);
+        pass(25_000);
+        assertTrue(disconnected);
+    }
+
     @Test public void aDeadIdleSocketGetsFiveSecondsToAnswer() {
         start(true);
         pass(24_999);

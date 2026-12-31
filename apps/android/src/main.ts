@@ -91,6 +91,13 @@ import { bindVoiceDefaults } from "@overseer/ui/voice-defaults-form";
 import { mountCallShell } from "./call-shell.ts";
 import { mountChatDrawer } from "./chat-drawer.ts";
 import { connectionLabel } from "./connection-label.ts";
+import {
+  createChatPhotos,
+  isPhoto,
+  readBase64,
+  showPhoto,
+  type PhotoDecoder,
+} from "./chat-photo.ts";
 import { mountComposerAttachments, uploadProblem } from "./composer-attachments.ts";
 import { createCaptionPresenter, mountWorkStatus } from "@overseer/ui/chat-events";
 import { createWaitingMessages } from "@overseer/ui/waiting-messages";
@@ -333,6 +340,7 @@ type NativeBridge = {
     /** Only looks after something in this leg. The device goes on with the one from before. */
     visit?: boolean;
   }): Promise<{ state: string }>;
+  prepareChatPhoto: PhotoDecoder;
   uploadChatAttachment(options: {
     sessionId: string;
     connectionEpoch: number;
@@ -539,6 +547,11 @@ const sendTaskButton = taskForm.querySelector<HTMLButtonElement>('button[type="s
 const pickAttachments = $<HTMLButtonElement>("#pick-attachments");
 const composerAttachments = mountComposerAttachments(taskForm, $("#app"), addSelectedFiles);
 const selectedFiles = new Set<File>();
+const chatPhotos = createChatPhotos(
+  Capacitor.getPlatform() === "android" ? (part) => Native.prepareChatPhoto(part) : undefined,
+);
+let preparingPhotos = false;
+const uploadStatus = $("#upload-status");
 /**
  * The names of those that were added before the app was closed, one for each file. Two can be the
  * same. They have to be added again.
@@ -1290,7 +1303,7 @@ function updateComposer() {
   const stop = ownWork.stopTarget();
   // A message sent while she works waits its turn.
   sendTaskButton.hidden = !!running && !instruction;
-  sendTaskButton.disabled = !enrolled || !instruction;
+  sendTaskButton.disabled = !enrolled || !instruction || preparingPhotos;
   const held = ownWork.waiting();
   renderWaitingMessages([
     ...held,
@@ -1303,7 +1316,9 @@ function updateComposer() {
       ? (chat.caption(running) ?? "Thinking")
       : undefined;
   presentCaption(running, thinking, voiceCall.phase === "active");
-  pickAttachments.disabled = !enrolled || selectedFiles.size >= MAX_ATTACHMENT_FILES;
+  $("#photo-status").hidden = !preparingPhotos;
+  pickAttachments.disabled =
+    !enrolled || preparingPhotos || selectedFiles.size >= MAX_ATTACHMENT_FILES;
   if (!enrolled || lifecycleBusy) composerAttachments.close();
 }
 function renderActivity() {
@@ -1604,6 +1619,7 @@ function forgetChat() {
 function forgetUnsent() {
   taskInput.value = "";
   selectedFiles.clear();
+  uploadStatus.textContent = "";
   lostFiles = [];
   sentTables.clear();
   unsentOf = undefined;
@@ -4080,6 +4096,7 @@ function renderSelectedFiles() {
       renderSelectedFiles();
     });
     pickedFiles.append(remove);
+    if (isPhoto(file)) void showPhoto(remove, chatPhotos.preview(file));
   }
   for (const name of lostFiles) {
     const remove = document.createElement("button");
@@ -4098,7 +4115,24 @@ function renderSelectedFiles() {
   updateComposer();
 }
 
-function addSelectedFiles(added: File[]) {
+async function addSelectedFiles(added: File[]) {
+  if (added.some((file) => file.size > MAX_ATTACHMENT_BYTES && isPhoto(file))) {
+    const owner = unsentOf;
+    preparingPhotos = true;
+    updateComposer();
+    try {
+      for (const [index, file] of added.entries()) {
+        added[index] = await chatPhotos.fit(file);
+        if (unsentOf !== owner) return;
+      }
+    } catch {
+      setResult("Could not resize the photo. Choose another picture or a smaller copy.");
+      return;
+    } finally {
+      preparingPhotos = false;
+      updateComposer();
+    }
+  }
   const files = [...selectedFiles, ...added];
   if (
     files.length > MAX_ATTACHMENT_FILES ||
@@ -4116,12 +4150,7 @@ function addSelectedFiles(added: File[]) {
 }
 
 async function uploadFile(file: File, session: OwningClientSession, route: Route) {
-  const reader = new FileReader();
-  const base64 = await new Promise<string>((resolve, reject) => {
-    reader.addEventListener("load", () => resolve(String(reader.result).split(",")[1] ?? ""));
-    reader.addEventListener("error", () => reject(new Error("Could not read " + file.name)));
-    reader.readAsDataURL(file);
-  });
+  const base64 = await readBase64(file, file.name);
   route.check();
   try {
     const { attachment } = await Native.uploadChatAttachment({
@@ -4248,7 +4277,15 @@ async function prepareMessage(
   if (sessionId !== undefined && sessionId !== route.sessionId) throw new Error(OTHER_LEG);
   const session = thread.identity!;
   const attachmentIds = [];
-  for (const file of files) attachmentIds.push(await uploadFile(file, session, route));
+  for (const file of files) {
+    const status = document.createTextNode(`Uploading ${file.name}…`);
+    uploadStatus.replaceChildren(status);
+    try {
+      attachmentIds.push(await uploadFile(file, session, route));
+    } finally {
+      status.remove();
+    }
+  }
   return createAndroidCommand(
     session,
     "TaskSteer",
@@ -4263,7 +4300,7 @@ async function prepareMessage(
 }
 async function submitTypedTask() {
   const instruction = taskInput.value.trim();
-  if (!enrolled || !instruction) return;
+  if (!enrolled || !instruction || preparingPhotos) return;
   const btwQuestion = parseBtwCommand(instruction);
   if (btwQuestion !== null) {
     if (!thread.ready)

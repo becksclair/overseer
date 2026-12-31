@@ -721,15 +721,21 @@ describe("daemon attachment spool", () => {
         body: body(new Uint8Array([0, 255, 0, 254])),
       }),
     ).rejects.toThrow("Unsupported attachment type");
-    await expect(
-      store.upload({
-        sessionId: "session-1",
-        ownerId: "desktop-client",
-        epoch,
-        filename: "photo.heic",
-        body: body(Buffer.from("\0\0\0\x24ftypheic\0\0\0\0mif1MiPr", "latin1")),
-      }),
-    ).rejects.toThrow("Unsupported attachment type");
+    const warning = spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      await expect(
+        store.upload({
+          sessionId: "session-1",
+          ownerId: "desktop-client",
+          epoch,
+          filename: "photo.heic",
+          body: body(Buffer.from("\0\0\0\x24ftypheic\0\0\0\0mif1MiPr", "latin1")),
+        }),
+      ).rejects.toThrow("Could not convert the HEIC photo");
+      expect(warning).toHaveBeenCalledWith("HEIC conversion failed", expect.stringMatching(/.+/));
+    } finally {
+      warning.mockRestore();
+    }
     const uploaded = await store.upload({
       sessionId: "session-1",
       ownerId: "desktop-client",

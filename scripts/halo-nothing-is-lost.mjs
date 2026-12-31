@@ -554,3 +554,57 @@ export async function proveNothingIsLost(page, { served, name, picture, theme })
     assert(!disconnects.includes(device), "Its connection stays");
   }
 }
+
+export async function provePhotoUploads(page, { served }) {
+  await page.waitForFunction(() => window.qaCall.connects.length > 0);
+  const input = page.locator("#task-form textarea");
+  const caption = "Which beach is this?";
+  const preview = page.getByRole("button", { name: "Remove coast.jpg" }).locator("img");
+  const status = page.locator("#upload-status");
+  await input.fill(caption);
+  await page.evaluate(async () => {
+    const canvas = document.createElement("canvas");
+    const picture = await new Promise((resolve) => canvas.toBlob(resolve, "image/jpeg"));
+    const files = new DataTransfer();
+    files.items.add(new File([picture], "coast.jpg", { type: "image/jpeg" }));
+    const field = document.querySelector("#chat-photos");
+    document.querySelector("#open-photos").click();
+    field.files = files.files;
+    field.dispatchEvent(new Event("change"));
+    window.qaCall.holdUpload = Promise.withResolvers();
+  });
+  await preview.waitFor();
+  await input.press("Control+Enter");
+  await status.getByText("Uploading coast.jpg…").waitFor();
+  await page.waitForFunction(() => window.qaCall.uploads.length === 1);
+  await page.evaluate(() => window.qaCall.holdUpload.reject({ code: "UPLOAD_TIMEOUT" }));
+  await page.getByText(/coast.jpg was not sent.*timed out/).waitFor();
+  assert.equal(await input.inputValue(), caption);
+  await preview.waitFor();
+  assert.equal(served.commands.size, 0);
+  await page.evaluate(() => {
+    window.qaCall.holdUpload = Promise.withResolvers();
+  });
+  await input.press("Control+Enter");
+  await page.waitForFunction(() => window.qaCall.uploads.length === 2);
+  await page.evaluate(() => {
+    const qa = window.qaCall;
+    qa.drop();
+    qa.restore();
+    qa.holdUpload.reject({ code: "HTTP_400" });
+    delete qa.holdUpload;
+  });
+  await page.locator("#conversation").getByText(caption, { exact: true }).waitFor();
+  const epochs = await page.evaluate(() =>
+    window.qaCall.uploads.map((upload) => upload.connectionEpoch),
+  );
+  assert.equal(epochs.length, 3);
+  assert.equal(epochs[0], epochs[1]);
+  assert.ok(epochs[2] > epochs[1]);
+  assert.equal(served.commands.size, 1);
+  const [submitted] = served.commands.values();
+  assert.deepEqual(JSON.parse(submitted).payload, {
+    instruction: caption,
+    attachmentIds: ["upload-coast.jpg"],
+  });
+}

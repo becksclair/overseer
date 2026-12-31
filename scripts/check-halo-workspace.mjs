@@ -23,7 +23,7 @@ import {
 import { createFakeConversation } from "../packages/ui/src/chat/conversation-fixture.ts";
 import { installCalls, proveAnalysisStart } from "./halo-analysis-start.mjs";
 import { proveMedia } from "./halo-media.mjs";
-import { proveNothingIsLost } from "./halo-nothing-is-lost.mjs";
+import { proveNothingIsLost, provePhotoUploads } from "./halo-nothing-is-lost.mjs";
 import {
   proveCallCards,
   proveChatHead,
@@ -341,12 +341,16 @@ try {
     provePlace(proveChatHead([1194, 834], [834, 1194]), "ipad", { width: 1194, height: 834 }),
     proveDesktopPlace("desktop", { width: 1194, height: 834 }),
     proveDesktopPlace("desktop-narrow", { width: 420, height: 640 }),
-    ...[proveWithRemoval, proveNothingIsLost, proveCardsAnywhere, proveRefusedAnswer].flatMap(
-      (prove) => [
-        provePlace(prove, "phone", { width: 393, height: 852 }, installAndroid),
-        provePlace(prove, "ipad", { width: 1194, height: 834 }),
-      ],
-    ),
+    ...[
+      proveWithRemoval,
+      proveNothingIsLost,
+      provePhotoUploads,
+      proveCardsAnywhere,
+      proveRefusedAnswer,
+    ].flatMap((prove) => [
+      provePlace(prove, "phone", { width: 393, height: 852 }, installAndroid),
+      provePlace(prove, "ipad", { width: 1194, height: 834 }),
+    ]),
   ]);
 
   const headerOfIpad = Promise.withResolvers();

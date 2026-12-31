@@ -19,6 +19,7 @@ final class ControlHeartbeat {
     private long nextCheck;
     private boolean checking;
     private boolean busy;
+    private boolean uploading;
 
     ControlHeartbeat(boolean negotiated, LongSupplier now, BiFunction<Runnable, Long, Runnable> schedule, Predicate<String> send,
                      Runnable disconnect) {
@@ -50,6 +51,10 @@ final class ControlHeartbeat {
         cancel = schedule.apply(pending, delay);
     }
 
+    void uploading(boolean value) {
+        uploading = value;
+    }
+
     void busy(boolean value) {
         busy = value;
         if (busy) activity();
@@ -72,10 +77,16 @@ final class ControlHeartbeat {
         }
         checking = true;
         nextCheck = Long.MAX_VALUE;
+        // The check shares the phone's uplink queue with the photo, even if it went out first.
         after(5_000, () -> {
-            stop();
-            disconnect.run();
+            if (uploading) after(15_000, this::expire);
+            else expire();
         });
+    }
+
+    private void expire() {
+        stop();
+        disconnect.run();
     }
 
     boolean received(String type, String requestId) {
