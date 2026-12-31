@@ -6,8 +6,10 @@
 
 import asyncio
 import json
+import math
 import signal
 import sys
+from array import array
 
 from aiohttp import web
 from aiortc import MediaStreamTrack, RTCPeerConnection, RTCSessionDescription
@@ -16,10 +18,11 @@ from aiortc.mediastreams import AudioStreamTrack
 
 peers: dict[str, tuple[RTCPeerConnection, object]] = {}
 packets: dict[str, int] = {}
+levels: dict[str, int] = {}
 
 
 class Listener(MediaStreamTrack):
-    """Counts what the phone's microphone sends, so that a gap in the audio shows."""
+    """Counts what the phone's microphone sends and how loud it is, so that a gap or silence shows."""
 
     kind = "audio"
 
@@ -30,6 +33,8 @@ class Listener(MediaStreamTrack):
     async def recv(self):
         frame = await self.track.recv()
         packets[self.call] = packets.get(self.call, 0) + 1
+        samples = array("h", bytes(frame.planes[0]))
+        levels[self.call] = round(math.sqrt(sum(x * x for x in samples) / len(samples)))
         return frame
 
 
@@ -64,6 +69,7 @@ async def state(_: web.Request) -> web.Response:
                 "connection": peer.connectionState,
                 "ice": peer.iceConnectionState,
                 "microphone_frames": packets.get(call, 0),
+                "microphone_level": levels.get(call, 0),
             }
             for call, (peer, _) in peers.items()
         }
