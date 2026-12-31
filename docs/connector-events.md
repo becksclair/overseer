@@ -4,7 +4,7 @@ Overseer can subscribe to events advertised by a portable plugin's MCP server (f
 
 ## Every event wakes her
 
-An event begins an ordinary turn in the owner's conversation, with the tools, approvals and model that a typed message has. `apps/control/src/event-wakes.ts` holds the events until then.
+An event begins an ordinary turn in the owner's conversation, with the tools and approvals that a typed message has. It runs in the thread for work, so what the owner types meanwhile is answered at once, but on the model and effort chosen for the chat. `apps/control/src/event-wakes.ts` holds the events until then.
 
 - **What she gets:** the app, the event's name and catalog description, its data, the subscription's arguments and the owner's instructions for it. New WhatsApp messages come with their words. An event often only points at something, such as a new mail, so she reads the rest with the app's own tools and answers there if it calls for that.
 - **What she may do:** what she may do in any turn. An event is no word of the owner's, so it approves nothing. A tool of a plugin with `full_access` needs no card, and a message to a person follows the usual rules for messages.

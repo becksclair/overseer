@@ -1,3 +1,4 @@
+import { until } from "@overseer/test-support";
 import { onOwnClock } from "@overseer/test-support/clock";
 import { afterEach, expect, mock, test } from "bun:test";
 import { createHash } from "node:crypto";
@@ -73,7 +74,9 @@ async function setup(usual: OperatorModelSelection = USUAL, compaction?: Compact
     },
   );
   const operator = await manager.create("voice", 1, CLAUDE);
-  return { claude, codex, keyFile, manager, operator };
+  /** A thread of the usual model, for work beside the chat. */
+  const work = () => manager.create("work", 1, usual);
+  return { claude, codex, keyFile, manager, operator, work };
 }
 
 let prompts = 0;
@@ -81,7 +84,9 @@ let prompts = 0;
 async function send(
   operator: OperatorContract,
   text: string,
-  context: Pick<OperatorDispatchContext, "isChat" | "tools" | "uploads"> = { isChat: true },
+  context: Pick<OperatorDispatchContext, "isChat" | "model" | "tools" | "uploads"> = {
+    isChat: true,
+  },
   attachments?: Extract<
     Parameters<OperatorContract["dispatch"]>[0],
     { kind: "prompt" }
@@ -614,3 +619,53 @@ test.each([
   expect(given.includes("The garden was quiet.")).toBe(expected !== "condensed");
   expect(summarize.mock.calls.length > 0).toBe(expected !== "whole");
 });
+
+test("a run that brings a model has its answer and effort, and the thread keeps its own", async () => {
+  const { claude, codex, work } = await setup();
+  const operator = await work();
+  const terra = { model: USUAL.model, reasoningEffort: "low" };
+  await send(operator, "before", {});
+  expect(codex.requests.at(-1)).toMatchObject(terra);
+
+  const { seen } = await send(operator, "an event", { model: CLAUDE });
+  expect(replies(seen)).toEqual(["Echo: an event"]);
+  expect(claude.requests).toHaveLength(1);
+  expect(claude.requests[0]).toMatchObject({ model: CLAUDE.model, effort: "medium" });
+  expect(claude.requests[0]!.dialogue.join()).toContain("Echo: before");
+
+  await send(operator, "after", {});
+  expect(claude.requests).toHaveLength(1);
+  expect(codex.requests).toHaveLength(2);
+  expect(codex.requests.at(-1)).toMatchObject(terra);
+  expect(codex.requests.at(-1)!.dialogue.join()).toContain("Echo: an event");
+});
+
+test("a run that waits for another keeps the model it brought", async () => {
+  const { claude, codex, work } = await setup();
+  const operator = await work();
+  codex.pause();
+  const asked = codex.nextRequest();
+  const first = send(operator, "first", {});
+  await asked;
+  const second = send(operator, "an event", { model: CLAUDE });
+  codex.resume();
+  await Promise.all([first, second]);
+  await until(() => claude.requests.length === 1);
+  expect(claude.requests[0]!.lastUserText).toBe("an event");
+  expect(codex.requests.map(({ lastUserText }) => lastUserText)).toEqual(["first"]);
+});
+
+test.each(["has no key", "refuses the account"])(
+  "the thread's own model answers when that of the run %s",
+  async (why) => {
+    const { claude, codex, keyFile, work } = await setup();
+    const operator = await work();
+    if (why === "has no key") await rm(keyFile);
+    else claude.fail(...BAD_KEY);
+    const { seen } = await send(operator, "an event", { model: CLAUDE });
+    expect(ended(seen)).toBe("completed");
+    expect(replies(seen)).toEqual(["Echo: an event"]);
+    expect(codex.requests).toHaveLength(1);
+    expect(codex.requests[0]).toMatchObject({ model: USUAL.model, reasoningEffort: "low" });
+  },
+);

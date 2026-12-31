@@ -522,6 +522,11 @@ export type OperatorDispatchContext = {
    */
   isChat?: true;
   /**
+   * The model and effort that answer this run instead of those of the thread, which stay the same.
+   * Without an account for it, the thread's own model answers.
+   */
+  model?: OperatorModelSelection;
+  /**
    * Background read when the prompt is admitted, after the credential check, and added to the
    * action's own. What was withdrawn during that wait stays out. `told` is what earlier reads
    * recorded with the prompts that this thread still has, oldest first.

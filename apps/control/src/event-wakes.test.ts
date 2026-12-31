@@ -3,8 +3,12 @@
  * ledger and plugin pool, with scripted models and a made-up app.
  */
 import { expect, test } from "bun:test";
-import type { OperatorToolBinding } from "@overseer/operator-contract";
-import { eventCardId } from "@overseer/protocol";
+import {
+  FIREWORKS_BRAIN_MODEL,
+  FIREWORKS_GLM_MODEL,
+  type OperatorToolBinding,
+} from "@overseer/operator-contract";
+import { eventCardId, withChatChoice } from "@overseer/protocol";
 import { stoppedClock } from "@overseer/test-support/clock";
 import { onCleanup, outcomes, useBrainDaemon } from "./brain-driver-daemon.ts";
 import { count, MAC, session } from "./chat-lane-fixture.ts";
@@ -310,6 +314,57 @@ test("what the owner types is answered while she is at an event, and an event wa
   await clock.through(answered);
   work.follow([NOTHING]);
   await settle(2);
+});
+
+test("an event's turn runs on the model and effort of the chat, also beside a typed one", async () => {
+  using clock = stoppedClock();
+  const { work, typed, begin, subscribe, deliver, settle, ends } = await owner(clock);
+  const { revision, settings } = work.ledger.defaultSettings();
+  work.ledger.updateDefaultSettings(revision, {
+    ...settings,
+    operator: withChatChoice(settings.operator, FIREWORKS_GLM_MODEL, "high"),
+  });
+  const ofChat = [FIREWORKS_GLM_MODEL, "high"];
+  const askedFor = (words: string) =>
+    work.askedOf()[work.requests.findIndex(({ text }) => text.includes(words))];
+  const release = work.holdWorkers();
+  work.follow([
+    ["spawn_agent", { task_name: "Mail", message: "Note ferns", plugins: ["messenger"] }],
+    { says: reply },
+  ]);
+  await deliver(subscribe(), "one", { mailbox: "kate" });
+  await clock.pass(BURST);
+  await clock.until(() => work.workers.length === 1);
+  expect(askedFor("mailbox")).toEqual(ofChat);
+
+  // The owner is answered while the event's turn is still at work.
+  work.followInChat([{ says: "Good morning." }]);
+  await clock.through(typed("Good morning", "Good morning."));
+  expect(ends()).toHaveLength(0);
+  expect(askedFor("Good morning")).toEqual(ofChat);
+
+  // A new daemon takes the turn up again on the same model.
+  const asked = work.requests.length;
+  await clock.through(work.kill(undefined, () => work.follow([{ says: reply }])));
+  release();
+  await settle(1);
+  expect(work.askedOf()[asked]).toEqual(ofChat);
+
+  // The thread that it ran in keeps its own for what a call asks for.
+  const { hangUp } = await clock.through(begin());
+  work.follow([{ says: "Open until six." }]);
+  await clock.through(
+    work.runtime.handleOpenAiFunctionCall({
+      voiceSessionId: MAC,
+      providerSessionId: `rtc_${MAC}`,
+      providerCallId: "asked",
+      name: "delegate_to_operator",
+      instruction: "Find the opening hours",
+    }),
+  );
+  await clock.until(() => askedFor("Find the opening hours") !== undefined);
+  expect(askedFor("Find the opening hours")![0]).toBe(FIREWORKS_BRAIN_MODEL);
+  await clock.through(hangUp());
 });
 
 test("an event that finds nobody connected goes on with its tools as the app comes back", async () => {

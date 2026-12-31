@@ -747,6 +747,8 @@ type ActiveTask = TaskDispatch & {
   isChat?: boolean;
   /** The effort of its first prompt, so a change in Settings waits for the next task. */
   effort?: OperatorDispatchContext["effort"];
+  /** The model of the chat with its effort, for a turn that an event began. */
+  model?: OperatorDispatchContext["model"];
   /** Only a locally owned, fresh typed request can teach a procedure. */
   learningOwner?: DaemonToolScope;
   /** The owner's Cancel. Until it is saved as the end of the task, nothing more is sent for it. */
@@ -1267,6 +1269,8 @@ export type OperatorRuntimeOptions = Omit<
     unconnectedBrains?(): UnconnectedModel[];
     /** What the owner can pick for the chat, or undefined while it has no lane. */
     chatChoices?(): Omit<ChatUse, "now"> | undefined;
+    /** What the chat runs now, or undefined while it runs what the work does. */
+    chatModel?(): OperatorModelSelection | undefined;
     /** The effort that Settings has now for a model in the chat. */
     chatEffort?(model: string): string | undefined;
     /** What a Brain thread begins with to go on from another one. Without it, no model can change. */
@@ -7959,13 +7963,18 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     operator: OperatorContract,
     trustTier: ReturnType<typeof sessionTrustTier>,
   ): OperatorDispatchContext => {
-    if (!("effort" in task)) task.effort = taskEffort(task, operator);
-    const { effort } = task;
+    if (!("effort" in task)) {
+      // An event is for the assistant herself, as what the owner types is, wherever its turn runs.
+      task.model = task.wake && options.operators.chatModel?.();
+      task.effort = task.model ? undefined : taskEffort(task, operator);
+    }
+    const { effort, model } = task;
     const usageCall = taskUsageCall(task);
     const callId = liveCallId(task.sessionId);
     task.isChat ??= driverOf(operator.target) === "brain" && isOwnerChat(task);
     return {
       ...(task.isChat && { isChat: true }),
+      ...(model && { model }),
       ...(phoneCallMeta.get(task.sessionId)?.rehearsal !== "venue" &&
         sessionAuthState(task.sessionId) !== "owner_locked" && {
           callerStandingInstructions: () => rulesWithOthers("en"),
@@ -7998,6 +8007,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       driverOf(operator.target) !== "brain" ||
       // The chat has an effort of its own.
       claimed.lane === "chat" ||
+      (claimed.wake && options.operators.chatModel?.()) ||
       options.businessCalls?.model(claimed.sessionId)
     )
       return true;
