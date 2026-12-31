@@ -95,11 +95,11 @@ final class PhoneReading {
             .put("canRefresh", shared && refresh).put("reading", shared ? reading : JSONObject.NULL);
     }
 
-    private static JSONObject observed(CallCalendar.Query<JSONObject> calendar) throws JSONException {
+    private static JSONObject observed(Context context, CallCalendar.Query<JSONObject> calendar) throws JSONException {
         Instant at = Instant.now();
         JSONObject reading = calendar.run();
         reading.remove("scope");
-        return reading.put("observedAt", at.toString());
+        return reading.put("calendars", CallCalendar.calendars(context)).put("observedAt", at.toString());
     }
 
     /** What the computer asked for in answer to an upload. */
@@ -108,7 +108,7 @@ final class PhoneReading {
         LocalDate first = LocalDate.parse(asked.getString("from"));
         LocalDate last = LocalDate.parse(asked.getString("to"));
         try {
-            return answer.put("reading", observed(() -> CallCalendar.read(context, first, last)));
+            return answer.put("reading", observed(context, () -> CallCalendar.read(context, first, last)));
         } catch (RuntimeException | JSONException unavailable) {
             // Without a reading it says that the calendar did not answer. That is not an empty day.
             return answer;
@@ -121,7 +121,7 @@ final class PhoneReading {
             JSONObject reading = null;
             if (CallCalendar.enabled(context)) {
                 try {
-                    reading = observed(() -> CallCalendar.read(context, true));
+                    reading = observed(context, () -> CallCalendar.read(context, true));
                 } catch (RuntimeException | JSONException unavailable) {
                     // A permission change is a withdrawal. A busy provider is not an empty calendar.
                 }
