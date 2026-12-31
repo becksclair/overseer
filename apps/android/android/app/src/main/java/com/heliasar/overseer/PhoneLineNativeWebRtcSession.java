@@ -495,12 +495,12 @@ final class PhoneLineNativeWebRtcSession {
     }
 
     private static final class Clients {
-        static final OkHttpClient HTTP = new OkHttpClient.Builder()
+        static final OkHttpClient HTTP = DaemonAddresses.client()
             .retryOnConnectionFailure(false)
             .connectTimeout(10, TimeUnit.SECONDS)
             .readTimeout(20, TimeUnit.SECONDS)
             .build();
-        static final OkHttpClient WS = new OkHttpClient.Builder()
+        static final OkHttpClient WS = DaemonAddresses.client()
             .retryOnConnectionFailure(false)
             .connectTimeout(10, TimeUnit.SECONDS)
             .pingInterval(20, TimeUnit.SECONDS)
@@ -626,6 +626,8 @@ final class PhoneLineNativeWebRtcSession {
     private volatile boolean openAiCallCreated;
 
     private volatile WebSocket controlSocket;
+    private volatile int controlSequence;
+    private volatile int controlReopens;
     private volatile PhoneLineNativeAudioEngine localEngine;
     private volatile IPhoneLineNativeAudioService shizukuService;
     private volatile Shizuku.UserServiceArgs shizukuArgs;
@@ -1459,20 +1461,118 @@ final class PhoneLineNativeWebRtcSession {
         return start;
     }
 
-    private SessionAck openControlSession(SecureCredentialPlugin.DeviceConfig config) throws Exception {
-        if (closed.get()) return null;
-        String allocatedSessionId = "phone-line-native-" + UUID.randomUUID();
+    private static Request controlRequest(SecureCredentialPlugin.DeviceConfig config) {
         String httpUrl = SecureCredentialPlugin.endpointFor(config, "/v1/control");
         String wsUrl = httpUrl
             .replaceFirst("^https://", "wss://")
             .replaceFirst("^http://", "ws://");
-
-        Request request = new Request.Builder()
+        return new Request.Builder()
             .url(wsUrl)
             .header("Authorization", "Bearer " + config.credential())
             .header("X-Client-Id", "android:" + config.deviceId())
             .header("X-Overseer-OpenAI-Dcid", Integer.toString(OPENAI_DATA_CHANNEL_ID))
             .build();
+    }
+
+    static JSONObject buildControlResume(String sessionId, int afterSequence, String callDirection)
+            throws JSONException {
+        return new JSONObject().put("type", "resume").put("sessionId", sessionId)
+            .put("provider", "openai").put("owner", "android").put("sessionChannel", "phone_call")
+            .put("callDirection", callDirection).put("afterSequence", afterSequence)
+            .put("ownerSpeech", 1).put("phoneHold", 1).put("callUnderway", 1);
+    }
+
+    /**
+     * The voice does not run over this connection, so a call that has begun goes on while it is opened
+     * again. A phone that changes networks loses it, and a proxy can close it at any time.
+     */
+    private void lostControl(WebSocket lost, String reason) {
+        synchronized (stateLock) {
+            if (closed.get() || controlSocket != lost) return;
+            if (openAiCallCreated) {
+                long delay = Math.min(10_000L, 250L << Math.min(controlReopens++, 6));
+                mainHandler.postDelayed(() -> {
+                    try {
+                        workerExecutor.execute(() -> reopenControl(lost));
+                    } catch (RejectedExecutionException ignored) {
+                        // The call ended meanwhile.
+                    }
+                }, delay);
+                return;
+            }
+        }
+        stop(reason);
+    }
+
+    private void reopenControl(WebSocket lost) {
+        try {
+            Request request = controlRequest(SecureCredentialPlugin.config(appContext, pairing));
+            synchronized (stateLock) {
+                if (closed.get() || controlSocket != lost) return;
+                controlSocket = Clients.WS.newWebSocket(request, new ResumedControl());
+            }
+        } catch (Exception unpaired) {
+            stop("control_ws_closed");
+        }
+    }
+
+    private final class ResumedControl extends WebSocketListener {
+        @Override public void onOpen(@NonNull WebSocket ws, @NonNull Response response) {
+            try {
+                ws.send(buildControlResume(sessionId, controlSequence, callDirection).toString());
+            } catch (JSONException impossible) {
+                throw new IllegalStateException(impossible);
+            }
+        }
+
+        @Override public void onMessage(@NonNull WebSocket ws, @NonNull String text) {
+            try {
+                JSONObject msg = new JSONObject(text);
+                noteSequence(msg);
+                switch (msg.optString("type")) {
+                    case "session" -> {
+                        if (!msg.optString("sessionId").equals(sessionId)) return;
+                        connectionEpoch = msg.getInt("connectionEpoch");
+                        controlReopens = 0;
+                        tellHold();
+                    }
+                    case "error" -> {
+                        JSONObject error = msg.optJSONObject("error");
+                        // The daemon no longer has this call, unless it is only busy.
+                        if (error != null && "unavailable".equals(error.optString("code"))) ws.cancel();
+                        else stop("control_ws_closed");
+                    }
+                    case "phone_call_ended" -> stop("daemon_phone_call_ended");
+                    default -> {}
+                }
+            } catch (JSONException ignored) {
+                // Ignore non-JSON frames.
+            }
+        }
+
+        @Override public void onClosing(@NonNull WebSocket ws, int code, @NonNull String reason) {
+            ws.close(1000, null);
+        }
+
+        @Override public void onClosed(@NonNull WebSocket ws, int code, @NonNull String reason) {
+            lostControl(ws, "control_ws_closed");
+        }
+
+        @Override public void onFailure(@NonNull WebSocket ws, @NonNull Throwable t, Response response) {
+            if (response != null && (response.code() == 401 || response.code() == 403)) stop("control_ws_failed");
+            else lostControl(ws, "control_ws_failed");
+        }
+    }
+
+    private void noteSequence(JSONObject msg) {
+        JSONObject event = "event".equals(msg.optString("type")) ? msg.optJSONObject("event") : null;
+        if (event != null) controlSequence = Math.max(controlSequence, event.optInt("sequence"));
+    }
+
+    private SessionAck openControlSession(SecureCredentialPlugin.DeviceConfig config) throws Exception {
+        if (closed.get()) return null;
+        String allocatedSessionId = "phone-line-native-" + UUID.randomUUID();
+        Request request = controlRequest(config);
 
         CountDownLatch ackLatch = new CountDownLatch(1);
         AtomicReference<SessionAck> ackRef = new AtomicReference<>();
@@ -1499,6 +1599,7 @@ final class PhoneLineNativeWebRtcSession {
             public void onMessage(@NonNull WebSocket ws, @NonNull String text) {
                 try {
                     JSONObject msg = new JSONObject(text);
+                    noteSequence(msg);
                     String type = msg.optString("type", "");
                     if ("session".equals(type)
                             && allocatedSessionId.equals(msg.optString("sessionId", ""))) {
@@ -1528,12 +1629,17 @@ final class PhoneLineNativeWebRtcSession {
             }
 
             @Override
+            public void onClosing(@NonNull WebSocket ws, int code, @NonNull String reason) {
+                ws.close(1000, null);
+            }
+
+            @Override
             public void onClosed(@NonNull WebSocket ws, int code, @NonNull String reason) {
                 if (ackLatch.getCount() > 0) {
                     errorRef.set("Control WebSocket closed before session ack");
                     ackLatch.countDown();
-                } else if (!closed.get()) {
-                    stop("control_ws_closed");
+                } else {
+                    lostControl(ws, "control_ws_closed");
                 }
             }
 
@@ -1542,8 +1648,8 @@ final class PhoneLineNativeWebRtcSession {
                 if (ackLatch.getCount() > 0) {
                     errorRef.set("Control WebSocket failed: " + t.getMessage());
                     ackLatch.countDown();
-                } else if (!closed.get()) {
-                    stop("control_ws_failed");
+                } else {
+                    lostControl(ws, "control_ws_failed");
                 }
             }
         });

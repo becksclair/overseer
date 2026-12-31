@@ -124,7 +124,7 @@ public class SecureCredentialPlugin extends Plugin {
     // Registering the bridge plugin does not require a network client.
     static final class Clients {
         static final MediaType JSON = MediaType.get("application/json; charset=utf-8");
-        static final OkHttpClient REQUEST = new OkHttpClient.Builder().retryOnConnectionFailure(false).build();
+        static final OkHttpClient REQUEST = DaemonAddresses.client().retryOnConnectionFailure(false).build();
         static final OkHttpClient UPLOAD = REQUEST.newBuilder()
             .socketFactory(new UploadSocketFactory())
             .readTimeout(2, TimeUnit.MINUTES).writeTimeout(2, TimeUnit.MINUTES).build();
@@ -404,6 +404,7 @@ public class SecureCredentialPlugin extends Plugin {
     }
 
     static DeviceConfig config(Context context) throws Exception {
+        DaemonAddresses.use(context);
         String encoded = context.getSharedPreferences(STORE, Context.MODE_PRIVATE).getString(VALUE, null);
         if (encoded == null) throw new IllegalStateException("Enrollment is required");
         CredentialEnvelope.Payload payload = CredentialEnvelope.unpack(Base64.decode(encoded, Base64.NO_WRAP));
@@ -452,7 +453,7 @@ public class SecureCredentialPlugin extends Plugin {
             // A 401 means this phone was already removed elsewhere.
             if (status == 401) return;
             // The address may now serve another app, a login page or a gateway without a backend.
-            if (status == 404 || status == 405 || status == 502 || status == 504
+            if (status == 404 || status == 405 || status == 502 || status == 504 || status == 530
                     || (status >= 300 && status < 400))
                 throw new ComputerUnreachable();
             if (!response.isSuccessful()) throw new HttpStatusException(status);

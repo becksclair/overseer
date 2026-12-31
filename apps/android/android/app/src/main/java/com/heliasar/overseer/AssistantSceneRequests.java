@@ -7,7 +7,7 @@ import okhttp3.OkHttpClient;
 
 final class AssistantSceneRequests {
     private final ExecutorService queue = Executors.newSingleThreadExecutor();
-    final OkHttpClient client = new OkHttpClient.Builder()
+    final OkHttpClient client = DaemonAddresses.client()
         .addInterceptor(chain -> {
             if (queue.isShutdown()) throw new java.io.IOException("Assistant closed");
             return chain.proceed(chain.request());

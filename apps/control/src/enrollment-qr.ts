@@ -35,6 +35,31 @@ export function canonicalEnrollmentOrigin(value: string): string {
   }).origin;
 }
 
+/** Where phones reach this daemon: through the internet, and through the owner's tailnet. */
+export type DaemonAddresses = { internet?: string; tailnet?: string };
+
+export function daemonAddresses(env: Record<string, string | undefined>): DaemonAddresses {
+  const { OVERSEER_INTERNET_ORIGIN: internet, OVERSEER_PUBLIC_ORIGIN: tailnet } = env;
+  return {
+    ...(internet && { internet: canonicalEnrollmentOrigin(internet) }),
+    ...(tailnet && { tailnet: canonicalEnrollmentOrigin(tailnet) }),
+  };
+}
+
+/**
+ * The addresses for a phone, the one to use first in front. The phone with the assistant's line is
+ * usually in the same network as the daemon, and gets its commands over an event stream, so it uses
+ * the tailnet first. Without that address it is told nothing and keeps the one it was paired with.
+ */
+export function addressesFor(
+  { internet, tailnet }: DaemonAddresses,
+  hasAssistantsLine: boolean,
+): string[] {
+  if (hasAssistantsLine && !tailnet) return [];
+  const ordered = hasAssistantsLine ? [tailnet, internet] : [internet, tailnet];
+  return ordered.filter((address) => address !== undefined);
+}
+
 export function enrollmentTicketRequest(origin: string, displayName: string) {
   return androidEnrollmentTicketRequestSchema.parse({
     origin: canonicalEnrollmentOrigin(origin),

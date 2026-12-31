@@ -238,6 +238,7 @@ import {
   type PhoneLineLiveEndpoint,
 } from "./phone-line-live-routes.ts";
 import type { OpenAiChecks } from "./openai-checks.ts";
+import { addressesFor, type DaemonAddresses } from "./enrollment-qr.ts";
 import { PhoneLineWatch } from "./phone-line-watch.ts";
 import { CallPhones } from "./call-phones.ts";
 import { VoiceWatch } from "./voice-watch.ts";
@@ -662,6 +663,8 @@ export type SessionBootstrap = {
   afterSequence: number;
   /** The device resumes this session without going on with it. */
   visit?: true;
+  /** The phone has lost its connection during this call and goes on with it. */
+  isCallUnderway?: true;
   /** The cellular call that it is for, as the phone names it. */
   nativeCall?: { deviceId: string; callId: string };
   sessionChannel?: SessionChannel;
@@ -1266,6 +1269,8 @@ export type ControlServiceOptions = {
     request: ReturnType<typeof androidEnrollmentExchangeSchema.parse>,
     environmentId: string | null,
   ) => ReturnType<Ledger["enrollAndroidDevice"]>;
+  /** Where its phones reach this daemon. They hear of it with every answer. */
+  addresses?: DaemonAddresses;
   createAndroidEnrollmentTicket?: (
     request: ReturnType<typeof androidEnrollmentTicketRequestSchema.parse>,
   ) => unknown;
@@ -3878,12 +3883,28 @@ export function createControlService(options: ControlServiceOptions = {}) {
     }
   };
 
-  const handlers: Bun.Serve.Options<SocketData> = {
+  /** Which phone sent a request, once that is known. */
+  const askedBy = new WeakMap<Request, string>();
+  /**
+   * Says that this answer is the daemon's own, which one from a proxy in front of it is not, and
+   * tells a phone where it can reach the daemon.
+   */
+  const signed = (response: Response, deviceId?: string) => {
+    response.headers.set("X-Overseer", "1");
+    const known =
+      deviceId !== undefined && options.addresses
+        ? addressesFor(options.addresses, phoneLineControl.deviceRole(deviceId) === "full_line")
+        : [];
+    if (known.length) response.headers.set("X-Overseer-Addresses", known.join(" "));
+    return response;
+  };
+
+  const handlers = {
     hostname: options.hostname ?? "127.0.0.1",
     port: options.port ?? 0,
     // Contention outside a route's own handling, such as while authenticating, is still a 503.
     error: (error) => {
-      if (busy(error)) return ledgerBusy();
+      if (busy(error)) return signed(ledgerBusy());
       throw error;
     },
     fetch: async (request, bunServer) => {
@@ -3960,6 +3981,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
       }
       const authenticated = principal(await authenticate(request));
       if (!authenticated) return errorResponse("unauthorized", "Unauthorized", 401);
+      if (authenticated.kind === "device") askedBy.set(request, authenticated.deviceId);
       // oxlint-disable-next-line no-unused-vars -- Scope exit records completion, so await async handlers below.
       using activity = trackDeviceHttp(authenticated, request.method, url.pathname);
       if (url.pathname === "/v1/memory/older-calls") {
@@ -7334,6 +7356,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
                 callId: value.nativePhoneCallId,
               };
             }
+            if (init.mode === "resume" && value.callUnderway === 1) init.isCallUnderway = true;
             assertMayTake(socket, init.sessionId);
             const prepared = options.prepareSession
               ? await (mark("session-prepare-start"), options.prepareSession(init))
@@ -8658,8 +8681,15 @@ export function createControlService(options: ControlServiceOptions = {}) {
         }
       },
     },
+  } satisfies Bun.Serve.Options<SocketData>;
+  const answers: Bun.Serve.Options<SocketData> = {
+    ...handlers,
+    async fetch(request, bunServer) {
+      const response = await handlers.fetch.call(this, request, bunServer);
+      return response && signed(response, askedBy.get(request));
+    },
   };
-  const server = options.listener ? options.listener.reload(handlers) : Bun.serve(handlers);
+  const server = options.listener ? options.listener.reload(answers) : Bun.serve(answers);
   // Runs that may have reached an executor are settled from receipts before the clock arms.
   routines.recover();
   objectiveWakes?.start();

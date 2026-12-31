@@ -10,15 +10,18 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { parseEnv } from "node:util";
 
+const HTTPS_BASE = /^https:\/\/[A-Za-z0-9.-]+(?::\d+)?(?:\/[A-Za-z0-9._~%-]+)*$/;
+
 // The Android release build reads the origin through this file; see apps/android/android/release.gradle.
 const RULES = {
-  OVERSEER_UPDATES_ORIGIN: /^https:\/\/[A-Za-z0-9.-]+(?::\d+)?(?:\/[A-Za-z0-9._~%-]+)*$/,
+  OVERSEER_UPDATES_ORIGIN: HTTPS_BASE,
   OVERSEER_UPDATES_SSH_HOST: /^[A-Za-z0-9][A-Za-z0-9._-]*$/,
   OVERSEER_UPDATES_REMOTE_ROOT: /^(?:\/[A-Za-z0-9_][A-Za-z0-9._-]*)+$/,
   OVERSEER_ANDROID_GOOGLE_SERVICES_JSON: /^(?:~\/|\/)[^\0\r\n]*[^\0\r\n/]$/,
 } as const;
 
 const OPTIONAL_RULES = {
+  OVERSEER_PUBLIC_UPDATES_ORIGIN: HTTPS_BASE,
   OVERSEER_ARCORE_API_KEY: /^[A-Za-z0-9_-]{16,128}$/,
   OVERSEER_ARCORE_IOS_API_KEY: /^[A-Za-z0-9_-]{16,128}$/,
   OVERSEER_LINUX_BUILD_SSH_HOST: /^[A-Za-z0-9][A-Za-z0-9._-]*$/,

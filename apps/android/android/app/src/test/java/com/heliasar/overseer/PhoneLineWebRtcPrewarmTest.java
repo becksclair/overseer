@@ -201,6 +201,19 @@ public final class PhoneLineWebRtcPrewarmTest {
     }
 
     @Test
+    public void lostControlConnectionGoesOnWithTheSameCall() throws Exception {
+        JSONObject resume = PhoneLineNativeWebRtcSession.buildControlResume(
+            "phone-line-native-abc", 7, PhoneLineCallState.DIRECTION_OUTBOUND
+        );
+        assertEquals("resume", resume.getString("type"));
+        assertEquals("phone-line-native-abc", resume.getString("sessionId"));
+        assertEquals(7, resume.getInt("afterSequence"));
+        assertEquals("phone_call", resume.getString("sessionChannel"));
+        assertEquals("outbound", resume.getString("callDirection"));
+        assertEquals(1, resume.getInt("callUnderway"));
+    }
+
+    @Test
     public void openAiCallCreatePayloadLeavesRecordingToDaemon() throws Exception {
         JSONObject payload = PhoneLineNativeWebRtcSession.buildOpenAiCallCreatePayload(
             "phone-line-native-abc",

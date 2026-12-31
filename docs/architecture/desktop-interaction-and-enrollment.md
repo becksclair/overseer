@@ -37,7 +37,7 @@ Unbound uploads become eligible for cleanup **more than one hour after creation*
 
 ## Enrollment QR and device management
 
-The daemon's `--qr` interface is unchanged, but rendering is fully bundled through `qrcode@1.5.4`. With no output path it prints a UTF-8 terminal QR. `OVERSEER_ENROLLMENT_QR_OUTPUT` produces a PNG. Origin validation and discovery use the canonical `OVERSEER_PUBLIC_ORIGIN` or exactly one matching Tailscale Serve HTTPS handler; discovery ambiguity fails closed. No `qrencode` subprocess or system package is required.
+The daemon's `--qr` interface is unchanged, but rendering is fully bundled through `qrcode@1.5.4`. With no output path it prints a UTF-8 terminal QR. `OVERSEER_ENROLLMENT_QR_OUTPUT` produces a PNG. Origin validation and discovery use the canonical `OVERSEER_INTERNET_ORIGIN`, then `OVERSEER_PUBLIC_ORIGIN`, or exactly one matching Tailscale Serve HTTPS handler; discovery ambiguity fails closed. No `qrencode` subprocess or system package is required.
 
 The authenticated admin API exposes:
 
@@ -54,6 +54,20 @@ On Android, use **Scan QR code** or **Enter pairing code**. The desktop’s **Se
 On Android, **Settings → Pairing → Revoke this phone** first attempts authenticated self-revocation. If the request gets no response, a second confirmation offers to forget the computer locally. The previous computer still lists the phone until the owner removes it there. Both paths discard unsent work and old phone-line settings while keeping Android permissions and roles. Pair again with a fresh code.
 
 Revocation uses the shared Radix AlertDialog with explicit Cancel and destructive Remove device actions. Success removes the row; failure retains it and exposes an inline error. Revocation is durable audit state rather than deletion of device history, and reconnect requires a new enrollment.
+
+### Two addresses
+
+A daemon can be reachable over Tailscale (`OVERSEER_PUBLIC_ORIGIN`) and at a public HTTPS address such as a Cloudflare Tunnel (`OVERSEER_INTERNET_ORIGIN=https://overseer.example.com/`). Set both, because an address that is only discovered is not passed on.
+
+Every answer carries `X-Overseer: 1`. An answer to an enrolled device also carries `X-Overseer-Addresses`, the addresses in the order that this device should try them: public first, but Tailscale first for the phone that has the assistant's line. The Android app keeps the list beside its pairing, which stays as it is. New pairing codes name the public address.
+
+`Addresses.java` chooses for every request and connection of the app:
+
+- It uses the address that worked last. A change of network, a start of the app or ten minutes on one address make the next request begin with the preferred one again. Nothing is probed on a timer, and nothing that already runs is moved.
+- An error answer without `X-Overseer` comes from a proxy, so the address counts as unreachable. An error from the daemon itself is the answer.
+- A request that only reads is repeated at the next address. Any other is repeated only if it cannot have arrived. If it may have, it fails, and the next request starts at the other address.
+
+The control connection of a call on the assistant's line is opened again when it is lost, and the phone says with `callUnderway: 1` that its call goes on. The daemon refuses that if it no longer has the call, and the assistant's part of it then ends on the phone as well.
 
 ## Shared presentation controls
 
