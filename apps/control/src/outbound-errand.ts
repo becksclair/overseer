@@ -4354,7 +4354,11 @@ export class OutboundErrandOrchestrator {
     if (isGoalCall(errand.errandId) || !brief?.mandate || !turns.length) return;
     const isWanted =
       brief.mandate.action === "transaction"
-        ? bookingMayStand(review) || errand.commitmentLocked || brief.earlierCommitment
+        ? // After an agreed cancellation nothing stands.
+          bookingMayStand(review) ||
+          review?.verdict === "agreed" ||
+          errand.commitmentLocked ||
+          brief.earlierCommitment
         : brief.mandate.requested?.includes("date");
     if (!isWanted) return;
     const reading = await this.#options

@@ -1418,12 +1418,17 @@ describe("an entry that the owner had before, which the call moved or cancelled"
     expect(told).toContain(isMoved);
   });
 
-  test("one that was cancelled is taken out", async () => {
-    const call = await bookingCall({ reading: cancelled, owns: { found: 1 } });
-    expect(await call.hangUp()).toContain(`- Calendar: ${isRemoved}`);
-    expect(call.changed).toEqual([{ event: own.event }]);
-    expect(call.sent).toEqual([]);
-  });
+  // Once a cancellation is agreed, the reviewer can say that the business is held to nothing.
+  test.each(["made", "none"] as const)(
+    "one that was cancelled is taken out, %s",
+    async (commitment) => {
+      const review: ErrandReview = { verdict: "agreed", commitment, evidence: 0 };
+      const call = await bookingCall({ review, reading: cancelled, owns: { found: 1 } });
+      expect(await call.hangUp()).toContain(`- Calendar: ${isRemoved}`);
+      expect(call.changed).toEqual([{ event: own.event }]);
+      expect(call.sent).toEqual([]);
+    },
+  );
 
   test("it goes once she has saved the new time on the call", async () => {
     const call = await bookingCall({ reading: moved, owns: { found: 1 } });
@@ -1634,7 +1639,8 @@ test("nothing is saved unless the venue confirmed a booking", async () => {
     const call = await bookingCall({ review });
     expect(await call.hangUp()).not.toContain("Calendar");
     expect(call.sent).toEqual([]);
-    expect(call.read).toEqual([]);
+    // What was agreed on can be a cancellation.
+    expect(call.read).toHaveLength(review.verdict === "agreed" ? 1 : 0);
   }
   // Something may stand here that nobody could check, so the gap itself is news.
   const doubted: ErrandReview[] = [
