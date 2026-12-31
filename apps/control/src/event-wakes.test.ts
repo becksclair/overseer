@@ -16,6 +16,7 @@ import { stoppedClock } from "@overseer/test-support/clock";
 import { z } from "zod";
 import { enrollPhone, onCleanup, outcomes, useBrainDaemon } from "./brain-driver-daemon.ts";
 import { withAlerts } from "./alert-text.ts";
+import { command } from "./brain-driver-fixture.ts";
 import { allCardWaits } from "./card-waits.ts";
 import { DeferredToolRegistry } from "./brain-tool-search.ts";
 import { count, MAC, session, working } from "./chat-lane-fixture.ts";
@@ -721,12 +722,70 @@ for (const [language, title] of [
       priority: "high",
       job: { status: "finished" },
     });
-    // A tap goes to where she says it in the chat.
+    // A tap goes to where she says it in the chat, which is not where the turn ends.
     const sequence = assistantMessageSequence(item!)!;
-    const said = work.ledger.replay(MAC, sequence - 1).events[0]!;
-    expect(said).toMatchObject({ sequence, taskId: item!.dedupeKey.split(":")[1] });
+    expect(work.ledger.replay(MAC, sequence - 1).events[0]).toMatchObject({
+      sequence,
+      type: "AssistantTurnFinal",
+      taskId: item!.dedupeKey.split(":")[1],
+      payload: { text: reply },
+    });
     expect(withAlerts(work.ledger, inbox).items[0]!.alert).toEqual({ title: "Kate", text: reply });
   });
+
+test("what she writes after an event is unread until its own row was seen, also after a restart", async () => {
+  using clock = stoppedClock();
+  const { work, socket, ends, subscribe, deliver, settle, connect } = await owner(clock);
+  const { phoneErrands } = work.ledger;
+  const items = () =>
+    phoneErrands.listInboxItems().map((item) => [assistantMessageSequence(item), item.state]);
+  const ack = async (on: typeof socket, payload: { throughSequence: number; seen?: true }) => {
+    const sent = command(MAC, on.epoch, crypto.randomUUID());
+    on.send({ ...sent, type: "ClientAck", payload });
+    await clock.pass(5 * 60_000);
+    expect(on.errors).toEqual([]);
+  };
+  work.follow([{ says: reply }]);
+  await deliver(subscribe(), "one", { mailbox: "kate" });
+  await settle(1);
+  await clock.pass(5 * 60_000);
+  const { sequence } = work.ledger
+    .replay(MAC, 0)
+    .events.find(({ type }) => type === "AssistantTurnFinal")!;
+  expect(ends()[0]!.sequence).toBeGreaterThan(sequence);
+
+  await ack(socket, { throughSequence: sequence });
+  await ack(socket, { throughSequence: sequence - 1, seen: true });
+  expect(items()).toEqual([[sequence, "unread"]]);
+  await clock.through(work.restart());
+  const again = await clock.through(connect());
+  expect(items()).toEqual([[sequence, "unread"]]);
+  await ack(again.socket, { throughSequence: sequence, seen: true });
+  expect(items()).toEqual([[sequence, "read"]]);
+  await clock.through(work.restart());
+  await clock.pass(5 * 60_000);
+  expect(items()).toEqual([[sequence, "read"]]);
+});
+
+test("what she wrote after an event and the owner saw at once makes no notice", async () => {
+  using clock = stoppedClock();
+  const { work, socket, subscribe, deliver, settle } = await owner(clock);
+  socket.listen((message) => {
+    const { event } = message as { event?: { type: string; sequence: number } };
+    if (event?.type !== "AssistantTurnFinal") return;
+    const payload = { throughSequence: event.sequence, seen: true };
+    socket.send({
+      ...command(MAC, socket.epoch, crypto.randomUUID()),
+      type: "ClientAck",
+      payload,
+    });
+  });
+  work.follow([{ says: reply }]);
+  await deliver(subscribe(), "one", { mailbox: "kate" });
+  await settle(1);
+  await clock.pass(5 * 60_000);
+  expect(work.ledger.phoneErrands.listInboxItems()).toEqual([]);
+});
 
 test("a card and a failure after an event go by the name that the chat has for it", async () => {
   using clock = stoppedClock();

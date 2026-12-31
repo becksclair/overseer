@@ -784,11 +784,40 @@ export class JobAlerts {
     return ledger.delegationForTask(sessionId, taskId) ?? ledger.taskOutcome(sessionId, taskId);
   }
 
-  /** The answer that a request of theirs ended with. */
+  /** The answer that a request of theirs ended with, or that she gave after an event. */
   #answerOf(sessionId: string, taskId: string) {
     const sequence = this.#endOf(sessionId, taskId)?.terminalEventSequence;
     const event = sequence ? this.#event(sessionId, sequence) : undefined;
-    return event?.type === "TaskCompleted" ? event : undefined;
+    if (event?.type !== "TaskCompleted") return;
+    const isAfterEvent = this.options.ledger.commandOfEvent(taskId) !== undefined;
+    return isAfterEvent ? { ...event, sequence: this.#messageOf(sessionId, taskId, event) } : event;
+  }
+
+  /**
+   * The event with her words that the chat shows, which is how a device opens this message and says
+   * that it was seen. As in the chat, the end is that itself only if it says something new.
+   */
+  #messageOf(
+    sessionId: string,
+    taskId: string,
+    { sequence: end, payload: { summary } }: Extract<EventEnvelope, { type: "TaskCompleted" }>,
+  ): number {
+    const said = this.#database
+      .query<
+        { sequence: number; reply: string | null; isShown: number },
+        [string, string, number]
+      >(`
+        SELECT sequence, iif(event_type = 'AssistantTurnFinal', envelope_json ->> '$.payload.text', NULL) AS reply,
+          envelope_json ->> '$.payload.displayed' IS NOT 1 AS isShown
+        FROM session_events e
+        WHERE session_id = ? AND ${EVENT_TASK("e")} = ? AND sequence < ?
+          AND event_type IN ('AssistantTurnFinal', 'TaskDisplay')
+        ORDER BY sequence
+      `)
+      .all(sessionId, taskId, end);
+    const replies = said.flatMap(({ reply }) => reply || []);
+    if (summary && !replies.includes(summary) && summary !== replies.join("\n\n")) return end;
+    return said.findLast(({ reply, isShown }) => reply !== "" && isShown)?.sequence ?? end;
   }
 
   #messageTitle(sessionId: string) {
@@ -898,6 +927,8 @@ export class JobAlerts {
     if (ledger.isAskedByCaller(commandId)) return this.#checkCall(row);
     if (!terminalSequence || callActive(sessionId)) return;
     const terminal = this.#event(sessionId, terminalSequence);
+    /** Where the chat has what they are to read. */
+    const answeredAt = this.#answerOf(sessionId, key)?.sequence ?? terminalSequence;
     const task = ledger.taskDispatchForCommand(commandId);
     const isFromCall = task !== null && ledger.isFromCall(task);
     const drop = () => this.#database.run("DELETE FROM job_alerts WHERE task_id = ?", [key]);
@@ -1132,7 +1163,7 @@ export class JobAlerts {
     const isSettled =
       !fresh.length ||
       isHeardElsewhere ||
-      (fresh.every(({ of }) => !of) && (await this.#wasSeen(row, terminalSequence, hasMore)));
+      (fresh.every(({ of }) => !of) && (await this.#wasSeen(row, answeredAt, hasMore)));
     if (isOutdated() || hasMore()) return this.#check(key);
     if (isSettled && !later.length && !savedOpen.length) return settle();
     // Whether something was said about the outcome, or whether it asks the owner something, only a
@@ -1152,7 +1183,7 @@ export class JobAlerts {
     if (isTooEarly()) return;
     // That it did not work out is no news to them then, but why is.
     const isReasonOwed = hasFailed && ledger.wasToldWithoutReason(terminal);
-    const wasRead = () => isHeardElsewhere || this.#seenThrough(key) >= terminalSequence;
+    const wasRead = () => isHeardElsewhere || this.#seenThrough(key) >= answeredAt;
     const standingOf = (part: Part): Standing =>
       isFound(part) ? "unsure" : (standings.get(part) ?? "open");
     /**
@@ -1291,7 +1322,7 @@ export class JobAlerts {
       this.#save(this.#subject(row), status, textOf(), {
         as: open.some((part) => wrong.has(part)) ? "critical" : as,
         after: toldThrough,
-        ...(isMore ? { sources } : { eventSequence: terminalSequence }),
+        ...(isMore ? { sources } : { eventSequence: answeredAt }),
         happenedAt: latest([
           ...news.map(({ at }) => at),
           ...(isAnswerOpen ? [terminal.createdAt] : []),
