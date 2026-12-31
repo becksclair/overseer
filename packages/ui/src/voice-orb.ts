@@ -365,6 +365,7 @@ interface OrbUniforms {
 }
 
 interface WebGlPipeline {
+  idleSubdued?: boolean;
   coronaProgram: WebGLProgram;
   blitProgram: WebGLProgram;
   orbProgram: WebGLProgram;
@@ -699,30 +700,20 @@ export class VoiceOrb {
     const slowDriftX = Math.sin(driftT * 0.48) * 0.72;
     const slowDriftY = Math.cos(driftT * 0.37) * 0.72;
 
+    // WebGL keeps uniform values on each program. Only reuse the initial silent
+    // palette and audio when every input is still at rest, including accumulated drift.
+    const silent =
+      this.isStandbyIdle() &&
+      analysis === 0 &&
+      thinking === 0 &&
+      this.mic === 0 &&
+      this.output === 0 &&
+      this.audio.every((v) => v === 0) &&
+      this.cumulative.every((v) => v === 0);
+    const reuse = silent && pipe.idleSubdued === this.subdued;
+    pipe.idleSubdued = silent ? this.subdued : undefined;
+
     const thinkDeep = thinking * 0.72;
-    const thinkMid = thinking * 0.45;
-    const coronaDeepR = lerp(0.77, 0.56, thinkDeep);
-    const coronaDeepG = lerp(0.14, 0.21, thinkDeep);
-    const coronaDeepB = lerp(0.49, 0.74, thinkDeep);
-    const coronaMidR = lerp(0.98, 0.8, thinkMid);
-    const coronaMidG = lerp(0.52, 0.54, thinkMid);
-    const coronaMidB = lerp(0.79, 0.95, thinkMid);
-
-    // Smoothly transition from live T3 pink into dulled matte `--t3-audio-accent` slate-cyan.
-    const micCalm = this.mic * 0.25;
-    const mainR = lerp(1.0, lerp(0.54, 0.59, micCalm), analysis);
-    const mainG = lerp(lerp(0.945, 0.975, this.mic), lerp(0.75, 0.79, micCalm), analysis);
-    const mainB = lerp(lerp(0.98, 0.992, this.mic), lerp(0.86, 0.9, micCalm), analysis);
-    const lowR = lerp(lerp(0.76, 0.56, thinkDeep), 0.12, analysis);
-    const lowG = lerp(lerp(0.14, 0.19, thinkDeep), 0.32, analysis);
-    const lowB = lerp(lerp(0.48, 0.66, thinkDeep), 0.44, analysis);
-    const midR = lerp(lerp(0.97, 1.0, this.mic), lerp(0.22, 0.27, micCalm), analysis);
-    const midG = lerp(lerp(0.54, 0.84, this.mic), lerp(0.5, 0.55, micCalm), analysis);
-    const midB = lerp(lerp(0.78, 0.94, this.mic), lerp(0.66, 0.71, micCalm), analysis);
-    const highR = lerp(1.0, 0.72, analysis);
-    const highG = lerp(0.975, 0.86, analysis);
-    const highB = lerp(0.992, 0.93, analysis);
-
     const invTwoRadius = 0.5 / Math.max(radiusNorm, 0.0001);
     const coronaOpacity = Math.max(0, 1 - analysis * 1.15);
 
@@ -743,9 +734,19 @@ export class VoiceOrb {
       gl.uniform4f(pipe.coronaUniforms.discTransform, driftX, driftY, outerLimit, invAspect);
       gl.uniform4f(pipe.coronaUniforms.coronaGeom, radiusNorm, softRimWidth, outerLimit, breath);
       gl.uniform4f(pipe.coronaUniforms.coronaParams, energy, driftT, slowDriftX, slowDriftY);
-      gl.uniform3f(pipe.coronaUniforms.coronaDeep, coronaDeepR, coronaDeepG, coronaDeepB);
-      gl.uniform3f(pipe.coronaUniforms.coronaMid, coronaMidR, coronaMidG, coronaMidB);
-      gl.uniform1f(pipe.coronaUniforms.subdued, this.subdued ? 1 : 0);
+      if (!reuse) {
+        const thinkMid = thinking * 0.45;
+        const coronaDeepR = lerp(0.77, 0.56, thinkDeep);
+        const coronaDeepG = lerp(0.14, 0.21, thinkDeep);
+        const coronaDeepB = lerp(0.49, 0.74, thinkDeep);
+        const coronaMidR = lerp(0.98, 0.8, thinkMid);
+        const coronaMidG = lerp(0.52, 0.54, thinkMid);
+        const coronaMidB = lerp(0.79, 0.95, thinkMid);
+
+        gl.uniform3f(pipe.coronaUniforms.coronaDeep, coronaDeepR, coronaDeepG, coronaDeepB);
+        gl.uniform3f(pipe.coronaUniforms.coronaMid, coronaMidR, coronaMidG, coronaMidB);
+        gl.uniform1f(pipe.coronaUniforms.subdued, this.subdued ? 1 : 0);
+      }
       gl.drawArrays(gl.TRIANGLES, 0, CORONA_VERTEX_COUNT);
 
       // --- Pass 2a: Blit corona FBO onto main canvas with hardware GL_LINEAR upsampling ---
@@ -765,7 +766,7 @@ export class VoiceOrb {
       gl.useProgram(pipe.blitProgram);
       gl.bindTexture(gl.TEXTURE_2D, pipe.coronaTexture);
       gl.uniform4f(pipe.blitUniforms.discTransform, driftX, driftY, outerLimit, invAspect);
-      gl.uniform1f(pipe.blitUniforms.coronaOpacity, coronaOpacity);
+      if (!reuse) gl.uniform1f(pipe.blitUniforms.coronaOpacity, coronaOpacity);
       gl.uniform2f(pipe.blitUniforms.topFade, topFadeStart, topFadeEnd);
       gl.drawArrays(gl.TRIANGLES, 0, CORONA_VERTEX_COUNT);
     }
@@ -778,15 +779,38 @@ export class VoiceOrb {
     gl.uniform4f(pipe.orbUniforms.discTransform, driftX, driftY, orbBoundRadius, invAspect);
     gl.uniform1f(pipe.orbUniforms.invTwoRadius, invTwoRadius);
     gl.uniform1f(pipe.orbUniforms.time, time);
-    gl.uniform4fv(pipe.orbUniforms.audio, this.audio);
-    gl.uniform4fv(pipe.orbUniforms.cumulativeAudio, this.cumulative);
     gl.uniform4f(pipe.orbUniforms.orbGeom, radiusNorm, softRimWidth, coreOpacity, audioEnergy);
-    gl.uniform4f(pipe.orbUniforms.orbAnim, overallSoundScale, microAmp, 1 - analysis, outputEnergy);
-    gl.uniform3f(pipe.orbUniforms.mainColor, mainR, mainG, mainB);
-    gl.uniform3f(pipe.orbUniforms.lowColor, lowR, lowG, lowB);
-    gl.uniform3f(pipe.orbUniforms.midColor, midR, midG, midB);
-    gl.uniform3f(pipe.orbUniforms.highColor, highR, highG, highB);
-    gl.uniform1f(pipe.orbUniforms.subdued, this.subdued ? 1 : 0);
+    if (!reuse) {
+      // Smoothly transition from live T3 pink into dulled matte `--t3-audio-accent` slate-cyan.
+      const micCalm = this.mic * 0.25;
+      const mainR = lerp(1.0, lerp(0.54, 0.59, micCalm), analysis);
+      const mainG = lerp(lerp(0.945, 0.975, this.mic), lerp(0.75, 0.79, micCalm), analysis);
+      const mainB = lerp(lerp(0.98, 0.992, this.mic), lerp(0.86, 0.9, micCalm), analysis);
+      const lowR = lerp(lerp(0.76, 0.56, thinkDeep), 0.12, analysis);
+      const lowG = lerp(lerp(0.14, 0.19, thinkDeep), 0.32, analysis);
+      const lowB = lerp(lerp(0.48, 0.66, thinkDeep), 0.44, analysis);
+      const midR = lerp(lerp(0.97, 1.0, this.mic), lerp(0.22, 0.27, micCalm), analysis);
+      const midG = lerp(lerp(0.54, 0.84, this.mic), lerp(0.5, 0.55, micCalm), analysis);
+      const midB = lerp(lerp(0.78, 0.94, this.mic), lerp(0.66, 0.71, micCalm), analysis);
+      const highR = lerp(1.0, 0.72, analysis);
+      const highG = lerp(0.975, 0.86, analysis);
+      const highB = lerp(0.992, 0.93, analysis);
+
+      gl.uniform4fv(pipe.orbUniforms.audio, this.audio);
+      gl.uniform4fv(pipe.orbUniforms.cumulativeAudio, this.cumulative);
+      gl.uniform4f(
+        pipe.orbUniforms.orbAnim,
+        overallSoundScale,
+        microAmp,
+        1 - analysis,
+        outputEnergy,
+      );
+      gl.uniform3f(pipe.orbUniforms.mainColor, mainR, mainG, mainB);
+      gl.uniform3f(pipe.orbUniforms.lowColor, lowR, lowG, lowB);
+      gl.uniform3f(pipe.orbUniforms.midColor, midR, midG, midB);
+      gl.uniform3f(pipe.orbUniforms.highColor, highR, highG, highB);
+      gl.uniform1f(pipe.orbUniforms.subdued, this.subdued ? 1 : 0);
+    }
     gl.drawArrays(gl.TRIANGLES, CORONA_VERTEX_COUNT, ORB_VERTEX_COUNT);
   }
 
