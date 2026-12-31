@@ -1032,16 +1032,25 @@ describe("control service", () => {
         const session = await inbox.next("session");
         await inbox.next("event");
         expect(ledger.operatorGeneration("session-1")?.driver).toBe("brain");
+        if (owner === "android") {
+          // Visits and calls also check the socket without subscribing to phone alerts.
+          inbox.socket.send(JSON.stringify({ type: "control.check" }));
+          expect((await inbox.next()).type).toBe("control.alive");
+        }
+        const idleTimeout = spyOn(service.server, "timeout");
         const upload = await fetch(`http://${base}/v1/sessions/session-1/attachments`, {
           method: "POST",
           headers: {
             ...headers,
             "x-connection-epoch": String(session.connectionEpoch),
             "x-filename": "notes.txt",
+            ...(owner === "android" && { "x-upload-heartbeat": "1" }),
           },
           body: "synthetic notes",
         });
         expect(upload.status).toBe(201);
+        expect(idleTimeout).toHaveBeenCalledWith(expect.any(Request), 120);
+        if (owner === "android") expect((await inbox.next()).type).toBe("control.alive");
         const { attachment } = (await upload.json()) as { attachment: { id: string } };
 
         const withFile = {

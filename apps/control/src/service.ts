@@ -4067,9 +4067,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
             401,
           );
         try {
-          const isLive = () =>
-            [...clients.values()].some(
-              (data) =>
+          const liveSocket = () =>
+            [...clients.keys()].find(
+              ({ data }) =>
                 data.clientId === clientId &&
                 data.sessionId === sessionId &&
                 data.epoch === epoch &&
@@ -4079,7 +4079,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
                     data.principal.deviceId === authenticated.deviceId
                   : data.owner === "desktop" && data.principal.kind === "admin"),
             );
-          if (!isLive())
+          if (!liveSocket())
             return errorResponse(
               "forbidden",
               "Attachment fence is not an active client connection",
@@ -4094,16 +4094,27 @@ export function createControlService(options: ControlServiceOptions = {}) {
             );
             return json({ ok: true });
           }
+          // A mobile uplink can stop sending for longer than Bun's default idle window.
+          bunServer.timeout(request, 120);
+          // A check from the phone may be queued behind the entire upload. Confirm progress
+          // on that same control socket, so a dropped socket still goes quiet immediately.
+          const heartbeat = request.headers.get("x-upload-heartbeat") === "1";
+          let nextReceipt = 0;
           const meta = await attachments.upload({
             sessionId,
             ownerId: clientId,
             epoch,
             body: request.body,
+            onProgress: () => {
+              if (!heartbeat || performance.now() < nextReceipt) return;
+              nextReceipt = performance.now() + 2000;
+              liveSocket()?.send(JSON.stringify({ type: "control.alive" }));
+            },
             filename: request.headers.has("x-filename-encoded")
               ? decodeURIComponent(request.headers.get("x-filename-encoded")!)
               : (request.headers.get("x-filename") ?? "attachment"),
             assertLive: () => {
-              if (!isLive())
+              if (!liveSocket())
                 throw new Error("Attachment fence is no longer an active client connection");
             },
           });
@@ -8275,7 +8286,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             }
             return;
           }
-          if (data.phoneCallAlerts && value.type === "control.check") {
+          if (data.owner === "android" && value.type === "control.check") {
             socket.send(JSON.stringify({ type: "control.alive" }));
             return;
           }

@@ -106,6 +106,7 @@ export class AttachmentStore {
     body: ReadableStream<Uint8Array> | null;
     filename: string;
     assertLive?: () => void;
+    onProgress?: () => void;
   }): Promise<AttachmentMetadata> {
     await this.ready();
     if (!input.body) throw new Error("Attachment body is required");
@@ -141,6 +142,7 @@ export class AttachmentStore {
           }
         hash.update(bytes);
         await handle.write(bytes);
+        input.onProgress?.();
       }
       if (validText)
         try {

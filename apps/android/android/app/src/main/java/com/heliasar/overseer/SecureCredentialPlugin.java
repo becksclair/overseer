@@ -129,7 +129,6 @@ public class SecureCredentialPlugin extends Plugin {
             .readTimeout(2, TimeUnit.MINUTES).writeTimeout(2, TimeUnit.MINUTES).build();
         static final OkHttpClient CATALOG = REQUEST.newBuilder().retryOnConnectionFailure(true).build();
         static final OkHttpClient ASSETS = CATALOG.newBuilder().addInterceptor(chatImages).build();
-        static final OkHttpClient CONTROL = REQUEST.newBuilder().pingInterval(5, TimeUnit.SECONDS).build();
         static final OkHttpClient REPORT = REQUEST.newBuilder().readTimeout(2, TimeUnit.MINUTES).build();
         static final OkHttpClient SCENE = REQUEST.newBuilder().readTimeout(3, TimeUnit.MINUTES).build();
         // An answer waits up to 20 seconds for something to be said.
@@ -775,6 +774,7 @@ public class SecureCredentialPlugin extends Plugin {
                 .header("X-Client-Id", "android:" + device.deviceId())
                 .header("X-Connection-Epoch", String.valueOf(epoch))
                 .header("X-Filename-Encoded", encodePathComponent(filename))
+                .header("X-Upload-Heartbeat", "1")
                 .post(RequestBody.create(Base64.decode(encoded, Base64.NO_WRAP), MediaType.get("application/octet-stream")))
                 .build();
             ControlHeartbeat control = beginUpload(sessionId, epoch);
@@ -2634,10 +2634,9 @@ public class SecureCredentialPlugin extends Plugin {
         final long generation = beginControlConnection(call);
         try {
             JSONObject bootstrap = target.bootstrap(mode, phoneName(), WearPhoneService.binding(getContext()));
-            // Keep the five-second OkHttp ping throughout calls (including wrist) and visits.
+            // Calls (including wrist) and visits check every five seconds, even with an idle composer.
             boolean interactive = bootstrap.has("voiceCallId") || bootstrap.has("visit");
-            OkHttpClient client = interactive ? Clients.CONTROL : Clients.REQUEST;
-            WebSocket opened = client.newWebSocket(controlRequest, new WebSocketListener() {
+            WebSocket opened = Clients.REQUEST.newWebSocket(controlRequest, new WebSocketListener() {
                 private boolean refused;
                 private boolean alerts;
 
@@ -2715,8 +2714,8 @@ public class SecureCredentialPlugin extends Plugin {
                                         value.optBoolean("replay"));
                                     if (target.ready) {
                                         cancelHandshakeDeadline();
-                                        if (!interactive && heartbeat == null) {
-                                            heartbeat = new ControlHeartbeat(alerts, SystemClock::uptimeMillis, (task, delay) -> {
+                                        if (heartbeat == null) {
+                                            heartbeat = new ControlHeartbeat(alerts, interactive, SystemClock::uptimeMillis, (task, delay) -> {
                                                 Runnable guarded = () -> {
                                                     synchronized (SecureCredentialPlugin.this) {
                                                         if (controlSocket == socket) task.run();
