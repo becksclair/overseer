@@ -167,9 +167,11 @@ function calendarsOf({ calendars, events }: Calendar) {
       events.some((event) => !event.calendar) &&
         "These events do not say which one they are from. The phone tells that when it is asked with from and to.",
       calendars.some(({ isOn }) => !isOn) &&
-        "The owner can switch one on in the phone's calendar app, by ticking it in the list of calendars in the app's menu.",
+        "The owner can switch one on in the phone's calendar app. Samsung Calendar: Menu, Manage calendars, its switch. Google Calendar: Menu, the box beside its name.",
+      // With all of it on, sync can still be why an event is missing.
+      "isSynced is only a calendar's own setting, and also true of one kept only on the phone or with sync off for its whole account. So events can be out of date all the same. The sync of an account is in Android's settings, under accounts.",
       calendars.some(({ isSynced }) => !isSynced) &&
-        "One that is not synced can lack events. Its sync is switched on in that app's settings.",
+        "One that is not synced can lack events. Google Calendar has its Sync switch: Menu, Settings, its name. The account's main calendar has none there and goes by the sync of the account.",
     ]
       .filter(Boolean)
       .join(" "),

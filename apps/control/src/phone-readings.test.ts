@@ -577,7 +577,10 @@ test.each([
   const told = await read(true);
   // Only two of one name need more to tell them apart.
   expect(told.calendars).toEqual([...calendars.slice(0, 2).map(state), ...calendars.slice(2)]);
-  expect(told.aboutCalendars).toContain("switch one on in the phone's calendar app");
+  // Each calendar app has its own way there, and a synced one can still be out of date.
+  expect(told.aboutCalendars).toContain("Samsung Calendar: Menu, Manage calendars");
+  expect(told.aboutCalendars).toContain("Google Calendar: Menu, the box");
+  expect(told.aboutCalendars).toContain("can be out of date all the same");
   expect(told.aboutCalendars).toContain("not synced can lack events");
   // An event of the copy is without its calendar, so one that is empty does not show there.
   expect(told.aboutCalendars.includes("do not say which one")).toBe(!("from" in days));
