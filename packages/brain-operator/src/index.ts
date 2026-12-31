@@ -98,9 +98,8 @@ import {
   isCompactionSummaryMessage,
   isContextOverflowError,
   nextPart,
-  noteFromPart,
   noteReplaced,
-  partBefore,
+  promptWithTools,
   requestTokens,
   selectCut,
   transcriptLines,
@@ -1447,6 +1446,15 @@ const promptIds = new WeakMap<AgentMessage, readonly string[]>();
 const promptIdsOf = (messages: readonly AgentMessage[]) =>
   messages.flatMap((message) => promptIds.get(message) ?? []);
 
+/**
+ * The request that a message belongs to, if that is answered from what belongs to it alone. The
+ * records of the thread have such messages, and its context does not. The host tells the thread what
+ * came of them.
+ */
+const ownRequests = new WeakMap<AgentMessage, string>();
+const withoutOwn = (messages: readonly AgentMessage[]) =>
+  messages.filter((message) => !ownRequests.has(message));
+
 const notesOf = (lines: readonly string[], { timestamp }: AgentMessage) =>
   lines.length ? [daemonNote(lines.join(" "), timestamp)] : [];
 
@@ -1676,10 +1684,16 @@ class BrainOperator implements OperatorContract {
   readonly #deps: OperatorDeps;
   /** Who answers now: the thread's own model, or that of the current run. */
   #route: RunRoute;
-  /** The current run gets only what belongs to its request. `first` is the message it began with. */
-  #own: { request: string | undefined; first: AgentMessage } | undefined;
-  /** The request that each prompt belongs to, by its command. */
-  readonly #requestIds = new Map<string, string>();
+  /**
+   * The current run does not get just what the thread has. `earlier` stands before its `first`
+   * message: what was done for requests that the thread leaves out. If it is for such a `request`
+   * itself, it gets nothing of the thread.
+   */
+  #own: { request?: string; earlier: AgentMessage[]; first: AgentMessage } | undefined;
+  /** Such requests of which the records have something. */
+  readonly #ownOnRecord = new Set<string>();
+  /** Whether the current message belongs to such a request, and not to what was typed meanwhile. */
+  #isOwn = false;
   readonly #results = new Map<string, Promise<OperatorResult>>();
   readonly #listeners = new Set<(event?: OperatorEvent) => void>();
   #dispatching: Promise<unknown> = Promise.resolve();
@@ -2123,6 +2137,7 @@ class BrainOperator implements OperatorContract {
         isChat,
         model,
         ownContext,
+        alsoAbout,
         background,
         uploads,
         callId,
@@ -2154,6 +2169,7 @@ class BrainOperator implements OperatorContract {
           isChat,
           model,
           ownContext,
+          alsoAbout,
         ),
       );
       this.#dispatching = result.catch(() => undefined);
@@ -2325,6 +2341,7 @@ class BrainOperator implements OperatorContract {
     isChat?: OperatorDispatchContext["isChat"],
     model?: OperatorModelSelection,
     ownContext?: OperatorDispatchContext["ownContext"],
+    alsoAbout?: OperatorDispatchContext["alsoAbout"],
   ): Promise<OperatorResult> {
     const { commandId } = action;
     if (this.#closed) return { kind: "rejected", commandId, reason: "brain thread is closed" };
@@ -2615,6 +2632,7 @@ class BrainOperator implements OperatorContract {
             // Rebuild task boundaries after a restart without persisting the tool binding.
             ...(runTools?.observation?.binding.desktop && { desktop: true }),
             message,
+            ...(ownPart && { own: true }),
             ...(idle && { run: this.#runs + 1, ...reading }),
           });
         } catch {
@@ -2624,7 +2642,6 @@ class BrainOperator implements OperatorContract {
         this.#cutOff = this.#approvedBeforeRestart = undefined;
         this.#commands.set(message, commandId);
         this.#requests.set(message, request);
-        this.#requestIds.set(commandId, request);
         if (isOwnText) this.#ownText.add(message);
         this.#usageCalls.set(message, attribution);
         if (eligible) this.#eligible.add(commandId);
@@ -2636,6 +2653,7 @@ class BrainOperator implements OperatorContract {
           attachments,
           tools: runTools,
           reading,
+          ...(alsoAbout && { alsoAbout }),
           ...(standingInstructions && { standingInstructions }),
           ...(effectiveTrustTier === "owner" && isChat && { isChat }),
           ...(own && { route: own }),
@@ -2780,12 +2798,21 @@ class BrainOperator implements OperatorContract {
     route = this.#deps.route,
     attachments,
     reading,
+    alsoAbout = [],
   }: Batch) {
     this.#route = route;
-    this.#own = reading.own && { request: reading.request, first: messages[0]! };
+    const first = messages[0]!;
+    const request = reading.own && this.#requests.get(first);
+    const earlier = this.#earlierFor(request ? [request] : alsoAbout);
+    this.#own = request
+      ? { request, earlier, first }
+      : earlier.length
+        ? { earlier, first }
+        : undefined;
+    this.#isOwn = false;
     this.#endAbsence();
     this.#isBack = this.#awayForMs() >= this.#awayTimes.applyAfterMs;
-    this.#stub(this.#inFull.begin(reading));
+    if (!request) this.#stub(this.#inFull.begin(reading));
     this.#answering.clear();
     for (const message of messages) this.#answering.add(this.#requests.get(message)!);
     this.#standingInstructions = standingInstructions;
@@ -3029,6 +3056,7 @@ class BrainOperator implements OperatorContract {
         );
       // The records say how the run ended, so the context follows them only now.
       this.#settleCut();
+      this.#agent.state.messages = withoutOwn(this.#agent.state.messages);
     }
     // Still "running" while the credential is checked, so new prompts queue behind this work.
     while (this.#queued.length && !this.#closed && !this.#storageLost) {
@@ -3210,10 +3238,15 @@ class BrainOperator implements OperatorContract {
               ? captureOf(message.role, text, sources)
               : undefined;
           const request = this.#requests.get(message);
+          if (request) this.#isOwn = request === this.#own?.request;
+          // The tools that it brought go with it.
+          const ownRequest =
+            this.#isOwn || message.role === "system" ? this.#own?.request : undefined;
           this.#record(
             "message",
             {
               message: withoutPictures(message),
+              ...(ownRequest && { ownRequest }),
               ...(commandId !== undefined && { commandId }),
               ...(this.#untold.has(message) && { untold: true }),
               ...((isRefused || isLastTurn) && { neverRan: true }),
@@ -3222,6 +3255,10 @@ class BrainOperator implements OperatorContract {
             },
             capture,
           );
+          if (ownRequest) {
+            ownRequests.set(message, ownRequest);
+            this.#ownOnRecord.add(ownRequest);
+          }
         } catch (error) {
           // Pi fails the run on this throw, so an unrecorded user turn is never sent.
           this.#internalThrowInMessageEnd = true;
@@ -3230,8 +3267,7 @@ class BrainOperator implements OperatorContract {
         }
         this.#trackMessage(message);
         if (commandId !== undefined) promptIds.set(message, [commandId]);
-        this.#inFull.add(message, this.#nonce);
-        if (this.#own) noteFromPart(message);
+        if (!ownRequests.has(message)) this.#inFull.add(message, this.#nonce);
         if (this.#steered.delete(message)) this.#lastPromptId = commandId;
         if (message.role === "user") this.#drawnOn.add(this.#sourcesOf(message));
         this.#drawnOn.add(messageSources(message));
@@ -3397,12 +3433,13 @@ class BrainOperator implements OperatorContract {
     return this.#messageCount;
   }
 
-  #indexRestored({ allMessages, stubs, inFull, requests }: ReturnType<typeof restore>): void {
+  #indexRestored({ allMessages, stubs, inFull }: ReturnType<typeof restore>): void {
     this.#inFull = inFull;
-    for (const [commandId, request] of requests) this.#requestIds.set(commandId, request);
     this.#messageCount = 0;
     for (const message of allMessages) {
       this.#trackMessage(message);
+      const request = ownRequests.get(message);
+      if (request) this.#ownOnRecord.add(request);
     }
     this.#placeStubs(stubs);
   }
@@ -4159,21 +4196,28 @@ class BrainOperator implements OperatorContract {
   }
 
   /**
-   * What the model gets of the thread. A run with a context of its own gets what belongs to its
-   * request: all since the run began, what earlier runs did for it, and a summary that covers some
-   * of that. Once the thread is condensed in the middle of the run, that gets what is left of it.
+   * What the model gets of the thread, or only what belongs to its request. If even that has to be
+   * condensed, the summary is of the thread, with the run in it.
    */
   #partOf(messages: readonly AgentMessage[]): readonly AgentMessage[] {
     const own = this.#own;
     const start = own ? messages.indexOf(own.first) : -1;
     if (!own || start < 0) return messages;
-    let isOwn = false;
-    const before = partBefore(messages.slice(0, start), (message) => {
-      const commands = promptIds.get(message);
-      if (commands) isOwn = commands.some((id) => (this.#requestIds.get(id) ?? id) === own.request);
-      return isOwn;
-    });
-    return [...before, ...messages.slice(start)];
+    const before = messages.slice(0, start);
+    return [
+      ...(own.request ? promptWithTools(before) : before),
+      ...own.earlier,
+      ...messages.slice(start),
+    ];
+  }
+
+  /** What earlier runs did for requests with a context of their own, one of which had a card. */
+  #earlierFor(requests: readonly string[]): AgentMessage[] {
+    if (!requests.some((request) => this.#ownOnRecord.has(request))) return [];
+    const { allMessages } = restore(this.#deps.transcripts?.load(this.target.threadId) ?? []);
+    return allMessages.filter(
+      (message) => requests.includes(ownRequests.get(message)!) && message.role !== "system",
+    );
   }
 
   /** The context with what only the request has: the dialogue, and the files the owner attached. */
@@ -4797,9 +4841,11 @@ class BrainOperator implements OperatorContract {
         messages: restored.undelivered.map(({ commandId, message }) => ({ commandId, message })),
       });
       const added = restored.undelivered.map(({ message }) => message);
-      this.#agent.state.messages = [...this.#agent.state.messages, ...added];
+      this.#agent.state.messages = [...this.#agent.state.messages, ...withoutOwn(added)];
       for (const { commandId, message } of restored.undelivered) {
         this.#trackMessage(message);
+        const own = ownRequests.get(message);
+        if (own) this.#ownOnRecord.add(own);
         if (restored.desktop.has(commandId)) this.#abandonedDesktop.add(message);
         const told = restored.toldOf(commandId);
         if (told !== undefined) this.#told.set(commandId, told);
@@ -4836,6 +4882,7 @@ type Batch = {
   route?: RunRoute;
   messages: AgentMessage[];
   reading: Reading;
+  alsoAbout?: OperatorDispatchContext["alsoAbout"];
   tools?: ReturnType<typeof agentTools>;
   transcript?: {
     message: AgentMessage;
@@ -6124,7 +6171,7 @@ export function cutRecords(records: readonly BrainTranscriptRecord[], count: num
             result: resultOf(message, record.neverRan === true),
           }),
         };
-        return { removed };
+        return { removed, ownRequest: record.ownRequest };
       }
       case "admission":
         return record.message
@@ -6194,7 +6241,7 @@ export function continuedRecords(
     throw new Error("The thread of a phone call with somebody else cannot go on in another one");
 
   const first = compaction ? firstKept(compaction, allMessages) : 1;
-  const covered = allMessages.slice(1, first);
+  const covered = withoutOwn(allMessages.slice(1, first));
   const abandoned = new Set(restored.abandonedDesktop);
   // Its first record has the same of the thread that it went on from itself.
   const begun = JSON.parse(records[0]!.payload) as Begun;
@@ -6222,8 +6269,9 @@ export function continuedRecords(
     ...(Object.keys(toldBefore).length && { toldBefore }),
   });
 
-  const writeTrace = ({ calls, isStopped, isMoved }: Trace) =>
+  const writeTrace = ({ calls, isStopped, isMoved }: Trace, ownRequest?: string) =>
     write("message", {
+      ownRequest,
       removed: {
         calls,
         ...(isStopped && { isStopped }),
@@ -6243,7 +6291,8 @@ export function continuedRecords(
   }
   for (const message of allMessages.slice(first)) {
     const trace = traces.get(message);
-    if (trace) writeTrace(trace);
+    const ownRequest = ownRequests.get(message);
+    if (trace) writeTrace(trace, ownRequest);
     const origin = origins.get(message);
     if (!origin || message.role === "system") continue;
     const { record, commandId, neverRan } = origin;
@@ -6252,6 +6301,7 @@ export function continuedRecords(
         "message",
         {
           message,
+          ownRequest,
           isCarried: true,
           commandId,
           told: commandId === undefined ? undefined : told.get(commandId),
@@ -6271,6 +6321,7 @@ export function continuedRecords(
       write(
         "message",
         {
+          ownRequest,
           ...(said && { message: said }),
           ...(said && abandoned.has(message) && { isAbandoned: true }),
           ...(Object.keys(removed).length && { removed }),
@@ -6390,8 +6441,6 @@ function restore(
   let run: OperatorEvent[] = [];
   /** Record number of the latest run while it has no terminal event, and what it took up. */
   let openRun = 0;
-  /** Whether the latest run got only what belonged to its request. */
-  let isOwnRun = false;
   let openRunTook: string[] = [];
   let runStart = 0;
   let cutAt = 0;
@@ -6406,14 +6455,19 @@ function restore(
     );
   /** What was removed since the last answer or request, until it is clear how that turn ended. */
   let trace = noTrace();
+  /** The request that it belongs to, if that has a context of its own. */
+  let traceOwn: string | undefined;
   const hasTrace = { moved: false, removed: false };
   const settleTrace = () => {
     if (!trace.calls.length && !trace.isStopped) return;
     const timestamp = allMessages.at(-1)?.timestamp ?? 0;
     const kind = trace.isMoved ? "moved" : "removed";
-    allMessages.push(traceMessage(trace, hasTrace[kind] ? "again" : "turn", timestamp));
+    const message = traceMessage(trace, hasTrace[kind] ? "again" : "turn", timestamp);
+    allMessages.push(message);
     trace = noTrace();
-    hasTrace[kind] = true;
+    if (traceOwn) ownRequests.set(message, traceOwn);
+    else hasTrace[kind] = true;
+    traceOwn = undefined;
   };
   // Recovery reconstructs new objects. Apply the same exclusion as a live
   // cancellation, including prompts never sent before the process stopped.
@@ -6426,14 +6480,19 @@ function restore(
   const deliver = (
     message: AgentMessage,
     commandId: unknown,
-    { isUntold = false, isCarried = false, outside = outsideText.current } = {},
+    {
+      isUntold = false,
+      isCarried = false,
+      outside = outsideText.current,
+      own = undefined as string | undefined,
+    } = {},
   ) => {
+    if (own) ownRequests.set(message, own);
     if (!allMessages.length) nonce = recordedNonce(message);
     allMessages.push(message);
     rememberSource(outside, message, nonce);
     drawnOn.add(messageSources(message));
-    inFull.add(message, nonce);
-    if (isOwnRun) noteFromPart(message);
+    if (!own) inFull.add(message, nonce);
     if (typeof commandId !== "string") {
       // A user turn with no receipt has no policy that lets memory keep it.
       if (message.role === "user" && !onRecord && !isCarried) drawnOn.add("kept-out");
@@ -6453,13 +6512,12 @@ function restore(
     runs = number;
     run = [];
     openRun = at;
-    isOwnRun = reading.own === true;
     runStart = allMessages.length;
     openRunTook = commandIds;
     lastPromptId = commandIds.at(-1);
     drawnOn.carry();
     outsideText.begin(reading.request);
-    const taken = inFull.begin(reading);
+    const taken: Stubs = reading.own ? new Map() : inFull.begin(reading);
     if (taken.size) {
       // Answers since the last summary never counted what that covers.
       const from = latestCompaction ? firstKept(latestCompaction, allMessages) : 0;
@@ -6474,6 +6532,7 @@ function restore(
     if (payload.isRunCut) cutAt = index + 1;
     const removed = payload.removed as Removed | undefined;
     if (removed) {
+      traceOwn = payload.ownRequest as string | undefined;
       if (removed.personal) drawnOn.add("kept-out");
       drawnOn.add(fromStored(removed.labels ?? []));
       for (const source of removed.sources ?? []) addSource(outsideText.current, source);
@@ -6504,7 +6563,11 @@ function restore(
         if (isCarried && payload.told !== undefined) toldWith.set(commandId!, payload.told);
         for (const [id, what] of Object.entries(payload.toldBefore ?? {})) told.set(id, what);
         origins.set(message, { record: index + 1, commandId, neverRan: payload.neverRan === true });
-        deliver(message, commandId, { isUntold: payload.untold === true, isCarried });
+        deliver(message, commandId, {
+          isUntold: payload.untold === true,
+          isCarried,
+          own: payload.ownRequest as string | undefined,
+        });
         return;
       }
       case "compaction":
@@ -6531,6 +6594,8 @@ function restore(
         });
         historyBefore.set(commandId, history.length);
         if (typeof payload.request === "string") requests.set(commandId, payload.request);
+        const { message, own, request } = payload as Reading & { message?: AgentMessage };
+        if (message && own && request) ownRequests.set(message, request);
         if (payload.eligible === true) eligible.add(commandId);
         if (payload.desktop === true) desktop.add(commandId);
         if (payload.told !== undefined) toldWith.set(commandId, payload.told);
@@ -6625,8 +6690,10 @@ function restore(
           }
           settleTrace();
           origins.set(item.message, { record: index + 1, commandId: item.commandId });
+          const waited = admitted.get(item.commandId)?.message;
           deliver(item.message, item.commandId, {
             isUntold: item.untold,
+            own: waited && ownRequests.get(waited),
             outside: outsideTextOf(item.commandId),
           });
         }
@@ -6649,7 +6716,7 @@ function restore(
   let lastCompactedMs = 0;
   if (latestCompaction && allMessages.length > 0) {
     const firstKeptIndex = firstKept(latestCompaction, allMessages);
-    const covered = allMessages.slice(0, firstKeptIndex);
+    const covered = withoutOwn(allMessages.slice(0, firstKeptIndex));
     const prefixSystem = getCurrentSystemMessage(covered);
     const parsedTs = Date.parse(latestCompaction.compactedAt);
     const summaryTs = Number.isFinite(parsedTs) ? parsedTs : Date.now();
@@ -6672,10 +6739,9 @@ function restore(
   const open = Math.min(openRun || Infinity, ...unstarted.map(([, { at }]) => at));
   const closing = Number.isFinite(open);
   return {
-    messages: stubs.size ? withStubs(messages, stubs) : messages,
+    messages: withStubs(withoutOwn(messages), stubs),
     allMessages,
     origins,
-    requests,
     compaction: latestCompaction,
     prepared,
     summarizedPrompts,

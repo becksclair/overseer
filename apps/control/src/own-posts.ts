@@ -100,7 +100,10 @@ type OwnPostsOptions = {
     isCurrent: () => boolean,
   ) => Promise<OperatorContract>;
   /** What each run is given besides: how she writes and the owner's rules. */
-  context: (sessionId: string) => Pick<OperatorDispatchContext, "isChat" | "standingInstructions">;
+  context: (
+    sessionId: string,
+    works: readonly EndedWork[],
+  ) => Pick<OperatorDispatchContext, "isChat" | "standingInstructions" | "alsoAbout">;
   /** What she speaks with the owner in this session. */
   language: (sessionId: string) => VoiceLocale;
   /** What she answered since the interruption, as much as history can still show her. */
@@ -537,10 +540,10 @@ export class OwnPosts {
       return;
     }
     note("own_post.started", { session: sessionId, task: commandId });
-    const context = this.options.context(sessionId);
+    const ready = this.#readyIn(sessionId);
+    const context = this.options.context(sessionId, ready);
     const questions =
-      this.#readyIn(sessionId).some((work) => work.codingQuestion && work.sources) &&
-      !!this.options.answerQuestion;
+      ready.some((work) => work.codingQuestion && work.sources) && !!this.options.answerQuestion;
     const result = await turn.operator.dispatch(
       { kind: "prompt", text: PROMPT, isHostText: true, commandId, ingestionPolicy: "eligible" },
       {

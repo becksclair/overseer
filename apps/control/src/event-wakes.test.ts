@@ -399,8 +399,53 @@ test("an event's turn gets the latest of the conversation, and the chat and a ca
 
   expect(await clock.through(typed("Yes, do that", "Done."))).toContain(offer);
   const call = await clock.through(onCall("What did Sarah want?", "To lend you a boat."));
-  for (const words of ["Note moss", "boatyard", offer, "Yes, do that"])
+  for (const words of ["Note moss", "After an event of ", offer, "Yes, do that"])
     expect(call).toContain(words);
+  expect(call).not.toContain("boatyard");
+});
+
+test("after many events a call and the chat get what she told the owner, and none of what she read", async () => {
+  using clock = stoppedClock();
+  const { work, typed, onCall, subscribe, deliver, settle } = await owner(clock);
+  const mailbox = subscribe();
+  const first = await clock.through(onCall("Look after the ferns", "They are fine."));
+  const before = await clock.through(onCall("And the moss?", "Fine too."));
+  const { sentTools } = work.requests.at(-1)!;
+  const offer = "Sarah offers her boat on Friday. Shall I say yes?";
+  const events = 6;
+  for (let turn = 1; turn <= events; turn++) {
+    work.follow([["list_reminders", {}], turn === 3 ? { says: offer } : NOTHING]);
+    await deliver(mailbox, `mail-${turn}`, { body: "boatyard ".repeat(2_000) });
+    await settle(turn);
+  }
+
+  const call = await clock.through(onCall("Yes, do that", "Done."));
+  expect(call).toContain(offer);
+  expect(work.requests.at(-1)!.sentTools).toBe(sentTools);
+  const chat = await clock.through(typed("What did Sarah want?", "To lend you a boat."));
+  expect(chat).toContain(offer);
+  for (const text of [call, chat]) expect(text).not.toContain("boatyard");
+  // It grew by what each call adds, and by what she told them.
+  const growth = (before.length - first.length) * 1.5;
+  expect(call.length - before.length).toBeLessThan(growth);
+
+  // She is told of it once, and it stays in the thread.
+  const next = await clock.through(onCall("And the ferns?", "Watered."));
+  expect(next.split(`You: ${offer}`)).toHaveLength(2);
+});
+
+test("what a helper found for an event comes with the event, which the thread does not keep", async () => {
+  using clock = stoppedClock();
+  const { work, onCall, subscribe, deliver, settle } = await owner(clock);
+  await clock.through(onCall("Look after the ferns", "They are fine."));
+  work.follow([working("tides"), NOTHING]);
+  await deliver(subscribe(), "one", { from: "Sarah", place: "boatyard" });
+  await settle(1);
+  const told = () => work.requests.find(({ text }) => text.includes("ENDED WORK"));
+  await clock.until(() => told() !== undefined);
+  for (const words of ["Look after the ferns", "boatyard", "Note tides"])
+    expect(told()!.text).toContain(words);
+  expect(await clock.through(onCall("And the moss?", "Fine too."))).not.toContain("boatyard");
 });
 
 test("a card that came of an event is answered after a restart, and its turn still knows of the event", async () => {
@@ -456,9 +501,9 @@ test("while a card holds the work, an event's turn gets no more of the chat eith
   expect(event!.isChat).toBe(true);
   for (const words of ["Look after the ferns", "Ilo"]) expect(event!.text).toContain(words);
   expect(event!.text).not.toContain("Note moss");
-  // The owner's next words come with all of it.
   const next = await clock.through(typed("What was that?", "Mail."));
   for (const words of ["Note moss", reply]) expect(next).toContain(words);
+  expect(next).not.toContain("Ilo");
 });
 
 test("an event that finds nobody connected goes on with its tools as the app comes back", async () => {

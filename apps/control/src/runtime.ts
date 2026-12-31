@@ -8698,9 +8698,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     hold: (sessionId) => workSlot.beginWriting(sessionId),
     open: (sessionId, commandId, isCurrent) =>
       subscribeForTask({ sessionId, commandId, lane: "work" }, isCurrent),
-    context: (sessionId) => ({
+    context: (sessionId, works) => ({
       isChat: true,
       standingInstructions: () => ownerRules(sessionId),
+      // Its thread left out what she did at an event, and this goes on from there.
+      alsoAbout: works.flatMap((work) => (work.taskId && ledger.commandOfEvent(work.taskId)) || []),
     }),
     language: (sessionId) => cardLanguage(ledger, sessionId),
     transaction: (work) => ledger.database.transaction(work)(),
@@ -9493,7 +9495,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           // Outside `background`, whose presence also decides how the task is prepared above.
           let news: ReturnType<typeof newsForOperator>;
           const readNews =
-            driverOf(operator.target) === "brain" && foregroundTools && !lookup
+            driverOf(operator.target) === "brain" && foregroundTools && !lookup && !wake
               ? (
                   told: readonly unknown[],
                   ...beside: [
@@ -9503,9 +9505,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                 ) =>
                   (news = newsForOperator(claimed, currentTrustTier === "owner", told, ...beside))
               : undefined;
-          // An event's turn has the latest of it anyway, and the next request of the thread is told.
+          // The thread does not get what an event's turn is told, so its next request is told that.
           const readSaid = isTold && !wake ? saidElsewhere(claimed, delay?.hidden) : undefined;
-          const readFailed = isTold ? failedRequests(claimed) : undefined;
+          const readFailed = isTold && !wake ? failedRequests(claimed) : undefined;
           try {
             const effectiveTrigger: DaemonToolTrigger | undefined = foregroundTools
               ? inline

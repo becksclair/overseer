@@ -34,6 +34,7 @@ import {
 } from "./conversation-history.ts";
 import { type Opened, recordLegReads } from "./leg-reads.ts";
 import {
+  EVENT_BEHIND,
   EVENT_TASK,
   hasLegs,
   HISTORY_EVENT_TYPES,
@@ -41,6 +42,7 @@ import {
   KEEPS_TASK_OUT_OF_RECAPS,
   MainConversation,
   readableConversation,
+  STARTED_BY_EVENT,
   tableExists,
 } from "./main-conversation.ts";
 import {
@@ -168,7 +170,10 @@ type Leg = {
   archived: number;
   last: number;
   lastAt: string;
-  /** Of the reader's own session: only what the thread of this other lane was asked and answered. */
+  /**
+   * Of the reader's own session: only what the thread of this other lane was asked and answered, and
+   * the turns that events began in either.
+   */
   lane?: OperatorLane;
 };
 /** What names a leg in the marks. */
@@ -262,7 +267,16 @@ function placesOf(database: Database, { sessionId, isPhone }: Pick<Leg, "session
     if (!asked.has(taskId)) asked.set(taskId, delegation?.get(sessionId, taskId)?.call);
     return asked.get(taskId);
   };
+  const behind = database.query<{ shown: string | null }, [string, string]>(
+    `SELECT ${EVENT_BEHIND("e")} AS shown FROM session_events e WHERE session_id = ? AND event_id = ?`,
+  );
   return ({ eventId, taskId }: SharedTurn["event"]) => {
+    const shown = taskId ? behind.get(sessionId, eventId)?.shown : undefined;
+    if (shown) {
+      const { from, text }: { from: string; text: string } = JSON.parse(shown);
+      const names = scrubOwnerPointerText(text).replaceAll(/-{3,}/gu, "-");
+      return { place: `After an event of ${from}: ${names}`, isSpoken: false };
+    }
     const call = voiceTurnLeg(eventId) ?? (taskId ? callOf(taskId) : undefined);
     if (call === undefined) return { place: `Typed on ${device}`, isSpoken: false };
     let place = calls.get(call);
@@ -902,7 +916,7 @@ export const signedOnly = (
 
 /**
  * The legs that a thread is told of. Its own session is among them for what was spoken there, and
- * once more for the other lane, if either of the two is a chat.
+ * once more for the other lane, if either of the two is a chat, or for turns that events began.
  */
 function legsFor(
   database: Database,
@@ -916,7 +930,13 @@ function legsFor(
   const hasOther =
     lane === "chat" ||
     database
-      .query("SELECT 1 FROM task_dispatches WHERE session_id = ? AND lane = 'chat' LIMIT 1")
+      .query(`
+        SELECT 1 FROM task_dispatches WHERE session_id = ?1 AND lane = 'chat'
+        UNION ALL
+        SELECT 1 FROM command_receipts receipt
+        WHERE session_id = ?1 AND command_type = 'TaskSteer' AND ${STARTED_BY_EVENT("receipt")}
+        LIMIT 1
+      `)
       .get(sessionId) !== null;
   const other = hasOther
     ? database
@@ -2222,6 +2242,7 @@ function readPage(
       AND (e.created_at, e.session_id, e.sequence) < (?, ?, ?)
       AND leg.conversation_id = ? AND leg.kind <> 'objective'
       AND (e.session_id <> ? OR ? OR e.event_id GLOB 'voice:*' OR isOfOther
+        OR ${EVENT_BEHIND("e")} IS NOT NULL
         OR e.sequence IN (SELECT value FROM json_each(?)))
       AND ${isShared(database)}
     ORDER BY e.created_at DESC, e.session_id DESC, e.sequence DESC LIMIT ${HANDLE_EVENTS + 1}

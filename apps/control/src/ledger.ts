@@ -5828,6 +5828,17 @@ export class Ledger {
     );
   }
 
+  /** The command of a task that events of connected apps started. */
+  commandOfEvent(taskId: string): string | undefined {
+    return this.database
+      .query<{ id: string }, [string]>(`
+        SELECT command_id AS id FROM task_dispatches
+        JOIN command_receipts receipt USING (command_id)
+        WHERE task_id = ? AND ${STARTED_BY_EVENT("receipt")}
+      `)
+      .get(taskId)?.id;
+  }
+
   taskDispatchForCommand(commandId: string): TaskDispatch | null {
     return this.taskDispatch(commandId);
   }

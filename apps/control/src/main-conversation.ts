@@ -46,6 +46,12 @@ export const ASKED_BY_CALLER = (receipt: string) =>
 export const STARTED_BY_EVENT = (receipt: string) =>
   `${receipt}.envelope_json -> '$.wake' IS NOT NULL`;
 
+/** The app and the names of the events that started the task of this event, as JSON, if any did. */
+export const EVENT_BEHIND = (event: string) => `(SELECT receipt.envelope_json -> '$.wake.shown'
+  FROM task_dispatches begun JOIN command_receipts receipt ON receipt.command_id = begun.command_id
+  WHERE begun.session_id = ${event}.session_id AND begun.task_id = ${EVENT_TASK(event)}
+    AND ${STARTED_BY_EVENT("receipt")})`;
+
 /** Whether an event is a request that the owner typed. */
 export const IS_TYPED = (event: string) => `(${event}.event_type = 'TaskAccepted'
   AND ${event}.envelope_json ->> '$.payload.submission' IS NOT NULL)`;
