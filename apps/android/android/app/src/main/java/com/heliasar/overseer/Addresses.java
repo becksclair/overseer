@@ -5,7 +5,6 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
 import java.util.function.LongSupplier;
-import java.util.function.Predicate;
 import okhttp3.HttpUrl;
 import okhttp3.Interceptor;
 import okhttp3.OkHttpClient;
@@ -29,6 +28,8 @@ final class Addresses implements Interceptor {
         HttpUrl home(HttpUrl url);
         /** All of them, the preferred one first. */
         List<HttpUrl> known(HttpUrl home);
+        /** Whether it answered itself, and not something in front of it. */
+        boolean isOwn(HttpUrl home, Response response);
         default void heard(HttpUrl home, Response response) {}
     }
 
@@ -43,21 +44,20 @@ final class Addresses implements Interceptor {
         private final boolean unseen;
 
         NotTheService(int code) {
-            super("HTTP_" + code);
+            // Never the code alone: to the app a 401 or 403 means that the service removed this device.
+            super("Refused by a proxy with " + code);
             // 530 is Cloudflare without a tunnel. A proxy refuses with 4xx before it passes anything on.
             unseen = code == 530 || (code >= 400 && code < 500);
         }
     }
 
     private final Service service;
-    private final Predicate<Response> isOwn;
     private final LongSupplier now;
     private HttpUrl chosen;
     private long chosenAt;
 
-    Addresses(Service service, Predicate<Response> isOwn, LongSupplier now) {
+    Addresses(Service service, LongSupplier now) {
         this.service = service;
-        this.isOwn = isOwn;
         this.now = now;
     }
 
@@ -100,12 +100,6 @@ final class Addresses implements Interceptor {
         Request request = chain.request();
         HttpUrl home = service.home(request.url());
         List<HttpUrl> order = inOrder(service.known(home));
-        if (order.size() < 2) {
-            Response only = chain.proceed(request);
-            service.heard(home, only);
-            return only;
-        }
-
         boolean readsOnly = "GET".equals(request.method()) || "HEAD".equals(request.method());
         IOException failure = null;
         for (int i = 0; i < order.size(); i++) {
@@ -120,7 +114,7 @@ final class Addresses implements Interceptor {
             boolean mayRepeat;
             try {
                 Response response = route.proceed(there);
-                if (isOwn.test(response)) {
+                if (service.isOwn(home, response)) {
                     choose(address);
                     service.heard(home, response);
                     return response;

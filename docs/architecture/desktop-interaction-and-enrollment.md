@@ -64,7 +64,7 @@ Every answer carries `X-Overseer: 1`. An answer to an enrolled device also carri
 `Addresses.java` chooses for every request and connection of the app:
 
 - It uses the address that worked last. A change of network, a start of the app or ten minutes on one address make the next request begin with the preferred one again. Nothing is probed on a timer, and nothing that already runs is moved.
-- An error answer without `X-Overseer` comes from a proxy, so the address counts as unreachable. An error from the daemon itself is the answer.
+- An error answer without `X-Overseer` comes from a proxy, so the address counts as unreachable, also when it is the only one. An error from the daemon itself is the answer. Until a daemon has signed one answer the app takes every error as its own, because earlier versions do not sign.
 - A request that only reads is repeated at the next address. Any other is repeated only if it cannot have arrived. If it may have, it fails, and the next request starts at the other address.
 
 The control connection of a call on the assistant's line is opened again when it is lost, and the phone says with `callUnderway: 1` that its call goes on. The daemon refuses that if it no longer has the call, and the assistant's part of it then ends on the phone as well.

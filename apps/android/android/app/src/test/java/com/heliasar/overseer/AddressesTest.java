@@ -2,13 +2,17 @@ package com.heliasar.overseer;
 
 import static org.junit.Assert.*;
 
+import android.content.SharedPreferences;
 import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStreamReader;
+import java.lang.reflect.Proxy;
 import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.nio.charset.StandardCharsets;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import okhttp3.HttpUrl;
@@ -29,6 +33,7 @@ public class AddressesTest {
         volatile String lastPath;
         volatile int status = 200;
         volatile String headers = DAEMON;
+        volatile String body = "";
         private final int port;
         private ServerSocket server;
 
@@ -69,7 +74,7 @@ public class AddressesTest {
                         requests.incrementAndGet();
                         if (status == 0) continue;
                         socket.getOutputStream().write(("HTTP/1.1 " + status + " Test\r\n" + headers
-                            + "Content-Length: 0\r\nConnection: close\r\n\r\n").getBytes(StandardCharsets.US_ASCII));
+                            + "Content-Length: " + body.length() + "\r\nConnection: close\r\n\r\n" + body).getBytes(StandardCharsets.US_ASCII));
                     } catch (IOException closed) {
                         // Switched off, or the client left.
                     }
@@ -93,7 +98,10 @@ public class AddressesTest {
         addresses = new Addresses(new Addresses.Service() {
             @Override public HttpUrl home(HttpUrl url) { return second.url(); }
             @Override public List<HttpUrl> known(HttpUrl home) { return List.of(first.url(), second.url()); }
-        }, DaemonAddresses::isOwn, now::get);
+            @Override public boolean isOwn(HttpUrl home, Response response) {
+                return response.isSuccessful() || response.header("X-Overseer") != null;
+            }
+        }, now::get);
         client = addresses.client().retryOnConnectionFailure(false).build();
     }
 
@@ -152,6 +160,72 @@ public class AddressesTest {
             assertEquals(200, send("POST"));
             expect(0, 1);
         }
+    }
+
+    /** What the app keeps of the addresses, in memory. */
+    private static SharedPreferences kept() {
+        Map<String, Object> values = new HashMap<>();
+        var editor = new SharedPreferences.Editor[1];
+        editor[0] = (SharedPreferences.Editor) Proxy.newProxyInstance(AddressesTest.class.getClassLoader(),
+            new Class<?>[] {SharedPreferences.Editor.class}, (self, method, args) -> {
+                if (method.getName().equals("clear")) values.clear();
+                if (method.getName().equals("putString")) values.put((String) args[0], args[1]);
+                return method.getName().equals("apply") ? null : editor[0];
+            });
+        return (SharedPreferences) Proxy.newProxyInstance(AddressesTest.class.getClassLoader(),
+            new Class<?>[] {SharedPreferences.class}, (self, method, args) -> switch (method.getName()) {
+                case "getString" -> values.getOrDefault((String) args[0], args[1]);
+                case "contains" -> values.containsKey((String) args[0]);
+                default -> editor[0];
+            });
+    }
+
+    private String refusal(OkHttpClient daemon, Address paired) {
+        var device = new SecureCredentialPlugin.DeviceConfig(paired.url().toString(), "device", "Phone", "credential");
+        return SecureCredentialPlugin.safeCode(assertThrows(IOException.class, () -> SecureCredentialPlugin.executeRequest(
+            daemon, device, "/v1/conversation", "GET", null, null)));
+    }
+
+    /** The app forgets the pairing and what was not sent when the daemon answers 401 or 403. */
+    @Test public void onlyTheDaemonCanSayThatThisPhoneWasRemoved() throws Exception {
+        SharedPreferences kept = kept();
+        OkHttpClient daemon = DaemonAddresses.over(() -> kept, now::get).client().retryOnConnectionFailure(false).build();
+
+        // An older daemon does not sign, and its refusals count as before.
+        second.headers = "";
+        second.status = 403;
+        assertEquals("HTTP_403", refusal(daemon, second));
+
+        // This one signs, and has only the address of the pairing.
+        second.headers = DAEMON;
+        assertEquals("HTTP_403", refusal(daemon, second));
+        for (int status : new int[] {401, 403}) {
+            second.status = status;
+            second.headers = "";
+            assertEquals("TRANSPORT_ERROR", refusal(daemon, second));
+            second.headers = DAEMON;
+            assertEquals("HTTP_" + status, refusal(daemon, second));
+        }
+
+        // It named its public address, where a proxy refuses while the other one is away.
+        second.headers = DAEMON + "X-Overseer-Addresses: " + first.url() + " " + second.url() + "\r\n";
+        assertEquals("HTTP_403", refusal(daemon, second));
+        second.off();
+        first.status = 403;
+        first.headers = "";
+        assertEquals("TRANSPORT_ERROR", refusal(daemon, second));
+        first.headers = DAEMON;
+        assertEquals("HTTP_403", refusal(daemon, second));
+    }
+
+    @Test public void theHealthOfTheDaemonIsReadWhereItAnswers() throws Exception {
+        second.off();
+        first.body = "{\"ok\":true}";
+        var device = new SecureCredentialPlugin.DeviceConfig(second.url().toString(), "device", "Phone", "credential");
+        assertTrue(SecureCredentialPlugin.readHealth(client, device).getBoolean("ok"));
+        assertEquals("/health", first.lastPath);
+        assertEquals(2_000, SecureCredentialPlugin.Clients.HEALTH.connectTimeoutMillis());
+        assertEquals(2_000, SecureCredentialPlugin.Clients.HEALTH.readTimeoutMillis());
     }
 
     @Test public void aRefusalOfTheDaemonIsItsAnswer() throws Exception {

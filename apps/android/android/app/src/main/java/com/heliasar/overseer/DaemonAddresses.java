@@ -8,6 +8,8 @@ import android.os.SystemClock;
 import androidx.annotation.NonNull;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.function.LongSupplier;
+import java.util.function.Supplier;
 import okhttp3.HttpUrl;
 import okhttp3.OkHttpClient;
 import okhttp3.Response;
@@ -23,28 +25,35 @@ final class DaemonAddresses {
     static final String LIST = "X-Overseer-Addresses";
     private static volatile SharedPreferences store;
 
-    private static final Addresses ADDRESSES = new Addresses(new Addresses.Service() {
-        @Override public HttpUrl home(HttpUrl url) {
-            return url.resolve("/");
-        }
+    private static final Addresses ADDRESSES = over(() -> store, SystemClock::elapsedRealtime);
 
-        @Override public List<HttpUrl> known(HttpUrl home) {
-            SharedPreferences saved = store;
-            return withHome(saved == null ? "" : saved.getString(home.toString(), ""), home);
-        }
+    static Addresses over(Supplier<SharedPreferences> kept, LongSupplier now) {
+        return new Addresses(new Addresses.Service() {
+            @Override public HttpUrl home(HttpUrl url) {
+                return url.resolve("/");
+            }
 
-        @Override public void heard(HttpUrl home, Response response) {
-            String list = response.header(LIST);
-            SharedPreferences saved = store;
-            if (list == null || saved == null || list.equals(saved.getString(home.toString(), null))) return;
-            saved.edit().clear().putString(home.toString(), list).apply();
-        }
-    }, DaemonAddresses::isOwn, SystemClock::elapsedRealtime);
+            @Override public List<HttpUrl> known(HttpUrl home) {
+                SharedPreferences saved = kept.get();
+                return withHome(saved == null ? "" : saved.getString(home.toString(), ""), home);
+            }
 
-    static boolean isOwn(Response response) {
-        // A daemon that was put back to an earlier version does not sign its answers.
-        return response.header(OWN) != null || response.isSuccessful() || response.code() == 101
-            || response.code() == 304;
+            @Override public void heard(HttpUrl home, Response response) {
+                SharedPreferences saved = kept.get();
+                if (saved == null || response.header(OWN) == null) return;
+                String before = saved.getString(home.toString(), null);
+                String list = response.header(LIST, before == null ? "" : before);
+                if (!list.equals(before)) saved.edit().clear().putString(home.toString(), list).apply();
+            }
+
+            @Override public boolean isOwn(HttpUrl home, Response response) {
+                if (response.header(OWN) != null || response.isSuccessful() || response.code() == 101
+                    || response.code() == 304) return true;
+                // An earlier version of the daemon does not sign. One that did once always does.
+                SharedPreferences saved = kept.get();
+                return saved == null || !saved.contains(home.toString());
+            }
+        }, now);
     }
 
     /** The address of the pairing stays the last resort if the computer no longer names it. */

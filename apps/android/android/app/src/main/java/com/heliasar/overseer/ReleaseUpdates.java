@@ -29,6 +29,7 @@ import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import okhttp3.HttpUrl;
+import okhttp3.Response;
 
 /** Only the resumed activity may prompt for or commit a verified update. */
 public final class ReleaseUpdates extends BroadcastReceiver {
@@ -48,7 +49,11 @@ public final class ReleaseUpdates extends BroadcastReceiver {
         @Override public List<HttpUrl> known(HttpUrl home) {
             return PUBLIC == null ? List.of(ROOT) : List.of(PUBLIC, ROOT);
         }
-    }, response -> response.isSuccessful() || response.code() == 416, SystemClock::elapsedRealtime);
+
+        @Override public boolean isOwn(HttpUrl home, Response response) {
+            return response.isSuccessful() || response.code() == 416;
+        }
+    }, SystemClock::elapsedRealtime);
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
     private static final ExecutorService IO = Executors.newSingleThreadExecutor();
     private static final long INTERVAL = 15 * 60 * 1000L;

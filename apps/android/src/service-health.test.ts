@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { createLegConnection } from "@overseer/ui/leg-connection";
 import { stoppedClock } from "@overseer/test-support/clock";
-import { watchServiceHealth } from "./service-health.ts";
+import { healthThrough, watchServiceHealth } from "./service-health.ts";
 
 const origin = "https://service.invalid";
 const ok = { status: 200, data: { ok: true }, headers: {}, url: origin + "/health" };
@@ -110,4 +110,32 @@ test("a queued message wakes on HTTP recovery even with uninterrupted control re
   expect(sent).toBe(1);
   await pending;
   await watch.stop();
+});
+
+test("probes end with the first one that reaches the daemon at another address", async () => {
+  using clock = stoppedClock();
+  let requests = 0;
+  let online = false;
+  const native = {
+    // It chooses the address, as for every other request. The paired one does not answer.
+    async getHealth() {
+      requests++;
+      return { ok: true };
+    },
+  };
+  const watch = watchServiceHealth(
+    origin,
+    (up) => (online = up),
+    () => online,
+    healthThrough(native),
+  );
+  await clock.pass(61_000);
+  expect(online).toBeTrue();
+  expect(requests).toBe(1);
+  await watch.stop();
+
+  const main = await Bun.file(new URL("main.ts", import.meta.url)).text();
+  expect(main).toContain(
+    'Capacitor.getPlatform() === "android" ? healthThrough(Native) : undefined',
+  );
 });

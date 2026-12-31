@@ -131,6 +131,9 @@ public class SecureCredentialPlugin extends Plugin {
         static final OkHttpClient CATALOG = REQUEST.newBuilder().retryOnConnectionFailure(true).build();
         static final OkHttpClient ASSETS = CATALOG.newBuilder().addInterceptor(chatImages).build();
         static final OkHttpClient REPORT = REQUEST.newBuilder().readTimeout(2, TimeUnit.MINUTES).build();
+        /** Watches the daemon every other second while it is away, so a dead address may not hold it up. */
+        static final OkHttpClient HEALTH = REQUEST.newBuilder()
+            .connectTimeout(2, TimeUnit.SECONDS).readTimeout(2, TimeUnit.SECONDS).build();
         static final OkHttpClient SCENE = REQUEST.newBuilder().readTimeout(3, TimeUnit.MINUTES).build();
         // An answer waits up to 20 seconds for something to be said.
         static final OkHttpClient READ_ALOUD = REQUEST.newBuilder()
@@ -1671,6 +1674,15 @@ public class SecureCredentialPlugin extends Plugin {
     private void readConversation(PluginCall call, String path) {
         if (path == null) call.reject("Invalid conversation request", "INVALID_ARGUMENT");
         else readCatalog(call, path);
+    }
+
+    static JSONObject readHealth(OkHttpClient client, DeviceConfig device) throws Exception {
+        return executeRequest(client, device, "/health", "GET", null, null);
+    }
+
+    @PluginMethod
+    public void getHealth(PluginCall call) {
+        runHttp(call, previewIo, device -> readHealth(Clients.HEALTH, device));
     }
 
     @PluginMethod
