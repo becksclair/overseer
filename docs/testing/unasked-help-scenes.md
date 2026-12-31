@@ -23,7 +23,7 @@ A run leaves `run.json`, `report.json`, `usage.json` and `judge.json` in the pri
 | `scripts/unasked-trace.ts`  | The connected trace (`Wake`), the checks, the judge's packet, the reading of messages  |
 | `scripts/unasked-eval.ts`   | The lab without a call                                                                 |
 
-The runner uses two more: `synthetic-connector.ts` installs a stand-in whose tools only read, and `lab-clock.ts` puts the daemon on the scene's date.
+The runner uses three more: `synthetic-connector.ts` installs a stand-in whose tools only read, `lab-clock.ts` puts the daemon on the scene's date, and `lab-places.ts` has the daemon's own `find_nearby_place` answer from the same town, with its hours and positions. A run records such a search as the one call it was. If it asked for hours, `hoursGiven` lists those that its answer held for the scene's date, by place, and the checks take each as looked up by that call. Before 31 December 2026 that tool searched the real world, so earlier runs do not compare directly.
 
 ## What the checks decide and what the judge decides
 

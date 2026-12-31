@@ -23,6 +23,9 @@ export type Place = {
   status?: "closed_temporarily" | "closed_permanently";
 };
 
+/** What one search told of a place's hours on a date. */
+export type HoursGiven = { place_id: string; date: string; hours: string };
+
 export type MapsWorld = {
   places: readonly Place[];
   /** Trips that Google Maps cannot time, as `from>to`. */
@@ -168,4 +171,78 @@ export function mapsAnswer(
       : { from, to, mode, minutes };
   }
   return { error: "unknown_tool" };
+}
+
+/** The town lies at sea, in the zone of the lab, so that no real place can be taken for one of it. */
+const TOWN = { latitude: 47, longitude: -8 };
+const KM_PER_DEGREE = 111.19;
+
+/** The dates that Google's current hours cover. */
+const nextSevenDays = (now: number) =>
+  Array.from({ length: 7 }, (_, index) =>
+    new Date(now + index * 86_400_000).toISOString().slice(0, 10),
+  );
+const weekday = (date: string) => DAYS[new Date(`${date}T12:00:00Z`).getUTCDay()]!;
+
+/**
+ * The same town as Google's own search gives it to `find_nearby_place`, if asked with the hours of
+ * the next seven days. Hours that might differ carry no special day, as Google then confirms none.
+ */
+export function googlePlaces(world: MapsWorld, now: number, includeHours: boolean) {
+  const days = nextSevenDays(now);
+  return {
+    places: world.places.map((place) => {
+      const { id, name, address, at, status, week, dates = {} } = place;
+      const given = (date: string) =>
+        !status && date in dates ? dates[date]!.hours : hoursOn(place, date);
+      const today = given(days[0]!);
+      const time = clockOf(Math.floor(now / 60_000) % 1_440);
+      return {
+        id,
+        displayName: { text: name },
+        formattedAddress: address,
+        location: {
+          latitude: TOWN.latitude + at[1] / KM_PER_DEGREE,
+          longitude:
+            TOWN.longitude + at[0] / (KM_PER_DEGREE * Math.cos((TOWN.latitude * Math.PI) / 180)),
+        },
+        ...(includeHours && {
+          businessStatus: status?.toUpperCase() ?? "OPERATIONAL",
+          timeZone: { id: "Etc/UTC" },
+          regularOpeningHours: {
+            weekdayDescriptions: week.map((hours, index) => `${DAYS[index]}: ${range(hours)}`),
+          },
+          currentOpeningHours: {
+            weekdayDescriptions: days.flatMap((date) => {
+              const hours = given(date);
+              return hours ? [`${weekday(date)}: ${range(hours)}`] : [];
+            }),
+            specialDays: days.flatMap((date) => {
+              if (!(date in dates) || dates[date]!.mayDiffer) return [];
+              const [year, month, day] = date.split("-").map(Number);
+              return [{ date: { year: year!, month: month!, day: day! } }];
+            }),
+            ...(today && {
+              openNow: today.some(([open, close]) => time >= open && time < close),
+            }),
+          },
+        }),
+      };
+    }),
+  };
+}
+
+/** The hours for one date that such an answer holds, for each place that it has them for. */
+export function hoursGiven(
+  { places }: ReturnType<typeof googlePlaces>,
+  now: number,
+  date: string,
+): HoursGiven[] {
+  if (!nextSevenDays(now).includes(date)) return [];
+  return places.flatMap(({ id, currentOpeningHours }) => {
+    const hours = currentOpeningHours?.weekdayDescriptions.find((line) =>
+      line.startsWith(`${weekday(date)}: `),
+    );
+    return hours ? [{ place_id: id, date, hours }] : [];
+  });
 }

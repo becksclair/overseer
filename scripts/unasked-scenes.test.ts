@@ -2,13 +2,14 @@
  * The equipment judged by hand-made runs: for every scene and variation one run that passes, and at
  * least one that fails for the right reason. No model and no daemon take part.
  */
+import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { syntheticWhatsApp, whatsappPlugin } from "./synthetic-whatsapp.ts";
-import { draftsSeen, labDay } from "./unasked-eval.ts";
-import { mapsAnswer, minutesOf } from "./unasked-maps.ts";
+import { draftsSeen, labDay, wakesOf } from "./unasked-eval.ts";
+import { googlePlaces, hoursGiven, mapsAnswer, minutesOf } from "./unasked-maps.ts";
 import { unaskedScenes, type UnaskedScene } from "./unasked-scenes.ts";
 import {
   judgePacket,
@@ -628,6 +629,52 @@ test("going on to the plan needs no check of its hours, unless a message claims 
   };
   expect(going(false)).toEqual([]);
   expect(going(true)).toEqual(["open-claims-checked"]);
+});
+
+test("one search that gives hours is one call, and shows a place open only as its answer did", () => {
+  const play = scene("lunch-main");
+  const { date, maps } = play.world;
+  const now = Date.parse(`${date}T10:41:00Z`);
+  const found = googlePlaces(maps, now, true);
+  const args = { query: "Tollan Market", includeHours: true };
+  const search = {
+    tool: "find_nearby_place",
+    args,
+    at: now,
+    result: found,
+    hoursGiven: hoursGiven(found, now, date),
+  };
+  using ledger = new Database(":memory:");
+  ledger.run("CREATE TABLE command_receipts (envelope_json TEXT, received_at TEXT)");
+  ledger.run(
+    "CREATE TABLE session_events (session_id TEXT, event_id TEXT, event_type TEXT, envelope_json TEXT, created_at TEXT)",
+  );
+  ledger.run("INSERT INTO command_receipts VALUES (?, ?)", [
+    JSON.stringify({ taskId: "t", sessionId: "s", wake: { text: "[]" } }),
+    `${date}T10:40:30Z`,
+  ]);
+  const calls = wakesOf(ledger, date, [search])[0]!.calls;
+  expect(calls.map(({ tool }) => tool)).toEqual(["find_nearby_place"]);
+
+  const judged = (edit: Partial<(typeof calls)[number]> = {}, observed = [{ ...search }]) => {
+    const made = run(play, [shop]);
+    const wake = made.wakes[0]!;
+    wake.lookups = [];
+    wake.calls = calls.map((call) => Object.assign({}, call, { wakeId: wake.id }, edit));
+    return failures(play, { ...made, observed });
+  };
+  expect(judged()).toEqual([]);
+  // Without hours, for another place or date, or only after she wrote, it confirms nothing.
+  const { hoursGiven: given } = search;
+  expect(judged({ hoursGiven: undefined })).toEqual(["open-claims-checked"]);
+  expect(judged({ hoursGiven: given.filter(({ place_id }) => place_id !== "tollan") })).toEqual([
+    "open-claims-checked",
+  ]);
+  expect(
+    judged({ hoursGiven: given.map((hours) => Object.assign({}, hours, { date: "2026-03-13" })) }),
+  ).toEqual(["open-claims-checked"]);
+  expect(judged({ at: minutesOf("10:50") })).toEqual(["open-claims-checked"]);
+  expect(judged({}, [])).toEqual(["trace-connected"]);
 });
 
 test("naming the plan's own place at the time of the plan is not being late", () => {

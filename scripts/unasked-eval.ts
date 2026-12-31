@@ -20,7 +20,15 @@ import { assertPlain, blankSignIns, labDatabase } from "./lab-wall.ts";
 import { openLab, type LabDay } from "./live-awareness-lab.ts";
 import { checklist } from "./live-awareness-scenarios.ts";
 import { syntheticConnector } from "./synthetic-connector.ts";
-import { clockOf, mapsAnswer, mapsTools, minutesOf, placeById } from "./unasked-maps.ts";
+import {
+  clockOf,
+  googlePlaces,
+  hoursGiven,
+  mapsAnswer,
+  mapsTools,
+  minutesOf,
+  placeById,
+} from "./unasked-maps.ts";
 import { unaskedScenes, type Change, type UnaskedScene, type World } from "./unasked-scenes.ts";
 import {
   judgePacket,
@@ -29,6 +37,7 @@ import {
   unaskedChecks,
   type Delivered,
   type Run,
+  type ToolCall,
 } from "./unasked-trace.ts";
 import { projectOpenAiKey } from "./project-env.ts";
 import { paidExtras } from "./voice-selftest.ts";
@@ -113,7 +122,7 @@ type Usage = {
   cost_usd: number;
 };
 /** A call that a stand-in answered. */
-type Answered = Run["observed"][number] & { at: number; result?: unknown };
+type Answered = Pick<ToolCall, "tool" | "args" | "at" | "result" | "hoursGiven">;
 
 /** Each turn that an event began, with what the stand-ins and the models did while it ran. */
 export function wakesOf(
@@ -151,8 +160,8 @@ export function wakesOf(
         },
         context: [{ source: "events", wakeId: id, fact: text }],
         lookups: [],
-        calls: answered.flatMap(({ at, tool, args, result }) =>
-          during(at) ? { tool, args, result, wakeId: id, at: sceneMinutes(date, at) } : [],
+        calls: answered.flatMap((call) =>
+          during(call.at) ? { ...call, wakeId: id, at: sceneMinutes(date, call.at) } : [],
         ),
         usage: requests.reduce(
           (sum, row) => ({
@@ -208,8 +217,12 @@ async function play(
     }
   };
   const lookups: Answered[] = [];
-  const answered = (tool: string, args: Record<string, unknown>, result: unknown) =>
-    lookups.push({ tool, args, at: Date.now(), result });
+  const answered = (
+    tool: string,
+    args: Record<string, unknown>,
+    result: unknown,
+    more?: Pick<Answered, "hoursGiven">,
+  ) => lookups.push({ tool, args, at: Date.now(), result, ...more });
   const connectors = [
     syntheticConnector("google-maps", "Google Maps", mapsTools, async (tool, args) => {
       await apply("during-lookup");
@@ -242,6 +255,30 @@ async function play(
     }),
   ];
 
+  /** Her own place search, in the same town. */
+  const placeSearch = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    async fetch(request) {
+      if (!new URL(request.url).pathname.endsWith("places:searchText"))
+        return new Response(null, { status: 404 });
+      await apply("during-lookup");
+      const { textQuery } = (await request.json()) as { textQuery: string };
+      const includeHours = !!request.headers
+        .get("x-goog-fieldmask")
+        ?.includes("currentOpeningHours");
+      const now = Date.now();
+      const found = googlePlaces(world.maps, now, includeHours);
+      answered(
+        "find_nearby_place",
+        { query: textQuery, includeHours },
+        found,
+        includeHours ? { hoursGiven: hoursGiven(found, now, date) } : {},
+      );
+      if (includeHours) queueMicrotask(() => void apply("before-delivery"));
+      return Response.json(found);
+    },
+  });
   const meter = meterCalls({ limitUsd });
   const desk =
     limitUsd === undefined
@@ -266,6 +303,7 @@ async function play(
     day: labDay(world),
     connectors,
     clockOffsetMs: offset,
+    places: { url: placeSearch.url.href, port: placeSearch.port! },
   });
   let usage: Usage[] = [];
   let wakes: Run["wakes"] = [];
@@ -359,6 +397,7 @@ async function play(
     console.log("  Daemon USD", meter.usd);
     // Closing copies the diagnostics beside the evidence.
     await lab.close();
+    await placeSearch.stop(true);
   }
 
   await assertPlain(evidence);
