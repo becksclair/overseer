@@ -57,7 +57,7 @@ final class AssistantVoiceControl extends WebSocketListener {
     private static final String CALLS = "/v1/openai/calls";
     private static final int DCID = 4;
     private static final int MAX_CONTROL_BYTES = 256 * 1024;
-    private static final OkHttpClient HTTP = new OkHttpClient.Builder()
+    private static final OkHttpClient HTTP = DaemonAddresses.client()
         .callTimeout(20, TimeUnit.SECONDS).pingInterval(20, TimeUnit.SECONDS).build();
 
     private final AssistantVoice owner;

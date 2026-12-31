@@ -95,6 +95,18 @@ catch (error) { console.error(error.message); process.exit(1); }`;
     : { error: result.stderr.toString().trim() };
 }
 
+test("the second address of updates is optional, and an HTTPS base like the first", async () => {
+  const key = "OVERSEER_PUBLIC_UPDATES_ORIGIN";
+  expect(readOptional([key])).toEqual({ config: {} });
+
+  await writeReleaseEnv(`${key}=https://downloads.example.test/overseer`);
+  expect(readOptional([key])).toEqual({
+    config: { [key]: "https://downloads.example.test/overseer" },
+  });
+  for (const wrong of ["http://downloads.example.test", "https://downloads.example.test/"])
+    expect(readOptional([key], { [key]: wrong }).error).toStartWith(`${key} in `);
+});
+
 test("readOptionalReleaseConfig omits unset ARCore key, reads release.env, and validates format", async () => {
   expect(readOptional(["OVERSEER_ARCORE_API_KEY"])).toEqual({ config: {} });
 

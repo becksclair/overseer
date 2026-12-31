@@ -35,7 +35,7 @@ public final class ReleaseUpdateWorker extends Worker {
     private static final Constraints NETWORK = new Constraints.Builder()
         .setRequiredNetworkType(NetworkType.CONNECTED).build();
     private static final int NOTICE = 7301;
-    private static final OkHttpClient HTTP = new OkHttpClient.Builder()
+    private static final OkHttpClient HTTP = ReleaseUpdates.ADDRESSES.client()
         .followRedirects(false).readTimeout(2, TimeUnit.MINUTES).build();
     private static final ReentrantLock TRANSFER = new ReentrantLock();
     private volatile Call call;

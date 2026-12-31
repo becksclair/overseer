@@ -41,7 +41,7 @@ import org.json.JSONObject;
 public final class LiveCameraPlugin extends Plugin {
     static final int MAX_WIRE_FACE_COUNT = 32;
     private static volatile LiveCameraPlugin current;
-    private static final OkHttpClient CHECK_CLIENT = new OkHttpClient.Builder()
+    private static final OkHttpClient CHECK_CLIENT = DaemonAddresses.client()
         .connectTimeout(5, TimeUnit.SECONDS)
         .readTimeout(5, TimeUnit.SECONDS)
         .retryOnConnectionFailure(false)

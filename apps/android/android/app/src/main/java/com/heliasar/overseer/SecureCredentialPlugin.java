@@ -124,13 +124,16 @@ public class SecureCredentialPlugin extends Plugin {
     // Registering the bridge plugin does not require a network client.
     static final class Clients {
         static final MediaType JSON = MediaType.get("application/json; charset=utf-8");
-        static final OkHttpClient REQUEST = new OkHttpClient.Builder().retryOnConnectionFailure(false).build();
+        static final OkHttpClient REQUEST = DaemonAddresses.client().retryOnConnectionFailure(false).build();
         static final OkHttpClient UPLOAD = REQUEST.newBuilder()
             .socketFactory(new UploadSocketFactory())
             .readTimeout(2, TimeUnit.MINUTES).writeTimeout(2, TimeUnit.MINUTES).build();
         static final OkHttpClient CATALOG = REQUEST.newBuilder().retryOnConnectionFailure(true).build();
         static final OkHttpClient ASSETS = CATALOG.newBuilder().addInterceptor(chatImages).build();
         static final OkHttpClient REPORT = REQUEST.newBuilder().readTimeout(2, TimeUnit.MINUTES).build();
+        /** Watches the daemon every other second while it is away, so a dead address may not hold it up. */
+        static final OkHttpClient HEALTH = REQUEST.newBuilder()
+            .connectTimeout(2, TimeUnit.SECONDS).readTimeout(2, TimeUnit.SECONDS).build();
         static final OkHttpClient SCENE = REQUEST.newBuilder().readTimeout(3, TimeUnit.MINUTES).build();
         // An answer waits up to 20 seconds for something to be said.
         static final OkHttpClient READ_ALOUD = REQUEST.newBuilder()
@@ -404,6 +407,7 @@ public class SecureCredentialPlugin extends Plugin {
     }
 
     static DeviceConfig config(Context context) throws Exception {
+        DaemonAddresses.use(context);
         String encoded = context.getSharedPreferences(STORE, Context.MODE_PRIVATE).getString(VALUE, null);
         if (encoded == null) throw new IllegalStateException("Enrollment is required");
         CredentialEnvelope.Payload payload = CredentialEnvelope.unpack(Base64.decode(encoded, Base64.NO_WRAP));
@@ -452,7 +456,7 @@ public class SecureCredentialPlugin extends Plugin {
             // A 401 means this phone was already removed elsewhere.
             if (status == 401) return;
             // The address may now serve another app, a login page or a gateway without a backend.
-            if (status == 404 || status == 405 || status == 502 || status == 504
+            if (status == 404 || status == 405 || status == 502 || status == 504 || status == 530
                     || (status >= 300 && status < 400))
                 throw new ComputerUnreachable();
             if (!response.isSuccessful()) throw new HttpStatusException(status);
@@ -1670,6 +1674,15 @@ public class SecureCredentialPlugin extends Plugin {
     private void readConversation(PluginCall call, String path) {
         if (path == null) call.reject("Invalid conversation request", "INVALID_ARGUMENT");
         else readCatalog(call, path);
+    }
+
+    static JSONObject readHealth(OkHttpClient client, DeviceConfig device) throws Exception {
+        return executeRequest(client, device, "/health", "GET", null, null);
+    }
+
+    @PluginMethod
+    public void getHealth(PluginCall call) {
+        runHttp(call, previewIo, device -> readHealth(Clients.HEALTH, device));
     }
 
     @PluginMethod

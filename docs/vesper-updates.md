@@ -14,6 +14,7 @@ OVERSEER_ANDROID_GOOGLE_SERVICES_JSON=~/.config/overseer/releases/google-service
 ```
 
 - `OVERSEER_UPDATES_ORIGIN` is the HTTPS base that installed clients poll. Release builds embed it, and the publisher downloads from it to verify each release.
+- `OVERSEER_PUBLIC_UPDATES_ORIGIN` (optional) is a second HTTPS base that serves the same files at the same paths, for Android phones that cannot reach the first one. The app embeds it, tries it first and falls back to `OVERSEER_UPDATES_ORIGIN`. Copy the files unchanged: the feed keeps naming the first base. The host must answer `Range` requests with 206 and must not redirect.
 - `OVERSEER_UPDATES_SSH_HOST` is the SSH host or `~/.ssh/config` alias for the update host.
 - `OVERSEER_UPDATES_REMOTE_ROOT` is the absolute release directory on the update host.
 - `OVERSEER_ANDROID_GOOGLE_SERVICES_JSON` is the Firebase client file for `com.heliasar.overseer`, kept outside the repository. Use the project that the daemon's `OVERSEER_FCM_PROJECT_ID` names. An app built without it can never register for notifications or phone line wakes, so the publisher stops if the file or the built APK lacks it. If the file is lost, download it again from the Firebase console under **Project settings → Your apps**.

@@ -27,9 +27,7 @@ describe("voice preview transport", () => {
       'executeRequest(Clients.PREVIEW, device, "/v1/settings/voice-preview", "POST", body, null)',
     );
     expect(source).toContain("PREVIEW = REQUEST.newBuilder()");
-    expect(source).toContain(
-      "REQUEST = new OkHttpClient.Builder().retryOnConnectionFailure(false)",
-    );
+    expect(source).toContain("REQUEST = DaemonAddresses.client().retryOnConnectionFailure(false)");
   });
 
   test("iOS exposes the method and posts the same path", async () => {

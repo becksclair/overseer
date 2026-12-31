@@ -210,6 +210,7 @@ import type { OperatorLane, OperatorToolBinding } from "@overseer/operator-contr
 import { OperatorUnavailableError } from "@overseer/operator-contract";
 import {
   canonicalEnrollmentOrigin,
+  daemonAddresses,
   detectEnrollmentOrigin,
   enrollmentTicketRequest,
   generatedEnrollmentLabel,
@@ -1066,16 +1067,17 @@ async function startDaemon(
   };
   const hostname = listener.hostname!;
   const port = listener.port!;
+  const phoneAddresses = daemonAddresses(process.env);
   let cachedEnrollmentOrigin: string | undefined;
   const resolveEnrollmentOrigin = async (quiet = false) => {
     if (cachedEnrollmentOrigin) return cachedEnrollmentOrigin;
-    const origin = process.env.OVERSEER_PUBLIC_ORIGIN
-      ? canonicalEnrollmentOrigin(process.env.OVERSEER_PUBLIC_ORIGIN)
-      : await detectEnrollmentOrigin(
-          hostname,
-          port,
-          quiet ? { quiet: true, timeoutMs: 3_000 } : {},
-        );
+    const origin =
+      phoneAddresses.tailnet ??
+      (await detectEnrollmentOrigin(
+        hostname,
+        port,
+        quiet ? { quiet: true, timeoutMs: 3_000 } : {},
+      ));
     cachedEnrollmentOrigin = origin;
     return origin;
   };
@@ -1599,7 +1601,10 @@ async function startDaemon(
   });
   const issueEnrollmentQr = async (displayName = generatedEnrollmentLabel()) => {
     const issued = ledger.createAndroidEnrollmentTicket(
-      enrollmentTicketRequest(await resolveEnrollmentOrigin(), displayName),
+      enrollmentTicketRequest(
+        phoneAddresses.internet ?? (await resolveEnrollmentOrigin()),
+        displayName,
+      ),
     );
     return { qr: androidEnrollmentQrSchema.parse(JSON.parse(issued.payload)) };
   };
@@ -2104,6 +2109,7 @@ async function startDaemon(
       const device = ledger.authenticateAndroidDevice(supplied);
       return device ? { kind: "device", deviceId: device.deviceId } : false;
     },
+    addresses: phoneAddresses,
     createAndroidEnrollmentTicket: (request) => ledger.createAndroidEnrollmentTicket(request),
     createAndroidEnrollmentQr: issueEnrollmentQr,
     exchangeAndroidEnrollment: (request, environmentId) =>
@@ -2183,7 +2189,7 @@ async function startDaemon(
   if (enrollmentQr) {
     const origin = enrollmentQr.origin
       ? canonicalEnrollmentOrigin(enrollmentQr.origin)
-      : await resolveEnrollmentOrigin();
+      : (phoneAddresses.internet ?? (await resolveEnrollmentOrigin()));
     const issued = ledger.createAndroidEnrollmentTicket(
       enrollmentTicketRequest(origin, enrollmentQr.displayName),
     );

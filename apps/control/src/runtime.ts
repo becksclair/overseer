@@ -6905,6 +6905,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     }
     if (session.sessionChannel === "phone_call") {
       assertNoOtherCall(session.sessionId, "phone_call");
+      // A call that ended, or that a stop of the daemon cut off, has nobody left to answer for it.
+      const call = openAiConnections.get(session.sessionId);
+      if (session.isCallUnderway && !(call && isConnectionUp(call)))
+        throw new Error("This phone call is over");
       const meta: PhoneCallBootstrapMeta = {
         ...(session.nativeCall && { nativeCall: session.nativeCall }),
         ...(session.callerNumber !== undefined ? { callerNumber: session.callerNumber } : {}),

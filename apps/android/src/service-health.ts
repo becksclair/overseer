@@ -1,11 +1,19 @@
-import { CapacitorHttp } from "@capacitor/core";
+import { CapacitorHttp, type HttpOptions, type HttpResponse } from "@capacitor/core";
+
+type Health = Pick<HttpResponse, "status" | "data">;
+
+/** Android reaches the daemon at the address that answers, which need not be the paired one. */
+export const healthThrough = (native: { getHealth(): Promise<unknown> }) => async () => ({
+  status: 200,
+  data: await native.getHealth(),
+});
 
 /** Watches the same public health endpoint as the desktop client. */
 export function watchServiceHealth(
   origin: string,
   report: (online: boolean) => void,
   healthyControl: () => boolean,
-  get = CapacitorHttp.get,
+  get: (options: HttpOptions) => Promise<Health> = CapacitorHttp.get,
 ) {
   const url = new URL("/health", origin).href;
   const intervalMs = 2_000;
@@ -65,7 +73,7 @@ export function watchServiceHealth(
     stop() {
       active = false;
       clearInterval(timer);
-      // CapacitorHttp cannot abort a probe. Let sign-out wait for its bounded read.
+      // A probe cannot be aborted. Let sign-out wait for its bounded read.
       return pending;
     },
   };

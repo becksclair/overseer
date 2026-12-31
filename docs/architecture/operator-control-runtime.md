@@ -331,7 +331,7 @@ For local Android pairing, the daemon can mint and render one standard enrollmen
 OPENAI_API_KEY=... OVERSEER_CONTROL_TOKEN=... bun run --cwd apps/control start -- --qr https://host.tailnet.ts/ "Bex phone"
 ```
 
-Omit the origin to use `OVERSEER_PUBLIC_ORIGIN`, or a single unambiguous Tailscale Serve HTTPS handler proxying the daemon's loopback host and port; ambiguous or missing discovery fails closed. When omitted, the label is a generated adjective/noun pair. The bundled JavaScript renderer writes UTF8 terminal output by default; set `OVERSEER_ENROLLMENT_QR_OUTPUT=/path/enrollment.png` for PNG output. The authenticated `android:enroll:qr` helper remains available for remote ticket issuance.
+Omit the origin to use `OVERSEER_INTERNET_ORIGIN`, then `OVERSEER_PUBLIC_ORIGIN`, or a single unambiguous Tailscale Serve HTTPS handler proxying the daemon's loopback host and port; ambiguous or missing discovery fails closed. When omitted, the label is a generated adjective/noun pair. The bundled JavaScript renderer writes UTF8 terminal output by default; set `OVERSEER_ENROLLMENT_QR_OUTPUT=/path/enrollment.png` for PNG output. The authenticated `android:enroll:qr` helper remains available for remote ticket issuance.
 
 The same ticket authority is exposed to the desktop through admin-authenticated `POST /v1/android/enrollment-qr`. Active-device listing and generic revocation are also admin-only. An enrolled Android credential can revoke only itself through `DELETE /v1/android/devices/self`; it cannot use the generic device-ID route. Electron main retains the admin token and the renderer receives only strict QR/device response shapes through typed IPC.
 

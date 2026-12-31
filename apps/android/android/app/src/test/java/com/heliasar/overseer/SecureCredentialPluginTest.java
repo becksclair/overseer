@@ -101,6 +101,7 @@ public class SecureCredentialPluginTest {
                 new Reply(503, "", "HTTP_503"),
                 new Reply(502, "", unreachable),
                 new Reply(504, "", unreachable),
+                new Reply(530, "error code: 1033", unreachable),
                 new Reply(404, "", unreachable),
                 new Reply(405, "", unreachable),
                 new Reply(204, "", unreachable),

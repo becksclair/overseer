@@ -129,7 +129,7 @@ import {
   type AssistantLaunchConsumption,
 } from "./assistant-launch.ts";
 import { resumeThroughBridge } from "./reminder-resume.ts";
-import { watchServiceHealth } from "./service-health.ts";
+import { healthThrough, watchServiceHealth } from "./service-health.ts";
 import { AndroidThreadConnection, ThreadRefused, type AndroidThread } from "./thread-connection.ts";
 import { createDraft } from "@overseer/ui/draft";
 import { createLegConnection, type Route } from "@overseer/ui/leg-connection";
@@ -293,6 +293,8 @@ type NativeBridge = {
   getSessionCatalogPage(options: { limit: number; cursor?: string }): Promise<unknown>;
   getSessionCatalogStatus(): Promise<unknown>;
   requestScene(options: DeviceSceneRequest): Promise<unknown>;
+  /** Only on Android. */
+  getHealth(): Promise<unknown>;
   getConversationPage(options: { limit: number; before?: string }): Promise<unknown>;
   getConversationUpdates(options: { after: string }): Promise<unknown>;
   previewHistoryDeletion(options: { scope: HistoryScope }): Promise<unknown>;
@@ -800,6 +802,7 @@ function syncHealthPolling() {
         renderConnectionBadge();
       },
       () => thread.ready && chatReach === "fine" && serviceOnline === true,
+      Capacitor.getPlatform() === "android" ? healthThrough(Native) : undefined,
     );
   }
 }

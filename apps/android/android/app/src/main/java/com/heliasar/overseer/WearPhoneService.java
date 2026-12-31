@@ -42,7 +42,7 @@ public final class WearPhoneService extends WearableListenerService {
     // Ordinary handset startup can check the binding without constructing network clients.
     private static final class Network {
         static final ScheduledExecutorService IO = Executors.newSingleThreadScheduledExecutor();
-        static final OkHttpClient HTTP = new OkHttpClient.Builder()
+        static final OkHttpClient HTTP = DaemonAddresses.client()
             .followRedirects(false).retryOnConnectionFailure(false)
             .connectTimeout(6, TimeUnit.SECONDS).readTimeout(25, TimeUnit.SECONDS)
             .callTimeout(30, TimeUnit.SECONDS).build();

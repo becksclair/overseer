@@ -60,7 +60,7 @@ public final class HandoffWorker extends Worker {
     private static final long LATER_SLOT_MS = 15 * 60_000;
     // Scheduling a handoff should not initialize TLS on the Activity's main thread.
     private static final class Network {
-        static final OkHttpClient HTTP = new OkHttpClient.Builder().followRedirects(false)
+        static final OkHttpClient HTTP = DaemonAddresses.client().followRedirects(false)
             .callTimeout(15, TimeUnit.SECONDS).build();
         /** A video on a slow connection takes longer. The computer waits no longer than this either. */
         static final OkHttpClient FILES = HTTP.newBuilder().callTimeout(2, TimeUnit.MINUTES)

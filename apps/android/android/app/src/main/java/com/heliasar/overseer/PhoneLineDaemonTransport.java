@@ -47,12 +47,12 @@ final class PhoneLineDaemonTransport {
     }
 
     private static final class Clients {
-        static final OkHttpClient HTTP = new OkHttpClient.Builder()
+        static final OkHttpClient HTTP = DaemonAddresses.client()
             .retryOnConnectionFailure(false)
             .connectTimeout(10, TimeUnit.SECONDS)
             .readTimeout(15, TimeUnit.SECONDS)
             .build();
-        static final OkHttpClient STREAM = new OkHttpClient.Builder()
+        static final OkHttpClient STREAM = DaemonAddresses.client()
             .retryOnConnectionFailure(false)
             .connectTimeout(10, TimeUnit.SECONDS)
             .readTimeout(STREAM_READ_TIMEOUT_SECONDS, TimeUnit.SECONDS)

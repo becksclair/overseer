@@ -91,7 +91,7 @@ final class LiveCameraSession {
     private static final int MAX_IDENTITY_HINT_BYTES = 4 * 1024;
     private static final MediaType OCTET_STREAM = MediaType.get("application/octet-stream");
     private static final MediaType APPLICATION_JSON = MediaType.get("application/json");
-    private static final OkHttpClient UPLOAD_CLIENT = new OkHttpClient.Builder()
+    private static final OkHttpClient UPLOAD_CLIENT = DaemonAddresses.client()
         .connectTimeout(5, TimeUnit.SECONDS)
         .writeTimeout(5, TimeUnit.SECONDS)
         .readTimeout(5, TimeUnit.SECONDS)

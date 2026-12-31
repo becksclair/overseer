@@ -3,6 +3,8 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  addressesFor,
+  daemonAddresses,
   detectEnrollmentOrigin,
   enrollmentOriginFromTailscaleStatus,
   enrollmentTicketRequest,
@@ -114,4 +116,21 @@ test("detectEnrollmentOrigin honors quiet timeout and cleans up sibling processe
       ],
     }),
   ).rejects.toThrow("Cannot read Tailscale Serve status");
+});
+
+test("a phone uses the internet first, and the phone with the assistant's line the tailnet", () => {
+  const both = daemonAddresses({
+    OVERSEER_INTERNET_ORIGIN: "https://overseer.example.com",
+    OVERSEER_PUBLIC_ORIGIN: "https://computer.example.ts.net:8443/",
+  });
+  const internet = "https://overseer.example.com/";
+  const tailnet = "https://computer.example.ts.net:8443/";
+  expect(addressesFor(both, false)).toEqual([internet, tailnet]);
+  expect(addressesFor(both, true)).toEqual([tailnet, internet]);
+  // Without the tailnet's address that phone keeps the one it has, whatever it is.
+  expect(addressesFor({ internet }, true)).toEqual([]);
+  expect(addressesFor({ internet }, false)).toEqual([internet]);
+  // A public address that was taken away is not used any more.
+  expect(addressesFor({ tailnet }, false)).toEqual([tailnet]);
+  expect(addressesFor(daemonAddresses({}), false)).toEqual([]);
 });

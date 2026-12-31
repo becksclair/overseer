@@ -25,9 +25,11 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.util.Arrays;
+import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import okhttp3.HttpUrl;
+import okhttp3.Response;
 
 /** Only the resumed activity may prompt for or commit a verified update. */
 public final class ReleaseUpdates extends BroadcastReceiver {
@@ -36,6 +38,22 @@ public final class ReleaseUpdates extends BroadcastReceiver {
     // Release builds require an origin. Other builds have none and never check for updates.
     static final HttpUrl ROOT = BuildConfig.OVERSEER_UPDATES_ORIGIN.isEmpty()
         ? null : HttpUrl.get(BuildConfig.OVERSEER_UPDATES_ORIGIN + "/");
+    /** The same files on the internet, for a phone without Tailscale. */
+    private static final HttpUrl PUBLIC = BuildConfig.OVERSEER_PUBLIC_UPDATES_ORIGIN.isEmpty()
+        ? null : HttpUrl.get(BuildConfig.OVERSEER_PUBLIC_UPDATES_ORIGIN + "/");
+    static final Addresses ADDRESSES = new Addresses(new Addresses.Service() {
+        @Override public HttpUrl home(HttpUrl url) {
+            return ROOT;
+        }
+
+        @Override public List<HttpUrl> known(HttpUrl home) {
+            return PUBLIC == null ? List.of(ROOT) : List.of(PUBLIC, ROOT);
+        }
+
+        @Override public boolean isOwn(HttpUrl home, Response response) {
+            return response.isSuccessful() || response.code() == 416;
+        }
+    }, SystemClock::elapsedRealtime);
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
     private static final ExecutorService IO = Executors.newSingleThreadExecutor();
     private static final long INTERVAL = 15 * 60 * 1000L;
