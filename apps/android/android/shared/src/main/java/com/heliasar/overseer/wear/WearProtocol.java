@@ -15,7 +15,7 @@ public final class WearProtocol {
     public static final String CONVERSATION = BASE + "conversation";
     /** Phone to watch: which app version it has and how an update is going. */
     public static final String WATCH = BASE + "watch";
-    /** Phone to watch: turn on wireless debugging, for an update that Bluetooth cannot install. */
+    /** Phone to watch: turn wireless debugging "on" or "off", for an update that Bluetooth cannot install. */
     public static final String DEBUGGING = BASE + "debugging";
     /** Phone to watch: a channel with the watch APK. Its size and the attempt follow in the path. */
     public static final String UPDATE = BASE + "update/";

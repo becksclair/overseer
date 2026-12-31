@@ -1,6 +1,7 @@
 package com.heliasar.overseer;
 
 import android.content.Context;
+import android.util.Log;
 import com.google.android.gms.tasks.Task;
 import com.google.android.gms.tasks.Tasks;
 import com.google.android.gms.wearable.ChannelClient;
@@ -13,6 +14,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.TimeUnit;
 import org.json.JSONObject;
 
@@ -34,6 +36,7 @@ final class WatchLink {
 
     private final Context app;
     private volatile ChannelClient.Channel sending;
+    private volatile String stopped;
 
     WatchLink(Context context) { app = context.getApplicationContext(); }
 
@@ -57,19 +60,34 @@ final class WatchLink {
     }
 
     Info info(String node) throws Exception {
-        return Info.parse(ask(node, WearProtocol.WATCH));
+        return Info.parse(ask(node, WearProtocol.WATCH, ""));
     }
 
-    boolean turnOnDebugging(String node) {
+    record Debugging(boolean isOn, boolean wasOn) {
+        /** One that the owner had on already stays on. */
+        boolean isOpenedHere() { return isOn && !wasOn; }
+    }
+
+    Debugging turnOnDebugging(String node) {
         try {
-            return new JSONObject(ask(node, WearProtocol.DEBUGGING)).getBoolean("on");
+            JSONObject reply = new JSONObject(ask(node, WearProtocol.DEBUGGING, "on"));
+            return new Debugging(reply.getBoolean("on"), reply.getBoolean("wasOn"));
         } catch (Exception silent) {
-            return false;
+            return new Debugging(false, false);
         }
     }
 
-    private String ask(String node, String path) throws Exception {
-        byte[] reply = await(Wearable.getMessageClient(app).sendRequest(node, path, new byte[0]), 8);
+    void turnOffDebugging(String node) {
+        try {
+            ask(node, WearProtocol.DEBUGGING, "off");
+        } catch (Exception silent) {
+            Log.w("OverseerWatch", "Wireless debugging may still be on", silent);
+        }
+    }
+
+    private String ask(String node, String path, String data) throws Exception {
+        byte[] reply = await(Wearable.getMessageClient(app)
+            .sendRequest(node, path, data.getBytes(StandardCharsets.UTF_8)), 8);
         return new String(reply, StandardCharsets.UTF_8);
     }
 
@@ -78,6 +96,10 @@ final class WatchLink {
         ChannelClient.Channel channel =
             await(channels.openChannel(node, WearProtocol.UPDATE + size + "/" + attempt), 20);
         sending = channel;
+        if (attempt.equals(stopped)) {
+            channels.close(channel);
+            throw new CancellationException();
+        }
         try (OutputStream out = await(channels.getOutputStream(channel), 20)) {
             apk.transferTo(out);
         } catch (Exception failure) {
@@ -87,6 +109,8 @@ final class WatchLink {
     }
 
     void stopSending(String node, String attempt) {
+        // The channel may only be opening now.
+        stopped = attempt;
         Wearable.getMessageClient(app)
             .sendRequest(node, WearProtocol.STOP_UPDATE, attempt.getBytes(StandardCharsets.UTF_8));
         ChannelClient.Channel channel = sending;

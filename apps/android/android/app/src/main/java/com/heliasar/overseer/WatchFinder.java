@@ -4,6 +4,7 @@ import android.content.Context;
 import android.net.Network;
 import android.net.nsd.NsdManager;
 import android.net.nsd.NsdServiceInfo;
+import android.os.SystemClock;
 import android.util.Log;
 import java.io.Closeable;
 import java.net.InetAddress;
@@ -24,37 +25,61 @@ import java.util.concurrent.Executor;
 final class WatchFinder implements Closeable {
     private static final String PAIRING = "_adb-tls-pairing._tcp";
     private static final String CONNECT = "_adb-tls-connect._tcp";
+    private static final long RENEW = 8_000;
 
     private final NsdManager nsd;
     private final Runnable changed;
     // Android still calls back after a search has ended, so this must not be one that shuts down.
     private final Executor callbacks = Runnable::run;
-    private final List<Search> searches = new ArrayList<>();
+    private Search pairing;
+    private Search connectable;
 
     WatchFinder(Context context, Runnable changed) {
         nsd = context.getSystemService(NsdManager.class);
         this.changed = changed;
-        for (String type : new String[] {PAIRING, CONNECT}) {
-            Search search = new Search();
-            searches.add(search);
-            nsd.discoverServices(type, NsdManager.PROTOCOL_DNS_SD, (Network) null, callbacks, search);
+        pairing = new Search(PAIRING);
+        connectable = new Search(CONNECT);
+    }
+
+    /**
+     * Android asks for a direct answer only when a search starts, and Wi-Fi often loses the others.
+     * The owner may take minutes to get there, so a search without a result starts anew.
+     */
+    void renew() {
+        if (pairing.isStale()) {
+            pairing.stop();
+            pairing = new Search(PAIRING);
+        }
+        if (connectable.isStale()) {
+            connectable.stop();
+            connectable = new Search(CONNECT);
         }
     }
 
     /** Devices that show a code right now. */
-    List<InetSocketAddress> pairing() { return searches.get(0).addresses(); }
+    List<InetSocketAddress> pairing() { return pairing.addresses(); }
 
     /** Devices with wireless debugging switched on. */
-    List<InetSocketAddress> connectable() { return searches.get(1).addresses(); }
+    List<InetSocketAddress> connectable() { return connectable.addresses(); }
 
     @Override public void close() {
-        for (Search search : searches) search.stop();
+        pairing.stop();
+        connectable.stop();
     }
 
     private final class Search implements NsdManager.DiscoveryListener {
         private final Map<String, Service> found = new HashMap<>();
+        private final long since = SystemClock.elapsedRealtime();
         private boolean isRunning;
         private boolean isOver;
+
+        Search(String type) {
+            nsd.discoverServices(type, NsdManager.PROTOCOL_DNS_SD, (Network) null, callbacks, this);
+        }
+
+        synchronized boolean isStale() {
+            return found.isEmpty() && SystemClock.elapsedRealtime() - since > RENEW;
+        }
 
         synchronized List<InetSocketAddress> addresses() {
             List<InetSocketAddress> all = new ArrayList<>();

@@ -46,7 +46,7 @@ final class WatchUpdate {
     enum Net { NONE, WIFI, HOTSPOT }
 
     /** Ends the update with something that the owner is told. */
-    private static final class Stopped extends Exception {
+    private static final class Stopped extends RuntimeException {
         final String reason;
 
         Stopped(String reason, String detail) {
@@ -242,20 +242,33 @@ final class WatchUpdate {
     }
 
     private void update() throws Exception {
-        if (WearPhoneService.binding(app) != null) throw new Stopped("in_call", null);
+        stopForCall();
         WatchLink.Watch found = link.find();
-        synchronized (this) { watch = found; }
-        changed();
-
         boolean hasOverseer = found != null && found.info() != null;
+        boolean hasAnswered;
+        synchronized (this) {
+            hasAnswered = watch != null && watch.info() != null;
+            watch = found;
+        }
+        changed();
+        stopIfCancelled();
+        // Its Overseer is only out of reach. That is no reason to install it anew.
+        if (hasAnswered && !hasOverseer) throw new Stopped("link_lost", "The watch did not answer");
+
         if (hasOverseer) {
             WatchLink.Info info = found.info();
             if (info.versionCode() == BuildConfig.VERSION_CODE) return;
             if (info.versionCode() > BuildConfig.VERSION_CODE) throw new Stopped("newer", info.versionName());
             if (info.canInstall() && isDoneByWatch(found)) return;
         }
-        boolean isOpenedByWatch = hasOverseer && link.turnOnDebugging(found.node());
-        installThroughDebugging(isOpenedByWatch);
+        WatchLink.Debugging debugging = hasOverseer
+            ? link.turnOnDebugging(found.node()) : new WatchLink.Debugging(false, false);
+        try {
+            installThroughDebugging(debugging);
+        } finally {
+            if (debugging.isOpenedHere())
+                sender.execute(() -> link.turnOffDebugging(found.node()));
+        }
     }
 
     /** Sends the app over Android's link. False if the watch does not let its Overseer install it. */
@@ -295,6 +308,7 @@ final class WatchUpdate {
                 switch (info.state()) {
                     // It counts what arrived. What left the phone may still wait for Bluetooth.
                     case "receiving" -> {
+                        stopForCall();
                         int now = (int) (info.received() * 100 / size);
                         if (now > percentNow()) deadline = SystemClock.elapsedRealtime() + INSTALL;
                         show(Phase.SENDING, now);
@@ -335,10 +349,10 @@ final class WatchUpdate {
         }
     }
 
-    private void installThroughDebugging(boolean isOpenedByWatch) throws Exception {
+    private void installThroughDebugging(WatchLink.Debugging debugging) throws Exception {
         synchronized (this) {
             isOverWifi = true;
-            if (isOpenedByWatch) {
+            if (debugging.isOn()) {
                 manual = Step.DEBUGGING;
                 saidDoneAt = SystemClock.elapsedRealtime();
             }
@@ -347,7 +361,7 @@ final class WatchUpdate {
         Set<InetSocketAddress> unpaired = new HashSet<>();
         Set<InetSocketAddress> others = new HashSet<>();
         // A watch that has just opened this way itself may have to join the Wi-Fi first.
-        long patientUntil = SystemClock.elapsedRealtime() + (isOpenedByWatch ? LOOK : FIRST_LOOK);
+        long patientUntil = SystemClock.elapsedRealtime() + (debugging.isOn() ? LOOK : FIRST_LOOK);
         Net before = null;
         int lost = 0;
         show(Phase.CHECKING);
@@ -389,7 +403,7 @@ final class WatchUpdate {
                             continue;
                         }
                         preferences().edit().putBoolean("paired", true).apply();
-                        install(adb, isOpenedByWatch);
+                        install(adb, debugging.isOpenedHere());
                         return;
                     } catch (IOException cut) {
                         Log.w(LOG, "Lost the watch while installing", cut);
@@ -418,6 +432,7 @@ final class WatchUpdate {
                     && !hasCode && unpaired.isEmpty() && net != Net.NONE;
                 if (!isPatient) guide(net, hasCode, !unpaired.isEmpty());
                 pause(1_000);
+                finder.renew();
             }
         }
     }
@@ -463,6 +478,7 @@ final class WatchUpdate {
             long size = apk.getLength();
             said = adb.run("cmd package install -r -S " + size, input, sent -> {
                 stopIfCancelled();
+                stopForCall();
                 if (sent == size) show(Phase.INSTALLING);
                 else show(Phase.SENDING, (int) (sent * 100 / size));
             });
@@ -530,6 +546,11 @@ final class WatchUpdate {
 
     private synchronized void stopIfCancelled() {
         if (isCancelled) throw new CancellationException();
+    }
+
+    /** The watch app ends when it is replaced, and a call through it as well. */
+    private void stopForCall() {
+        if (WearPhoneService.binding(app) != null) throw new Stopped("in_call", null);
     }
 
     private void pause(long millis) throws InterruptedException {

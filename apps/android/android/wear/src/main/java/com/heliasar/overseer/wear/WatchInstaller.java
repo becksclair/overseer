@@ -49,6 +49,10 @@ public final class WatchInstaller extends BroadcastReceiver {
         if (attempt.equals(current)) current = "";
     }
 
+    private static void stopIfOver(String attempt) throws IOException {
+        if (!attempt.equals(current)) throw new InterruptedIOException("The phone stopped the update");
+    }
+
     /** What an earlier attempt still reports is not about the one that the phone asks for. */
     private static void save(Context context, String attempt, String state, int status, String detail) {
         SharedPreferences saved = context.getSharedPreferences("update", 0);
@@ -82,13 +86,14 @@ public final class WatchInstaller extends BroadcastReceiver {
                 byte[] buffer = new byte[64 * 1024];
                 long written = 0;
                 for (int count; (count = apk.read(buffer)) != -1;) {
-                    if (!attempt.equals(current)) throw new InterruptedIOException("The phone stopped the update");
+                    stopIfOver(attempt);
                     out.write(buffer, 0, count);
                     received = written += count;
                 }
                 if (written != size) throw new EOFException("The phone stopped sending");
                 session.fsync(out);
             }
+            stopIfOver(attempt);
             save(context, attempt, "installing", 0, null);
             int flags = Build.VERSION.SDK_INT >= 31 ? PendingIntent.FLAG_MUTABLE : 0;
             session.commit(PendingIntent.getBroadcast(context, id,
