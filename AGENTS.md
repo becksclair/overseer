@@ -33,13 +33,23 @@ Give every other finding one line in the report and move on. Once a review's blo
 
 Put this test in every build and review brief, and describe the ordinary case there instead of listing edge cases to look for.
 
+## The owner sets the restrictions
+
+Overseer is the owner's own assistant. By default she can reach everything the owner can, and shows it in full wherever the owner looks: chat, calls, notifications, watch.
+
+Add a privacy or security restriction only if the owner asked for that one. This covers vague or hidden wording, redaction, confirmations, permission gates, sandboxes, caps and exceptions. If you think one is needed, ask the owner in one sentence and build without it until they say yes. In a review, the absence of a restriction the owner never asked for is not a finding.
+
+Ordinary secure engineering that the owner never notices needs no question: sign-in, encryption, keeping secrets out of logs.
+
+Put this rule in every build and review brief.
+
 ## Preserve intelligence by design
 
 Overseer is an intelligent assistant. Give it objectives, context, memory, capabilities and clearly defined authority. Trust it to reason, adapt and choose how to accomplish its goals.
 
 Before adding a behavioral rule, scripted interaction, heuristic, confirmation step or deterministic decision tree, identify why the model cannot reasonably make that decision itself. Prefer improving its information, tools and understanding.
 
-Reserve deterministic enforcement for genuine invariants, explicit user boundaries, privacy, authorization and technical correctness. Do not encode conversational judgment, intent or common sense through phrase matching.
+Reserve deterministic enforcement for genuine invariants, boundaries the owner set and technical correctness. Do not encode conversational judgment, intent or common sense through phrase matching.
 
 Treat unnecessary restrictions on the assistant's judgment as engineering defects, including those added to pass tests. Require justification for their introduction and remove them when they become redundant.
 
@@ -47,7 +57,7 @@ Treat unnecessary restrictions on the assistant's judgment as engineering defect
 
 Across Overseer, never interpret a natural-language instruction, permission, refusal, correction or change of intent with regular expressions, keywords, phrase lists or equivalent deterministic heuristics. Have the model reason from the actual request, limits, conversation and owner decisions. Carry its interpretation as structured data. Leave genuine ambiguity unresolved.
 
-Enforce authority, privacy, technical formats, arithmetic and observed effects in code. A parsed amount is evidence of an amount. It cannot grant permission to spend. Test paraphrases, negations and changed authority separately from the wording used in a conversation.
+Enforce boundaries the owner set, technical formats, arithmetic and observed effects in code. A parsed amount is evidence of an amount. It cannot grant permission to spend. Test paraphrases, negations and changed authority separately from the wording used in a conversation.
 
 ### Preserve personality when building and evaluating conversations
 
