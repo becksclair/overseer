@@ -595,6 +595,7 @@ import {
   runQuietPrepChild,
 } from "./quiet-prep.ts";
 import {
+  localWeatherBrief,
   callWeatherData,
   fetchLocalWeather,
   isCurrentObservation,
@@ -5353,7 +5354,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       recordClosedCallEpisode(sessionId, connection, connection.lastKnownRegister);
     forkRegistry?.stored(sessionId, id, revision, depth, connection.closedAtMs);
   };
-  const weatherByLocality = new Map<string, WeatherBrief>();
+  const weatherByLocality = new Map<string, WeatherObservation & { fetchedAt: number }>();
   /** False, with the error reported, if it could not be done. */
   const succeeds = (record: () => void): boolean => {
     try {
@@ -5388,10 +5389,12 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     if (source === "results") return keys.map((id) => helperPiece(sessionId, id));
     return [];
   };
-  const recentWeather = (fix: CallLocality) => {
+  const recentWeather = (fix: CallLocality, sessionId: string, zone?: string) => {
     const key = weatherKey(fix);
     const cached = weatherByLocality.get(key);
-    return cached && isFreshWeather(cached) ? cached : undefined;
+    return cached && isFreshWeather(cached)
+      ? localWeatherBrief(fix.locality, cached, cached.fetchedAt, sessionLocale(sessionId), zone)
+      : undefined;
   };
   const currentVoice = (sessionId: string) => {
     const connection = openAiConnections.get(sessionId);
@@ -13304,7 +13307,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                 if (location) {
                   surroundings.location = location;
                   if (options.backgroundChecksEnabled !== false)
-                    surroundings.weather = recentWeather(location);
+                    surroundings.weather = recentWeather(location, sessionId, callZone);
                 }
                 if (lookup.ready.motion) surroundings.motion = lookup.ready.motion;
               }
@@ -19869,7 +19872,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       !weatherLocation.weatherCenter
     )
       return;
-    const cached = recentWeather(weatherLocation);
+    const zone = zoneOf(sessionId, connection.callDevice);
+    const cached = recentWeather(weatherLocation, sessionId, zone);
     if (cached) {
       surroundings.weather = cached;
       background(cached.brief, "web");
@@ -19886,25 +19890,31 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         observedAt: measured.observedAt,
         readings: measured.readings,
       };
-    const prefix = `Weather for ${weatherLocation.locality} (checked ${new Date(fetchedAt).toISOString()}): `;
-    const weather = { fetchedAt, observedAt: measured.observedAt, brief: prefix + measured.brief };
+    const weather = localWeatherBrief(weatherLocation.locality, measured, fetchedAt, locale, zone);
     surroundings.weather = weather;
     background(weather.brief, "web");
     // Cache the provider's observation. An operator's wording belongs to its own call.
     for (const [key, entry] of weatherByLocality)
       if (!isFreshWeather(entry, fetchedAt)) weatherByLocality.delete(key);
-    weatherByLocality.set(weatherKey(weatherLocation), weather);
+    weatherByLocality.set(weatherKey(weatherLocation), { ...measured, fetchedAt });
     if (options.backgroundReads?.weather) {
       const result = await runQuietLookup(
         call,
         connection.connectionEpoch,
-        weatherPrompt(weatherLocation.locality, measured.brief, locale),
+        weatherPrompt(weatherLocation.locality, weather.observation, locale),
         "weather",
       );
       // The voice model already has the source observation. Keep the operator summary
       // for foreground requests on this call without sending the same weather twice.
       if (result.brief && current())
-        surroundings.weather = { ...weather, brief: prefix + result.brief };
+        surroundings.weather = localWeatherBrief(
+          weatherLocation.locality,
+          measured,
+          fetchedAt,
+          locale,
+          zone,
+          result.brief,
+        );
     }
   }
 
@@ -19936,7 +19946,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       return;
     const updates =
       eventName === "whatsapp.send_failed" && typeof data.proposal_id === "string"
-        ? [whatsappFailure(data.proposal_id, timestamp)]
+        ? [whatsappFailure(data.proposal_id, timestamp, ownerLanguage(ledger))]
         : await whatsappUpdates(
             options.whatsappRead,
             data,
@@ -20049,7 +20059,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           isCurrent: plan.stillHere,
         });
       }
-      const clock = clockIn(zoneOf(plan.call.voiceSessionId, plan.conn.callDevice));
+      const clock = clockIn(
+        zoneOf(plan.call.voiceSessionId, plan.conn.callDevice),
+        false,
+        sessionLocale(plan.call.voiceSessionId),
+      );
       const arrived = fresh.filter((u) => !u.failed).map((u) => whatsappItem(u, clock));
       if (arrived.length)
         noteWhatsApp(plan.call.voiceSessionId, plan.lane, {
@@ -20202,6 +20216,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         zoneOf(call.voiceSessionId, connection.callDevice),
         options.onError,
         (ready) => report(ready, false),
+        sessionLocale(sessionId),
       );
       if (lane.asking === call.providerSessionId) delete lane.asking;
       if (completed) report(items, true);

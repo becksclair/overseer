@@ -1,3 +1,4 @@
+import { cardRefusals } from "./card-reasons.ts";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { deviceCalendar, type DeviceCalendar } from "./device-calendar.ts";
 import {
@@ -3089,7 +3090,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
     moves: reminderMoves,
     codingReceipt(command) {
       const receipt = ledger.commandResult(command);
-      if (!receipt) throw new Error("This card is no longer available");
+      if (!receipt) throw new Error(cardRefusals.gone[cardLanguage(ledger, command.sessionId)]);
       return receipt;
     },
     plugins: pluginApprovals,
@@ -3167,7 +3168,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
       command.source !== socket.data.owner ||
       !(maySee() || ledger.commandResult(command))
     )
-      throw new Error("This question cannot be answered on this device");
+      throw new Error(cardRefusals.question[cardLanguage(ledger, command.sessionId)]);
     // The connection may break while the answer waits for its turn, and the owner has sent it.
     sendReceipt(socket, command, await codingInbox.answer(command, lookup, maySee));
   }
@@ -3198,23 +3199,24 @@ export function createControlService(options: ControlServiceOptions = {}) {
       (cardId === undefined && !isStop) ||
       command.source !== socket.data.owner
     )
-      throw new Error(`This device cannot ${isStop ? "stop that" : "answer that card"}`);
+      throw new Error(cardRefusals[isStop ? "stop" : "answer"][cardLanguage(ledger, sessionId)]);
 
     const receipt = ledger.commandResult(command);
     if (receipt) return sendReceipt(socket, command, { duplicate: true, outcome: receipt.outcome });
     if (cardId === undefined) {
-      if (lookup) throw new Error("No committed receipt yet. Check the thread before retrying.");
+      if (lookup) throw new Error(cardRefusals.thread[cardLanguage(ledger, command.sessionId)]);
       return sendReceipt(socket, command, answerOperator(command, socket.data));
     }
     const seen = ownerCards.find(reader, sessionId, cardId);
     if (!seen || lookup) {
       const decision = seen ? undefined : ownerCards.decision(sessionId, cardId);
-      if (!decision) throw new Error("No committed receipt yet. Check the card before retrying.");
+      if (!decision) throw new Error(cardRefusals.card[cardLanguage(ledger, command.sessionId)]);
       return sendDecision(socket, command, decision);
     }
     if (seen.state === "withheld")
-      throw new Error("This card can only be answered on the device that asked");
-    if (seen.card.taskId !== command.taskId) throw new Error("This card belongs to another task");
+      throw new Error(cardRefusals.original[cardLanguage(ledger, command.sessionId)]);
+    if (seen.card.taskId !== command.taskId)
+      throw new Error(cardRefusals.task[cardLanguage(ledger, command.sessionId)]);
     // The ledger tells the leg's request apart. This connection is another one.
     const { connectionEpoch } = command;
     const answer = cardAnswer(command);
@@ -8394,7 +8396,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
             const shows =
               data[ANSWERED_BY[answer.kind]] === true &&
               !ownerOnLine(command.sessionId, answeredCard(command));
-            if (!shows && !lookup) throw new Error("No such card is available");
+            if (!shows && !lookup)
+              throw new Error(cardRefusals.unavailable[cardLanguage(ledger, command.sessionId)]);
             const scope = () => scopeOfTask(command, socket);
             await settleAnswer(socket, command, () =>
               answerCard(answer, owner, scope, lookup, data.messageApprovalReasons),
@@ -8406,7 +8409,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             ledger.assertCurrentConnection(data.sessionId, command.provider, data.epoch);
             const receipt = ledger.commandResult(command);
             if (!receipt)
-              throw new Error("No committed receipt yet. Check the thread before retrying.");
+              throw new Error(cardRefusals.thread[cardLanguage(ledger, command.sessionId)]);
             socket.send(
               JSON.stringify({
                 type: "command",

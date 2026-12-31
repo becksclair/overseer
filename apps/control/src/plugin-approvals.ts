@@ -1,3 +1,4 @@
+import { cardRefusals } from "./card-reasons.ts";
 import { isDeepStrictEqual } from "node:util";
 import {
   defineLocaleCatalog,
@@ -498,8 +499,14 @@ export const askedOn = ({
 const purchaseName = ({ shop, price }: { shop: string; price: string }) => `${price} at ${shop}`;
 const shownPurchase = (order: PurchaseOrder): Words => ({
   en: shownLine(purchaseName(order), "a purchase"),
-  "es-ES": shownLine(`${order.price} en ${order.shop}`, "una compra"),
-  "it-IT": shownLine(`${order.price} da ${order.shop}`, "un acquisto"),
+  "es-ES": shownLine(
+    `${order.localPrice?.["es-ES"] ?? order.price} en ${order.shop}`,
+    "una compra",
+  ),
+  "it-IT": shownLine(
+    `${order.localPrice?.["it-IT"] ?? order.price} da ${order.shop}`,
+    "un acquisto",
+  ),
 });
 
 /** What the card for a call asks, in the words the operator hears it in. */
@@ -1710,7 +1717,7 @@ export class PluginApprovals {
       .transaction(() => {
         keepAnswer?.();
         if (!this.#openStore.move({ ...card, shown: { ...shown, ...yes } }, "approved"))
-          throw new Error("Nothing was done. This card is not open any more.");
+          throw new Error(cardRefusals.closed[cardLanguage(this.ledger, shown.sessionId)]);
         if (text?.remembers && showsMessageReasons)
           this.ledger.plugins.knownRecipients.add(shown.plugin, ...text.remembers);
       })
@@ -3258,7 +3265,13 @@ export class PluginApprovals {
               return refusal === DOUBTS.unrecorded ? refusal : undefined;
             });
             if (unkept)
-              throw new Error(`Nothing was done, and the card stays open. ${unkept.exact}`);
+              throw new Error(
+                {
+                  en: `Nothing was done, and the card stays open. ${unkept.exact}`,
+                  "es-ES": `No se ha hecho nada. La tarjeta sigue abierta. ${unkept["es-ES"]}`,
+                  "it-IT": `Non ho fatto nulla. La scheda è ancora aperta. ${unkept["it-IT"]}`,
+                }[language],
+              );
             if (open) this.#open.delete(approvalId);
           } else if (result === "aside" && open) this.#putAside(open);
           else if (open)
@@ -3594,7 +3607,7 @@ export class PluginApprovals {
       const closed = lookup ? undefined : this.closedBecause(approvalId);
       throw new Error(
         closed?.[cardLanguage(this.ledger, command.sessionId)] ??
-          "Plugin approval is stale or unavailable",
+          cardRefusals.approval[cardLanguage(this.ledger, command.sessionId)],
       );
     }
     const outcome = { status: "succeeded" as const, eventRefs: [] };

@@ -2020,20 +2020,46 @@ const statusMandate = (mandate: PhoneErrandMandate | undefined): PhoneErrandMand
 const callbackMandate = (brief: PhoneErrandRecord["brief"]) =>
   brief?.checkStatusFirst ? statusMandate(brief.mandate) : brief?.mandate;
 
-/** The facts by which she can judge what to agree to on a call back. */
-function allowedOnCallBack(
-  action: PhoneErrandMandate["action"] | undefined,
-  hasLimits: boolean,
-): string {
-  if (action !== "transaction")
-    return "The owner asked for information only and has not asked for anything to be agreed.";
-  return `The owner asked for this to be arranged, so what they asked for may be agreed on this call. ${
-    hasLimits
-      ? "They set limits, so every price, fee and replacement is theirs to decide."
-      : "A deposit, a card guarantee, a cancellation charge, an unexpected fee or a replacement is theirs to decide."
-  }`;
-}
-
+const callbackWords: CallLanguageCatalog<{
+  changed: string;
+  information: string;
+  arrange: string;
+  limited: string;
+  extra: string;
+}> = {
+  en: {
+    changed: "The owner has changed this during the call. It replaces every earlier version.",
+    information:
+      "The owner asked for information only and has not asked for anything to be agreed.",
+    arrange:
+      "The owner asked for this to be arranged, so what they asked for may be agreed on this call.",
+    limited: "They set limits, so every price, fee and replacement is theirs to decide.",
+    extra:
+      "A deposit, a card guarantee, a cancellation charge, an unexpected fee or a replacement is theirs to decide.",
+  },
+  "es-ES": {
+    changed:
+      "Quien te hizo el encargo lo ha cambiado durante la llamada. Esta versión sustituye a todas las anteriores.",
+    information: "Solo te han pedido información, sin acordar nada.",
+    arrange:
+      "Te han pedido que lo gestiones, así que puedes acordar lo que te han pedido en esta llamada.",
+    limited:
+      "Quien te hizo el encargo ha puesto límites y decide sobre cada precio, cargo o alternativa.",
+    extra:
+      "Quien te hizo el encargo decide si acepta un anticipo, una tarjeta como garantía, un cargo por cancelación, un gasto imprevisto o una alternativa.",
+  },
+  "it-IT": {
+    changed:
+      "Chi ti ha affidato l’incarico l’ha modificato durante la chiamata. Questa versione sostituisce tutte le precedenti.",
+    information: "Ti hanno chiesto solo informazioni, senza prendere accordi.",
+    arrange:
+      "Ti hanno chiesto di occupartene, quindi in questa chiamata puoi concordare quanto richiesto.",
+    limited:
+      "Chi ti ha affidato l’incarico ha fissato dei limiti e decide su ogni prezzo, costo o alternativa.",
+    extra:
+      "Spetta a chi ti ha affidato l’incarico decidere se accettare un acconto, una carta a garanzia, una penale di cancellazione, una spesa imprevista o un’alternativa.",
+  },
+};
 /** What the errand's calls may have left standing, now that another one has ended. */
 function standingAfterCall(
   { brief, commitmentLocked }: PhoneErrandRecord,
@@ -3371,11 +3397,12 @@ export class OutboundErrandOrchestrator {
   goalCallCorrection(phoneSessionId: string, placed = "") {
     if (isGoalCall(placed)) return this.#options.goalCalls?.correction(placed);
     const told = this.#inboundCallbacksBySessionId.get(phoneSessionId)?.told.values() ?? [];
-    const said = [...told].flatMap((about) => about.said ?? []).join("\n");
+    const changes = [...told].filter((about) => about.said);
+    const said = changes.map((about) => about.said).join("\n");
     if (said)
       return {
         revision: said,
-        brief: `The owner has changed this during the call. It replaces every earlier version.\n${said}`,
+        brief: `${callbackWords[changes[0]!.language].changed}\n${said}`,
       };
   }
 
@@ -5025,12 +5052,17 @@ export class OutboundErrandOrchestrator {
         : asked;
     // What a goal's limits leave to the owner is in its own terms.
     const hasLimits = !goalNow && hasPolicyLimits(policy);
+    const words = callbackWords[language];
+    const allowed =
+      mandate?.action === "transaction"
+        ? words.arrange + " " + (hasLimits ? words.limited : words.extra)
+        : words.information;
     const charges =
       mandate?.action === "transaction" && !hasLimits ? [ORDINARY_CHARGES[language]] : [];
     return {
       mandate,
       // A goal's own terms say what fits, as on a call that is placed for it.
-      terms: [allowedOnCallBack(mandate?.action, hasLimits), ...(goalNow?.terms ?? charges)],
+      terms: [allowed, ...(goalNow?.terms ?? charges)],
     };
   }
 
@@ -5206,19 +5238,19 @@ export class OutboundErrandOrchestrator {
         return {
           ok: false,
           status: "invalid",
-          note: "Decision unavailable during call wrap-up. Retry when the call finishes.",
+          note: this.#texts(errand).decisionReply.finishing,
         };
       if (live && disposition === "status")
         return {
           ok: false,
           status: "invalid",
-          note: "The venue call is still active. Wait until it ends to request a status call.",
+          note: this.#texts(errand).decisionReply.active,
         };
       if (!live && (!disposition || (disposition !== "cancel" && instruction.length > 380)))
         return {
           ok: false,
           status: "invalid",
-          note: "Use Yes to authorize a follow-up call or No to cancel. No call was placed.",
+          note: this.#texts(errand).decisionReply.choice,
         };
       const tooLate =
         !live && disposition === "resume" && isReplyTo(pending, request)
@@ -5230,7 +5262,13 @@ export class OutboundErrandOrchestrator {
         return { ok: true, status: "expired", card, errandId: errand.errandId, note: tooLate };
       }
     }
-    const response = this.#store.answerDecisionCard(sanitizedRequest, nowIso);
+    const response = this.#store.answerDecisionCard(
+      sanitizedRequest,
+      nowIso,
+      this.#ownerLocale(
+        (pending?.errandId ? this.#store.getErrand(pending.errandId) : undefined) ?? {},
+      ),
+    );
     if (response.status !== "accepted" || !response.card) return this.#withLateNote(response);
     const card = response.card;
 
@@ -6072,19 +6110,28 @@ export class OutboundErrandOrchestrator {
   }
 
   /** Before a later call is promised to the owner: says why not when its model cannot run. */
-  async #withholdFollowup({ errandId, state, updatedAt }: PhoneErrandRecord) {
+  async #withholdFollowup(before: PhoneErrandRecord) {
+    const { errandId, state, updatedAt } = before;
     const chosen = await this.#options.businessCallModel?.();
     const current = this.#store.getErrand(errandId);
     if (current?.state !== state || current.updatedAt !== updatedAt)
-      return { resumed: false, action: "ignored" as const, note: "The errand changed meanwhile." };
+      return {
+        resumed: false,
+        action: "ignored" as const,
+        note: this.#texts(before).decisionReply.changed,
+      };
     if (!chosen || !("refused" in chosen)) return;
+    const { model, why, effort } = chosen.because;
+    const locale = this.#ownerLocale(before) ?? "en";
+    const { noModel, whyNoModel } = errandTexts(locale).inbox;
+    const explanation = locale !== "en" ? noModel(whyNoModel[why](model, effort)) : chosen.refused;
     this.#store.updateErrand(errandId, {
       state: "awaiting_owner_input",
       nextRetryAt: null,
-      pendingQuestion: chosen.refused,
+      pendingQuestion: explanation,
       updatedAt: this.#now().toISOString(),
     });
-    return { resumed: false, action: "ignored" as const, note: chosen.refused };
+    return { resumed: false, action: "ignored" as const, note: explanation };
   }
 
   /**

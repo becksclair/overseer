@@ -183,7 +183,9 @@ test.each(SUPPORTED_VOICE_LOCALES.filter((language) => language !== "en"))(
         expect(label).not.toBe(englishLabel);
         // A single number can be a word.
         const factsOf = (text: string) => (text.match(facts) ?? []).filter((fact) => fact !== "1");
-        expect(factsOf(value)).toEqual(factsOf(englishValue));
+        if (englishValue.startsWith("€"))
+          expect(value.replace(/\s/g, " ")).toBe(englishValue.slice(1).replace(".", ",") + " €");
+        else expect(factsOf(value)).toEqual(factsOf(englishValue));
         // Whatever is not a fact alone is in words of that language.
         if (/\p{L}{4}/u.test(englishValue.replace(facts, ""))) expect(value).not.toBe(englishValue);
       });

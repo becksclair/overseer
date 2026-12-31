@@ -25,6 +25,20 @@ const NADA_ACORDADO = "En esta llamada no se acordó, reservó ni pidió nada.";
 
 /** What Overseer itself writes around the words of a call, for the owner to read. */
 const EN = {
+  decisionReply: {
+    missing: "Decision card not found.",
+    already: "Decision reply already recorded for this request.",
+    answered: "Decision card was already answered.",
+    newer: "Decision card has been superseded by a newer revision.",
+    expired: "Decision card has expired.",
+    stale: "Decision card revision or nonce is stale.",
+    noText: "Free-text replies are not enabled for this decision card.",
+    other: "Provide instructions for Other.",
+    finishing: "Decision unavailable during call wrap-up. Retry when the call finishes.",
+    active: "The venue call is still active. Wait until it ends to request a status call.",
+    choice: "Use Yes to authorize a follow-up call or No to cancel. No call was placed.",
+    changed: "The errand changed meanwhile.",
+  },
   report: {
     summary: "Outbound call summary",
     callback: "Callback update",
@@ -472,6 +486,20 @@ const EN = {
 export type ErrandTexts = typeof EN;
 
 const ES: ErrandTexts = {
+  decisionReply: {
+    missing: "No encuentro la tarjeta.",
+    already: "Ya se había guardado tu respuesta.",
+    answered: "Ya has respondido a esta tarjeta.",
+    newer: "Hay una versión más reciente de esta tarjeta.",
+    expired: "Esta tarjeta ha caducado.",
+    stale: "La tarjeta ha cambiado. Actualízala para responder.",
+    noText: "Esta tarjeta no admite respuestas de texto libre.",
+    other: "Si eliges «Otra», escribe qué quieres que haga.",
+    finishing: "Estoy terminando la llamada. Vuelve a intentarlo cuando cuelgue.",
+    active: "Sigo al teléfono. Espera a que termine para pedirme que llame a consultar cómo va.",
+    choice: "Elige «Sí» para que vuelva a llamar o «No» para cancelar. No he llamado.",
+    changed: "El encargo ha cambiado mientras tanto.",
+  },
   report: {
     summary: "Resumen de la llamada",
     callback: "Han devuelto la llamada",
@@ -907,6 +935,21 @@ const ES: ErrandTexts = {
 };
 
 const IT: ErrandTexts = {
+  decisionReply: {
+    missing: "Non trovo la scheda.",
+    already: "La tua risposta era già stata registrata.",
+    answered: "Hai già risposto a questa scheda.",
+    newer: "C’è una versione più recente di questa scheda.",
+    expired: "Questa scheda è scaduta.",
+    stale: "La scheda è cambiata. Aggiornala per rispondere.",
+    noText: "Questa scheda non accetta risposte libere.",
+    other: "Se scegli «Altro», scrivi cosa vuoi che faccia.",
+    finishing: "Sto chiudendo la chiamata. Riprova quando ho finito.",
+    active:
+      "Sono ancora al telefono. Aspetta che finisca prima di chiedermi di richiamare per avere aggiornamenti.",
+    choice: "Scegli «Sì» per farmi richiamare o «No» per annullare. Non ho chiamato.",
+    changed: "Nel frattempo l’incarico è cambiato.",
+  },
   report: {
     summary: "Resoconto della chiamata",
     callback: "Hanno richiamato",

@@ -962,3 +962,91 @@ const MESSAGE_CLOSED: Readonly<Record<CardClosed, Words>> = {
       "Hai dato il via libera, ma il messaggio non è partito. Va preparato di nuovo. Potresti ancora trovare la bozza nell’app.",
   },
 };
+
+export const cardRefusals = {
+  gone: {
+    en: "This card is no longer available",
+    "es-ES": "Esta tarjeta ya no está disponible.",
+    "it-IT": "Questa scheda non è più disponibile.",
+  },
+  question: {
+    en: "This question cannot be answered on this device",
+    "es-ES": "No puedes responder a esta pregunta desde este dispositivo.",
+    "it-IT": "Non puoi rispondere a questa domanda da questo dispositivo.",
+  },
+  thread: {
+    en: "No committed receipt yet. Check the thread before retrying.",
+    "es-ES": "Aún no hay confirmación. Mira el hilo antes de volver a intentarlo.",
+    "it-IT": "Non c’è ancora conferma. Controlla la conversazione prima di riprovare.",
+  },
+  card: {
+    en: "No committed receipt yet. Check the card before retrying.",
+    "es-ES": "Aún no hay confirmación. Mira la tarjeta antes de volver a intentarlo.",
+    "it-IT": "Non c’è ancora conferma. Controlla la scheda prima di riprovare.",
+  },
+  original: {
+    en: "This card can only be answered on the device that asked",
+    "es-ES": "Solo puedes responder en el dispositivo donde surgió la pregunta.",
+    "it-IT": "Puoi rispondere solo dal dispositivo da cui è partita la domanda.",
+  },
+  task: {
+    en: "This card belongs to another task",
+    "es-ES": "Esta tarjeta es de otra tarea.",
+    "it-IT": "Questa scheda riguarda un’altra attività.",
+  },
+  unavailable: {
+    en: "No such card is available",
+    "es-ES": "Esa tarjeta no está disponible.",
+    "it-IT": "Quella scheda non è disponibile.",
+  },
+  stop: {
+    en: "This device cannot stop that",
+    "es-ES": "No puedes parar eso desde este dispositivo.",
+    "it-IT": "Non puoi fermarlo da questo dispositivo.",
+  },
+  answer: {
+    en: "This device cannot answer that card",
+    "es-ES": "No puedes responder a esa tarjeta desde este dispositivo.",
+    "it-IT": "Non puoi rispondere a quella scheda da questo dispositivo.",
+  },
+  stale: {
+    en: "Draft is stale or unavailable",
+    "es-ES": "El borrador ha cambiado o ya no está disponible.",
+    "it-IT": "La bozza è cambiata o non è più disponibile.",
+  },
+  revision: {
+    en: "Draft revision is stale",
+    "es-ES": "Hay una versión más reciente del borrador.",
+    "it-IT": "C’è una versione più recente della bozza.",
+  },
+  expired: {
+    en: "Draft expired",
+    "es-ES": "El borrador ha caducado.",
+    "it-IT": "La bozza è scaduta.",
+  },
+  unchanged: {
+    en: "Edit does not change the draft",
+    "es-ES": "No has cambiado nada en el borrador.",
+    "it-IT": "Non hai cambiato nulla nella bozza.",
+  },
+  receipt: {
+    en: "Draft has no committed receipt",
+    "es-ES": "Aún no hay confirmación para este borrador.",
+    "it-IT": "Non c’è ancora conferma per questa bozza.",
+  },
+  answered: {
+    en: "Draft was already answered",
+    "es-ES": "Ya has respondido a este borrador.",
+    "it-IT": "Hai già risposto a questa bozza.",
+  },
+  closed: {
+    en: "Nothing was done. This card is not open any more.",
+    "es-ES": "No se ha hecho nada. Esta tarjeta ya está cerrada.",
+    "it-IT": "Non ho fatto nulla. Questa scheda è già chiusa.",
+  },
+  approval: {
+    en: "Plugin approval is stale or unavailable",
+    "es-ES": "La solicitud de aprobación ha cambiado o ya no está disponible.",
+    "it-IT": "La richiesta di approvazione è cambiata o non è più disponibile.",
+  },
+} satisfies Record<string, Words>;

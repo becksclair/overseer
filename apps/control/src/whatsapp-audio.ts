@@ -1,3 +1,4 @@
+import { ownerLanguage } from "./card-language.ts";
 import { z } from "zod";
 import type { PhoneInboxItem, WhatsAppAudio } from "@overseer/protocol";
 import type { Ledger } from "./ledger.ts";
@@ -221,7 +222,10 @@ export class WhatsAppAudioReader {
       this.#attempts.set(item.itemId, { failures: 0, at: Infinity });
       return undefined;
     }
-    const summary = item.summary.replace(/audio$/, messageLabel(message));
+    const summary = item.summary.replace(
+      /audio$/,
+      messageLabel(message, ownerLanguage(this.#ledger)),
+    );
     this.#ledger.phoneErrands.setWhatsAppAudio(item.itemId, audio, summary);
     return audio;
   }
