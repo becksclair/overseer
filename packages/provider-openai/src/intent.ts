@@ -6850,8 +6850,14 @@ export function createErrandJudge(options: DecisionsOptions): ErrandJudge {
             : {}),
         };
       }
+      // She may have heard more of the greeting than the transcript caught before she hung up.
+      const likelyVoicemail =
+        saidNothing &&
+        !!assistantHangupReason &&
+        verdict.choice === "voicemail" &&
+        verdict.confidence >= 0.5;
       const grounded =
-        (verdict.confidence >= 0.75 || booked || nothingStands) &&
+        (verdict.confidence >= 0.75 || booked || nothingStands || likelyVoicemail) &&
         turns[evidence] &&
         (turns[evidence]!.speaker === "venue" || outcome === "possible");
       // Only a confident "none" clears the call. Any other doubtful answer is a sign
