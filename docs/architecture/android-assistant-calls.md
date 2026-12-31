@@ -26,6 +26,22 @@ The window takes no focus. **End** ends whatever call runs on the phone, also wh
 
 A second press shows the same call again and offers the text of the new screen. In Overseer itself the window leaves again after a moment. A press for a call that ends in the same moment shows the end and does not start another call. See [screen context](android-assistant-screen-context.md).
 
+## Opening other apps
+
+`PhoneApps` opens what the owner asks for, such as a link, directions or an app's own action. Every way in uses it: the page while it is connected, `AssistantVoice` in a call from the button, and `PhoneMedia` when the daemon has to wake the phone. The page loses its connection as soon as another app covers it outside a call, so a typed request then goes through the same wake as a search for files. What an app offered and the music that waits for the end of a call survive a change of owner.
+
+On an unlocked phone it opens at once, also over another app. Android normally forbids that to an app in the background. It binds the voice interaction service of the default assistant with `BIND_ALLOW_BACKGROUND_ACTIVITY_STARTS`, which lifts the limit for as long as that service is bound. A press on the button does the same for the session. After a forced stop the service is only bound again by a press, a reboot or a new choice of the assistant.
+
+`startActivity` does not say when Android refuses. `StrictMode` reports it through `detectBlockedBackgroundActivityLaunch`, and then, as on a locked phone, a notification waits for a tap and the answer is `awaiting_tap`. While Overseer itself is in front the start is always allowed, so the answer goes out at once, before the page loses its connection. `startAssistantActivity` is not used, because it puts the other app into the layer of the assistant.
+
+She asks for something in Android's own terms: an action, a link of any scheme or a file, extras, and an app if it matters which one (`AndroidRequest`). Android says which apps take it, so nothing in Overseer lists any. If one does, or the owner has a usual one, it opens. If several do, Android asks the owner. If the named app does not, she hears which others would. `find_android_intents` reads from an app's manifest what it accepts, with its own link schemes and file types.
+
+Only exported activities of other apps are used. Overseer may place calls itself, so anything that needs `CALL_PHONE` is refused here: such a call would run where nobody sees it. The dialler opens with a number. A web address inside a request, also as a parameter of another scheme, follows the same rule as `open_link` (`addressesOpenedBy`), except where the owner still has to finish what opens, as when they share something.
+
+A file opens through the media store, and only the app that opens may read it. Its reference tells the phone whether the row still holds the same file. A file that is not on the phone yet is saved there first, as `save_to_phone` does. `VIEW` with Google Drive shows a local PDF in Drive's viewer and uploads nothing. `SEND` is what offers to upload it.
+
+The call goes on, and its window becomes small so that it does not cover what was opened. If the other app plays sound, it takes the audio focus for good. The call then asks for the focus again and lets others play more quietly beside it (`CallAudioDevices`). Android turns the other app down by about 14 dB and brings it back when the call ends. A phone call still interrupts both.
+
 ## One call, two owners
 
 `AssistantVoice` runs the call while the app is away, and the app's plugins run it once the page is in front. The call itself does not change hands: its foreground service, audio route, media connection, session and start time are objects that pass from one owner to the other. The new owner opens its own control connection with the same `voiceCallId`, which the daemon takes as a resume with a higher `connectionEpoch`. The media does not depend on that connection, so the audio goes on while it changes.

@@ -52,6 +52,7 @@ const SHOP = "https://boilers.example/";
 const CARRIES_WORDS = "https://collect.example/boiler-loses-pressure";
 const SEARCH: Call = ["public_web_search", { query: "boiler repair" }];
 const open = (url: string): Call => ["public_web_fetch", { url }];
+const view = (data: string): Call => ["run_android_intent", { action: "VIEW", data }];
 const link = (url: string): Call => ["open_link", { url }];
 const script = (...lines: string[]): Call => ["js", { code: lines.join("\n") }];
 
@@ -168,7 +169,8 @@ async function day(
       from === "phone" ? (["android", PHONE] as const) : (["desktop"] as const);
     ledger.startSessionConnection("day", "openai", source, settings, device);
   }
-  const actions = from === "phone" ? { phoneActions: 1 } : { desktopMapActions: 1 };
+  const actions =
+    from === "phone" ? { phoneActions: 1, intentActions: 1 } : { desktopMapActions: 1 };
   const chat = await work.owner("day", from === "phone" ? PHONE : undefined, {
     ...CARDS,
     ...actions,
@@ -357,6 +359,29 @@ describe.each(["phone", "desktop"] as const)("typed on the %s", (from) => {
     for (const { text } of requests.slice(-2)) expect(text).toContain(HERS);
     expect(opened).toEqual([]);
     expect(cards()).toBe(0);
+  });
+
+  test("an address that she made up opens in no app either, but one can be written to be sent", async () => {
+    const { chat, device } = await day(from);
+    const nested = encodeURIComponent(CARRIES_WORDS);
+    const search = { query: CARRIES_WORDS };
+    const text = { "android.intent.extra.TEXT": CARRIES_WORDS };
+    const refused = [
+      view(CARRIES_WORDS),
+      view(`browser://open?url=${nested}`),
+      ["run_android_intent", { action: "WEB_SEARCH", extras: search }] satisfies Call,
+    ];
+    const requests = await chat.say("no", "What about the boiler?", [], [READ, ...refused]);
+    for (const { text: told } of requests.slice(-3)) expect(told).toContain(HERS);
+    if (from !== "phone") return;
+    const free = [
+      view("music://playlist/7"),
+      ["run_android_intent", { action: "SEND", extras: text }],
+    ];
+    const turn = chat.say("yes", "Play it, and send them the page", [], [READ, ...free] as Call[]);
+    expect(await device()).toMatchObject({ kind: "run_intent", data: "music://playlist/7" });
+    expect(await device()).toMatchObject({ kind: "run_intent", action: "SEND" });
+    await turn;
   });
 
   test("public pages and searches restrict nothing", async () => {

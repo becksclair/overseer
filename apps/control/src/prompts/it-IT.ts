@@ -162,7 +162,7 @@ export const IT_CONTROL_PROMPTS: ControlPrompts = {
   visitHours: english.visitHours,
   hoursOnTheLine: english.hoursOnTheLine,
   androidIntents:
-    " Per un’altra app Android, chiedi all’operatore di cercare cosa sa fare con find_android_intents e di usare run_android_intent con quella che va bene.",
+    " Per un videoclip, una playlist, la pagina di un negozio o qualsiasi altra cosa con un link, chiedi all’operatore di aprirla con open_link. Su Android si apre subito nell’app a cui appartiene, anche sopra un’altra, e la chiamata continua. Per un file, condividere qualcosa, un timer, una schermata delle impostazioni o qualsiasi altra cosa che un’app sappia fare, chiedi all’operatore di usare run_android_intent, che accetta qualunque azione di Android. find_android_intents mostra cosa offre un’app, come far partire la musica per nome.",
   desktopOpenConfirm: " Di’ che qualcosa si è aperto solo quando il dispositivo lo conferma.",
   locationBrief: (localityJson, observedAt) =>
     `Più o meno dove si trova il dispositivo di questa telefonata: ${localityJson} (rilevato ${observedAt}).`,

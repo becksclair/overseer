@@ -1,8 +1,10 @@
 import type { ServerWebSocket } from "bun";
+import { z } from "zod";
 import { isCoordinates } from "./phone-places.ts";
 import {
   isIntentCandidateId,
   shortText,
+  type AcceptedIntent,
   type CallMotion,
   type IntentCandidate,
   type MotionActivity,
@@ -72,7 +74,21 @@ export function parseCallMotion(value: unknown, now = Date.now()): CallMotion | 
   };
 }
 
-function phoneResult(value: unknown, kind: PhoneAction["kind"]): PhoneResult {
+const isApps = (value: unknown): value is NonNullable<PhoneResult["apps"]> =>
+  z.array(z.strictObject({ app: z.string(), label: z.string() })).safeParse(value).success;
+const texts = z.array(z.string());
+const accepted = z.strictObject({
+  actions: texts,
+  schemes: texts.optional(),
+  hosts: texts.optional(),
+  paths: texts.optional(),
+  types: texts.optional(),
+});
+const isAccepted = (value: unknown): value is AcceptedIntent[] =>
+  z.array(accepted).safeParse(value).success;
+
+/** What a phone answered, as far as it can be true for this kind of action. */
+export function phoneResult(value: unknown, kind: PhoneAction["kind"]): PhoneResult {
   if (value && typeof value === "object" && "status" in value) {
     const result = value as PhoneResult;
     if (
@@ -86,6 +102,7 @@ function phoneResult(value: unknown, kind: PhoneAction["kind"]): PhoneResult {
       return {
         status: result.status,
         ...(typeof result.message === "string" ? { message: result.message.slice(0, 320) } : {}),
+        ...(isApps(result.apps) && { apps: result.apps }),
       };
     }
     if (kind === "find_intents" && result.status === "intents") {
@@ -104,7 +121,13 @@ function phoneResult(value: unknown, kind: PhoneAction["kind"]): PhoneResult {
         const { id, app, label, description, action } = candidate;
         candidates.push({ id, app, label, description, action });
       }
-      return { status: "intents", candidates };
+      const { accepts, acceptsNotShown } = result;
+      return {
+        status: "intents",
+        candidates,
+        ...(isAccepted(accepts) && { accepts }),
+        ...(Number.isInteger(acceptsNotShown) && acceptsNotShown! > 0 && { acceptsNotShown }),
+      };
     }
     if (kind === "local_context" && result.status === "local_context") {
       const rawLocality = typeof result.locality === "string" ? result.locality.trim() : "";

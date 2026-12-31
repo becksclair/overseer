@@ -41,6 +41,20 @@ public class PhoneActionTest {
     }
 
     @Test
+    public void anAppIsAskedInAndroidsOwnTerms() throws Exception {
+        var run = new JSONObject().put("kind", "run_intent").put("action", "VIEW")
+            .put("file", "phone-file:" + UUID.randomUUID() + "/18/ROLXZPixd28y").put("app", "Drive");
+        var asked = parse(run).intentRequest().android();
+        assertEquals("android.intent.action.VIEW", asked.action());
+        assertEquals(new AndroidRequest.FileOnPhone(18, "ROLXZPixd28y"), asked.file());
+        assertEquals("android.settings.WIFI_SETTINGS",
+            parse(run.put("action", "android.settings.WIFI_SETTINGS")).intentRequest().android().action());
+        assertThrows(IllegalArgumentException.class, () -> parse(run.put("file", "/sdcard/Download/a.pdf")));
+        run.remove("file");
+        assertThrows(IllegalArgumentException.class, () -> parse(run.put("component", "example/.Private")));
+    }
+
+    @Test
     public void openLinkPreservesExactHttpsDestination() throws Exception {
         String url = "https://example.org/a%2Fb?x=a%26b#anchor";
         PhoneAction action = parse(new JSONObject().put("kind", "open_link").put("url", url));

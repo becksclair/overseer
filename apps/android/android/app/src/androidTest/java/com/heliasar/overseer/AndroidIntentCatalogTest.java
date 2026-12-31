@@ -10,6 +10,8 @@ import android.provider.MediaStore;
 import android.util.Xml;
 import androidx.test.platform.app.InstrumentationRegistry;
 import java.io.StringReader;
+import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import org.junit.Test;
 
@@ -18,7 +20,7 @@ public class AndroidIntentCatalogTest {
     public void searchWithTwoMatchingActivitiesTargetsTheSelectedApp() {
         var instrumentation = InstrumentationRegistry.getInstrumentation();
         String pkg = instrumentation.getContext().getPackageName();
-        var choices = AndroidIntentCatalog.find(instrumentation.getTargetContext(), pkg, "search");
+        var choices = AndroidIntentCatalog.find(instrumentation.getTargetContext(), Map.of(pkg, "Test"), "search");
         var search = choices.stream().filter(candidate -> candidate.action().equals("search")).findFirst().orElseThrow();
         assertEquals(pkg, search.intent("hello", null, null).getComponent().getPackageName());
     }
@@ -43,6 +45,28 @@ public class AndroidIntentCatalogTest {
         parser.setInput(new StringReader(xml));
         assertEquals(Set.of("https://example.net/my-collection/tracks", "https://example.org/library"),
             AndroidIntentCatalog.advertisedLinks(parser));
+    }
+
+    @Test
+    public void whatAnAppAcceptsIncludesItsOwnLinksFileTypesAndActions() throws Exception {
+        String standard = "<category android:name='android.intent.category.DEFAULT'/>";
+        String xml = "<manifest xmlns:android='http://schemas.android.com/apk/res/android'><application>"
+            + "<activity><intent-filter><action android:name='android.intent.action.VIEW'/>" + standard
+            + "<data android:scheme='music' android:host='playlist' android:pathPrefix='/mine'/>"
+            + "<data android:mimeType='application/pdf'/></intent-filter>"
+            + "<intent-filter><action android:name='example.TUNE'/></intent-filter></activity>"
+            + "<activity android:permission='example.LOCKED'><intent-filter><action android:name='example.LOCKED'/>"
+            + standard + "</intent-filter></activity>"
+            + "<activity><intent-filter><action android:name='example.TIMER'/>" + standard
+            + "</intent-filter></activity></application></manifest>";
+        var parser = Xml.newPullParser();
+        parser.setInput(new StringReader(xml));
+        var accepted = AndroidIntentCatalog.accepted(parser, null, permission -> permission == null);
+        assertEquals(List.of(
+            new AndroidIntentCatalog.Accepted(Set.of("VIEW"), Set.of("music"), Set.of("playlist"),
+                Set.of("/mine*"), Set.of("application/pdf")),
+            new AndroidIntentCatalog.Accepted(Set.of("example.TIMER"), Set.of(), Set.of(), Set.of(), Set.of())
+        ), accepted);
     }
 
     @Test

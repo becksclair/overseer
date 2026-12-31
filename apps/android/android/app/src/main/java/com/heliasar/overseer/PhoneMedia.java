@@ -21,18 +21,26 @@ import android.os.ParcelFileDescriptor;
 import android.provider.MediaStore;
 import android.provider.MediaStore.Files.FileColumns;
 import android.util.Size;
+import com.getcapacitor.JSObject;
 import java.io.ByteArrayOutputStream;
 import java.io.FilterInputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Base64;
 import java.util.Comparator;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.function.BooleanSupplier;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -82,6 +90,7 @@ final class PhoneMedia {
     private static final String DOWNLOADS = "Download";
     private static final String SCREENSHOTS = "Screenshots";
     private static final int KEPT_ANSWERS = 32;
+    private static final int ACT_SECONDS = 15;
 
     /** With the request, the file that was saved for it. The app can end before the computer hears of it. */
     private static final String SAVED = "saved:";
@@ -200,6 +209,7 @@ final class PhoneMedia {
                     case "find" -> find(app, ask);
                     case "open" -> open(app, ask, computer);
                     case "save" -> save(app, ask, computer);
+                    case "act" -> act(app, ask);
                     default -> throw new Failed("failed");
                 };
             } catch (Failed failed) {
@@ -214,6 +224,21 @@ final class PhoneMedia {
         }
         computer.send("/files/answer", "POST", answer);
         return isNew;
+    }
+
+    /** What the app does at once while it is connected. Outside a call it loses that behind another app. */
+    private static JSONObject act(Context app, JSONObject ask) throws Exception {
+        PhoneAction action = PhoneAction.parse(ask.getString("id"), ask.getJSONObject("action"));
+        if (!PhoneApps.handles(action)) throw new Failed("failed");
+        String session = ask.getString("sessionId");
+        var done = new CompletableFuture<JSObject>();
+        app.getMainExecutor().execute(() -> PhoneApps.of(app).run(
+            session, AssistantVoice.runningCall(), action, () -> true, done::complete));
+        try {
+            return new JSONObject().put("kind", "acted").put("result", done.get(ACT_SECONDS, TimeUnit.SECONDS));
+        } catch (TimeoutException silent) {
+            throw new Failed("failed");
+        }
     }
 
     /** What the owner's switches and Android leave to be seen. Pictures in Downloads are both. */
@@ -382,6 +407,46 @@ final class PhoneMedia {
         float[] place = places && isVisual(type) ? place(app, id, type) : null;
         if (place != null) file.put("latitude", place[0]).put("longitude", place[1]);
         return file;
+    }
+
+    /** What another app needs to open a file of this phone. */
+    record Shown(Uri uri, String type) {}
+
+    /**
+     * The owner asked for this one to be opened, so their switches for what the computer sees do not
+     * count. Nothing if it is gone, or if its row holds another file now.
+     */
+    static Shown forAnotherApp(Context app, AndroidRequest.FileOnPhone wanted) throws JSONException {
+        try (Cursor row = query(app, THERE + " AND " + FileColumns._ID + "=?", "" + wanted.id())) {
+            if (!row.moveToFirst()) return null;
+            JSONObject file = describe(row);
+            if (!fingerprint(file.getString("name"), file.getLong("bytes"), file.optString("addedAt", null))
+                .equals(wanted.fingerprint())) return null;
+            // Galleries know their own collection better than the one of all files.
+            Uri store = switch (row.getInt(11)) {
+                case FileColumns.MEDIA_TYPE_IMAGE -> MediaStore.Images.Media.EXTERNAL_CONTENT_URI;
+                case FileColumns.MEDIA_TYPE_VIDEO -> MediaStore.Video.Media.EXTERNAL_CONTENT_URI;
+                case FileColumns.MEDIA_TYPE_AUDIO -> MediaStore.Audio.Media.EXTERNAL_CONTENT_URI;
+                default -> store();
+            };
+            return new Shown(ContentUris.withAppendedId(store, wanted.id()), file.getString("type"));
+        }
+    }
+
+    /** As `fingerprintOf` on the computer makes it, from the same JSON. */
+    static String fingerprint(String name, long bytes, String addedAt) {
+        var json = new StringBuilder("[\"");
+        for (char letter : name.toCharArray()) {
+            if (letter == '"' || letter == '\\') json.append('\\').append(letter);
+            else json.append(letter);
+        }
+        json.append("\",").append(bytes).append(',').append(addedAt == null ? "null" : '"' + addedAt + '"').append(']');
+        try {
+            byte[] hash = MessageDigest.getInstance("SHA-256").digest(json.toString().getBytes(StandardCharsets.UTF_8));
+            return Base64.getUrlEncoder().withoutPadding().encodeToString(hash).substring(0, 12);
+        } catch (NoSuchAlgorithmException impossible) {
+            throw new IllegalStateException(impossible);
+        }
     }
 
     private static String iso(Long millis) { return millis == null ? null : Instant.ofEpochMilli(millis).toString(); }

@@ -116,4 +116,12 @@ public class PhoneMediaTest {
         var single = new PhoneMedia.Exactly(new ByteArrayInputStream(sent), 4);
         assertThrows(IOException.class, () -> { while (single.read() >= 0); });
     }
+
+    /** phone-files.test.ts has the same one, because the computer makes them. */
+    @Test
+    public void aReferenceTellsWhichFileItStandsFor() {
+        String name = "Entrada “A” \"B\" \\ ñ.pdf";
+        assertEquals("JDMiQOA_9PNz", PhoneMedia.fingerprint(name, 1200, "2026-12-31T13:08:14Z"));
+        assertEquals("L_D78QHDMe-O", PhoneMedia.fingerprint(name, 1200, null));
+    }
 }

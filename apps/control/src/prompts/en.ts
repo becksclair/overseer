@@ -533,7 +533,7 @@ export const EN_CONTROL_PROMPTS: ControlPrompts = {
   hoursOnTheLine:
     "If you are on the line with the place itself, what it says of its own hours counts, and there is nothing to look up.",
   androidIntents:
-    " For another Android app, ask the operator to discover its actions with find_android_intents and use run_android_intent with a matching candidate.",
+    " For a video clip, a playlist, a shop page or anything else with a link, ask the operator to open it with open_link. On Android it opens straight away in the app it belongs to, also over another app, and the call goes on. For a file, sharing something, a timer, a settings screen or whatever else an app can do, ask the operator to use run_android_intent, which takes any action of Android’s own. find_android_intents shows what an app offers, such as playing music by name.",
   desktopOpenConfirm: " Report an open only when the device confirms it.",
   locationBrief: (localityJson, observedAt) =>
     `Approximate locality of the device on this call: ${localityJson} (observed ${observedAt}).`,

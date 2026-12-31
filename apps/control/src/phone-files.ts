@@ -9,8 +9,10 @@ import type { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
 import { z } from "zod";
 import { NotNow, Refused } from "./closed-places.ts";
+import type { PhoneAction, PhoneResult } from "./device-tools.ts";
 import { heicToJpeg, isHeic } from "./heic.ts";
 import { untilAborted } from "./live-context-briefing.ts";
+import { phoneResult } from "./phone-actions.ts";
 import { folded, hasWords, UNCHANGED } from "./phone-records.ts";
 import { MAX_FILE_BYTES, PAGE_CHARS, textIn, type ReadPhoneFile } from "./worker-files.ts";
 
@@ -70,6 +72,7 @@ export const filesAnswer = z.discriminatedUnion("kind", [
     placesHidden: z.boolean(),
   }),
   z.strictObject({ ...answerId, kind: z.literal("saved"), file: row }),
+  z.strictObject({ ...answerId, kind: z.literal("acted"), result: z.unknown() }),
   z.strictObject({
     ...answerId,
     kind: z.literal("failed"),
@@ -108,7 +111,8 @@ type Query =
       mime: string;
       bytes: number;
       place?: (typeof PLACES)[number];
-    };
+    }
+  | { kind: "act"; sessionId: string; action: PhoneAction };
 type Asked = {
   device: string;
   query: Query & { id: string };
@@ -150,6 +154,8 @@ const reference = z
   .transform((value) => (isPhoneFile(value) ? value.slice(SCHEME.length) : "").split("/"))
   .pipe(z.tuple([z.uuid(), z.string().regex(/^\d{1,16}$/u), z.string().regex(/^[\w-]{12}$/u)]))
   .transform(([device, id, fingerprint]) => ({ device, id: Number(id), fingerprint }));
+/** Which paired device has this file. */
+export const deviceOf = (file: string) => reference.safeParse(file).data?.device;
 const place = z
   .string()
   .transform((value) => value.split("|"))
@@ -234,6 +240,10 @@ export const saveToPhone = {
   validateRawArguments: true,
 } as const;
 export type SaveToPhone = z.infer<typeof saveToPhone.inputSchema>;
+/** What became of each file, with its reference if it is there. */
+export type SavedOnPhone = {
+  files: { saved: boolean | "unknown"; file?: string; why?: string }[];
+};
 /** All of them, for a list that has to name each. */
 export const phoneFileReadNames: ReadonlySet<string> = new Set([
   findPhoneFilesTool.name,
@@ -291,7 +301,15 @@ export function forgetPhoneFiles(database: Database, deviceId: string) {
   database.query("DELETE FROM phone_file_access WHERE device_id = ?").run(deviceId);
 }
 
-class NotReached extends NotNow {}
+class NotReached extends NotNow {
+  constructor(
+    message: string,
+    /** The phone had taken it up, so it may have done it. */
+    readonly isTaken = false,
+  ) {
+    super(message);
+  }
+}
 
 /**
  * The gallery, the downloads and the other shared files of each paired phone. None of them is kept
@@ -460,7 +478,7 @@ export class PhoneFiles {
       const answer = await (signal ? untilAborted(promise, signal) : promise);
       if ("why" in answer && !("kind" in answer)) {
         if (asked.isFetched) return { kind: "unconfirmed" } as const;
-        throw new NotReached(answer.why);
+        throw new NotReached(answer.why, asked.isTaken);
       }
       if (answer.kind === "failed")
         throw new (answer.why === "failed" ? NotNow : Refused)(FAILURES[answer.why]);
@@ -598,6 +616,39 @@ export class PhoneFiles {
     return { ...file, name: `${file.name}.jpg`, mime: "image/jpeg", bytes: Buffer.from(jpeg) };
   };
 
+  /**
+   * Has a phone do what it would do at once if its app were open. Undefined if no phone could be
+   * asked, or if its app is from before it could do this.
+   */
+  async act(
+    action: PhoneAction,
+    { sessionId, device, signal }: { sessionId: string; device?: string; signal?: AbortSignal },
+  ): Promise<(PhoneResult & { deviceId: string }) | undefined> {
+    const phones = this.#phones();
+    const wanted = device ? [device] : this.ownersPhones(sessionId);
+    const phone = wanted
+      .map((id) => phones.find((paired) => paired.id === id))
+      .find((paired) => paired && paired.files !== null);
+    if (!this.push || !phone?.token) return;
+    const deviceId = phone.id;
+    try {
+      const answer = await this.#ask(phone, { kind: "act", sessionId, action }, signal);
+      if (answer.kind !== "acted") return;
+      return { ...phoneResult(answer.result, action.kind), deviceId };
+    } catch (error) {
+      if (error instanceof NotReached)
+        return {
+          status: "unavailable",
+          message: error.message,
+          ...(error.isTaken && { uncertain: true }),
+          deviceId,
+        };
+      // An app that does not know this says that it could not do it.
+      if (error instanceof Refused) return;
+      throw error;
+    }
+  }
+
   /** Puts files on a phone and says of each what the phone confirmed. */
   async save(
     files: readonly { name: string; mime: string; bytes: Uint8Array }[],
@@ -626,7 +677,7 @@ export class PhoneFiles {
           if (answer.kind === "saved") return { saved: true, ...this.#about(phone, answer.file) };
           return {
             name,
-            saved: "unknown",
+            saved: "unknown" as const,
             why: "The phone took the file but did not confirm that it saved it. find_phone_files can tell whether it is there.",
           };
         } catch (error) {
