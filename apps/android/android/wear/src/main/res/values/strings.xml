@@ -1,14 +1,8 @@
 <resources>
     <string name="app_name">Overseer</string>
-    <string name="threads">Threads</string>
-    <string name="change_thread">Change thread</string>
-    <string name="find_threads">Getting threads from phone…</string>
-    <string name="phone_unavailable">Threads unavailable</string>
+    <string name="connecting_phone">Connecting to phone…</string>
+    <string name="phone_unavailable">Phone unavailable</string>
     <string name="phone_unavailable_detail">Check that your paired phone is nearby and Overseer is installed.</string>
-    <string name="no_threads">No threads yet</string>
-    <string name="no_threads_detail">Start a thread in Overseer on your phone.</string>
-    <string name="refresh">Refresh threads</string>
-    <string name="load_older">Load older threads</string>
     <string name="retry">Try again</string>
     <string name="start_call">Start call</string>
     <string name="end_call">End call</string>
@@ -26,9 +20,7 @@
     <string name="no_messages">No messages yet</string>
     <string name="no_messages_detail">Messages from this conversation will appear here.</string>
     <string name="load_older_messages">Load older</string>
-    <string name="refresh_messages">Refresh</string>
     <string name="messages_unavailable">Could not load messages.</string>
     <string name="you">You</string>
-    <string name="overseer_avatar">Overseer</string>
     <string name="user_avatar">You</string>
 </resources>

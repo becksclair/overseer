@@ -204,11 +204,11 @@ QEMU_AUDIO_DRV=wav QEMU_WAV_PATH="$PWD/qemu_out.wav" "$ANDROID_HOME/emulator/emu
   -allow-host-audio -no-window -no-snapshot
 ```
 
-From the repository root, select the running watch in the Device panel, open Overseer, and choose a phone thread. Arm the speaker recorder, then start the call on the watch:
+From the repository root, select the running watch in the Device panel, open Overseer and check the assistant’s name. Arm the speaker recorder, then start the call on the watch:
 
 ```bash
 bun run android:voice:audio --device "$WATCH_SERIAL" --wav-microphone "$QA_AUDIO_DIR/qemu_in.wav" \
   --say "What is twenty-three plus nineteen? Please give just the number."
 ```
 
-The driver starts the utterance after the greeting and writes both the caller reference and guest speaker mix to the evidence directory. Verify the **speaker** channel against the expected answer and check the same selected session's `UserTurnFinal` and `AssistantTurnFinal` in the disposable ledger. To exercise background startup, lock the enrolled test phone and terminate only its app process before starting the wrist call. An Android force-stop suppresses normal component delivery. Shut down the scratch audio backend after testing to stop its output WAV from growing.
+The driver starts the utterance after the greeting and writes both the caller reference and guest speaker mix to the evidence directory. Verify the **speaker** channel against the expected answer and check the conversation’s `UserTurnFinal` and `AssistantTurnFinal` in the disposable ledger. To exercise background startup, lock the enrolled test phone and terminate only its app process before starting the wrist call. An Android force-stop suppresses normal component delivery. Shut down the scratch audio backend after testing to stop its output WAV from growing.

@@ -10,6 +10,7 @@ public class WristEventsTest {
     @Test public void recoverableErrorAllowsTheSessionToContinueUntilClosed() {
         List<String> events = new ArrayList<>();
         WristPeer peer = new WristPeer(null, null, null, new WristPeer.Listener() {
+            public void named(WearPhone.Persona persona) {}
             public void connected() { events.add("connected"); }
             public void finished(String error) { events.add("finished"); }
         });

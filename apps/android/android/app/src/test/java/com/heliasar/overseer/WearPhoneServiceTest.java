@@ -1,33 +1,52 @@
 package com.heliasar.overseer;
 
 import java.nio.charset.StandardCharsets;
-import java.util.ArrayList;
-import java.util.HashMap;
-import java.util.List;
-import java.util.Map;
-import org.json.JSONArray;
+import com.heliasar.overseer.wear.WearProtocol;
+import java.io.ByteArrayInputStream;
+import java.util.Base64;
+import java.util.Random;
+import java.util.zip.GZIPInputStream;
 import org.json.JSONObject;
 import org.junit.Test;
 
 import static org.junit.Assert.*;
 
 public class WearPhoneServiceTest {
-    @Test public void exposesOnlyCallableThreadsAndTheirDisplayNames() throws Exception {
-        JSONObject persona = new JSONObject().put("displayName", "Kate");
-        JSONObject first = new JSONObject().put("sessionId", "one").put("provider", "openai").put("persona", persona)
-            .put("library", new JSONObject().put("title", "Release Android")).put("privateContext", "never sent");
-        JSONObject second = new JSONObject().put("sessionId", "two").put("provider", "openai").put("persona", persona);
-        JSONArray result = WearPhoneService.threadRows(new JSONArray()
-            .put(first).put(new JSONObject(first.toString()).put("deletion", new JSONObject()))
-            .put(new JSONObject(second.toString()).put("provider", "other")).put(second));
-        assertEquals(2, result.length());
-        assertEquals(2, result.getJSONObject(0).length());
-        assertEquals("one", result.getJSONObject(0).getString("id"));
-        assertEquals("Release Android", result.getJSONObject(0).getString("title"));
-        assertEquals("Conversation with Kate", result.getJSONObject(1).getString("title"));
+    @Test public void omittedItalianLanguageMatchesThePhone() throws Exception {
+        for (String id : new String[]{"renata", "renata-public"}) {
+            JSONObject persona = new JSONObject().put("id", id).put("displayName", "Renata");
+            assertEquals("it-IT", WearConversation.identity(persona).getString("language"));
+        }
     }
 
-    @Test public void theWatchSaysWhenTheOpenAiAccountIsOutOfCredits() {
+    @Test public void oldWatchMustUpdateBeforeSelectingOrCalling() throws Exception {
+        JSONObject old = new JSONObject().put("sessionId", "old");
+        assertTrue(WearPhoneService.requiresUpdate(WearProtocol.OLD_THREADS, new JSONObject()));
+        assertTrue(WearPhoneService.requiresUpdate(WearProtocol.OLD_MESSAGES, old));
+        assertTrue(WearPhoneService.requiresUpdate(WearProtocol.OFFER, old));
+        assertFalse(WearPhoneService.requiresUpdate(WearProtocol.END, old));
+        assertFalse(WearPhoneService.requiresUpdate(WearProtocol.OFFER, new JSONObject()));
+    }
+
+    @Test public void bootstrapsTheLegChosenAtCallTime() throws Exception {
+        for (String mode : new String[]{"start", "resume"}) {
+            int after = mode.equals("start") ? 0 : 42;
+            JSONObject leg = new JSONObject().put("mode", mode).put("sessionId", "chosen")
+                .put("provider", "openai").put("afterSequence", after);
+            JSONObject frame = WearPhoneService.bootstrap(leg, "call", "Galaxy Watch");
+            assertEquals(mode, frame.getString("type"));
+            assertEquals("chosen", frame.getString("sessionId"));
+            assertEquals(after, frame.getInt("afterSequence"));
+            assertEquals("call", frame.getString("voiceCallId"));
+            assertEquals("watch", frame.getJSONObject("callDevice").getString("kind"));
+        }
+    }
+
+    @Test public void theWatchSaysWhenTheOpenAiAccountIsOutOfCredits() throws Exception {
+        var call = new WearCallBinding("node", "session", "id", 1);
+        assertFalse(WearPhoneService.ended(call, "Goodbye").has("error"));
+        assertEquals(AssistantVoiceControl.OUT_OF_CREDITS,
+            WearPhoneService.ended(call, AssistantVoiceControl.OUT_OF_CREDITS).getString("error"));
         assertTrue(WearPhoneService.problem(new SecureCredentialPlugin.HttpStatusException(402)).contains("out of credits"));
         assertEquals("Phone could not reach this conversation. Try again.",
             WearPhoneService.problem(new SecureCredentialPlugin.HttpStatusException(429)));
@@ -46,12 +65,11 @@ public class WearPhoneServiceTest {
         assertFalse(wrist.blocksThreadChange("TaskSteer", command));
     }
 
-    @Test public void persistedHangupRequiresTheExactNodeThreadAndCall() throws Exception {
+    @Test public void persistedHangupUsesTheBoundSessionAndEpochForTheExactNodeAndCall() throws Exception {
         WearCallBinding saved = WearCallBinding.decode(new WearCallBinding("w1", "s1", "a", 7).encode());
-        assertTrue(saved.matches("w1", "s1", "a"));
-        assertFalse(saved.matches("w2", "s1", "a"));
-        assertFalse(saved.matches("w1", "s2", "a"));
-        assertFalse(saved.matches("w1", "s1", "b"));
+        assertTrue(saved.matches("w1", "a"));
+        assertFalse(saved.matches("w2", "a"));
+        assertFalse(saved.matches("w1", "b"));
         assertEquals("a", saved.daemonFence().getString("voiceCallId"));
         assertEquals("s1", saved.daemonFence().getString("sessionId"));
         assertEquals(7, saved.daemonFence().getInt("connectionEpoch"));
@@ -59,101 +77,29 @@ public class WearPhoneServiceTest {
         assertFalse(saved.identity().has("node"));
     }
 
-    @Test public void packMessagesReplyPaginatesInsteadOfDroppingWhenByteBudgetIsExceeded() throws Exception {
-        JSONArray rows = new JSONArray()
-            .put(new JSONObject().put("id", "m1").put("sequence", 10).put("role", "user")
-                .put("text", "First message with enough text to matter").put("createdAt", "2026-12-18T07:00:00Z"))
-            .put(new JSONObject().put("id", "m2").put("sequence", 15).put("role", "assistant")
-                .put("text", "Second message right in the middle").put("createdAt", "2026-12-18T07:01:00Z"))
-            .put(new JSONObject().put("id", "m3").put("sequence", 22).put("role", "user")
-                .put("text", "Newest message").put("createdAt", "2026-12-18T07:02:00Z"));
-        JSONObject page = new JSONObject()
-            .put("sessionId", "s1")
-            .put("assistantName", "Kate")
-            .put("messages", rows)
-            .put("hasMore", false)
-            .put("nextBeforeSequence", JSONObject.NULL);
-
-        JSONObject packed = WearPhoneService.packMessagesReply(page, 400);
-        assertTrue(packed.toString().getBytes(StandardCharsets.UTF_8).length <= 400);
-        JSONArray kept = packed.getJSONArray("messages");
-        assertEquals(2, kept.length());
-        assertEquals("m2", kept.getJSONObject(0).getString("id"));
-        assertEquals("m3", kept.getJSONObject(1).getString("id"));
-        assertTrue(packed.getBoolean("hasMore"));
-        assertEquals(15, packed.getInt("nextBeforeSequence"));
+    @Test public void keepsOpaqueCursorsSeparate() throws Exception {
+        assertEquals("/v1/conversation?limit=20", WearConversation.path(new JSONObject()));
+        assertEquals("/v1/conversation?limit=20&before=a%26b", WearConversation.path(new JSONObject().put("before", "a&b")));
+        assertEquals("/v1/conversation/updates?after=x%2By", WearConversation.path(new JSONObject().put("after", "x+y")));
     }
 
-    @Test public void packMessagesReplyMarksOversizedSingleMessageExplicitly() throws Exception {
-        String huge = "A".repeat(2000);
-        JSONArray rows = new JSONArray()
-            .put(new JSONObject().put("id", "m1").put("sequence", 9).put("role", "assistant")
-                .put("text", huge).put("createdAt", "2026-12-18T07:00:00Z"));
-        JSONObject page = new JSONObject()
-            .put("sessionId", "s1")
-            .put("assistantName", "Kate")
-            .put("messages", rows)
-            .put("hasMore", false)
-            .put("nextBeforeSequence", JSONObject.NULL);
-
-        JSONObject packed = WearPhoneService.packMessagesReply(page, 320);
-        assertTrue(packed.toString().getBytes(StandardCharsets.UTF_8).length <= 320);
-        JSONObject item = packed.getJSONArray("messages").getJSONObject(0);
-        assertTrue(item.getBoolean("truncated"));
-        assertTrue(item.getString("text").endsWith("… (continued on phone)"));
-    }
-
-    @Test public void liveChatMessageDeduplicatesDisplayedAndCompletedSummaries() throws Exception {
-        Map<String, List<String>> replies = new HashMap<>();
-        JSONObject displayed = new JSONObject()
-            .put("eventId", "e1").put("sequence", 1).put("type", "AssistantTurnFinal")
-            .put("source", "operator").put("taskId", "t1").put("createdAt", "2026-12-18T07:00:00Z")
-            .put("payload", new JSONObject().put("text", "Done").put("displayed", true));
-        assertNull(WearPhoneService.liveChatMessage(displayed, "t1", replies));
-
-        JSONObject dupComplete = new JSONObject()
-            .put("eventId", "e2").put("sequence", 2).put("type", "TaskCompleted")
-            .put("source", "operator").put("taskId", "t1").put("createdAt", "2026-12-18T07:00:01Z")
-            .put("payload", new JSONObject().put("summary", "Done"));
-        assertNull(WearPhoneService.liveChatMessage(dupComplete, "t1", replies));
-
-        JSONObject spoken = new JSONObject()
-            .put("eventId", "e3").put("sequence", 3).put("type", "UserTurnFinal")
-            .put("source", "openai").put("createdAt", "2026-12-18T07:00:02Z")
-            .put("payload", new JSONObject().put("text", "Hello Kate"));
-        JSONObject projected = WearPhoneService.liveChatMessage(spoken, "", replies);
-        assertNotNull(projected);
-        assertEquals("user", projected.getString("role"));
-        assertEquals("Hello Kate", projected.getString("text"));
-    }
-
-    @Test public void liveChatTrackerWarmsFromReplayAndFlagsPreCallCompletionsForVerification() throws Exception {
-        WearPhoneService.LiveChatTracker tracker = new WearPhoneService.LiveChatTracker();
-        JSONObject replayedAccept = new JSONObject()
-            .put("eventId", "e1").put("sequence", 1).put("type", "TaskAccepted")
-            .put("source", "operator").put("taskId", "t-replay").put("createdAt", "2026-12-18T07:00:00Z")
-            .put("payload", new JSONObject().put("title", "Check").put("queued", false));
-        assertNull(tracker.apply(replayedAccept, true));
-
-        JSONObject replayedReply = new JSONObject()
-            .put("eventId", "e2").put("sequence", 2).put("type", "AssistantTurnFinal")
-            .put("source", "operator").put("createdAt", "2026-12-18T07:00:01Z")
-            .put("payload", new JSONObject().put("text", "Already spoken"));
-        assertNull(tracker.apply(replayedReply, true));
-
-        JSONObject liveDupComplete = new JSONObject()
-            .put("eventId", "e3").put("sequence", 3).put("type", "TaskCompleted")
-            .put("source", "operator").put("taskId", "t-replay").put("createdAt", "2026-12-18T07:00:02Z")
-            .put("payload", new JSONObject().put("summary", "Already spoken"));
-        assertNull(tracker.apply(liveDupComplete, false));
-
-        JSONObject preCallComplete = new JSONObject()
-            .put("eventId", "e4").put("sequence", 4).put("type", "TaskCompleted")
-            .put("source", "operator").put("taskId", "t-pre-call").put("createdAt", "2026-12-18T07:00:03Z")
-            .put("payload", new JSONObject().put("summary", "Finished pre-call task"));
-        WearPhoneService.LiveChatTracker.Result result = tracker.apply(preCallComplete, false);
-        assertNotNull(result);
-        assertTrue(result.verifyWithServer);
-        assertEquals("Finished pre-call task", result.message.getString("text"));
+    @Test public void oversizedTurnRoundTripsInFullAcrossWearRequests() throws Exception {
+        byte[] random = new byte[150_000];
+        new Random(7).nextBytes(random);
+        String text = "Hola, ¿qué tal? " + Base64.getEncoder().encodeToString(random) + " fin.";
+        var page = new WearConversation.Transfer("phone", new JSONObject().put("text", text));
+        StringBuilder all = new StringBuilder();
+        JSONObject part;
+        int count = 0;
+        do {
+            part = page.take();
+            assertTrue(part.toString().getBytes(StandardCharsets.UTF_8).length < 95_000);
+            all.append(part.getString("data"));
+            count++;
+        } while (part.has("next"));
+        assertTrue(count > 1);
+        try (var gzip = new GZIPInputStream(new ByteArrayInputStream(Base64.getUrlDecoder().decode(all.toString())))) {
+            assertEquals(text, new JSONObject(new String(gzip.readAllBytes(), StandardCharsets.UTF_8)).getString("text"));
+        }
     }
 }

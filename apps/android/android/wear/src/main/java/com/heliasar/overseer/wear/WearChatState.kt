@@ -1,124 +1,119 @@
 package com.heliasar.overseer.wear
 
+import org.json.JSONArray
+import org.json.JSONObject
+
+internal data class ChatMessage(
+    val id: String,
+    val text: String,
+    val isUser: Boolean = false,
+    val speaker: String? = null,
+)
+
+/** One snapshot across every leg. Older pages and the live tail advance independent cursors. */
 internal class WearChatState {
-    var sessionId: String? = null
+    private val events = mutableMapOf<Pair<String, Int>, JSONObject>()
+    var before: String? = null
         private set
-    var needsRefresh: Boolean = true
+    var through: String? = null
         private set
-    var nextBeforeSequence: Int? = null
-        private set
-    var ui: ChatUiState = ChatUiState()
+    var messages: List<ChatMessage> = emptyList()
         private set
 
-    fun shouldLoad(targetSessionId: String): Boolean {
-        if (targetSessionId.isEmpty()) return false
-        val switching = sessionId != targetSessionId
-        val retryAfterError = ui.messages.isEmpty() && ui.error != null && !ui.loading
-        return switching || needsRefresh || retryAfterError
+    fun query(older: Boolean): JSONObject = JSONObject().apply {
+        if (older) put("before", checkNotNull(before)) else put("after", through)
     }
 
-    fun reset() {
-        sessionId = null
-        needsRefresh = true
-        nextBeforeSequence = null
-        ui = ChatUiState()
-    }
-
-    fun onStopped() {
-        needsRefresh = true
-        ui = ui.copy(loading = false, loadingOlder = false)
-    }
-
-    fun beginLoad(targetSessionId: String, beforeSequence: Int?): LoadPlan? {
-        val switching = sessionId != targetSessionId
-        val loadingOlder = beforeSequence != null && !switching
-        if (loadingOlder && ui.loadingOlder) return null
-        if (!loadingOlder && !switching && ui.loading) return null
-
-        val previousLatestId = if (switching) null else ui.messages.lastOrNull()?.id
-        sessionId = targetSessionId
-        if (switching) {
-            needsRefresh = true
-            nextBeforeSequence = null
-            ui = ChatUiState(loading = true)
-        } else {
-            ui = ui.copy(
-                loading = !loadingOlder,
-                loadingOlder = loadingOlder,
-                error = null,
-            )
+    /** True when the next page is already waiting, including a stale snapshot's replacement. */
+    fun apply(page: JSONObject, older: Boolean): Boolean {
+        if (page.optString("state") == "reload") {
+            events.clear()
+            before = null
+            through = null
+            messages = emptyList()
+            return true
         }
-        return LoadPlan(loadingOlder = loadingOlder, previousLatestId = previousLatestId)
-    }
-
-    fun onPageLoaded(page: WearPhone.ChatPage, plan: LoadPlan) {
-        if (plan.loadingOlder) {
-            val previousFirstId = ui.messages.firstOrNull()?.id
-            val previousCount = ui.messages.size
-            val merged = mergeMessages(page.messages, ui.messages)
-            val added = (merged.size - previousCount).coerceAtLeast(0)
-            nextBeforeSequence = page.nextBeforeSequence
-            ui = ui.copy(
-                assistantName = page.assistantName,
-                messages = merged,
-                loading = false,
-                loadingOlder = false,
-                hasMore = page.hasMore,
-                error = null,
-                prependToken = if (added > 0) ui.prependToken + 1 else ui.prependToken,
-                prependAnchorId = if (added > 0) previousFirstId else ui.prependAnchorId,
-            )
-            return
+        val fresh = through == null
+        if (!older) through = page.getString("through")
+        if (fresh || older) before = if (page.isNull("before")) null else page.getString("before")
+        val incoming = page.getJSONArray("events")
+        if (!fresh && incoming.length() == 0) return page.optBoolean("hasMore")
+        for (array in listOfNotNull(incoming, page.optJSONArray("open"))) {
+            for (i in 0 until array.length()) {
+                val event = array.getJSONObject(i)
+                events[event.getString("sessionId") to event.getInt("sequence")] = event
+            }
         }
-
-        val pageMaxSequence = page.messages.lastOrNull()?.sequence ?: 0
-        val newerLive = ui.messages.filter { it.sequence > pageMaxSequence }
-        val merged = if (newerLive.isEmpty()) page.messages else mergeMessages(page.messages, newerLive)
-        val latestChanged = merged.isNotEmpty() && merged.last().id != plan.previousLatestId
-        needsRefresh = false
-        nextBeforeSequence = page.nextBeforeSequence
-        ui = ui.copy(
-            assistantName = page.assistantName,
-            messages = merged,
-            loading = false,
-            loadingOlder = false,
-            hasMore = page.hasMore,
-            error = null,
-            scrollToLatestToken = if (latestChanged) ui.scrollToLatestToken + 1 else ui.scrollToLatestToken,
-        )
+        // A whole request or call can stretch back into an older page. Sequence only orders its leg.
+        messages = events.values.groupBy { it.getString("sessionId") }.flatMap { (session, leg) ->
+            val projection = LegProjection(session)
+            var time = ""
+            leg.sortedBy { it.getInt("sequence") }.flatMap { event ->
+                time = maxOf(time, event.getString("createdAt"))
+                projection.rows(event).map { time to it }
+            }
+        }.sortedBy { it.first }.map { it.second }
+        return page.optBoolean("hasMore")
     }
+}
 
-    fun onLoadFailed(message: String) {
-        ui = ui.copy(
-            loading = false,
-            loadingOlder = false,
-            error = message,
-        )
-    }
+/** Text and inline transcripts from the same events as packages/ui/src/chat-events.ts. */
+private class LegProjection(private val session: String) {
+    private var active: String? = null
+    private val replies = mutableMapOf<String, MutableList<String>>()
+    private val quiet = mutableMapOf<String, ChatMessage>()
 
-    fun onLiveMessage(targetSessionId: String, message: WearPhone.ChatMessage): Boolean {
-        if (sessionId != targetSessionId) return false
-        val existing = ui.messages
-        val merged = mergeMessages(existing, listOf(message))
-        if (merged.size == existing.size && merged.lastOrNull()?.id == existing.lastOrNull()?.id) return false
-        ui = ui.copy(
-            messages = merged,
-            scrollToLatestToken = ui.scrollToLatestToken + 1,
-        )
-        return true
-    }
-
-    internal data class LoadPlan(val loadingOlder: Boolean, val previousLatestId: String?)
-
-    companion object {
-        internal fun mergeMessages(
-            first: List<WearPhone.ChatMessage>,
-            second: List<WearPhone.ChatMessage>,
-        ): List<WearPhone.ChatMessage> {
-            val byKey = LinkedHashMap<String, WearPhone.ChatMessage>(first.size + second.size)
-            for (item in first) byKey[item.id] = item
-            for (item in second) byKey[item.id] = item
-            return byKey.values.sortedBy { it.sequence }
+    fun rows(event: JSONObject): List<ChatMessage> {
+        val payload = event.getJSONObject("payload")
+        val type = event.getString("type")
+        val id = "$session:${event.getInt("sequence")}"
+        val task = event.optString("taskId").takeIf { it.isNotEmpty() }
+        val owner = task ?: active.takeIf { event.optString("source") == "operator" }
+        val text = payload.optString("text")
+        val row = when (type) {
+            "UserTurnFinal" -> ChatMessage(id, text, isUser = true)
+            "TaskAccepted" -> {
+                if (!payload.optBoolean("queued")) active = task
+                val wake = payload.optJSONObject("wake")
+                if (task != null && wake != null) {
+                    quiet[task] = ChatMessage("$id:wake", wake.getString("text"), speaker = "Event · ${wake.getString("from")}")
+                }
+                val submission = payload.optJSONObject("submission") ?: return emptyList()
+                ChatMessage(id, submission.withFiles("attachments", "filename"), isUser = true)
+            }
+            "TaskProgress" -> {
+                if (payload.optBoolean("started")) active = task
+                if (!event.getString("eventId").startsWith("event-card:")) return emptyList()
+                ChatMessage(id, payload.optString("message"))
+            }
+            "AssistantTurnFinal" -> {
+                if (owner != null && text.isNotEmpty()) replies.getOrPut(owner) { mutableListOf() }.add(text)
+                if (payload.optBoolean("displayed") && event.optString("source") != "system") return emptyList()
+                ChatMessage(id, text)
+            }
+            "TaskDisplay" -> ChatMessage(id, payload.withFiles("assets", "title"))
+            "TaskQuestion", "TaskApprovalRequired" -> ChatMessage(id, payload.getString("prompt"))
+            "TaskCompleted", "TaskCancelled", "TaskFailed" -> {
+                if (active == task) active = null
+                val parts = replies.remove(task)
+                val result = when (type) {
+                    "TaskFailed" -> payload.getString("message")
+                    "TaskCancelled" -> payload.optString("reason")
+                    else -> if (payload.isNull("summary")) "" else payload.getString("summary")
+                }
+                if (parts != null && (result in parts || result == parts.joinToString("\n\n"))) return emptyList()
+                ChatMessage(id, result)
+            }
+            "SessionError" -> ChatMessage(id, payload.getString("message"))
+            else -> return emptyList()
         }
+        if (row.text.isBlank()) return emptyList()
+        return listOfNotNull(quiet.remove(owner), row)
+    }
+
+    private fun JSONObject.withFiles(array: String, field: String): String {
+        val files = optJSONArray(array) ?: JSONArray()
+        return (listOf(optString("text")) + List(files.length()) { files.getJSONObject(it).optString(field) })
+            .filter { it.isNotBlank() }.joinToString("\n")
     }
 }

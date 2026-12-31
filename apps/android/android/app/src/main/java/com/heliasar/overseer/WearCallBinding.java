@@ -5,8 +5,8 @@ import org.json.JSONObject;
 
 /** The only wrist call this phone may signal or end. Contains no credentials or SDP. */
 record WearCallBinding(String node, String session, String call, int epoch) {
-    boolean matches(String nodeId, String sessionId, String callId) {
-        return node.equals(nodeId) && session.equals(sessionId) && call.equals(callId);
+    boolean matches(String nodeId, String callId) {
+        return node.equals(nodeId) && call.equals(callId);
     }
 
     boolean blocksThreadChange(String type, JSONObject command) {

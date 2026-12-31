@@ -31,20 +31,8 @@ class WearAssistantActivityTest {
 
     private val instrumentation = InstrumentationRegistry.getInstrumentation()
     private val context = ApplicationProvider.getApplicationContext<android.content.Context>()
-    private val startedCalls = CopyOnWriteArrayList<Triple<String, String, String>>()
-
-    private fun threadList(): WearPhone.ThreadList {
-        val payload = JSONObject()
-            .put("selectedId", "thread-1")
-            .put("nextCursor", "")
-            .put(
-                "threads",
-                JSONArray().put(
-                    JSONObject().put("id", "thread-1").put("title", "Morning Check-in"),
-                ),
-            )
-        return WearPhone.ThreadList("phone-node-1", payload)
-    }
+    private val startedCalls = CopyOnWriteArrayList<WearPhone.Persona>()
+    private val kate = WearPhone.Persona("phone-node-1", "Kate", "en")
 
     private fun withActivity(intent: Intent, block: (WearActivity) -> Unit) {
         val activity = instrumentation.startActivitySync(
@@ -65,17 +53,17 @@ class WearAssistantActivityTest {
         startedCalls.clear()
         WearCallService.end()
         WearAssistantHandoff.store.clear()
-        context.getSharedPreferences("thread-selection", android.content.Context.MODE_PRIVATE).edit().clear().commit()
         if (context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             instrumentation.uiAutomation.grantRuntimePermission(
                 context.packageName,
                 Manifest.permission.RECORD_AUDIO,
             )
         }
-        WearActivity.threadsLoader = { _, _, _ -> Tasks.forResult(threadList()) }
-        WearActivity.callStarter = { _, nodeId, sessionId, title ->
-            startedCalls.add(Triple(nodeId, sessionId, title))
+        WearActivity.connect = { Tasks.forResult(kate) }
+        WearActivity.conversation = { _, _, _ ->
+            Tasks.forResult(JSONObject().put("events", JSONArray()).put("through", "latest"))
         }
+        WearActivity.callStarter = { _, persona -> startedCalls.add(persona) }
     }
 
     @After
@@ -108,14 +96,14 @@ class WearAssistantActivityTest {
 
         withActivity(intent) {
             composeRule.waitUntil(5_000) { startedCalls.size == 1 }
-            assertEquals(listOf(Triple("phone-node-1", "thread-1", "Morning Check-in")), startedCalls.toList())
+            assertEquals(listOf(kate), startedCalls.toList())
         }
     }
 
     @Test
-    fun verifiedAssistantHandoffWaitsForAsyncThreadsThenAutoStartsCall() {
-        val pendingThreads = TaskCompletionSource<WearPhone.ThreadList>()
-        WearActivity.threadsLoader = { _, _, _ -> pendingThreads.task }
+    fun verifiedAssistantHandoffWaitsForPhoneThenAutoStartsCall() {
+        val pendingPhone = TaskCompletionSource<WearPhone.Persona>()
+        WearActivity.connect = { pendingPhone.task }
         val token = WearAssistantHandoff.store.issue(SystemClock.elapsedRealtime())
         val intent = Intent(context, WearActivity::class.java)
             .setAction(WearAssistantHandoff.ACTION_HANDOFF)
@@ -124,16 +112,16 @@ class WearAssistantActivityTest {
         withActivity(intent) {
             composeRule.waitUntil(5_000) {
                 runCatching {
-                    composeRule.onNodeWithText("Getting threads from phone…").assertIsDisplayed()
+                    composeRule.onNodeWithText("Connecting to phone…").assertIsDisplayed()
                     true
                 }.getOrDefault(false)
             }
             assertTrue(startedCalls.isEmpty())
 
-            pendingThreads.setResult(threadList())
+            pendingPhone.setResult(kate)
 
             composeRule.waitUntil(5_000) { startedCalls.size == 1 }
-            assertEquals(listOf(Triple("phone-node-1", "thread-1", "Morning Check-in")), startedCalls.toList())
+            assertEquals(listOf(kate), startedCalls.toList())
         }
     }
 
@@ -158,7 +146,7 @@ class WearAssistantActivityTest {
             )
 
             composeRule.waitUntil(5_000) { startedCalls.size == 1 }
-            assertEquals(listOf(Triple("phone-node-1", "thread-1", "Morning Check-in")), startedCalls.toList())
+            assertEquals(listOf(kate), startedCalls.toList())
         }
     }
 
@@ -221,7 +209,7 @@ class WearAssistantActivityTest {
             }
             composeRule.onNodeWithText("Messages").performClick()
             composeRule.waitUntil(5_000) {
-                runCatching { composeRule.onNodeWithText("Morning Check-in").assertIsDisplayed(); true }.getOrDefault(false)
+                runCatching { composeRule.onNodeWithText("No messages yet").assertIsDisplayed(); true }.getOrDefault(false)
             }
 
             val token = WearAssistantHandoff.store.issue(SystemClock.elapsedRealtime())
@@ -236,7 +224,7 @@ class WearAssistantActivityTest {
             composeRule.waitUntil(5_000) {
                 runCatching { composeRule.onNodeWithText("Start call").assertIsDisplayed(); true }.getOrDefault(false)
             }
-            assertEquals(listOf(Triple("phone-node-1", "thread-1", "Morning Check-in")), startedCalls.toList())
+            assertEquals(listOf(kate), startedCalls.toList())
         }
     }
 

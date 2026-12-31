@@ -1,0 +1,26 @@
+<resources>
+    <string name="app_name">Overseer</string>
+    <string name="connecting_phone">Connessione al telefono…</string>
+    <string name="phone_unavailable">Telefono non disponibile</string>
+    <string name="phone_unavailable_detail">Verifica che il telefono sia vicino e che Overseer sia installato.</string>
+    <string name="retry">Riprova</string>
+    <string name="start_call">Chiama</string>
+    <string name="end_call">Chiudi</string>
+    <string name="connecting">Connessione…</string>
+    <string name="listening">In ascolto</string>
+    <string name="analysis_mode">Modalità analisi</string>
+    <string name="muted">Microfono disattivato</string>
+    <string name="audio_paused">Audio in pausa</string>
+    <string name="mute">Disattiva</string>
+    <string name="unmute">Attiva</string>
+    <string name="mic_required">Consenti l’accesso al microfono per parlare dall’orologio.</string>
+    <string name="app_settings">Apri impostazioni</string>
+    <string name="messages">Messaggi</string>
+    <string name="loading_messages">Caricamento…</string>
+    <string name="no_messages">Nessun messaggio</string>
+    <string name="no_messages_detail">I messaggi di questa conversazione appariranno qui.</string>
+    <string name="load_older_messages">Vedi precedenti</string>
+    <string name="messages_unavailable">Impossibile caricare i messaggi.</string>
+    <string name="you">Tu</string>
+    <string name="user_avatar">Tu</string>
+</resources>

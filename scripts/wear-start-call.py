@@ -1,4 +1,4 @@
-"""Start a call in the selected Overseer thread on a paired physical watch."""
+"""Start a call in the Overseer conversation on a paired physical watch."""
 
 import argparse
 import os
@@ -150,8 +150,6 @@ def screen(target):
 
 
 def round_screen(nodes, package):
-    # RoundColumn exports an orb followed by its controls. The thread picker
-    # uses a lazy list and has no orb. Its rows may have arbitrary titles.
     for node in nodes:
         if (
             node.get("package") != package
@@ -239,7 +237,9 @@ def start_call(target, package):
         content = round_screen(nodes, package)
         buttons = [node for node in content if button_label(node) is not None]
         labels = [button_label(node) for node in buttons]
-        if labels in (["Mute", "End call"], ["Unmute", "End call"]):
+        if len(labels) == 2 and labels[1] in ("End call", "Colgar", "Chiudi") and labels[0] in (
+            "Mute", "Unmute", "Silenciar", "Activar", "Disattiva", "Attiva"
+        ):
             if buttons[0].get("enabled") == "true":
                 print(
                     "Watch call connected."
@@ -248,13 +248,12 @@ def start_call(target, package):
                 )
                 return
             connecting = True
-        elif len(buttons) == 2 and buttons[0] is content[0]:
-            # ReadyScreen puts the thread-switch button first, the action last.
-            if labels[-1] == "Open settings":
+        elif len(labels) == 2 and labels[1] in ("Messages", "Mensajes", "Messaggi"):
+            if labels[0] in ("Open settings", "Abrir ajustes", "Apri impostazioni"):
                 raise RuntimeError("Grant Overseer microphone access on the watch.")
-            if labels[-1] == "Start call":
+            if labels[0] in ("Start call", "Llamar", "Chiama"):
                 notice = next(
-                    (node.get("text") for node in content[1:-1] if node.get("text")), ""
+                    (node.get("text") for node in content[1:-2] if node.get("text")), ""
                 )
                 if connecting or (pressed and notice and notice != notice_before_tap):
                     detail = f" {notice}" if notice else ""
@@ -264,21 +263,17 @@ def start_call(target, package):
                     )
                 if not pressed:
                     notice_before_tap = notice
-                    tap_control(target, buttons[-1])
+                    tap_control(target, buttons[0])
                     pressed = True
                     deadline = time.monotonic() + 45
         elif labels == ["Try again"] and not refreshed and not pressed:
             tap_control(target, buttons[0])
             refreshed = True
-        elif (
-            labels == ["Refresh threads"] and content[0].get("text") == "No threads yet"
-        ):
-            raise RuntimeError("Create or open a thread on the paired phone.")
         time.sleep(0.5)
     raise RuntimeError(
         "Start was tapped once but the watch did not confirm a connected call. Inspect the watch."
         if pressed
-        else "The watch did not become ready. Check its thread selection, lock and paired phone."
+        else "The watch did not become ready. Check its lock and paired phone."
     )
 
 
