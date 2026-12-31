@@ -16,11 +16,13 @@ import { stoppedClock } from "@overseer/test-support/clock";
 import { z } from "zod";
 import { enrollPhone, onCleanup, outcomes, useBrainDaemon } from "./brain-driver-daemon.ts";
 import { allCardWaits } from "./card-waits.ts";
+import { DeferredToolRegistry } from "./brain-tool-search.ts";
 import { count, MAC, session, working } from "./chat-lane-fixture.ts";
 import { ConnectorEventDispatcher } from "./connector-event-dispatcher.ts";
 import { dm, friendWrites, now } from "./event-wakes-fixture.ts";
 import { googleCalendarRead } from "./google-calendar-read.ts";
 import { configureObsidianRead } from "./obsidian-read.ts";
+import { everyTool } from "./every-tool-fixture.ts";
 import { CARDS, type Step, waitsAgain, write } from "./typed-work-fixture.ts";
 import { NOTHING_TO_ADD } from "./voice-note.ts";
 
@@ -785,6 +787,60 @@ test("what people write comes with the owner's lists and calendar as they are th
   expect(other.text).toContain("mailbox");
   expect(other.text).not.toContain("oat milk");
   expect(other.tools).toContain("read_errand_lists");
+});
+
+test("what people write has her look with all that a message brought before, and typed words do not change", async () => {
+  using clock = stoppedClock();
+  const every = await everyTool(onCleanup);
+  const { work, typed, subscribe, deliver, settle } = await owner(clock, {
+    withLedger: (ledger) => ({
+      ...every.options(ledger),
+      brainSubagents: undefined,
+      whatsappRead: friendWrites().whatsappRead,
+      placeSearch: async () => [],
+      deferredTools: new DeferredToolRegistry(),
+    }),
+  });
+  const connected = [
+    "list_connected_reads",
+    "read_connected_app",
+    "find_vault_notes",
+    "obsidian_read_note",
+    "find_files",
+    "read_file",
+  ];
+  const whatsapp = subscribe({ plugin: "whatsapp-mcp", eventName: "whatsapp.chat_activity" });
+  for (const [turn, chat] of [dm, { ...dm, chat_id: "rowers", chat_kind: "group" }].entries()) {
+    work.follow([NOTHING]);
+    await deliver(whatsapp, `message ${turn}`, chat);
+    await settle(turn + 1);
+    const { text, tools } = work.requests.at(-1)!;
+    expect(tools).toEqual(
+      expect.arrayContaining([
+        ...connected,
+        "public_web_search",
+        "public_web_fetch",
+        "find_nearby_place",
+        "read_errand_lists",
+        "list_reminders",
+        "list_standing_instructions",
+        "memory_recall",
+      ]),
+    );
+    for (const part of [
+      "You can read and look things up. Use connected apps for information you don't have.",
+      "Opening hours come from Google Maps.",
+      "Local date and time when this context was prepared:",
+      "The latest of the conversation with the owner",
+      ...["read_errand_lists", "calendar_list_upcoming", "read_phone_calendar"].map(
+        (name) => `\\"name\\":\\"${name}\\"`,
+      ),
+    ])
+      expect(text).toContain(part);
+  }
+
+  await clock.through(typed("Hello", "Hi."));
+  for (const name of connected) expect(work.requests.at(-1)!.tools).not.toContain(name);
 });
 
 test("a chat that cannot be read still wakes her, as does a message that failed", async () => {

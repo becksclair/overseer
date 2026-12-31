@@ -248,6 +248,7 @@ import { note } from "./diagnostic-note.ts";
 import { withToolDiagnostics } from "./diagnostic-tools.ts";
 import type { SkyDesktop } from "./sky-desktop.ts";
 import { readFacts } from "./event-facts.ts";
+import { MESSAGE_LOOKUPS } from "./brain-tool-search.ts";
 import { readFailedEvents } from "./failed-events.ts";
 import { readFailedRequests } from "./failed-requests.ts";
 import type { FinderScope } from "./finder-files.ts";
@@ -9686,6 +9687,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                         },
                       }),
                       previousTask: previousTaskOf(claimed),
+                      ...(claimed.wake?.isFromPeople && { inSight: MESSAGE_LOOKUPS }),
                       ...(canReachRequests && {
                         requestChanges: requestChangesOf(claimed, fromOwnerLine),
                       }),

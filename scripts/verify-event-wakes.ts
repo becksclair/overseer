@@ -19,6 +19,7 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
+import { MESSAGE_LOOKUPS } from "../apps/control/src/brain-tool-search.ts";
 import { signStandardWebhook } from "../apps/control/src/standard-webhooks.ts";
 import {
   fakeCodexCredentials,
@@ -234,6 +235,8 @@ const codex = startCodexSseFixture();
 cleanup.defer(codex.stop);
 /** What each of her turns that an event began was given. */
 const woken: string[] = [];
+/** The tools that the last of them had in sight as it began. */
+let inSight: string[] = [];
 const results: string[] = [];
 /** Runs once, as a worker of hers next begins with its mail. */
 let asWorkerBegins: (() => void) | undefined;
@@ -255,7 +258,10 @@ codex.script(() => {
   const isResumed = userTexts.at(-1)?.startsWith("Your last attempt at this ended");
   if (!isWake && !isResumed) return "Fine.";
   const given = isResumed ? woken.at(-1)! : userBlocks.join("\n");
-  if (!woken.includes(given)) woken.push(given);
+  if (!woken.includes(given)) {
+    woken.push(given);
+    inSight = tools;
+  }
   const isMail = given.includes(`"event": "${values.event}"`);
   // The thread keeps what earlier turns called, so this one's calls are those since the last wake.
   const isDone = results.length >= woken.filter((one) => one.includes(`"${values.event}"`)).length;
@@ -271,6 +277,9 @@ codex.script(() => {
 
 const temporary = join(home, "tmp");
 await mkdir(temporary);
+const vault = join(home, "vault");
+await mkdir(vault);
+await writeFile(join(vault, "Groceries.md"), "- [ ] oat milk\n");
 const credentials = join(home, "brain.json");
 await writeFile(credentials, JSON.stringify(fakeCodexCredentials()), { mode: 0o600 });
 const environment = {
@@ -280,6 +289,8 @@ const environment = {
   OVERSEER_DATABASE: database,
   OPENAI_API_KEY: "stand-in",
   OVERSEER_BACKGROUND_INSTANCE: "codexo",
+  OVERSEER_AMBIENT_VAULT_ROOT: vault,
+  OVERSEER_OBSIDIAN_VAULT_ROOT: vault,
   OVERSEER_BRAIN_CREDENTIALS: credentials,
   OVERSEER_BRAIN_BASE_URL: codex.baseUrl,
   OVERSEER_PORT: String(port),
@@ -425,6 +436,12 @@ async function withStandIns() {
     "a WhatsApp message comes with its words",
     woken.at(-1)!.includes("Lunch? hello"),
     woken.at(-1),
+  );
+  check("and with the owner's lists", woken.at(-1)!.includes("oat milk"), woken.at(-1));
+  check(
+    "notes, files and connected apps are in sight for it",
+    MESSAGE_LOOKUPS.every((name) => inSight.includes(name)),
+    inSight,
   );
   await apps.send("whatsapp.send_failed", "failed-1", { proposal_id: "draft" });
   await ended(3, "the turn for the failed message");
