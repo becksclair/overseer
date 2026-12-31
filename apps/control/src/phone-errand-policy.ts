@@ -19,11 +19,11 @@ export const CONTACT_RULE: CallLanguageCatalog<string> = {
 
 /** Only without limits of the owner's, because those are checked against every charge. */
 export const ORDINARY_CHARGES: CallLanguageCatalog<string> = {
-  en: "What is normal everywhere is part of it, such as a cover charge, service, luggage in a taxi or how long they wait if somebody is late. Accept it unless the request says otherwise. The owner reads it in the report.",
+  en: "What is normal everywhere is part of it, such as a cover charge, service, luggage in a taxi or how long they wait if somebody is late. Accept it unless the owner has said otherwise, for this call or in general. The owner reads it in the report.",
   "es-ES":
-    "Lo que es normal en todas partes va incluido, como el cubierto, el servicio, las maletas en el taxi o cuánto esperan si se llega tarde. Si la petición no dice otra cosa, acéptalo. La clienta lo lee en el informe.",
+    "Lo que es normal en todas partes va incluido, como el cubierto, el servicio, las maletas en el taxi o cuánto esperan si se llega tarde. Acéptalo, salvo que la clienta haya dicho otra cosa, para esta llamada o en general. La clienta lo lee en el informe.",
   "it-IT":
-    "Quello che è normale ovunque fa già parte della richiesta: il coperto, il servizio, le valigie in taxi, quanto aspettano se si arriva tardi. Se la richiesta non dice altro accettalo pure, la cliente lo legge nel resoconto.",
+    "Quello che è normale ovunque fa già parte della richiesta: il coperto, il servizio, le valigie in taxi, quanto aspettano se si arriva tardi. Accettalo pure, a meno che la cliente non abbia detto altro, per questa telefonata o in generale. Lo legge nel resoconto.",
 };
 
 export type PolicyProposalDecision = {

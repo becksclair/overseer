@@ -98,8 +98,14 @@ function piecesOf({ callDirection, allowOwnerEscalation, goalCall, isWithheld }:
 export type InboundCallback = Pick<InboundCallbackContext, "matchMode"> & { hint: string };
 
 /** Only the current list, without the owner's chat history or instructions for editing it. */
-export function phoneStandingRules(language: CallLanguage, rules: readonly { text: string }[]) {
-  return `${PHONE_VOICE.standing[language]}\n${JSON.stringify(rules.map(({ text }) => text))}`;
+export function phoneStandingRules(
+  language: CallLanguage,
+  rules: readonly { text: string }[],
+  mode: "start" | "update" = "start",
+) {
+  if (!rules.length && mode === "start") return "";
+  const change = mode === "update" ? " " + PHONE_VOICE.replaced[language] : "";
+  return `${PHONE_VOICE.standing[language]}${change}\n${JSON.stringify(rules.map(({ text }) => text))}`;
 }
 
 /** What the work behind a call with other people is told: what is true of this call and nothing else. */

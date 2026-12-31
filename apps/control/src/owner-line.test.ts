@@ -989,7 +989,7 @@ test("on another caller's line the voice and the work get the current list, even
     },
   );
   expect(response.ok).toBe(true);
-  expect(updates.at(-1)!.text).toEndWith("\n[]");
+  expect(updates.at(-1)!.text).toEndWith("Esta lista sustituye a la anterior.\n[]");
   expect(await checkWork()).not.toContain(newer);
 });
 

@@ -5066,8 +5066,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     options.backgroundReads?.visits
       ? `\n\n${contracts.visitChecks}`
       : "";
-  const rulesWithOthers = (language: CallLanguage) =>
-    phoneStandingRules(language, ledger.standingInstructions.list());
+  const rulesWithOthers = (language: CallLanguage, mode: "start" | "update" = "start") =>
+    phoneStandingRules(language, ledger.standingInstructions.list(), mode);
   const liveRules = (
     sessionId: string,
     timeZone: string | undefined,
@@ -5077,7 +5077,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       sessionAuthState(sessionId) === "external_public" &&
       phoneCallMeta.get(sessionId)?.rehearsal !== "venue"
     )
-      return rulesWithOthers(resolveSessionLocale(sessionId));
+      return rulesWithOthers(resolveSessionLocale(sessionId), mode);
     const rules = ownerRules(sessionId, timeZone);
     if (!rules) return "";
     return mode === "update" ? rules : "\n\n" + liveStandingGuidance + "\n" + rules;
@@ -7943,10 +7943,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     task.isChat ??= driverOf(operator.target) === "brain" && isOwnerChat(task);
     return {
       ...(task.isChat && { isChat: true }),
-      ...(trustTier === "external_phone" &&
-        task.externalPhone &&
-        phoneCallMeta.get(task.sessionId)?.rehearsal !== "venue" && {
-          standingInstructions: () => rulesWithOthers("en"),
+      ...(phoneCallMeta.get(task.sessionId)?.rehearsal !== "venue" &&
+        sessionAuthState(task.sessionId) !== "owner_locked" && {
+          callerStandingInstructions: () => rulesWithOthers("en"),
         }),
       continues: task.commandId,
       ...(usageCall && { usageCall }),
@@ -13917,15 +13916,17 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                     : !isInStart
                 )
                   noteForCall(sessionId, task, event);
-              if (
-                rules &&
-                (analysisSwap === "exit" ||
-                  call.forkedFrom ||
-                  rules !== liveRules(sessionId, callZone))
-              ) {
-                gateway.updateSessionInstructions?.(sessionId, liveRules(sessionId, callZone), {
-                  sources: [],
-                });
+              if (analysisSwap !== "enter") {
+                const currentRules = liveRules(sessionId, callZone);
+                if (
+                  rules !== currentRules ||
+                  (rules && (analysisSwap === "exit" || call.forkedFrom))
+                ) {
+                  const update = isOwnerSession
+                    ? currentRules
+                    : liveRules(sessionId, callZone, "update");
+                  gateway.updateSessionInstructions?.(sessionId, update, { sources: [] });
+                }
               }
               if (analysisSwap) {
                 if (!call.replacedProviderSessionId) {

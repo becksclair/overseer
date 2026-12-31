@@ -34,6 +34,7 @@ const OWNER = "+12025550129";
 const STRANGER = "+12025550188";
 const PASSPHRASE = "copper maple lantern";
 const RULE = "Keep receipts for the greenhouse.";
+const STANDING = "Always ask for a terrace.";
 const LINE = "line";
 const CHAT = {
   instanceId: "openai-codex",
@@ -58,6 +59,7 @@ async function call({ from = OWNER, app = "sky", line = "kate-public", chat = fa
     RULE,
   );
   const ledger = openLedger("brain");
+  ledger.standingInstructions.change({ action: "add", text: STANDING }, "owner");
   /** While this is there, it takes until then to tell whether words answer a question. */
   let matched: ReturnType<typeof Promise.withResolvers<void>> | undefined;
   choosePersona(ledger, app);
@@ -209,6 +211,7 @@ function holdThreads() {
 function expectForCaller(prompt: string) {
   expect(prompt).toStartWith(PHONE_WORK.role);
   expect(prompt).toContain(PHONE_WORK.incoming);
+  expect(prompt).toContain(STANDING);
   for (const own of [RULE, "You are Kate", "Owner guidance", "list_plugins"])
     expect(prompt).not.toContain(own);
 }

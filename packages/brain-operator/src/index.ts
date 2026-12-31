@@ -2088,13 +2088,16 @@ class BrainOperator implements OperatorContract {
         voiceSteerTools,
         effort,
         trustTier,
-        standingInstructions,
         isChat,
         background,
         uploads,
         callId,
         continues,
       } = context ?? {};
+      const standingInstructions =
+        this.#trustTier === "external_phone"
+          ? context?.callerStandingInstructions
+          : context?.standingInstructions;
       const attribution =
         context?.usageCall ??
         (this.target.threadId.startsWith("subagent:") ? usageCall.getStore() : undefined);
@@ -2588,10 +2591,7 @@ class BrainOperator implements OperatorContract {
           attachments,
           tools: runTools,
           reading,
-          ...(standingInstructions &&
-            (effectiveTrustTier === "owner" || dispatchTrustTier === "external_phone") && {
-              standingInstructions,
-            }),
+          ...(standingInstructions && { standingInstructions }),
           ...(effectiveTrustTier === "owner" && isChat && { isChat }),
           effort,
           ...(skillOverride && { skillOverride }),

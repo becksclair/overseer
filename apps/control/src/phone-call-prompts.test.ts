@@ -92,8 +92,9 @@ test.each(CASES)(
     const call = await callOf(kind);
     const now = callClock(new Date(), TIME_ZONE);
     const about = asked.length ? [BRIEF] : [];
-    const list = JSON.stringify(rulesFor(kind));
-    expect(call.workRules).toBe(`${PHONE_VOICE.standing.en}\n${list}`);
+    const rules = rulesFor(kind);
+    const list = JSON.stringify(rules);
+    expect(call.workRules).toBe(rules.length ? `${PHONE_VOICE.standing.en}\n${list}` : "");
     const names = call.tools.map(({ name }) => name);
     expect(names).toContain("end_phone_call");
     for (const action of ["add", "update", "delete"])
@@ -119,7 +120,7 @@ test.each(CASES)(
       PHONE_VOICE.core[language],
       PHONE_CLOCK[language](now),
       ...pieces.flatMap((piece) => (piece === "callback" ? [] : PHONE_VOICE[piece][language])),
-      `${PHONE_VOICE.standing[language]}\n${list}`,
+      ...(rules.length ? [`${PHONE_VOICE.standing[language]}\n${list}`] : []),
       ...about,
     ].join("\n\n");
     expect(briefIn(call.voice, voice)).toBe(withSpokenCodes(brief, language));
@@ -172,6 +173,7 @@ test("the wording is what was last read, and one for each language", async () =>
   const wording = new Set([
     ...rules.flat(),
     ...Object.values(PHONE_VOICE.standing),
+    ...Object.values(PHONE_VOICE.replaced),
     PHONE_WORK.time(true),
     JSON.stringify(CALLBACK_HINTS),
     ...[null, { maxBudgetEur: 1 }].flatMap((policy) =>
@@ -184,5 +186,5 @@ test("the wording is what was last read, and one for each language", async () =>
     .toSorted()
     .join("\n")
     .replace(/\d+:\d\d/gu, "<time>");
-  expect(createHash("sha256").update(text).digest("hex").slice(0, 16)).toBe("95392001868401f1");
+  expect(createHash("sha256").update(text).digest("hex").slice(0, 16)).toBe("cb4d7fb09994a697");
 });

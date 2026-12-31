@@ -514,6 +514,8 @@ export type LateBackground = {
 export type OperatorDispatchContext = {
   /** Owner rules for this foreground run, read at inference time and never journaled. */
   standingInstructions?: () => string | undefined;
+  /** A caller's thread gets only the current list, even when the owner writes there later. */
+  callerStandingInstructions?: () => string;
   /**
    * The owner typed this in the chat, outside a call, so the assistant answers it as herself.
    * Without it the operator does legwork for the voice, with the prompt its thread began with.

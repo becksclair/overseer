@@ -198,7 +198,7 @@ export async function openPhoneCall(
     const [action] = actions;
     return {
       voice: realtime.created.at(-1)!.persona.effectiveLiveInstructions,
-      workRules: contexts[0]!.standingInstructions?.(),
+      workRules: contexts[0]!.callerStandingInstructions?.(),
       work: brainForegroundPrompt(
         ledger.personaSnapshot(callId, options?.personaId),
         undefined,

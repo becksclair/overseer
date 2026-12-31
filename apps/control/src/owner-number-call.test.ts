@@ -103,13 +103,17 @@ test.each([
 ])("%s is a caller as before", async (_who, from) => {
   const { extra } = dayWith("Choir rehearsal");
   const at = await ring({ extra, before: (work) => saveRule(work, RULE) });
+  const privateWords = "The spare key hangs by the boat house.";
+  await at.say(privateWords);
   await at.hang();
   await ringAgain(at, from, "stranger");
   const { runtime } = at.work;
   expect(runtime.sessionAuthState("stranger")).toBe("external_public");
   expect(runtime.sessionTrustTier("stranger")).toBe("external_phone");
   const told = JSON.stringify(at.calls.created.at(-1));
-  for (const own of [RULE, "Choir rehearsal"]) expect(told).not.toContain(own);
+  expect(told).toContain(RULE);
+  expect(told).not.toContain("Choir rehearsal");
+  expect(told).not.toContain(privateWords);
   expect(reports(at)).toBe(1);
 });
 
