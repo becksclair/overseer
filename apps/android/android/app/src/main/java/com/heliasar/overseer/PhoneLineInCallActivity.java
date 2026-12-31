@@ -67,6 +67,7 @@ public final class PhoneLineInCallActivity extends AppCompatActivity {
     private TextView routeTitle;
     private LinearLayout routeButtonsContainer;
     private LinearLayout inCallControlsRow;
+    private CallPersona.Language language;
     private Button muteButton;
     private Button keypadButton;
     private LinearLayout dialpadContainer;
@@ -108,6 +109,7 @@ public final class PhoneLineInCallActivity extends AppCompatActivity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        language = CallPersona.language(this);
         setShowWhenLocked(true);
         setTurnScreenOn(true);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
@@ -268,7 +270,7 @@ public final class PhoneLineInCallActivity extends AppCompatActivity {
         dialActionRow.setOrientation(LinearLayout.HORIZONTAL);
         dialActionRow.setGravity(Gravity.CENTER);
 
-        Button cancelDialBtn = styledButton("Dismiss", Color.parseColor("#334155"));
+        Button cancelDialBtn = styledButton(language.text("Dismiss", "Cerrar", "Chiudi"), Color.parseColor("#334155"));
         cancelDialBtn.setOnClickListener(v -> {
             pendingDialNumber = null;
             finish();
@@ -277,7 +279,7 @@ public final class PhoneLineInCallActivity extends AppCompatActivity {
         dialLp1.setMargins(dp(6), 0, dp(6), 0);
         dialActionRow.addView(cancelDialBtn, dialLp1);
 
-        Button placeDialBtn = styledButton("Call", Color.parseColor("#16A34A"));
+        Button placeDialBtn = styledButton(language.text("Call", "Llamar", "Chiama"), Color.parseColor("#16A34A"));
         placeDialBtn.setTextSize(17f);
         placeDialBtn.setOnClickListener(v -> {
             String rawTarget = dialNumberInput.getText() != null
@@ -291,7 +293,9 @@ public final class PhoneLineInCallActivity extends AppCompatActivity {
                         pendingDialNumber = null;
                         dialStatusText.setVisibility(View.GONE);
                     } else {
-                        dialStatusText.setText(outcome.error() != null ? outcome.error() : "Could not place call");
+                        dialStatusText.setText(outcome.error() != null ? outcome.error() : language.text(
+                            "Could not place call", "No se ha podido llamar", "Non ho potuto chiamare"
+                        ));
                         dialStatusText.setVisibility(View.VISIBLE);
                     }
                 });
@@ -321,7 +325,7 @@ public final class PhoneLineInCallActivity extends AppCompatActivity {
         );
         autoAnswerBanner.addView(autoAnswerText, bannerTextLp);
 
-        Button cancelAutoBtn = styledButton("Cancel", Color.parseColor("#334155"));
+        Button cancelAutoBtn = styledButton(language.text("Cancel", "Cancelar", "Annulla"), Color.parseColor("#334155"));
         cancelAutoBtn.setOnClickListener(v -> {
             String id = latestCall != null ? latestCall.callId() : null;
             controller.cancelAutoAnswer(id, "manual_cancel");
@@ -351,7 +355,7 @@ public final class PhoneLineInCallActivity extends AppCompatActivity {
         inCallControlsRow.setOrientation(LinearLayout.HORIZONTAL);
         inCallControlsRow.setGravity(Gravity.CENTER);
 
-        muteButton = styledButton("Mute", Color.parseColor("#2A303D"));
+        muteButton = styledButton(language.text("Mute", "Silenciar", "Disattiva microfono"), Color.parseColor("#2A303D"));
         muteButton.setOnClickListener(v -> controller.setCallMuted(!latestMuted));
         LinearLayout.LayoutParams ctrlLp = new LinearLayout.LayoutParams(
             0, dp(48), 1f
@@ -359,7 +363,7 @@ public final class PhoneLineInCallActivity extends AppCompatActivity {
         ctrlLp.setMargins(dp(6), 0, dp(6), 0);
         inCallControlsRow.addView(muteButton, ctrlLp);
 
-        keypadButton = styledButton("Keypad", Color.parseColor("#2A303D"));
+        keypadButton = styledButton(language.text("Keypad", "Teclado", "Tastierino"), Color.parseColor("#2A303D"));
         keypadButton.setOnClickListener(v -> {
             showDialpad = !showDialpad;
             renderDialpadVisibility();
@@ -405,7 +409,7 @@ public final class PhoneLineInCallActivity extends AppCompatActivity {
         ringingActionsRow.setOrientation(LinearLayout.HORIZONTAL);
         ringingActionsRow.setGravity(Gravity.CENTER);
 
-        Button rejectBtn = styledButton("Reject", Color.parseColor("#DC2626"));
+        Button rejectBtn = styledButton(language.text("Reject", "Rechazar", "Rifiuta"), Color.parseColor("#DC2626"));
         rejectBtn.setTextSize(17f);
         rejectBtn.setOnClickListener(v -> {
             String id = latestCall != null ? latestCall.callId() : null;
@@ -415,7 +419,7 @@ public final class PhoneLineInCallActivity extends AppCompatActivity {
         ringBtnLp1.setMargins(dp(8), 0, dp(8), 0);
         ringingActionsRow.addView(rejectBtn, ringBtnLp1);
 
-        Button answerBtn = styledButton("Answer", Color.parseColor("#16A34A"));
+        Button answerBtn = styledButton(language.text("Answer", "Contestar", "Rispondi"), Color.parseColor("#16A34A"));
         answerBtn.setTextSize(17f);
         answerBtn.setOnClickListener(v -> {
             String id = latestCall != null ? latestCall.callId() : null;
@@ -427,7 +431,7 @@ public final class PhoneLineInCallActivity extends AppCompatActivity {
         root.addView(ringingActionsRow, matchWidthParams(dp(12), dp(12)));
 
         // Hang Up button
-        hangupButton = styledButton("Hang Up", Color.parseColor("#DC2626"));
+        hangupButton = styledButton(language.text("Hang Up", "Colgar", "Riaggancia"), Color.parseColor("#DC2626"));
         hangupButton.setTextSize(17f);
         LinearLayout.LayoutParams hangLp = new LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, dp(58)
@@ -440,7 +444,7 @@ public final class PhoneLineInCallActivity extends AppCompatActivity {
         root.addView(hangupButton, hangLp);
 
         // Close button (shown when idle/ended)
-        closeButton = styledButton("Close", Color.parseColor("#334155"));
+        closeButton = styledButton(language.text("Close", "Cerrar", "Chiudi"), Color.parseColor("#334155"));
         closeButton.setVisibility(View.GONE);
         closeButton.setOnClickListener(v -> finish());
         root.addView(closeButton, wrapParams(dp(12), 0));
@@ -457,10 +461,12 @@ public final class PhoneLineInCallActivity extends AppCompatActivity {
 
         if (call == null || PhoneLineCallState.STATE_IDLE.equals(call.state())) {
             if (pendingDialNumber != null) {
-                stateBadge.setText("DIAL");
+                stateBadge.setText(language.text("DIAL", "MARCAR", "COMPONI"));
                 stateBadge.setBackground(pillBackground(Color.parseColor("#6D28D9"), dp(99)));
-                callerPrimary.setText("Place Outbound Call");
-                callerSecondary.setText("Confirm or edit E.164 number");
+                callerPrimary.setText(language.text("Place Outbound Call", "Hacer una llamada", "Fai una chiamata"));
+                callerSecondary.setText(language.text(
+                    "Confirm or edit E.164 number", "Confirma o edita el número en formato E.164", "Conferma o modifica il numero in formato E.164"
+                ));
                 callerSecondary.setVisibility(View.VISIBLE);
                 timerText.setVisibility(View.GONE);
                 disconnectText.setVisibility(View.GONE);
@@ -474,9 +480,9 @@ public final class PhoneLineInCallActivity extends AppCompatActivity {
                 closeButton.setVisibility(View.GONE);
                 return;
             }
-            stateBadge.setText("ENDED");
+            stateBadge.setText(language.text("ENDED", "FINALIZADA", "TERMINATA"));
             stateBadge.setBackground(pillBackground(Color.parseColor("#7F1D1D"), dp(99)));
-            callerPrimary.setText("Call Ended");
+            callerPrimary.setText(language.text("Call Ended", "Llamada finalizada", "Chiamata terminata"));
             callerSecondary.setText("");
             timerText.setVisibility(View.GONE);
             disconnectText.setVisibility(View.GONE);
@@ -499,7 +505,13 @@ public final class PhoneLineInCallActivity extends AppCompatActivity {
         autoCloseScheduled = false;
 
         String state = call.state();
-        stateBadge.setText(state.toUpperCase(Locale.ROOT));
+        String status = state.toUpperCase(Locale.ROOT);
+        stateBadge.setText(switch (state) {
+            case PhoneLineCallState.STATE_RINGING -> language.text(status, "ENTRANTE", "IN ARRIVO");
+            case PhoneLineCallState.STATE_DIALING -> language.text(status, "LLAMANDO", "IN USCITA");
+            case PhoneLineCallState.STATE_ACTIVE -> language.text(status, "EN CURSO", "IN CORSO");
+            default -> status;
+        });
         int badgeColor = switch (state) {
             case PhoneLineCallState.STATE_RINGING -> Color.parseColor("#14532D");
             case PhoneLineCallState.STATE_ACTIVE -> Color.parseColor("#0E7490");
@@ -510,7 +522,9 @@ public final class PhoneLineInCallActivity extends AppCompatActivity {
 
         String primary = call.callerDisplayName() != null
             ? call.callerDisplayName()
-            : call.callerNumber() != null ? call.callerNumber() : "Private / Unknown Caller";
+            : call.callerNumber() != null ? call.callerNumber() : language.text(
+                "Private / Unknown Caller", "Número oculto o desconocido", "Numero privato o sconosciuto"
+            );
         callerPrimary.setText(primary);
         if (call.callerDisplayName() != null && call.callerNumber() != null) {
             callerSecondary.setText(call.callerNumber());
@@ -520,7 +534,7 @@ public final class PhoneLineInCallActivity extends AppCompatActivity {
         }
 
         if (call.disconnectCauseLabel() != null) {
-            disconnectText.setText("Disconnect: " + call.disconnectCauseLabel());
+            disconnectText.setText(language.text("Disconnect: ", "Desconexión: ", "Disconnessione: ") + call.disconnectCauseLabel());
             disconnectText.setVisibility(View.VISIBLE);
         } else {
             disconnectText.setVisibility(View.GONE);
@@ -535,7 +549,7 @@ public final class PhoneLineInCallActivity extends AppCompatActivity {
         closeButton.setVisibility(isEnded ? View.VISIBLE : View.GONE);
         if (isEnded) scheduleAutoClose();
 
-        muteButton.setText(latestMuted ? "Unmute" : "Mute");
+        muteButton.setText(latestMuted ? language.text("Unmute", "Activar micro", "Attiva microfono") : language.text("Mute", "Silenciar", "Disattiva microfono"));
         muteButton.setBackground(pillBackground(
             latestMuted ? Color.parseColor("#B91C1C") : Color.parseColor("#2A303D"),
             dp(12)
@@ -552,19 +566,21 @@ public final class PhoneLineInCallActivity extends AppCompatActivity {
             && (PhoneLineCallState.STATE_ACTIVE.equals(latestCall.state())
                 || PhoneLineCallState.STATE_DIALING.equals(latestCall.state()));
         dialpadContainer.setVisibility(canShow ? View.VISIBLE : View.GONE);
-        keypadButton.setText(canShow ? "Hide Keypad" : "Keypad");
+        keypadButton.setText(canShow ? language.text("Hide Keypad", "Ocultar teclado", "Nascondi tastierino") : language.text("Keypad", "Teclado", "Tastierino"));
         dtmfDisplay.setText(dtmfHistory.length() > 0 ? "DTMF: " + dtmfHistory : "");
     }
 
     private void renderAudioRoutes() {
         String activeName = latestActiveEndpoint != null && !latestActiveEndpoint.name().isBlank()
             ? latestActiveEndpoint.name()
-            : latestCall != null && latestCall.audioRoute() != null ? latestCall.audioRoute() : "Default";
-        routeTitle.setText("Audio Route: " + activeName);
+            : latestCall != null && latestCall.audioRoute() != null ? latestCall.audioRoute() : language.text(
+                "Default", "Predeterminado", "Predefinito"
+            );
+        routeTitle.setText(language.text("Audio Route: ", "Salida de audio: ", "Uscita audio: ") + activeName);
         routeButtonsContainer.removeAllViews();
 
         if (latestEndpoints == null || latestEndpoints.isEmpty()) {
-            Button usbFallback = styledButton("USB Headset", Color.parseColor("#2A303D"));
+            Button usbFallback = styledButton(language.text("USB Headset", "Auriculares USB", "Cuffie USB"), Color.parseColor("#2A303D"));
             usbFallback.setOnClickListener(v -> controller.executeAudioRouteAsync(() ->
                 controller.routeAudio(PhoneLineAudioRouteSelector.ROUTE_USB_HEADSET, true)
             ));
@@ -609,7 +625,12 @@ public final class PhoneLineInCallActivity extends AppCompatActivity {
                 && latestCall.callId() != null
                 && latestCall.callId().equals(latestAutoAnswer.pendingCallId())) {
             double rem = Math.max(0L, latestAutoAnswer.scheduledForEpochMs() - now) / 1000.0;
-            autoAnswerText.setText(String.format(Locale.US, "Auto-answer in %.1fs", rem));
+            autoAnswerText.setText(String.format(switch (language) {
+                case EN -> Locale.US;
+                case ES -> Locale.forLanguageTag("es-ES");
+                case IT -> Locale.ITALY;
+            },
+                language.text("Auto-answer in %.1fs", "Respuesta automática en %.1f s", "Risposta automatica tra %.1f s"), rem));
             autoAnswerBanner.setVisibility(View.VISIBLE);
         } else {
             autoAnswerBanner.setVisibility(View.GONE);

@@ -42,31 +42,45 @@ public final class PhoneLineCompanionService extends Service {
         String phoneNumber,
         String fallbackReason
     ) {
+        return resolveNotificationCopy(rawMode, phoneNumber, fallbackReason, CallPersona.Language.EN);
+    }
+
+    static NotificationCopy resolveNotificationCopy(
+        String rawMode, String phoneNumber, String fallbackReason, CallPersona.Language language
+    ) {
         String mode = normalizeMode(rawMode);
-        String targetLabel = (phoneNumber != null && !phoneNumber.isBlank()) ? phoneNumber : "Active call";
+        String targetLabel = (phoneNumber != null && !phoneNumber.isBlank()) ? phoneNumber : language.text(
+            "Active call", "Llamada en curso", "Chiamata in corso"
+        );
         if (MODE_MANUAL_FALLBACK.equals(mode)) {
             String reasonSuffix = (fallbackReason != null && !fallbackReason.isBlank())
                 ? " (" + fallbackReason + ")"
                 : "";
             return new NotificationCopy(
                 MODE_MANUAL_FALLBACK,
-                "Manual Fallback — Take Over Call",
-                targetLabel + " · AI audio detached" + reasonSuffix + " · Speak directly on handset",
+                language.text("Manual Fallback — Take Over Call", "Ponte al teléfono", "Prendi la chiamata"),
+                targetLabel + language.text(
+                    " · AI audio detached", " · Audio de la asistente desconectado", " · Audio dell’assistente scollegato"
+                ) + reasonSuffix + language.text(
+                    " · Speak directly on handset", " · Habla directamente por el teléfono", " · Parla direttamente al telefono"
+                ),
                 true
             );
         }
         if (MODE_ACTIVE.equals(mode)) {
             return new NotificationCopy(
                 MODE_ACTIVE,
-                "Marta handling outbound call",
-                targetLabel + " · Tap Take Over to speak directly",
+                language.text("Marta handling outbound call", "Tu asistente está al teléfono", "La tua assistente è al telefono"),
+                targetLabel + language.text(
+                    " · Tap Take Over to speak directly", " · Pulsa «Tomar la llamada» para hablar tú", " · Tocca «Prendi la chiamata» per parlare tu"
+                ),
                 true
             );
         }
         return new NotificationCopy(
             MODE_DIALING,
-            "Marta dialing outbound call",
-            targetLabel + " · Connecting outbound call",
+            language.text("Marta dialing outbound call", "Tu asistente está llamando", "La tua assistente sta chiamando"),
+            targetLabel + language.text(" · Connecting outbound call", " · Conectando la llamada", " · Connessione in corso"),
             true
         );
     }
@@ -146,14 +160,19 @@ public final class PhoneLineCompanionService extends Service {
         String mode,
         String fallbackReason
     ) {
+        var language = CallPersona.language(context);
         NotificationManager nm = context.getSystemService(NotificationManager.class);
         if (nm != null) {
             NotificationChannel channel = new NotificationChannel(
                 CHANNEL_ID,
-                "Overseer Assistant Call",
+                language.text("Overseer Assistant Call", "Llamada de la asistente de Overseer", "Chiamata dell’assistente di Overseer"),
                 NotificationManager.IMPORTANCE_HIGH
             );
-            channel.setDescription("Ongoing assistant phone call with quick Take Over and Hang Up actions");
+            channel.setDescription(language.text(
+                "Ongoing assistant phone call with quick Take Over and Hang Up actions",
+                "Llamada de la asistente con opciones para tomar la llamada o colgar",
+                "Chiamata dell’assistente con comandi per prendere la chiamata o riagganciare"
+            ));
             nm.createNotificationChannel(channel);
         }
 
@@ -177,7 +196,7 @@ public final class PhoneLineCompanionService extends Service {
             PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
         );
 
-        NotificationCopy copy = resolveNotificationCopy(mode, phoneNumber, fallbackReason);
+        NotificationCopy copy = resolveNotificationCopy(mode, phoneNumber, fallbackReason, language);
         boolean alertNow = MODE_MANUAL_FALLBACK.equals(copy.mode());
 
         NotificationCompat.Builder builder = new NotificationCompat.Builder(context, CHANNEL_ID)
@@ -189,9 +208,9 @@ public final class PhoneLineCompanionService extends Service {
             .setCategory(NotificationCompat.CATEGORY_CALL)
             .setPriority(NotificationCompat.PRIORITY_HIGH);
         if (copy.showTakeOverAction()) {
-            builder.addAction(0, "Take Over", takeOverPi);
+            builder.addAction(0, language.text("Take Over", "Tomar la llamada", "Prendi la chiamata"), takeOverPi);
         }
-        builder.addAction(0, "Hang Up", hangupPi);
+        builder.addAction(0, language.text("Hang Up", "Colgar", "Riaggancia"), hangupPi);
         return builder.build();
     }
 

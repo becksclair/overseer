@@ -1,3 +1,5 @@
+import { cardTexts } from "../card-texts.ts";
+import type { VoiceLocale } from "@overseer/protocol";
 import { Copy, Ellipsis, Square, TextSelect, Volume2 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import {
@@ -33,15 +35,17 @@ export const messageText = (row: IdentifiedRow) =>
 
 /** The way to the menu for a keyboard and a screen reader. Seen only while it has the focus. */
 export function MessageMenuButton({
+  language,
   onOpen,
 }: {
+  language?: VoiceLocale | undefined;
   onOpen: (place: Pick<MenuRequest, "x" | "y" | "by">) => void;
 }) {
   return (
     <button
       type="button"
       className="chat-message-more"
-      aria-label="Message actions"
+      aria-label={cardTexts(language).chat.actions}
       aria-haspopup="menu"
       onClick={({ currentTarget }) => {
         const { left, bottom } = currentTarget.getBoundingClientRect();
@@ -55,6 +59,7 @@ export function MessageMenuButton({
 
 /** What can be done with one message. It opens where the message was pressed. */
 export function MessageMenu({
+  language,
   request: { x, y, by, selected },
   row,
   voice,
@@ -62,6 +67,7 @@ export function MessageMenu({
   onOpenChange,
   onClosed,
 }: {
+  language?: VoiceLocale | undefined;
   request: MenuRequest;
   /** The message as it is now. It can change while the menu is open. */
   row: IdentifiedRow;
@@ -70,6 +76,7 @@ export function MessageMenu({
   onOpenChange?: (open: boolean) => void;
   onClosed: () => void;
 }) {
+  const texts = cardTexts(language).chat;
   const [open, setOpen] = useState(true);
   const [copyFailed, setCopyFailed] = useState(false);
   const opener = useRef(document.activeElement);
@@ -109,7 +116,7 @@ export function MessageMenu({
         align="start"
         collisionPadding={12}
         sideOffset={by === "touch" ? 14 : 2}
-        aria-label="Message actions"
+        aria-label={texts.actions}
         onContextMenu={(event) => event.preventDefault()}
         onCloseAutoFocus={(event) => {
           event.preventDefault();
@@ -121,7 +128,7 @@ export function MessageMenu({
       >
         {at !== undefined && (
           <DropdownMenuLabel className="chat-menu-time">
-            <MessageTime at={at} />
+            <MessageTime language={language} at={at} />
           </DropdownMenuLabel>
         )}
         {voice && row.text && (
@@ -131,7 +138,7 @@ export function MessageMenu({
           >
             {isRead ? <Square aria-hidden="true" /> : <Volume2 aria-hidden="true" />}
             <span>
-              {isRead ? "Stop reading" : "Read aloud"}
+              {isRead ? texts.stop : texts.read}
               {blocked && <small>{blocked}</small>}
             </span>
           </DropdownMenuItem>
@@ -139,21 +146,21 @@ export function MessageMenu({
         {selected && (
           <DropdownMenuItem onSelect={(event) => void write(event, selected)}>
             <Copy aria-hidden="true" />
-            Copy selection
+            {texts.selection}
           </DropdownMenuItem>
         )}
         {row.text && (
           <DropdownMenuItem onSelect={(event) => void write(event, messageText(row))}>
             <Copy aria-hidden="true" />
             <span role={copyFailed ? "alert" : undefined}>
-              {copyFailed ? "Copy failed" : selected ? "Copy message" : "Copy"}
+              {copyFailed ? texts.copyFailed : selected ? texts.copyMessage : texts.copy}
             </span>
           </DropdownMenuItem>
         )}
         {by === "touch" && row.text && (
           <DropdownMenuItem onSelect={() => onSelectText(row.id)}>
             <TextSelect aria-hidden="true" />
-            Select text
+            {texts.select}
           </DropdownMenuItem>
         )}
       </DropdownMenuContent>

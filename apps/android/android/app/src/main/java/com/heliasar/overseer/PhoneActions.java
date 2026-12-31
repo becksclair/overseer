@@ -291,7 +291,11 @@ final class PhoneActions {
         boolean walking = "walk_to".equals(action.kind());
         if (walking && action.mapsIntent().resolveActivity(activity.getPackageManager()) != null)
             destination = action.mapsIntent();
-        return launch(action.id(), destination, walking ? "Walk to " + action.label() : "Open link on " + action.label(), "opened");
+        var language = CallPersona.language(activity);
+        String prefix = walking
+            ? language.text("Walk to ", "Ir a pie a ", "Vai a piedi a ")
+            : language.text("Open link on ", "Abrir enlace en ", "Apri link su ");
+        return launch(action.id(), destination, prefix + action.label(), "opened");
     }
 
     private JSObject launch(String requestId, Intent destination, String title, String status) {
@@ -305,7 +309,9 @@ final class PhoneActions {
         if (!notifications.areNotificationsEnabled())
             return unavailable("Allow Overseer notifications or bring the app to the foreground.");
         notifications.createNotificationChannel(new NotificationChannel(
-            CHANNEL, "Requested phone actions", NotificationManager.IMPORTANCE_DEFAULT));
+            CHANNEL, CallPersona.language(activity).text(
+                "Requested phone actions", "Acciones solicitadas en el teléfono", "Azioni richieste sul telefono"
+            ), NotificationManager.IMPORTANCE_DEFAULT));
         if (notifications.getNotificationChannel(CHANNEL).getImportance() == NotificationManager.IMPORTANCE_NONE)
             return unavailable("Enable notifications for requested phone actions.");
         PendingIntent open = PendingIntent.getActivity(activity, requestId.hashCode(), destination,
@@ -313,7 +319,9 @@ final class PhoneActions {
         notifications.notify(requestId, 1, new NotificationCompat.Builder(activity, CHANNEL)
             .setSmallIcon(R.drawable.ic_voice_call)
             .setContentTitle(title)
-            .setContentText("Tap to open").setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+            .setContentText(CallPersona.language(activity).text(
+                "Tap to open", "Toca para abrir", "Tocca per aprire"
+            )).setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
             .setContentIntent(open).setAutoCancel(true).setTimeoutAfter(5 * 60_000L).build());
         return new JSObject().put("status", "awaiting_tap");
     }

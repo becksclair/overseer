@@ -131,6 +131,12 @@ test("labels the original due time in the reminder's zone", () => {
     timeZone: "America/Los_Angeles",
   }).format(new Date(first.dueAt));
   expect(due).toContain("8:00");
+  for (const language of ["es-ES", "it-IT"] as const) {
+    const local = reminderDueLabel(first, language);
+    expect(local).toContain("8:00");
+    expect(local).toContain("dic");
+    expect(local).not.toContain("Overdue");
+  }
   expect(reminderDueLabel(first)).toBe(`Overdue · due ${due}`);
   expect(reminderDueLabel({ ...first, overdue: false })).toBe(`Due ${due}`);
 });

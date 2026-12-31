@@ -37,6 +37,8 @@ final class AssistantPanel extends FrameLayout {
     final TextView label;
     final Button move;
     final Button end;
+    private final Button hide;
+    private final ImageButton stop;
     /** What stays of the window when the owner hides it during a call: a way back and a way to hang up. */
     private final LinearLayout pill;
     private final ImageView face;
@@ -102,7 +104,7 @@ final class AssistantPanel extends FrameLayout {
         end.setTextColor(Color.rgb(255, 180, 171));
         end.setOnClickListener(v -> hangup.run());
         header.addView(end);
-        Button hide = button("Hide");
+        hide = button("Hide");
         hide.setOnClickListener(v -> close.run());
         header.addView(hide);
         panel.addView(header);
@@ -120,7 +122,7 @@ final class AssistantPanel extends FrameLayout {
         pillFace.setOnClickListener(v -> open.run());
         pillFace.setOnTouchListener(new Drag());
         pill.addView(pillFace);
-        ImageButton stop = new ImageButton(context);
+        stop = new ImageButton(context);
         stop.setImageResource(R.drawable.ic_end_call);
         stop.setContentDescription("End call");
         GradientDrawable red = new GradientDrawable();
@@ -161,14 +163,21 @@ final class AssistantPanel extends FrameLayout {
 
     /** Who is on the call, and since when. The time is 0 until the voice has answered. */
     void persona(CallPersona persona, long connectedAt, boolean muted) {
+        var language = persona.language();
+        move.setText(language.text("Move", "Mover", "Sposta"));
+        end.setText(language.text("End", "Colgar", "Termina"));
+        hide.setText(language.text("Hide", "Ocultar", "Nascondi"));
+        stop.setContentDescription(language.text("End call", "Colgar", "Riaggancia"));
         name.setText(persona.name());
         for (ImageView view : new ImageView[] {face, pillFace}) {
             if (persona.hasPortrait()) view.setImageBitmap(CallPersona.portrait(getContext()));
             else view.setImageResource(R.drawable.ic_voice_call);
         }
-        pillFace.setContentDescription("Show the call with " + persona.name());
+        pillFace.setContentDescription(language.text(
+            "Show the call with ", "Ver la llamada con ", "Mostra la chiamata con "
+        ) + persona.name());
         time.setVisibility(connectedAt == 0 ? GONE : VISIBLE);
-        time.setFormat(muted ? "%s · Muted" : null);
+        time.setFormat(muted ? language.text("%s · Muted", "%s · Micro silenciado", "%s · Microfono spento") : null);
         if (connectedAt == 0) time.stop();
         else {
             time.setBase(SystemClock.elapsedRealtime() - (System.currentTimeMillis() - connectedAt));

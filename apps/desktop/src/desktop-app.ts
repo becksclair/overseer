@@ -646,18 +646,22 @@ const btwDrawer = mountBtwDrawer(btwDrawerRoot, {
 });
 let phoneCallHoldsUpdate = false;
 const desktopPhoneCallLiveApi = createDesktopPhoneCallLiveApi(window.overseer.phoneLineLive);
-const phoneCallPanel = mountPhoneCallPanel(element("#phone-call-panel-root"), {
-  ...desktopPhoneCallLiveApi,
-  async getActiveCall() {
-    const snapshot = await desktopPhoneCallLiveApi.getActiveCall();
-    const holds = holdsUpdate(snapshot);
-    if (phoneCallHoldsUpdate !== holds) {
-      phoneCallHoldsUpdate = holds;
-      reportDesktopIdleState();
-    }
-    return snapshot;
+const phoneCallPanel = mountPhoneCallPanel(
+  element("#phone-call-panel-root"),
+  {
+    ...desktopPhoneCallLiveApi,
+    async getActiveCall() {
+      const snapshot = await desktopPhoneCallLiveApi.getActiveCall();
+      const holds = holdsUpdate(snapshot);
+      if (phoneCallHoldsUpdate !== holds) {
+        phoneCallHoldsUpdate = holds;
+        reportDesktopIdleState();
+      }
+      return snapshot;
+    },
   },
-});
+  () => ownCards.language(),
+);
 startPhoneCallLivePolling({
   refresh: () => phoneCallPanel.refresh(),
   // A hidden window has to hear that the call is over, or it would hold the update up until shown.
@@ -665,6 +669,7 @@ startPhoneCallLivePolling({
 });
 const desktopPhoneInboxApi = createDesktopPhoneInboxApi(window.overseer.phoneInbox);
 const phoneInbox = mountPhoneInbox(element("#phone-inbox-root"), desktopPhoneInboxApi, {
+  language: () => ownCards.language(),
   isOpen: () => chatDrawer.dataset.open === "true",
   open: () => setChatDrawer(true),
   input: taskInput,
@@ -952,8 +957,9 @@ function showDefaultPersona() {
 function setActiveAssistantName(displayName?: string, personaId?: string) {
   const name = displayName?.trim() || defaultPersonaName();
   chatTimeline.setAssistantName(name);
-  taskInput.placeholder = `Message ${name}…`;
-  taskInput.setAttribute("aria-label", `Message ${name}`);
+  const composer = cardTexts(ownCards.language()).composer;
+  taskInput.placeholder = `${composer.message} ${name}…`;
+  taskInput.setAttribute("aria-label", `${composer.message} ${name}`);
   questionEyebrow.textContent = cardTexts(ownCards.language()).asksYou(name);
   activeName.textContent = name;
   for (const target of [document.documentElement, voiceStage]) {
@@ -1692,6 +1698,7 @@ window.overseer.screen.onLockChange((isLocked) => {
 for (const eventName of ["pointerdown", "pointermove", "wheel", "keydown"] as const)
   window.addEventListener(eventName, noteInput, { passive: true });
 const chatTimeline = mountChatTimeline(timeline, {
+  language: () => ownCards.language(),
   objectives,
   // With its cards. One level above the chat's view, so that the chat hears of both in one frame.
   composer: element(".composer"),
@@ -1715,10 +1722,13 @@ const chatTimeline = mountChatTimeline(timeline, {
     async request(request) {
       const result = await window.overseer.conversation.readAloud(request);
       if (result.available) return readAloudChunkSchema.parse(result.body);
-      throw result.status ? readAloudProblem(result.status) : new Error(result.reason);
+      throw result.status
+        ? readAloudProblem(result.status, ownCards.language())
+        : new Error(result.reason);
     },
     // A call that ends still holds the microphone for a moment, and would hear the reading.
-    blocked: () => (running || microphone ? "Not during a call" : undefined),
+    blocked: () =>
+      running || microphone ? cardTexts(ownCards.language()).chat.blocked : undefined,
   },
   assistantName: "Kate",
   onPinnedChange: (pinned) => {
@@ -1953,6 +1963,7 @@ mountProblemReporter({
   platform: "desktop",
 });
 const pausedReminders = mountPausedReminders(element("#paused-reminders-root"), {
+  language: () => ownCards.language(),
   async resume(reminderId, revision) {
     const result = await window.overseer.reminders.resume(reminderId, revision);
     return result.available
@@ -1962,6 +1973,7 @@ const pausedReminders = mountPausedReminders(element("#paused-reminders-root"), 
   refresh: () => reminderStrip.refresh(),
 });
 const reminderStrip = mountReminderStrip(element("#reminders-root"), {
+  language: () => ownCards.language(),
   load: async () => {
     const read = pausedReminders.beginRead();
     const result = await window.overseer.reminders.list();
@@ -5136,7 +5148,7 @@ async function answerQuestion() {
     return custom ? [...selected, custom] : selected;
   });
   if (answers.some((answer) => answer.length === 0)) {
-    throw new Error("Answer every operator question before sending");
+    throw new Error(cardTexts(ownCards.language()).composer.all);
   }
   await respondToQuestion(pending, answers);
 }

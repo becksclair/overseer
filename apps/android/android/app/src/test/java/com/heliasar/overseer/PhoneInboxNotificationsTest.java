@@ -291,6 +291,15 @@ public class PhoneInboxNotificationsTest {
         assertEquals("A phone errand has a result for you.", PhoneInboxNotifications.body(errand));
         assertEquals("A phone errand needs your decision.", PhoneInboxNotifications.body(decision));
         assertEquals(PhoneInboxNotifications.NOTIFICATION_BODY, PhoneInboxNotifications.body(message));
+        for (String tag : List.of("es-ES", "it-IT")) {
+            var language = CallPersona.Language.of(tag);
+            for (var kind : PhoneInboxNotifications.Kind.values()) {
+                assertNotEquals(kind.body(CallPersona.Language.EN), kind.body(language));
+                assertFalse(kind.body(language).contains(PRIVATE_TEXT));
+            }
+            assertEquals(tag.equals("es-ES") ? "Sí" : "Sì",
+                PhoneInboxNotifications.actionLabel(PhoneInboxNotifications.Action.YES, language));
+        }
         // PRIVATE follows the owner's lock screen setting. SECRET never appears there.
         assertEquals(NotificationCompat.VISIBILITY_PRIVATE, PhoneInboxNotifications.visibility(errand));
         assertEquals(NotificationCompat.VISIBILITY_PRIVATE, PhoneInboxNotifications.visibility(decision));

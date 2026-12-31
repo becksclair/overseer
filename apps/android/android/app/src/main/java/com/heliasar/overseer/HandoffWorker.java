@@ -355,7 +355,9 @@ public final class HandoffWorker extends Worker {
     private static boolean walkingDirectionsEnabled(Context context) {
         NotificationManager manager = context.getSystemService(NotificationManager.class);
         if (!manager.areNotificationsEnabled()) return false;
-        manager.createNotificationChannel(new NotificationChannel(CHANNEL, "Walking directions",
+        manager.createNotificationChannel(new NotificationChannel(CHANNEL, CallPersona.language(context).text(
+            "Walking directions", "Indicaciones a pie", "Indicazioni a piedi"
+        ),
             NotificationManager.IMPORTANCE_DEFAULT));
         return manager.getNotificationChannel(CHANNEL).getImportance() != NotificationManager.IMPORTANCE_NONE;
     }
@@ -392,7 +394,9 @@ public final class HandoffWorker extends Worker {
         if (remaining <= 0 || !walkingDirectionsEnabled(context)) return false;
         NotificationCompat.Builder notification = new NotificationCompat.Builder(context, CHANNEL)
             .setSmallIcon(R.drawable.ic_walking_directions)
-            .setContentTitle(action.label()).setContentText("Tap for walking directions in Google Maps")
+            .setContentTitle(action.label()).setContentText(CallPersona.language(context).text(
+                "Tap for walking directions in Google Maps", "Toca para ver la ruta a pie en Google Maps", "Tocca per vedere il percorso a piedi su Google Maps"
+            ))
             .setVisibility(NotificationCompat.VISIBILITY_PRIVATE).setOnlyAlertOnce(true)
             .setAutoCancel(true).setTimeoutAfter(remaining).setContentIntent(open);
         context.getSystemService(NotificationManager.class).notify(action.id(), 1, notification.build());

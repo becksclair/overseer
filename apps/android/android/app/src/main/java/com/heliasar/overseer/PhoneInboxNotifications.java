@@ -105,7 +105,7 @@ public final class PhoneInboxNotifications {
                     manager.cancel(retired.notificationTag, NOTIFICATION_ID);
                 }
             }
-            if (canPost(manager)) {
+            if (canPost(context, manager)) {
                 for (Candidate candidate : plan.fresh) post(context, manager, candidate, false);
             }
             save(context);
@@ -128,7 +128,7 @@ public final class PhoneInboxNotifications {
             restore(context);
             TRACKER.dropExpired(nowMs);
             NotificationManager manager = context.getSystemService(NotificationManager.class);
-            boolean canPost = canPost(manager);
+            boolean canPost = canPost(context, manager);
             for (Tracker.Entry retired : TRACKER.retireSettled(pending.optJSONArray("current"))) {
                 if (manager != null) manager.cancel(retired.notificationTag, NOTIFICATION_ID);
             }
@@ -168,7 +168,7 @@ public final class PhoneInboxNotifications {
         restore(context);
         TRACKER.dropExpired(System.currentTimeMillis());
         NotificationManager manager = context.getSystemService(NotificationManager.class);
-        if (canPost(manager)) {
+        if (canPost(context, manager)) {
             for (Tracker.Entry entry : TRACKER.entriesSnapshot()) {
                 if (entry.closed || entry.opening || entry.kind.followed() != followed) continue;
                 TRACKER.remove(entry.key);
@@ -285,19 +285,20 @@ public final class PhoneInboxNotifications {
         LinkedHashMap<Action, String> tokens = newTokens(candidate);
         boolean committed = false;
         try {
+            var language = CallPersona.language(context);
             PendingIntent openIntent = actionPendingIntent(context, tokens.get(Action.OPEN));
 
             NotificationCompat.Builder builder = new NotificationCompat.Builder(context, CHANNEL_ID)
                 .setSmallIcon(R.drawable.ic_voice_call)
-                .setContentTitle(candidate.title == null ? NOTIFICATION_TITLE : candidate.kind.body)
-                .setContentText(body(candidate))
-                .setStyle(new NotificationCompat.BigTextStyle().bigText(body(candidate)))
+                .setContentTitle(candidate.title == null ? NOTIFICATION_TITLE : candidate.kind.body(language))
+                .setContentText(body(candidate, language))
+                .setStyle(new NotificationCompat.BigTextStyle().bigText(body(candidate, language)))
                 .setVisibility(visibility(candidate))
                 // Shown instead when the owner hides sensitive content on the lock screen.
                 .setPublicVersion(new NotificationCompat.Builder(context, CHANNEL_ID)
                     .setSmallIcon(R.drawable.ic_voice_call)
                     .setContentTitle(NOTIFICATION_TITLE)
-                    .setContentText(NOTIFICATION_BODY)
+                    .setContentText(Kind.UPDATE.body(language))
                     .build())
                 .setLocalOnly(NOTIFICATION_LOCAL_ONLY)
                 .setGroup(GROUP)
@@ -322,7 +323,7 @@ public final class PhoneInboxNotifications {
             for (Action action : candidate.actions) {
                 PendingIntent pendingIntent = actionPendingIntent(context, tokens.get(action));
                 builder.addAction(new NotificationCompat.Action.Builder(
-                    R.drawable.ic_voice_call, actionLabel(action), pendingIntent
+                    R.drawable.ic_voice_call, actionLabel(action, language), pendingIntent
                 ).build());
             }
 
@@ -353,16 +354,17 @@ public final class PhoneInboxNotifications {
         );
     }
 
-    private static boolean canPost(NotificationManager manager) {
+    private static boolean canPost(Context context, NotificationManager manager) {
+        var language = CallPersona.language(context);
         if (manager == null || !manager.areNotificationsEnabled()) return false;
         NotificationChannel hidden = manager.getNotificationChannel(HIDDEN_CHANNEL_ID);
         NotificationChannel channel = new NotificationChannel(
             CHANNEL_ID,
-            CHANNEL_NAME,
+            channelName(language),
             // Someone who silenced the earlier channel chose that for these updates too.
             hidden == null ? NotificationManager.IMPORTANCE_HIGH : hidden.getImportance()
         );
-        channel.setDescription(CHANNEL_DESCRIPTION);
+        channel.setDescription(language.text(CHANNEL_DESCRIPTION, "Notificaciones privadas de Overseer", "Notifiche private di Overseer"));
         manager.createNotificationChannel(channel);
         if (hidden != null) manager.deleteNotificationChannel(HIDDEN_CHANNEL_ID);
         return manager.getNotificationChannel(CHANNEL_ID).getImportance()
@@ -370,7 +372,15 @@ public final class PhoneInboxNotifications {
     }
 
     static String body(Candidate candidate) {
-        return candidate.title == null ? candidate.kind.body : candidate.title;
+        return body(candidate, CallPersona.Language.EN);
+    }
+
+    static String body(Candidate candidate, CallPersona.Language language) {
+        return candidate.title == null ? candidate.kind.body(language) : candidate.title;
+    }
+
+    private static String channelName(CallPersona.Language language) {
+        return language.text(CHANNEL_NAME, "Avisos privados", "Avvisi privati");
     }
 
     /** What waits for the owner is announced. Everything else stays off the lock screen, as before. */
@@ -420,7 +430,7 @@ public final class PhoneInboxNotifications {
             manager.notify(SUMMARY_ID, new NotificationCompat.Builder(context, CHANNEL_ID)
                 .setSmallIcon(R.drawable.ic_voice_call)
                 .setContentTitle(NOTIFICATION_TITLE)
-                .setContentText(CHANNEL_NAME)
+                .setContentText(channelName(CallPersona.language(context)))
                 .setVisibility(visibility)
                 .setLocalOnly(NOTIFICATION_LOCAL_ONLY)
                 .setGroup(GROUP)
@@ -441,11 +451,11 @@ public final class PhoneInboxNotifications {
         return context.getSharedPreferences(STORE, Context.MODE_PRIVATE);
     }
 
-    private static String actionLabel(Action action) {
+    static String actionLabel(Action action, CallPersona.Language language) {
         return switch (action) {
-            case YES -> "Yes";
+            case YES -> language.text("Yes", "Sí", "Sì");
             case NO -> "No";
-            case OTHER -> "Other";
+            case OTHER -> language.text("Other", "Otra", "Altro");
             case OPEN -> "";
         };
     }
@@ -644,19 +654,31 @@ public final class PhoneInboxNotifications {
 
     /** What a notification announces, in words that give nothing away. */
     enum Kind {
-        UPDATE(NOTIFICATION_BODY),
-        ERRAND("A phone errand has a result for you."),
-        DECISION("A phone errand needs your decision."),
-        MESSAGE("New message"),
-        JOB_FINISHED("A job you handed over is finished."),
-        JOB_FAILED("A job you handed over could not be finished."),
-        JOB_DECISION("A job you handed over needs your decision."),
-        REMINDER("Reminder");
+        UPDATE, ERRAND, DECISION, MESSAGE, JOB_FINISHED, JOB_FAILED, JOB_DECISION, REMINDER;
 
-        final String body;
-
-        Kind(String body) {
-            this.body = body;
+        String body(CallPersona.Language language) {
+            return switch (this) {
+                case UPDATE -> language.text(
+                    NOTIFICATION_BODY, "Abre Overseer para ver la novedad.", "Apri Overseer per vedere la novità."
+                );
+                case ERRAND -> language.text(
+                    "A phone errand has a result for you.", "Ya tengo el resultado de tu llamada.", "Ho novità sulla chiamata che mi hai chiesto di fare."
+                );
+                case DECISION -> language.text(
+                    "A phone errand needs your decision.", "Necesito que decidas algo para la llamada.", "Mi serve una tua decisione per la chiamata."
+                );
+                case MESSAGE -> language.text("New message", "Mensaje nuevo", "Nuovo messaggio");
+                case JOB_FINISHED -> language.text(
+                    "A job you handed over is finished.", "He terminado una tarea que me encargaste.", "Ho finito un’attività che mi hai affidato."
+                );
+                case JOB_FAILED -> language.text(
+                    "A job you handed over could not be finished.", "No he podido terminar una tarea que me encargaste.", "Non ho potuto finire un’attività che mi hai affidato."
+                );
+                case JOB_DECISION -> language.text(
+                    "A job you handed over needs your decision.", "Necesito que decidas algo para seguir con tu tarea.", "Mi serve una tua decisione per continuare il lavoro."
+                );
+                case REMINDER -> language.text("Reminder", "Recordatorio", "Promemoria");
+            };
         }
 
         /** The daemon tells this phone when it is settled. Until then it waits for the owner. */

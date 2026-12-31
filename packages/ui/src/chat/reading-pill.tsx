@@ -1,3 +1,4 @@
+import { cardTexts } from "../card-texts.ts";
 import {
   LoaderCircle,
   Pause,
@@ -12,10 +13,10 @@ import { useSyncExternalStore } from "react";
 import type { MessageReader, ReadingState } from "./read-aloud.ts";
 
 const LOOK = {
-  loading: { Icon: LoaderCircle, label: "Preparing the voice…" },
-  playing: { Icon: Volume2, label: "Reading aloud" },
-  paused: { Icon: Pause, label: "Reading paused" },
-  failed: { Icon: TriangleAlert, label: "Could not read this aloud" },
+  loading: { Icon: LoaderCircle },
+  playing: { Icon: Volume2 },
+  paused: { Icon: Pause },
+  failed: { Icon: TriangleAlert },
 } satisfies Record<ReadingState["phase"], unknown>;
 
 /** Says that a message is being read aloud, wherever the chat is by now, and ends it. */
@@ -23,28 +24,30 @@ export function ReadingPill({ reader }: { reader: MessageReader }) {
   const reading = useSyncExternalStore(reader.subscribe, reader.read, reader.read);
   if (!reading) return;
   const { phase, problem, leftOut, message } = reading;
-  const { Icon, label } = LOOK[phase];
+  const texts = cardTexts(reader.language?.()).chat;
+  const { Icon } = LOOK[phase];
+  const label = texts[phase];
   const hasFailed = phase === "failed";
   return (
-    <div className="chat-reading" role="group" aria-label="Reading aloud" data-phase={phase}>
+    <div className="chat-reading" role="group" aria-label={texts.playing} data-phase={phase}>
       <Icon className="chat-reading-icon" aria-hidden="true" />
       <span className="chat-reading-label" role="status">
         {problem ?? label}
-        {leftOut && !hasFailed && <small>Some of it is only shown</small>}
+        {leftOut && !hasFailed && <small>{texts.partial}</small>}
       </span>
       {phase === "paused" && (
-        <button type="button" aria-label="Go on reading" onClick={() => reader.resume()}>
+        <button type="button" aria-label={texts.resume} onClick={() => reader.resume()}>
           <Play fill="currentColor" aria-hidden="true" />
         </button>
       )}
       {hasFailed && (
-        <button type="button" aria-label="Try again" onClick={() => reader.start(message)}>
+        <button type="button" aria-label={texts.retry} onClick={() => reader.start(message)}>
           <RotateCcw aria-hidden="true" />
         </button>
       )}
       <button
         type="button"
-        aria-label={hasFailed ? "Dismiss" : "Stop reading"}
+        aria-label={hasFailed ? texts.dismiss : texts.stop}
         onClick={() => reader.stop()}
       >
         {hasFailed ? <X aria-hidden="true" /> : <Square fill="currentColor" aria-hidden="true" />}

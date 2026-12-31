@@ -135,8 +135,14 @@ public final class VoiceCallService extends Service {
         NotificationManager manager = getSystemService(NotificationManager.class);
         manager.deleteNotificationChannel(OLD_CHANNEL);
         // Neither makes a sound: the voice is already in the owner's ear.
-        NotificationChannel quiet = new NotificationChannel(CHANNEL, "Calls", NotificationManager.IMPORTANCE_DEFAULT);
-        NotificationChannel loud = new NotificationChannel(ALERT_CHANNEL, "Calls without a window",
+        CallPersona persona = CallPersona.load(this);
+        var language = persona.language();
+        NotificationChannel quiet = new NotificationChannel(CHANNEL, language.text(
+            "Calls", "Llamadas", "Chiamate"
+        ), NotificationManager.IMPORTANCE_DEFAULT);
+        NotificationChannel loud = new NotificationChannel(ALERT_CHANNEL, language.text(
+            "Calls without a window", "Llamadas sin ventana", "Chiamate senza finestra"
+        ),
             NotificationManager.IMPORTANCE_HIGH);
         for (NotificationChannel channel : new NotificationChannel[] {quiet, loud}) {
             channel.setSound(null, null);
@@ -147,11 +153,14 @@ public final class VoiceCallService extends Service {
             .setData(Uri.fromParts("overseer-call", id, null)).putExtra("callId", id);
         PendingIntent open = PendingIntent.getActivity(this, 0, new Intent(this, MainActivity.class)
             .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP), immutable);
-        CallPersona persona = CallPersona.load(this);
         Notification.Builder builder = new Notification.Builder(this, alerting ? ALERT_CHANNEL : CHANNEL)
             .setSmallIcon(R.drawable.ic_voice_call)
             .setContentTitle(persona.name())
-            .setContentText(connectedAt == 0 ? "Calling…" : withCamera ? "On a call · Camera on" : "On a call")
+            .setContentText(connectedAt == 0
+                ? language.text("Calling…", "Llamando…", "Chiamata in corso…")
+                : withCamera
+                    ? language.text("On a call · Camera on", "En llamada · Cámara activada", "In chiamata · Fotocamera attiva")
+                    : language.text("On a call", "En llamada", "In chiamata"))
             .setStyle(Notification.CallStyle.forOngoingCall(
                 new Person.Builder().setName(persona.name()).setIcon(persona.icon(this)).setImportant(true).build(),
                 PendingIntent.getService(this, 0, end, immutable)))
@@ -169,7 +178,7 @@ public final class VoiceCallService extends Service {
                 .setData(Uri.fromParts("overseer-camera", id, null)).putExtra("callId", id);
             builder.addAction(new Notification.Action.Builder(
                 null,
-                "Turn off camera",
+                language.text("Turn off camera", "Apagar cámara", "Disattiva fotocamera"),
                 PendingIntent.getService(this, 1, stopCamera, immutable)
             ).build());
         }
