@@ -386,11 +386,16 @@ function sleeper(on: (asked: Asked[], f: ReturnType<typeof fixture>) => unknown,
     const response = await f.send("PUT", `reading${days}`, upload);
     await on(response.status === 200 ? (await response.json()).asked : [], f);
   });
-  const answer = (id: string, events?: object[]) =>
+  const answer = (id: string, events?: object[], calendars?: object[]) =>
     f.send("POST", "calendar-days", {
       id,
       ...(events && {
-        reading: { observedAt: new Date(f.clock.now).toISOString(), timeZone: "Etc/UTC", events },
+        reading: {
+          observedAt: new Date(f.clock.now).toISOString(),
+          timeZone: "Etc/UTC",
+          events,
+          calendars,
+        },
       }),
     });
   const read = (args: object, signal?: AbortSignal) =>
@@ -548,6 +553,53 @@ test("she hears that a phone which does not answer cannot change what its copy h
   expect(await f.phoneReadings.bind(true).invoke("read_phone_calendar", ...asked)).toMatchObject({
     data: { readings: [{ cannotChange: expect.stringContaining("did not answer") }] },
   });
+});
+
+const calendars = [
+  { name: "Home", account: "ana@example.com", isOn: true, isSynced: true },
+  { name: "Choir", account: "ana@example.com", isOn: true, isSynced: true },
+  { name: "Shifts", account: "ana@example.com", isOn: false, isSynced: true },
+  { name: "Shifts", account: "work@example.com", isOn: true, isSynced: false },
+];
+test.each([
+  ["any day", { from: "2026-03-15" }],
+  ["the copy", {}],
+])("the owner hears which calendars the phone has, and a caller does not (%s)", async (_, days) => {
+  await using f = sleeper(async (asked) => {
+    for (const { id, from } of asked)
+      await f.answer(id, [{ ...lunch(from), calendar: "Home" }], calendars);
+  });
+  await f.put({ ...calendar, reading: { ...calendar.reading, calendars } });
+  const read = async (isForOwner: boolean) =>
+    ((await f.phoneReadings.bind(isForOwner).invoke("read_phone_calendar", days, call)) as any).data
+      .readings[0];
+  const state = ({ account: _account, ...rest }: (typeof calendars)[number]) => rest;
+  const told = await read(true);
+  // Only two of one name need more to tell them apart.
+  expect(told.calendars).toEqual([...calendars.slice(0, 2).map(state), ...calendars.slice(2)]);
+  expect(told.aboutCalendars).toContain("switch one on in the phone's calendar app");
+  expect(told.aboutCalendars).toContain("not synced can lack events");
+  // An event of the copy is without its calendar, so one that is empty does not show there.
+  expect(told.aboutCalendars.includes("do not say which one")).toBe(!("from" in days));
+  const caller = await read(false);
+  expect(caller.events).toHaveLength(1);
+  expect(JSON.stringify(caller)).not.toMatch(/Choir|Shifts|alendars/u);
+});
+
+test.each([
+  ["any day", { from: "2026-03-15" }],
+  ["the copy", {}],
+])("of an older app it is unknown which calendars the phone has (%s)", async (_, days) => {
+  await using f = sleeper(async (asked) => {
+    for (const { id, from } of asked) await f.answer(id, [lunch(from)]);
+  });
+  await f.put(calendar);
+  const asked = [days, { toolCallId: "day" }] as const;
+  const found = await f.phoneReadings.bind(true).invoke("read_phone_calendar", ...asked);
+  expect(found).toMatchObject({
+    data: { readings: [{ aboutCalendars: expect.stringContaining("is unknown") }] },
+  });
+  expect(JSON.stringify(found)).not.toContain('"calendars"');
 });
 
 test("many days come without the notes rather than not at all", async () => {

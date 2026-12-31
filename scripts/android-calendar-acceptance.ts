@@ -90,18 +90,22 @@ function check(what: string, holds: unknown, got: unknown) {
 
 const today = Date.parse(new Date().toISOString().slice(0, 10));
 const day = (from: number) => new Date(today + from * DAY_MS).toISOString().slice(0, 10);
-async function add(title: string, inDays: number, more: string) {
+async function add(title: string, inDays: number, more: string, to = calendar) {
   const start = today + inDays * DAY_MS;
   await phone.shell(
-    `content insert --uri ${PROVIDER}/events --bind calendar_id:i:${calendar} --bind title:s:'${title}' --bind dtstart:l:${start + (more.includes("allDay") ? 0 : 10 * 3_600_000)} --bind eventTimezone:s:UTC ${more}`,
+    `content insert --uri ${PROVIDER}/events --bind calendar_id:i:${to} --bind title:s:'${title}' --bind dtstart:l:${start + (more.includes("allDay") ? 0 : 10 * 3_600_000)} --bind eventTimezone:s:UTC ${more}`,
   );
 }
 const anHour = (inDays: number) => `--bind dtend:l:${today + inDays * DAY_MS + 11 * 3_600_000}`;
-const forget = () =>
-  phone.shell(`content delete --uri ${OWNED} --where "account_name='${ACCOUNT}'"`);
-async function addCalendar(name: string, owner: string) {
+async function forget() {
+  for (const owned of [OWNED, OWNED.replace("LOCAL", "com.example")])
+    await phone.shell(`content delete --uri ${owned} --where "account_name='${ACCOUNT}'"`);
+}
+/** One that is not synced belongs to an account of another kind, as a local one has nothing to sync. */
+async function addCalendar(name: string, owner: string, { isOn = true, isSynced = true } = {}) {
+  const type = isSynced ? "LOCAL" : "com.example";
   await phone.shell(
-    `content insert --uri ${OWNED} --bind account_name:s:${ACCOUNT} --bind account_type:s:LOCAL --bind name:s:${name} --bind calendar_displayName:s:${name} --bind calendar_access_level:i:700 --bind ownerAccount:s:${owner} --bind visible:i:1 --bind sync_events:i:1 --bind calendar_timezone:s:UTC`,
+    `content insert --uri ${OWNED.replace("LOCAL", type)} --bind account_name:s:${ACCOUNT} --bind account_type:s:${type} --bind name:s:${name} --bind calendar_displayName:s:${name} --bind calendar_access_level:i:700 --bind ownerAccount:s:${owner} --bind visible:i:${Number(isOn)} --bind sync_events:i:${Number(isSynced)} --bind calendar_timezone:s:UTC`,
   );
   const found = await phone.shell(
     `content query --uri ${PROVIDER}/calendars --projection _id --where "account_name='${ACCOUNT}' AND name='${name}'"`,
@@ -172,6 +176,9 @@ try {
   // The one of the account itself is the main one.
   calendar = await addCalendar("home", ACCOUNT);
   const club = await addCalendar("club", "club");
+  const shifts = await addCalendar("shifts", "shifts", { isOn: false });
+  await addCalendar("school", "school", { isSynced: false });
+  await add("Night shift", 15, anHour(15), shifts);
   await add("Boiler service", 15, anHour(15));
   await add("Garden fair", 16, `--bind allDay:i:1 --bind dtend:l:${today + 18 * DAY_MS}`);
   await add("Choir", 1, "--bind duration:s:P3600S --bind rrule:s:FREQ=WEEKLY");
@@ -186,6 +193,20 @@ try {
 
   const open = await read("in 15 days, app open", { from: day(15) });
   check("The appointment", titles(open) === "Boiler service,Choir", open);
+  // One is on with events, one on and empty, one off, and one not synced.
+  const listed = (reading: Data) =>
+    ["home", "club", "shifts", "school"].map((name) =>
+      (reading.calendars as Data[]).find((one) => one.name === name),
+    );
+  const states = [
+    { name: "home", isOn: true, isSynced: true },
+    { name: "club", isOn: true, isSynced: true },
+    { name: "shifts", isOn: false, isSynced: true },
+    { name: "school", isOn: true, isSynced: false },
+  ];
+  for (const reading of [near, open])
+    check("Every calendar and its state", Bun.deepEquals(listed(reading), states), reading);
+  console.log("calendars:", JSON.stringify([open.calendars, open.aboutCalendars]));
   await phone.shell(`input keyevent KEYCODE_HOME; am kill ${APP}`);
   const closed = await read("in 17 days, app closed", { from: day(17), to: day(17) });
   check("An event of two days on its second", titles(closed) === "Garden fair", closed);

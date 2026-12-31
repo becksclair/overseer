@@ -21,6 +21,17 @@ const calendar = z.strictObject({
   observedAt,
   timeZone: z.string().min(1),
   events: deviceCalendar.shape.events,
+  /** All that the phone has, also those whose events are left out. An older app does not say. */
+  calendars: z
+    .array(
+      z.strictObject({
+        name: z.string(),
+        account: z.string(),
+        isOn: z.boolean(),
+        isSynced: z.boolean(),
+      }),
+    )
+    .optional(),
 });
 // null withdraws access. An absent observation means a failed fix or calendar query.
 export const phoneUpdate = z.discriminatedUnion("kind", [
@@ -137,6 +148,32 @@ function eventsOf({ events, timeZone }: Calendar, { from, to }: Days, phone?: st
   const whole = fit(found);
   // More days are worth more than their notes.
   return "leftOutFrom" in whole ? fit((one) => withoutNotes(found(one))) : whole;
+}
+
+/** Which calendars the phone has, for the owner only, and what that says of one that is not seen. */
+function calendarsOf({ calendars, events }: Calendar) {
+  if (!calendars)
+    return {
+      aboutCalendars:
+        "The Overseer app on this phone is from before it could list the phone's calendars. Whether the phone has one that is not seen here, or has it switched off, is unknown. An update helps.",
+    };
+  return {
+    calendars: calendars.map(({ account, ...one }) => {
+      const isShared = calendars.filter(({ name }) => name === one.name).length > 1;
+      return isShared ? { ...one, account } : one;
+    }),
+    aboutCalendars: [
+      "These are all the calendars on this phone. Events are read only from those that are on.",
+      events.some((event) => !event.calendar) &&
+        "These events do not say which one they are from. The phone tells that when it is asked with from and to.",
+      calendars.some(({ isOn }) => !isOn) &&
+        "The owner can switch one on in the phone's calendar app, by ticking it in the list of calendars in the app's menu.",
+      calendars.some(({ isSynced }) => !isSynced) &&
+        "One that is not synced can lack events. Its sync is switched on in that app's settings.",
+    ]
+      .filter(Boolean)
+      .join(" "),
+  };
 }
 
 const UNANSWERED = {
@@ -302,6 +339,7 @@ export class PhoneReadings {
         ...age,
         timeZone: reading.timeZone,
         ...eventsOf(reading, wanted, isForOwner ? id : undefined),
+        ...(isForOwner && calendarsOf(reading)),
       });
       if (typeof answer === "object") {
         const isOlder = answer.events.length > 0 && !answer.events.some(({ event }) => event);
@@ -327,13 +365,20 @@ export class PhoneReadings {
   }
 
   /** What each phone last sent, once those that can have been asked for something newer. */
-  async #latest(kind: Kind) {
+  async #latest(kind: Kind, isForOwner: boolean) {
     await Promise.all(this.#phones(kind).map((phone) => this.#refresh(kind, phone)));
     // A revocation or a change of phone-line role during the wait takes effect here too.
     return this.#phones(kind).flatMap(({ reading, displayName }) => {
       if (!reading) return [];
-      const value = JSON.parse(reading);
-      return [{ ...value, device: displayName, ...this.#ageOf(value) }];
+      const { calendars, ...value } = JSON.parse(reading);
+      return [
+        {
+          ...value,
+          device: displayName,
+          ...this.#ageOf(value),
+          ...(isForOwner && kind === "calendar" && calendarsOf({ ...value, calendars })),
+        },
+      ];
     });
   }
 
@@ -371,7 +416,8 @@ export class PhoneReadings {
         const wanted = { from: from ?? to, to: to ?? from } as Days;
         if (wanted.from > wanted.to)
           return { kind: "denied", reason: "Invalid phone read. from is later than to." };
-        const read = from || to ? this.#days(wanted, isForOwner, signal) : this.#latest(kind);
+        const read =
+          from || to ? this.#days(wanted, isForOwner, signal) : this.#latest(kind, isForOwner);
         let readings;
         try {
           readings = await (signal ? untilAborted(read, signal) : read);
