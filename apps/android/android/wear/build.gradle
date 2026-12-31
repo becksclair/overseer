@@ -13,11 +13,25 @@ android {
         applicationId "com.heliasar.overseer"
         minSdk 30
         targetSdk rootProject.ext.targetSdkVersion
+        // A release takes both from its tag, as the phone app does.
         versionCode 1
         versionName "1.0"
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
     }
-    buildTypes.debug.applicationIdSuffix = ".dev"
+    // The phone app carries the release and sends it over Bluetooth, so it is kept small.
+    buildTypes {
+        debug { applicationIdSuffix ".dev" }
+        release {
+            ndk { abiFilters 'arm64-v8a', 'armeabi-v7a' }
+            minifyEnabled true
+            shrinkResources true
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
+        }
+    }
+    packaging {
+        dex.useLegacyPackaging = true
+        jniLibs.useLegacyPackaging = true
+    }
     buildFeatures {
         compose = true
         buildConfig = true
@@ -56,3 +70,21 @@ def copyPersonaPortrait = tasks.register("copyPersonaPortrait", Copy) {
     into layout.buildDirectory.dir("generated/persona/res/drawable-nodpi")
 }
 tasks.named("preBuild").configure { dependsOn(copyPersonaPortrait) }
+
+// The phone app puts this APK into its assets.
+configurations {
+    watchApk {
+        canBeConsumed = true
+        canBeResolved = false
+    }
+    watchDebugApk {
+        canBeConsumed = true
+        canBeResolved = false
+    }
+}
+androidComponents {
+    onVariants(selector().all()) { variant ->
+        def apks = variant.artifacts.get(com.android.build.api.artifact.SingleArtifact.APK.INSTANCE)
+        project.artifacts.add(variant.name == "release" ? "watchApk" : "watchDebugApk", apks)
+    }
+}

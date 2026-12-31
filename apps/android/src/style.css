@@ -289,6 +289,38 @@ summary {
   align-self: flex-start;
   margin-top: 0.15rem;
 }
+.watch-versions {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 0.35rem 1.25rem;
+  margin: 0 0 0.5rem;
+  font-size: 1rem;
+}
+.watch-versions dt {
+  color: var(--t3-foreground-secondary);
+}
+.watch-versions dd {
+  margin: 0;
+  color: var(--t3-foreground);
+  font-variant-numeric: tabular-nums;
+}
+.watch-progress {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  margin-top: 0.875rem;
+  font-variant-numeric: tabular-nums;
+}
+.watch-progress progress {
+  flex: 1;
+  accent-color: var(--halo-accent);
+}
+.watch-taps {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.625rem;
+  margin-top: 1rem;
+}
 #phone-line-settings-result {
   display: block;
   min-height: 1.1rem;

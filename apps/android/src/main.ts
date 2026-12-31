@@ -120,6 +120,7 @@ import {
 import { renderPhoneChoice } from "@overseer/ui/phone-choice";
 import { renderAndroidPhoneLineSettings } from "./phone-line-settings.ts";
 import { askThisPhone, followPhoneChoice, type NextTap } from "./phones-for-calls.ts";
+import { mountWatchSettings, type WatchUpdatePlugin } from "./watch-settings.ts";
 import { PhoneLineController } from "./phone-line-controller.ts";
 import { AndroidVoiceLifecycle, voiceRefusal } from "./voice-lifecycle.ts";
 import {
@@ -1800,6 +1801,15 @@ mountChatPreferences($("#chat-preferences"), {
   get: () => Native.getOwnWriting(),
   put: (update) => Native.putOwnWriting(update),
 });
+const watchSetting = $("#watch-setting");
+if (isAndroid) {
+  const lookAtWatch = mountWatchSettings(
+    $("#watch-settings"),
+    registerPlugin<WatchUpdatePlugin>("WatchUpdate"),
+    showError,
+  );
+  watchSetting.addEventListener("click", lookAtWatch);
+} else watchSetting.remove();
 mountSettingsWorkspace(settingsPanel, () => voiceCall.phase === "active");
 const pausedReminders = mountPausedReminders($("#paused-reminders-root"), {
   language: () => ownCards.language(),

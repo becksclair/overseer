@@ -987,6 +987,8 @@ adb -s "$PHONE_SERIAL" install -r apps/android/android/app/build/outputs/apk/deb
 adb -s "$WATCH_SERIAL" install -r apps/android/android/wear/build/outputs/apk/debug/wear-debug.apk
 ```
 
+A release of the phone app carries the matching watch app and installs it from **Settings › Watch**. See [Watch app](docs/vesper-updates.md#watch-app).
+
 Pair the watch with the phone in Wear OS and enroll the phone in Overseer. Open Overseer on the watch, tap **Start call** and grant microphone access. **Mute** and **End call** are available on the watch, and the ongoing-call notification can reopen or end the call. Tap **Messages** or swipe left to read the same conversation as on the phone, including call transcripts. Scroll up for earlier messages.
 
 The Wear Data Layer carries the conversation, signaling and call control. The phone keeps its enrollment credential and can handle a wrist call with its screen locked. The watch connects directly to OpenAI over WebRTC using its microphone and speaker. Both APKs must use the same application ID and signing key for the Data Layer to connect. For emulator audio verification, see [the Wear microphone fixture](docs/testing/android-openai-voice.md#wear-emulator-audio).

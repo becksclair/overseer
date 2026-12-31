@@ -23,4 +23,7 @@
     <string name="messages_unavailable">Could not load messages.</string>
     <string name="you">You</string>
     <string name="user_avatar">You</string>
+    <string name="update_channel">Updates</string>
+    <string name="update_ready">Update ready</string>
+    <string name="update_confirm">Tap to install the new version.</string>
 </resources>

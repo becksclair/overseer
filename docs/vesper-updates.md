@@ -86,7 +86,7 @@ Before every new tag, including a correction, check local and remote release tag
 bun run release:publish vX.Y.Z
 ```
 
-The command builds macOS and Android locally (and Linux x64 on `OVERSEER_LINUX_BUILD_SSH_HOST` when configured). Before any upload it extracts each desktop archive and starts its bundled `overseerd` twice, each time with a fresh temporary home. Both runs must start and resume a session with T3 offline and exit cleanly. The second selects the Brain and uses loopback Codex and Hindsight fixtures. The helper must return one labeled memory result to the model and cancel the task before any reply needs judging. It also checks the signed APK's package and version. It uploads into a temporary directory, checks all file digests, registers the immutable release and verifies what clients will receive through the tailnet HTTPS endpoint. The release host downloads and hashes the large archives from its own HTTPS address, because sending them back to the Mac takes minutes. The Mac checks the feeds, the signatures and each archive’s availability and size. Once those checks pass, it switches `stable` atomically. A failed transfer leaves the previous stable release available. Resume the same tag and source only after repeating step 3. A registered release with matching source is reused. For changed source, start again at **Choose the version**.
+The command builds macOS and Android locally (and Linux x64 on `OVERSEER_LINUX_BUILD_SSH_HOST` when configured). Before any upload it extracts each desktop archive and starts its bundled `overseerd` twice, each time with a fresh temporary home. Both runs must start and resume a session with T3 offline and exit cleanly. The second selects the Brain and uses loopback Codex and Hindsight fixtures. The helper must return one labeled memory result to the model and cancel the task before any reply needs judging. It also checks the package and version of the signed APK and of the watch app inside it, that both have the same signer and that the watch app runs on 32-bit and 64-bit watches. It uploads into a temporary directory, checks all file digests, registers the immutable release and verifies what clients will receive through the tailnet HTTPS endpoint. The release host downloads and hashes the large archives from its own HTTPS address, because sending them back to the Mac takes minutes. The Mac checks the feeds, the signatures and each archive’s availability and size. Once those checks pass, it switches `stable` atomically. A failed transfer leaves the previous stable release available. Resume the same tag and source only after repeating step 3. A registered release with matching source is reused. For changed source, start again at **Choose the version**.
 
 ### Publish from Linux without a Mac
 
@@ -138,6 +138,19 @@ The daemon keeps a write-ahead log beside the ledger, in a file with the ledger'
 - **Put back** a copy only after the daemon has ended. Move the old ledger aside first, with its `-wal` and `-shm`. A log that stays behind would be applied to the copy and damage it.
 
 An older version of the same schema needs no preparation. It turns the ledger back to a rollback journal when it starts and removes both files, also after a daemon was killed. No other program may have the ledger open at that moment.
+
+## Watch app
+
+Each release APK for the phone carries the watch app of the same version as `assets/watch.apk`. Gradle builds, shrinks and signs it with the phone app from the same tag and signing properties, on a Mac as well as on Linux. A failed watch build fails the release. The watch app needs no feed or download of its own, and works on a phone that is offline.
+
+To bring it to the watch, open **Settings › Watch** in Overseer on the phone and tap **Install watch app** or **Update watch app**.
+
+- **First installation.** Android only lets a computer or another ADB client install an app on a watch from outside a store, so the phone acts as one. The page leads through the settings on the watch and asks for its pairing code once. Phone and watch need to be on the same Wi-Fi. If there is none, or it keeps devices apart, the page asks for the phone's hotspot. Android does not let an app switch that on.
+- **Later updates.** The phone sends the new version over the Wear Data Layer, usually Bluetooth, and the watch app installs it. Nothing has to be done on the watch. If the watch refuses, the phone falls back to wireless debugging with the pairing it already has.
+
+An older watch app without this feature needs the first installation once. A debug build of the watch app has its own application ID and stays beside the release until it is removed on the watch.
+
+To try the page with a debug build, build the phone app with `-PwithWatchApp=true`.
 
 ## First installation and verification
 

@@ -124,6 +124,7 @@ public final class ReleaseUpdates extends BroadcastReceiver {
             || activity.dictationHoldsUpdate
             || CallAudioPlugin.callInProgress()
             || WearPhoneService.binding(activity) != null
+            || WatchUpdate.isRunning()
             || PhoneLineCallController.getInstance(activity).busyForUpdates()
             || SecureCredentialPlugin.isVoiceConnecting()
             || activity.hasPendingAssistantLaunch();
