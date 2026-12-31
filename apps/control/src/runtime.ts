@@ -15,6 +15,7 @@ import {
 import { lastRuleChange, liveStandingGuidance } from "./standing-instructions.ts";
 import {
   whatsappItem,
+  whatsAppForCall,
   whatsappText,
   whatsappUnread,
   whatsappUpdates,
@@ -20042,13 +20043,15 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         ),
     );
     if (!fresh.length || delivery === "badge") return;
-    const failed = fresh
-      .filter((u) => u.failed)
-      .map(whatsappText)
-      .join("\n");
     for (const plan of plans) {
       if (!plan || !plan.stillHere() || sessionTrustTier(plan.call.voiceSessionId) !== "owner")
         continue;
+      const language = sessionLocale(plan.call.voiceSessionId) ?? ownerLanguage(ledger);
+      const localized = fresh.map((update) => whatsAppForCall(update, language));
+      const failed = localized
+        .filter((u) => u.failed)
+        .map(whatsappText)
+        .join("\n");
       if (failed) {
         plan.lane.failures.push({ text: failed, sources: from("whatsapp") });
         options.openAiRealtime?.addBackground?.({
@@ -20062,16 +20065,17 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       const clock = clockIn(
         zoneOf(plan.call.voiceSessionId, plan.conn.callDevice),
         false,
-        sessionLocale(plan.call.voiceSessionId),
+        language,
       );
-      const arrived = fresh.filter((u) => !u.failed).map((u) => whatsappItem(u, clock));
+      const arrived = localized.filter((u) => !u.failed).map((u) => whatsappItem(u, clock));
       if (arrived.length)
         noteWhatsApp(plan.call.voiceSessionId, plan.lane, {
           items: arrived,
           complete: false,
           observedAtMs,
         });
-      const relevant = delivery === "nudge" ? fresh : fresh.filter((u) => plan.announce.has(u.key));
+      const relevant =
+        delivery === "nudge" ? localized : localized.filter((u) => plan.announce.has(u.key));
       if (relevant.length)
         nudgeOwner(plan.call.voiceSessionId, plan.conn, {
           sources: from("whatsapp"),

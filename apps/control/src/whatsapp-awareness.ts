@@ -70,6 +70,8 @@ const activity = z.object({
 });
 
 export type WhatsAppUpdate = {
+  // One delivery can reach several calls, each with its own persona.
+  labels?: (language: VoiceLocale) => { title: string; summary: string };
   key: string;
   whatsappMessage?: { chatId: string; messageId: string };
   whatsappAudio?: WhatsAppAudio;
@@ -111,17 +113,23 @@ export function messageLabel(m: Message, locale: VoiceLocale = "en"): string {
 }
 
 function describe(c: z.infer<typeof chat>, m: Message, locale: VoiceLocale): WhatsAppUpdate {
-  const name = oneLine(c.name) || TEXTS[locale].contact;
+  const name = oneLine(c.name);
   const sender = c.kind === "group" ? oneLine(m.sender_name ?? "") : "";
-  const text =
-    oneLine(m.text || m.transcript?.text || messageLabel(m, locale)) || TEXTS[locale].message;
+  const labels = (language: VoiceLocale) => {
+    const text =
+      oneLine(m.text || m.transcript?.text || messageLabel(m, language)) || TEXTS[language].message;
+    return {
+      title: "WhatsApp · " + (name || TEXTS[language].contact),
+      summary: sender ? sender + " · " + text : text,
+    };
+  };
   return {
+    ...labels(locale),
+    ...(!name || !(m.text || m.transcript?.text)?.trim() ? { labels } : {}),
     key: key(c.id, "message", m.id),
     whatsappMessage: { chatId: c.id, messageId: m.id },
     whatsappAudio: messageAudio(m),
     time: m.time,
-    title: "WhatsApp · " + name,
-    summary: sender ? sender + " · " + text : text,
   };
 }
 
@@ -181,11 +189,15 @@ async function inbox(
         }
       if (!group && !actionable)
         for (const call of c.missed_calls ?? []) {
+          const labels = (language: VoiceLocale) => ({
+            title: "WhatsApp · " + oneLine(c.name),
+            summary: TEXTS[language].missed(oneLine(call.media)),
+          });
           updates.push({
             key: key(c.id, "call", call.call_id),
             time: call.time,
-            title: "WhatsApp · " + oneLine(c.name),
-            summary: TEXTS[locale].missed(oneLine(call.media)),
+            labels,
+            ...labels(locale),
           });
         }
     }
@@ -430,7 +442,12 @@ export function whatsappFailure(
     failed: true,
     title: TEXTS[locale].title,
     summary: TEXTS[locale].summary,
+    labels: (language) => ({ title: TEXTS[language].title, summary: TEXTS[language].summary }),
   };
+}
+
+export function whatsAppForCall(update: WhatsAppUpdate, language: VoiceLocale) {
+  return update.labels ? { ...update, ...update.labels(language) } : update;
 }
 
 export function unseenWhatsApp(ledger: Ledger, updates: WhatsAppUpdate[]) {
