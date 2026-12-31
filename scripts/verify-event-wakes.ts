@@ -235,6 +235,13 @@ const codex = startCodexSseFixture();
 cleanup.defer(codex.stop);
 /** What each of her turns that an event began was given. */
 const woken: string[] = [];
+/** No phone, team calendar or mailbox is connected here. */
+const NOT_SET_UP = [
+  "read_phone_location",
+  "calendar_list_upcoming",
+  "fastmail_search_subjects",
+  "read_phone_texts",
+];
 /** The tools that the last of them had in sight as it began. */
 let inSight: string[] = [];
 const results: string[] = [];
@@ -291,6 +298,7 @@ const environment = {
   OVERSEER_BACKGROUND_INSTANCE: "codexo",
   OVERSEER_AMBIENT_VAULT_ROOT: vault,
   OVERSEER_OBSIDIAN_VAULT_ROOT: vault,
+  OVERSEER_OBSIDIAN_DISCOVERY_PATHS: JSON.stringify(["Groceries.md"]),
   OVERSEER_BRAIN_CREDENTIALS: credentials,
   OVERSEER_BRAIN_BASE_URL: codex.baseUrl,
   OVERSEER_PORT: String(port),
@@ -439,8 +447,11 @@ async function withStandIns() {
   );
   check("and with the owner's lists", woken.at(-1)!.includes("oat milk"), woken.at(-1));
   check(
-    "notes, files and connected apps are in sight for it",
-    MESSAGE_LOOKUPS.every((name) => inSight.includes(name)),
+    "every lookup for it that is set up here is in sight",
+    Bun.deepEquals(
+      MESSAGE_LOOKUPS.filter((name) => !inSight.includes(name)),
+      NOT_SET_UP,
+    ),
     inSight,
   );
   await apps.send("whatsapp.send_failed", "failed-1", { proposal_id: "draft" });

@@ -801,13 +801,19 @@ test("what people write has her look with all that a message brought before, and
       deferredTools: new DeferredToolRegistry(),
     }),
   });
-  const connected = [
+  const lookups = [
     "list_connected_reads",
     "read_connected_app",
     "find_vault_notes",
     "obsidian_read_note",
     "find_files",
     "read_file",
+    "read_phone_location",
+    "calendar_list_upcoming",
+    "obsidian_find_notes",
+    "fastmail_search_subjects",
+    "read_phone_texts",
+    "get_call_weather",
   ];
   const whatsapp = subscribe({ plugin: "whatsapp-mcp", eventName: "whatsapp.chat_activity" });
   for (const [turn, chat] of [dm, { ...dm, chat_id: "rowers", chat_kind: "group" }].entries()) {
@@ -817,7 +823,7 @@ test("what people write has her look with all that a message brought before, and
     const { text, tools } = work.requests.at(-1)!;
     expect(tools).toEqual(
       expect.arrayContaining([
-        ...connected,
+        ...lookups,
         "public_web_search",
         "public_web_fetch",
         "find_nearby_place",
@@ -840,7 +846,7 @@ test("what people write has her look with all that a message brought before, and
   }
 
   await clock.through(typed("Hello", "Hi."));
-  for (const name of connected) expect(work.requests.at(-1)!.tools).not.toContain(name);
+  for (const name of lookups) expect(work.requests.at(-1)!.tools).not.toContain(name);
 });
 
 test("a chat that cannot be read still wakes her, as does a message that failed", async () => {

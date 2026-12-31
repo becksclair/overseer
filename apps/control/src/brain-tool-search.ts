@@ -86,6 +86,13 @@ export const MESSAGE_LOOKUPS: readonly string[] = [
   "obsidian_read_note",
   "find_files",
   "read_file",
+  // What is worth telling can hang on where they are, their day, their notes or their mail.
+  "read_phone_location",
+  "calendar_list_upcoming",
+  "obsidian_find_notes",
+  "fastmail_search_subjects",
+  "read_phone_texts",
+  "get_call_weather",
 ];
 
 const CATEGORY_NAMESPACES: readonly CodeModeDiscoveryNamespace[] = [
