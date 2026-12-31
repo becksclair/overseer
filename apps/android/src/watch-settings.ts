@@ -397,7 +397,10 @@ export function mountWatchSettings(
     labels = wanted;
     taps.replaceChildren(
       ...view.taps.map(({ tap, label }, at) => {
-        const button = element("button", at ? "button" : "button button--primary");
+        const button = element(
+          "button",
+          at || tap === "cancel" ? "button" : "button button--primary",
+        );
         button.type = "button";
         button.textContent = label;
         button.addEventListener("click", () => void plugin[tap]().catch(showError));
