@@ -9857,6 +9857,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                       readSaid &&
                       readFailedEvents(ledger.database, claimed.sessionId, {
                         told,
+                        onlyHere: !canPeekContext(claimed.sessionId),
                         timeZone: options.ownerClock?.timeZone,
                       });
                     const late = joinLate(

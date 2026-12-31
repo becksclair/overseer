@@ -1906,6 +1906,8 @@ function recentDialogue(
   }[] = [];
   const shown = new Set<string>();
   let isFull = false;
+  /** Whether older words are left out. */
+  let isCut = false;
   const reader = new Newest(database, SAID_BYTES);
   for (const leg of readLegs(database, conversationId)) {
     if (isFull && leg.lastAt < newest[0]!.at) break;
@@ -1941,10 +1943,11 @@ function recentDialogue(
     let first = all.length;
     while (first > 0 && (room -= bytes(all[first - 1]!.text)) >= 0) first -= 1;
     isFull = first > 0;
+    isCut ||= isFull;
     // A last message that is too long alone still counts.
     newest = all.slice(Math.min(first, all.length - 1));
   }
-  return { newest, shown };
+  return { newest, shown, isCut: isCut || reader.omitted !== undefined };
 }
 
 /** Resolve request identities, never the wording of potentially identical messages. */
@@ -2049,7 +2052,7 @@ export function readConversation(
   request: readonly TurnRef[] = [],
 ): {
   lines: (RuleChangeLine & { inRequest?: true })[];
-  /** When the oldest of them was said, if there are any. */
+  /** When the oldest of them was said, if older ones are left out. */
   since?: string;
   sources: () => Sources;
   shows: (taskId: string, said?: RequestWords) => boolean;
@@ -2057,7 +2060,7 @@ export function readConversation(
   const nothing = { lines: [], sources: () => [], shows: () => false };
   const conversationId = conversationOf(database, readerId);
   if (conversationId === undefined) return nothing;
-  const { newest, shown } = recentDialogue(database, conversationId);
+  const { newest, shown, isCut } = recentDialogue(database, conversationId);
   const since = newest[0]?.at;
   if (since === undefined) return nothing;
   const notShown = ownersWordsSince(database, conversationId, since).filter(
@@ -2084,7 +2087,7 @@ export function readConversation(
     role === "user" && sessionId === readerId ? [event] : [],
   );
   return {
-    since,
+    ...(isCut && { since }),
     lines: lines
       .toSorted((a, b) => compare(a.at, b.at))
       .map(({ line }) => line)

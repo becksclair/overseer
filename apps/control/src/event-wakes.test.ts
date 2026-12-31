@@ -14,7 +14,7 @@ import {
 import { eventCardId, withChatChoice } from "@overseer/protocol";
 import { stoppedClock } from "@overseer/test-support/clock";
 import { z } from "zod";
-import { onCleanup, outcomes, useBrainDaemon } from "./brain-driver-daemon.ts";
+import { enrollPhone, onCleanup, outcomes, useBrainDaemon } from "./brain-driver-daemon.ts";
 import { allCardWaits } from "./card-waits.ts";
 import { count, MAC, session, working } from "./chat-lane-fixture.ts";
 import { ConnectorEventDispatcher } from "./connector-event-dispatcher.ts";
@@ -567,6 +567,40 @@ for (const restarts of [false, true])
     const again = await clock.through(typed("Thanks", "Sure."));
     expect(again.split("After an event of browser: mailbox")).toHaveLength(2);
   });
+
+test("what she did before an event's turn failed is known on the owner's other device too, and to the next event there", async () => {
+  using clock = stoppedClock();
+  const { work, typed, ends, subscribe, deliver } = await owner(clock);
+  const mailbox = subscribe();
+  work.helpWith(posting);
+  work.follow([POSTS, "fails", "fails", "fails"]);
+  await deliver(mailbox, "one", { from: "Sarah", place: "boatyard" });
+  await clock.pass(BURST);
+  await clock.until(() => ends().length === 1);
+  expect(work.notes).toEqual(["post Hello."]);
+
+  enrollPhone(work.ledger, "pocket");
+  const phone = await clock.through(work.owner("phone", "pocket"));
+  const say = async (words: string) =>
+    (await clock.through(phone.say(crypto.randomUUID(), words, [], [{ says: "Hello." }]))).at(-1)!
+      .text;
+  const first = await say("What did you write last?");
+  const asked = work.requests.length;
+  work.follow([NOTHING]);
+  await deliver(mailbox, "two", { from: "Sarah", place: "harbour" });
+  await clock.pass(BURST);
+  const event = () => work.requests.slice(asked).find(({ text }) => text.includes("harbour"));
+  await clock.until(() => event() !== undefined);
+  await clock.pass(1_000);
+  // It ran on the phone.
+  expect(ends()).toHaveLength(1);
+  for (const text of [first, event()!.text, await clock.through(typed("And now?", "Hello."))]) {
+    expect(text).toContain("After an event of browser: mailbox");
+    expect(text).toMatch(/action \W*post\W* \(/u);
+    expect(text).not.toContain("boatyard");
+  }
+  expect((await say("Thanks")).split("After an event of browser: mailbox")).toHaveLength(2);
+});
 
 test("a card that came of an event is answered after a restart, and its turn still knows of the event", async () => {
   using clock = stoppedClock();
