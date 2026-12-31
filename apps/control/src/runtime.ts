@@ -691,6 +691,7 @@ import {
   buildOwnerLinePrompt,
   buildOwnerUnlockedHotSwapPrompt,
   buildPhoneWorkInstructions,
+  phoneStandingRules,
   type InboundCallback,
 } from "./phone-call-prompt.ts";
 import { answerIn } from "./phone-call-rules.ts";
@@ -4995,8 +4996,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     commandId,
   }: Pick<TaskDispatch, "sessionId" | "commandId">): TrustTier =>
     ledger.isAskedByCaller(commandId) ? "external_phone" : sessionTrustTier(sessionId);
-  /** The owner has them wherever it is certain that they are there, also on their unlocked line. */
-  const hasRules = (sessionId: string) =>
+  const hasOwnerRules = (sessionId: string) =>
     isOwnersSession(sessionId) && (!isPhoneCallSessionId(sessionId) || !!unlockedLine(sessionId));
   /**
    * Where the owner on a call is, by its own device. Another one can have been in use last. What
@@ -5023,7 +5023,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     timeZone = zoneOf(sessionId),
     said?: ReturnType<typeof readRefusedWords>["said"],
   ) =>
-    hasRules(sessionId)
+    hasOwnerRules(sessionId)
       ? [
           ledger.standingInstructions.prompt(clockIn(timeZone), said),
           describeRemovals(ledger.database, sessionId, timeZone),
@@ -5066,9 +5066,21 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     options.backgroundReads?.visits
       ? `\n\n${contracts.visitChecks}`
       : "";
-  const liveRules = (sessionId: string, timeZone: string | undefined) => {
+  const rulesWithOthers = (language: CallLanguage, mode: "start" | "update" = "start") =>
+    phoneStandingRules(language, ledger.standingInstructions.list(), mode);
+  const liveRules = (
+    sessionId: string,
+    timeZone: string | undefined,
+    mode: "start" | "update" = "start",
+  ) => {
+    if (
+      sessionAuthState(sessionId) === "external_public" &&
+      phoneCallMeta.get(sessionId)?.rehearsal !== "venue"
+    )
+      return rulesWithOthers(resolveSessionLocale(sessionId), mode);
     const rules = ownerRules(sessionId, timeZone);
-    return rules ? "\n\n" + liveStandingGuidance + "\n" + rules : "";
+    if (!rules) return "";
+    return mode === "update" ? rules : "\n\n" + liveStandingGuidance + "\n" + rules;
   };
   const sessionAuthState = (sessionId: string): PhoneAuthState | undefined => {
     const registered = phoneTrustSessions.get(sessionId);
@@ -7931,6 +7943,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     task.isChat ??= driverOf(operator.target) === "brain" && isOwnerChat(task);
     return {
       ...(task.isChat && { isChat: true }),
+      ...(phoneCallMeta.get(task.sessionId)?.rehearsal !== "venue" &&
+        sessionAuthState(task.sessionId) !== "owner_locked" && {
+          callerStandingInstructions: () => rulesWithOthers("en"),
+        }),
       continues: task.commandId,
       ...(usageCall && { usageCall }),
       ...(callId && { callId }),
@@ -12016,8 +12032,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       service.isWithheldTask(sessionId, done.taskId) ||
       (!!task && task.ingestionPolicy === "exclude");
     const mayHearOfIt = (voiceSessionId: string) => {
-      // Every call that has the rules is given each change of them, whatever else was read for it.
-      if (what.kind === "rule") return hasRules(voiceSessionId);
+      if (what.kind === "rule") return hasOwnerRules(voiceSessionId);
       // What they asked for on this call is told there in any case, as its result will be.
       if (voiceSessionId === sessionId)
         return isOwnersSession(sessionId) && (!ledger.isTyped(commandId) || !isPrivate());
@@ -12147,7 +12162,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         for (const [id, connection] of openAiConnections) {
           if (connection.state === "closed" || options.openAiRealtime?.isAnalysisMode?.(id))
             continue;
-          const rules = ownerRules(id, zoneOf(id, connection.callDevice));
+          const rules = liveRules(id, zoneOf(id, connection.callDevice), "update");
           // As in the instructions that a call starts with, rules draw on nothing.
           if (rules)
             options.openAiRealtime?.updateSessionInstructions?.(id, rules, { sources: [] });
@@ -13712,6 +13727,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                       validatedLessons: phoneLessons(effectiveCallDirection),
                       outboundBrief: about.outboundBrief,
                       inboundCallbackHint: about.inboundCallback?.hint,
+                      standingRules: rules,
                       goalCall: isGoalCall(currentPhoneMeta?.errandId ?? ""),
                       isWithheld: canHoldPassphrase(sessionId),
                       timeZone: options.phoneTimeZone,
@@ -13900,15 +13916,17 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                     : !isInStart
                 )
                   noteForCall(sessionId, task, event);
-              if (
-                rules &&
-                (analysisSwap === "exit" ||
-                  call.forkedFrom ||
-                  rules !== liveRules(sessionId, callZone))
-              ) {
-                gateway.updateSessionInstructions?.(sessionId, liveRules(sessionId, callZone), {
-                  sources: [],
-                });
+              if (analysisSwap !== "enter") {
+                const currentRules = liveRules(sessionId, callZone);
+                if (
+                  rules !== currentRules ||
+                  (rules && (analysisSwap === "exit" || call.forkedFrom))
+                ) {
+                  const update = isOwnerSession
+                    ? currentRules
+                    : liveRules(sessionId, callZone, "update");
+                  gateway.updateSessionInstructions?.(sessionId, update, { sources: [] });
+                }
               }
               if (analysisSwap) {
                 if (!call.replacedProviderSessionId) {

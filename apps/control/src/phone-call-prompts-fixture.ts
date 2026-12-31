@@ -57,10 +57,16 @@ export const personas = new PersonaRegistry([...bundled.all(), lola]);
  * Opens a call on the real runtime and returns what the voice and the work on it are given. `asked`
  * is what the owner wants of the business: one thing if she is rung, any number if it rings back.
  */
-export async function openPhoneCall(kind: Call, personaId: string, asked: readonly string[]) {
+export async function openPhoneCall(
+  kind: Call,
+  personaId: string,
+  asked: readonly string[],
+  rules: readonly string[],
+) {
   const persona = personas.get(personaId);
   const language = personaCallLanguage(persona);
   const ledger = new Ledger(":memory:", undefined, personas);
+  for (const text of rules) ledger.standingInstructions.change({ action: "add", text }, "owner");
   const { revision, ...settings } = ledger.phoneLineSettings();
   ledger.setPhoneLineSettings(revision, {
     ...settings,
@@ -192,6 +198,7 @@ export async function openPhoneCall(kind: Call, personaId: string, asked: readon
     const [action] = actions;
     return {
       voice: realtime.created.at(-1)!.persona.effectiveLiveInstructions,
+      workRules: contexts[0]!.callerStandingInstructions?.(),
       work: brainForegroundPrompt(
         ledger.personaSnapshot(callId, options?.personaId),
         undefined,

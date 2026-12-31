@@ -171,7 +171,11 @@ describe("brain operator phone caller fence", () => {
     const started = fixture.nextRequest();
     await operator.dispatch(
       { kind: "prompt", text: "Who was that?", commandId: "o1", ingestionPolicy: "eligible" },
-      { ...owner, background: () => ({ text: "The owner's news", sources: [] }) },
+      {
+        ...owner,
+        background: () => ({ text: "The owner's news", sources: [] }),
+        standingInstructions: () => "Private rule history",
+      },
     );
     await started;
     await operator.dispatch(
@@ -191,6 +195,7 @@ describe("brain operator phone caller fence", () => {
       caller("It is me again"),
     ]);
     expect(JSON.stringify(fixture.requests)).not.toContain("The owner's news");
+    expect(JSON.stringify(fixture.requests)).not.toContain("Private rule history");
     expect(transcripts.commits.every((record) => record.capture === undefined)).toBe(true);
   });
 
