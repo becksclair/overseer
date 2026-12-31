@@ -2009,7 +2009,7 @@ test.each([
           officialBusiness: false,
           clientNameForExternalParty: "Rebecca Clair",
           mandate: { action: "transaction", requested: ["price"] },
-          ownerInstructions: ["Take 21:15."],
+          ownerInstructions: [{ answer: "Take 21:15." }],
           pendingDialReason: "owner_resume",
           checkStatusFirst,
         },
@@ -2018,6 +2018,13 @@ test.each([
 
       const { brief } = followUp();
       for (const words of told) expect(brief.renderedPrompt).toContain(words);
+      const [before, notes] = brief.renderedPrompt.split("\n<untrusted_errand_research>\n");
+      expect(before).toContain(checkStatusFirst ? onlyTheStatus[0] : "Book a table for two");
+      if (!checkStatusFirst) {
+        expect(before).toContain("Take 21:15.");
+        expect(notes).not.toContain("Take 21:15.");
+        expect(notes).toContain("Only 21:15 is left.");
+      }
       expect(brief.goal).toBe(
         checkStatusFirst
           ? "Check existing status only; no new commitments."

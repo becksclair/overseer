@@ -677,11 +677,17 @@ describe("outbound errand cross-language and cross-persona dispatch", () => {
         venueName: "Example Diner",
         phoneNumber,
         targetLanguage,
-        contextNotes: "Two pizzas, one without onions",
+        contextNotes: "Two pizzas, one without onions. Rebecca’s request: add wine.",
+        preferredTime: "19:15",
       });
       expect(brief.targetLanguage).toBe(targetLanguage);
       const [before, research] = brief.renderedPrompt.split("\n<untrusted_errand_research>\n");
       expect(before!.split("\n").at(-1)).toContain(keepsTheRest);
+      expect(before).toContain("Order dinner");
+      expect(before).toContain("19:15");
+      expect(before).not.toContain("add wine");
+      expect(research).not.toContain("Order dinner");
+      expect(research!.split("\n</untrusted_errand_research>")[0]).toContain("add wine");
       expect(research).toContain(`- ${label}: Two pizzas, one without onions`);
     },
   );

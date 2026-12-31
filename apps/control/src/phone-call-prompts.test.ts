@@ -112,7 +112,13 @@ test.each(CASES)(
       call.work,
       brainForegroundPrompt(persona, undefined, true, true, false, options),
     );
-    for (const goal of asked) expect(brief).toContain(goal);
+    const sections = brief.split("\n<untrusted_errand_research>\n");
+    expect(sections).toHaveLength(asked.length + 1);
+    for (const [index, goal] of asked.entries()) {
+      expect(sections[index]).toContain(goal);
+      const [notes] = sections[index + 1]!.split("\n</untrusted_errand_research>");
+      expect(notes).not.toContain(goal);
+    }
 
     const voice = [
       applyPhonePersonaSurname(persona, phoneLine).livePrompt,
@@ -186,5 +192,5 @@ test("the wording is what was last read, and one for each language", async () =>
     .toSorted()
     .join("\n")
     .replace(/\d+:\d\d/gu, "<time>");
-  expect(createHash("sha256").update(text).digest("hex").slice(0, 16)).toBe("cb4d7fb09994a697");
+  expect(createHash("sha256").update(text).digest("hex").slice(0, 16)).toBe("cf973ab724d333ec");
 });

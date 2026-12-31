@@ -1279,7 +1279,14 @@ describe("decide_phone_errand across every errand state and exit", () => {
       answer: longAnswer,
     });
     expect(withCard.data).toMatchObject({ status: "dialing", resumed: true });
-    expect(hCard.errands.pendingCalls().at(-1)?.brief.renderedPrompt).toContain(tailCondition);
+    const [request, notes] = hCard.errands
+      .pendingCalls()
+      .at(-1)!
+      .brief.renderedPrompt.split("\n<untrusted_errand_research>\n");
+    expect(request).toContain(tailCondition);
+    expect(request).not.toContain("inner patio");
+    expect(notes).toContain("inner patio");
+    expect(notes).not.toContain(tailCondition);
 
     // 3. Live call injection -> injected brief contains tailCondition.
     const hLive = createHarness();

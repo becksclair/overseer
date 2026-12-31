@@ -209,6 +209,11 @@ export type PhoneErrandMandate = z.infer<typeof phoneErrandMandateSchema>;
 /** Room for seven different days with split hours, plus special dates. */
 export const PHONE_ERRAND_OPENING_HOURS_MAX_CHARS = 600;
 
+const ownerReply = z.strictObject({
+  answer: boundedSafeString(400),
+  proposal: boundedSafeString(1_003).optional(),
+});
+
 /** Scrubbed operational brief persisted with an errand; zero secrets, passphrases, or raw audio. */
 export const phoneErrandBriefSnapshotSchema = z
   .object({
@@ -227,7 +232,11 @@ export const phoneErrandBriefSnapshotSchema = z
     officialBusiness: z.boolean(),
     clientNameForExternalParty: boundedSafeString(120),
     sourcesConsulted: z.array(boundedSafeString(40)).max(8).optional(),
-    ownerInstructions: z.array(boundedSafeString(400)).max(16).optional(),
+    // Older entries can contain both a venue's proposal and the owner's answer.
+    ownerInstructions: z
+      .array(z.union([boundedSafeString(400), ownerReply]))
+      .max(16)
+      .optional(),
     rehearsal: z.literal(true).optional(),
     mandate: phoneErrandMandateSchema.optional(),
     planDigest: z.string().length(64).optional(),

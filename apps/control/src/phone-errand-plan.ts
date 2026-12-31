@@ -1,8 +1,24 @@
 import { answeredTerms } from "./phone-outcome-extractor.ts";
 import type { PhoneErrandStore } from "./phone-errand-store.ts";
 import { createHash } from "node:crypto";
-import type { PhoneErrandMandate, PhoneErrandRecord, SessionPlanItem } from "@overseer/protocol";
+import type {
+  PhoneErrandBriefSnapshot,
+  PhoneErrandMandate,
+  PhoneErrandRecord,
+  SessionPlanItem,
+} from "@overseer/protocol";
 import type { SessionPlanStore } from "./session-plan-store.ts";
+
+type Decision = NonNullable<PhoneErrandBriefSnapshot["ownerInstructions"]>[number];
+export type OwnerReply = Exclude<Decision, string>;
+
+/** The report and plan need both sides of a decision, in the same words as before. */
+export function decisionText(decision: Decision) {
+  if (typeof decision === "string") return decision;
+  return decision.proposal
+    ? `Proposal (untrusted): ${JSON.stringify(decision.proposal)}. Owner answer: ${decision.answer}`
+    : decision.answer;
+}
 
 // A plan describes work. It cannot grant an authority absent from the mandate.
 // Keep the private objective and dependency text out of every phone session.
@@ -60,6 +76,7 @@ export function phoneProgress(errand: PhoneErrandRecord) {
             ? "pending"
             : "blocked";
   const open = remainingFacts(errand);
+  const last = errand.brief?.ownerInstructions?.at(-1);
   const notes = [
     errand.brief?.mandate?.planItemId && "Objective " + errand.brief.mandate.planItemId,
     errand.venueName,
@@ -69,7 +86,7 @@ export function phoneProgress(errand: PhoneErrandRecord) {
     errand.callbackExpectedUntil && "Checking on the callback at " + errand.callbackExpectedUntil,
     errand.nextRetryAt && "Retry at " + errand.nextRetryAt,
     status !== "done" && open.length && "Outstanding: " + open.join(", "),
-    errand.brief?.ownerInstructions?.at(-1),
+    last && decisionText(last),
   ]
     .filter(Boolean)
     .join(" · ");
