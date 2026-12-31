@@ -422,7 +422,9 @@ public final class PhoneLineInCallService extends InCallService {
         String normalizedCaller = snapshot.callerNumber();
         String callerLabel = displayName != null && !displayName.isBlank()
             ? displayName.trim()
-            : normalizedCaller != null ? normalizedCaller : "Private / Unknown Caller";
+            : normalizedCaller != null ? normalizedCaller : CallPersona.language(this).text(
+                "Private / Unknown Caller", "Número oculto o desconocido", "Numero privato o sconosciuto"
+            );
         updateCallNotification(callId, state, callerLabel);
     }
 
@@ -487,19 +489,23 @@ public final class PhoneLineInCallService extends InCallService {
 
         NotificationChannel incomingChannel = new NotificationChannel(
             INCOMING_CALL_NOTIFICATION_CHANNEL_ID,
-            "Incoming Phone Line Calls",
+            CallPersona.language(this).text("Incoming Phone Line Calls", "Llamadas entrantes", "Chiamate in arrivo"),
             NotificationManager.IMPORTANCE_HIGH
         );
-        incomingChannel.setDescription("Incoming cellular calls handled by Overseer");
+        incomingChannel.setDescription(CallPersona.language(this).text(
+            "Incoming cellular calls handled by Overseer", "Llamadas entrantes gestionadas por Overseer", "Chiamate in arrivo gestite da Overseer"
+        ));
         incomingChannel.setLockscreenVisibility(Notification.VISIBILITY_PUBLIC);
         manager.createNotificationChannel(incomingChannel);
 
         NotificationChannel ongoingChannel = new NotificationChannel(
             ONGOING_CALL_NOTIFICATION_CHANNEL_ID,
-            "Ongoing Phone Line Calls",
+            CallPersona.language(this).text("Ongoing Phone Line Calls", "Llamadas en curso", "Chiamate in corso"),
             NotificationManager.IMPORTANCE_DEFAULT
         );
-        ongoingChannel.setDescription("Active and dialing cellular calls handled by Overseer");
+        ongoingChannel.setDescription(CallPersona.language(this).text(
+            "Active and dialing cellular calls handled by Overseer", "Llamadas en curso y en marcación gestionadas por Overseer", "Chiamate in corso e in uscita gestite da Overseer"
+        ));
         ongoingChannel.setLockscreenVisibility(Notification.VISIBILITY_PUBLIC);
         ongoingChannel.setSound(null, null);
         ongoingChannel.enableVibration(false);
@@ -563,7 +569,9 @@ public final class PhoneLineInCallService extends InCallService {
 
         Notification.Builder builder = new Notification.Builder(this, channelId);
         builder.setSmallIcon(android.R.drawable.sym_action_call)
-            .setContentTitle(ringing ? "Incoming call" : "Active call")
+            .setContentTitle(ringing
+                ? CallPersona.language(this).text("Incoming call", "Llamada entrante", "Chiamata in arrivo")
+                : CallPersona.language(this).text("Active call", "Llamada en curso", "Chiamata in corso"))
             .setContentText(callerLabel)
             .setCategory(Notification.CATEGORY_CALL)
             .setOngoing(true)

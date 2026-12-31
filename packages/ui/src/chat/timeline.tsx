@@ -1,3 +1,4 @@
+import { cardTexts } from "../card-texts.ts";
 import {
   Component,
   lazy,
@@ -192,7 +193,7 @@ export const Message = memo(function Message({
   const author =
     row.speaker ??
     (row.role === "user"
-      ? "You"
+      ? cardTexts(options.language?.()).chat.you
       : row.role === "error"
         ? "Error"
         : options.assistantName?.trim() || "Kate");
@@ -305,19 +306,27 @@ export const Message = memo(function Message({
       )}
       {again && (
         <div className="chat-send-again">
-          {again.checkFirst && (
-            <p>Some of this may already have been done. Check before you send it again.</p>
-          )}
+          {again.checkFirst && <p>{cardTexts(options.language?.()).chat.check}</p>}
           <button type="button" onClick={() => options.onSendAgain?.(again)}>
-            {again.checkFirst ? "Send again anyway" : "Send again"}
+            {again.checkFirst
+              ? cardTexts(options.language?.()).chat.anyway
+              : cardTexts(options.language?.()).chat.again}
           </button>
         </div>
       )}
       {hasMenu && (
         <div className="chat-message-meta">
-          {copyMessage && <CopyButton label="Copy message" value={() => messageText(row)} />}
-          {at !== undefined && <MessageTime at={at} />}
-          <MessageMenuButton onOpen={(place) => onMenu({ rowId: row.id, ...place })} />
+          {copyMessage && (
+            <CopyButton
+              label={cardTexts(options.language?.()).chat.copyMessage}
+              value={() => messageText(row)}
+            />
+          )}
+          {at !== undefined && <MessageTime language={options.language?.()} at={at} />}
+          <MessageMenuButton
+            language={options.language?.()}
+            onOpen={(place) => onMenu({ rowId: row.id, ...place })}
+          />
         </div>
       )}
     </article>
@@ -406,7 +415,7 @@ function WorkGroup({
     >
       <summary hidden={single}>
         <ChevronRight />
-        Work · {rows.length} updates
+        {cardTexts(options.language?.()).workUpdates(rows.length)}
       </summary>
       <ul>
         {rows.map((row, index) => (
@@ -588,13 +597,13 @@ function Feed({
           <div className="chat-older" hidden={!older || isEmpty}>
             {older === "failed" ? (
               <>
-                <span role="status">Could not load earlier messages.</span>
+                <span role="status">{cardTexts(options.language?.()).chat.noOlder}</span>
                 <button type="button" onClick={onOlder}>
-                  Try again
+                  {cardTexts(options.language?.()).chat.retry}
                 </button>
               </>
             ) : (
-              "Loading earlier messages…"
+              cardTexts(options.language?.()).chat.older
             )}
           </div>
         )}
@@ -605,7 +614,12 @@ function Feed({
         )}
         {items.map((item) =>
           item.kind === "time" ? (
-            <TimeDividerRow key={item.id} divider={item} entering={enteringIds.has(item.id)} />
+            <TimeDividerRow
+              language={options.language?.()}
+              key={item.id}
+              divider={item}
+              entering={enteringIds.has(item.id)}
+            />
           ) : item.kind === "call" ? (
             <CallCard
               key={item.id}
@@ -663,7 +677,9 @@ function Feed({
             />
           ),
         )}
-        {atEnd && elsewhere.length > 0 && <OpenElsewhere work={elsewhere} />}
+        {atEnd && elsewhere.length > 0 && (
+          <OpenElsewhere language={options.language?.()} work={elsewhere} />
+        )}
         {atEnd && thinking && !onStage && (
           <WorkStatus label={thinking} animate={preferences.thinking} />
         )}
@@ -674,12 +690,18 @@ function Feed({
         )}
       </div>
       {!options.onPinnedChange && !pinned && (
-        <button type="button" className="chat-jump" aria-label="Jump to latest" onClick={onJump}>
+        <button
+          type="button"
+          className="chat-jump"
+          aria-label={cardTexts(options.language?.()).chat.jump}
+          onClick={onJump}
+        >
           <ArrowDown />
         </button>
       )}
       {menu && menuRow && (
         <MessageMenu
+          language={options.language?.()}
           key={menu.key}
           request={menu}
           row={menuRow}
@@ -884,16 +906,22 @@ export function mountChatTimeline(container: HTMLElement, options: ChatTimelineO
   const { readAloud } = options;
   const messageReader =
     readAloud &&
-    new MessageReader(async (request) => {
-      // A call can begin after the menu was opened.
-      const why = request.stop ? undefined : readAloud.blocked?.();
-      if (why) throw new ReadAloudProblem(why, true);
-      return readAloud.request(request);
-    });
+    new MessageReader(
+      async (request) => {
+        // A call can begin after the menu was opened.
+        const why = request.stop ? undefined : readAloud.blocked?.();
+        if (why) throw new ReadAloudProblem(why, true);
+        return readAloud.request(request);
+      },
+      undefined,
+      options.language,
+    );
   const voice: ReadingVoice | undefined = messageReader && {
     reader: messageReader,
     blocked: (row) =>
-      (row.sessionId ?? ownLeg) === undefined ? "Not connected yet" : readAloud.blocked?.(),
+      (row.sessionId ?? ownLeg) === undefined
+        ? cardTexts(options.language?.()).chat.offline
+        : readAloud.blocked?.(),
     start({ id: rowId, sessionId = ownLeg!, text, verbatim, assets }) {
       for (const media of document.querySelectorAll<HTMLMediaElement>(CHAT_MEDIA)) media.pause();
       const hasFiles = Boolean(assets?.length);
@@ -1265,7 +1293,11 @@ export function mountChatTimeline(container: HTMLElement, options: ChatTimelineO
                     : callTranscript(rows, call, callLegs.get(call.callId))
                 }
                 calls={[]}
-                empty={call.endedAt ? "Nothing was said on this call." : "Nothing said yet."}
+                empty={
+                  call.endedAt
+                    ? cardTexts(options.language?.()).chat.empty
+                    : cardTexts(options.language?.()).chat.yet
+                }
                 options={{ ...effectiveOptions, composer: undefined, readOnly: true }}
                 voice={voice}
                 follower={opened.follower}

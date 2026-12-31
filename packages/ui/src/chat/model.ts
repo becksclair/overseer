@@ -1,5 +1,6 @@
 import type { ObjectiveLinksSource } from "../objectives-api.ts";
 import type {
+  VoiceLocale,
   ObjectiveRef,
   OperatorSubagent,
   SessionCall,
@@ -93,6 +94,7 @@ export interface GithubPreview {
 }
 
 export interface ChatTimelineOptions {
+  language?: () => VoiceLocale | undefined;
   offline?: boolean;
   /** Offers to read a message aloud, in the voice of its conversation. */
   readAloud?: {

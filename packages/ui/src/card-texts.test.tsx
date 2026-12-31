@@ -228,8 +228,8 @@ function textsIn(part: unknown): string[] {
 }
 
 test.each([
-  ["es-ES", ["ID", "Plugin"]],
-  ["it-IT", ["Cc", "ID", "Plugin", "Server"]],
+  ["es-ES", ["ID", "No", "Normal", "Plugin", "WhatsApp"]],
+  ["it-IT", ["Cc", "ID", "No", "Plugin", "Server", "WhatsApp"]],
 ] as const)("nothing fixed on any card is left in English in %s", (language, same) => {
   const kept = new Set<string>();
   function compare(words: (language: VoiceLocale) => string[]) {

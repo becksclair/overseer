@@ -608,7 +608,9 @@ const phoneCallLiveClient = createAndroidPhoneCallLiveClient({
       }
     : {}),
 });
-const phoneCallPanel = mountPhoneCallPanel($("#phone-call-panel-root"), phoneCallLiveClient);
+const phoneCallPanel = mountPhoneCallPanel($("#phone-call-panel-root"), phoneCallLiveClient, () =>
+  ownCards.language(),
+);
 const syncPhoneCalls = watchPhoneCalls(phoneCallLiveClient, phoneCallPanel.setSnapshot);
 function refreshPhoneCalls() {
   syncPhoneCalls(
@@ -640,9 +642,7 @@ unlockPhoneButton.addEventListener("click", () => {
   if (
     approve &&
     document.visibilityState === "visible" &&
-    confirm(
-      "Are you speaking to Overseer on the current incoming call? Only approve your own call. This gives the caller access to private information and owner tools.",
-    )
+    confirm(cardTexts(ownCards.language()).composer.confirm)
   )
     void approve().catch(showError);
 });
@@ -689,6 +689,7 @@ phoneInboxHost = createAndroidPhoneInboxHost({
   client: phoneInboxClient,
   mount: (root, api) =>
     (phoneInbox = mountPhoneInbox(root, api, {
+      language: () => ownCards.language(),
       isOpen: () => chatDrawer.dataset.open === "true",
       open: () => chatDrawerController.open(),
       input: taskInput,
@@ -1398,7 +1399,7 @@ function checkView() {
 document.addEventListener("overseer-panel-change", checkView);
 document.addEventListener("toggle", checkView, true);
 const isAndroid = Capacitor.getPlatform() === "android";
-const DURING_CALL = "Not during a call";
+const duringCall = () => cardTexts(ownCards.language()).chat.blocked;
 function takeBack(open: boolean) {
   if (isAndroid) void Native.takeBack({ open });
 }
@@ -1408,6 +1409,7 @@ const objectives = mountObjectives($("#objectives-root"), {
   onOpenChange: takeBack,
 });
 const chatTimeline = mountChatTimeline(conversation, {
+  language: () => ownCards.language(),
   objectives,
   assistantName: "Kate",
   composer: taskForm,
@@ -1424,7 +1426,7 @@ const chatTimeline = mountChatTimeline(conversation, {
   ...(isAndroid && {
     readAloud: {
       request: readAloud,
-      blocked: () => (voiceCall.phase === "idle" ? undefined : DURING_CALL),
+      blocked: () => (voiceCall.phase === "idle" ? undefined : duringCall()),
     },
   }),
   downloadAsset: (asset, sessionId) => {
@@ -1463,9 +1465,9 @@ async function readAloud(request: ReadAloudRequest) {
     return readAloudChunkSchema.parse(await Native.readAloud(request));
   } catch (error) {
     const code = String((error as { code?: unknown } | null)?.code);
-    if (code === "IN_CALL") throw new ReadAloudProblem(DURING_CALL, true);
+    if (code === "IN_CALL") throw new ReadAloudProblem(duringCall(), true);
     const status = /^HTTP_(\d{3})$/.exec(code)?.[1];
-    throw status ? readAloudProblem(Number(status)) : error;
+    throw status ? readAloudProblem(Number(status), ownCards.language()) : error;
   }
 }
 /** Reads the shared conversation. A device that was removed keeps nothing of it. */
@@ -1525,8 +1527,22 @@ function setActiveAssistantName(displayName?: string, personaId?: string) {
     )?.displayName ||
     "Kate";
   chatTimeline.setAssistantName(name);
-  taskInput.placeholder = `Message ${name}…`;
-  taskInput.setAttribute("aria-label", `Message ${name}`);
+  const composer = cardTexts(lastIdentity?.cardLanguage).composer;
+  taskInput.placeholder = `${composer.message} ${name}…`;
+  taskInput.setAttribute("aria-label", `${composer.message} ${name}`);
+  unlockPhoneButton.textContent = composer.verify;
+  sendTaskButton.setAttribute("aria-label", composer.send);
+  pickAttachments.setAttribute("aria-label", composer.attach);
+  $("#attachment-menu").setAttribute("aria-label", composer.attach);
+  $("#cancel").setAttribute("aria-label", composer.stop);
+  $("#jump-latest").setAttribute("aria-label", composer.latest);
+  $("#open-camera span").textContent = composer.camera;
+  $("#open-photos span").textContent = composer.photos;
+  $("#open-files span").textContent = composer.files;
+  $("#camera-sheet [popovertargetaction=hide]").textContent = composer.cancel;
+  $("#capture-photo").textContent = composer.capture;
+  $("#live-camera-flip").textContent = composer.flip;
+  $("#live-camera-stop").textContent = composer.off;
   callShell.setPersona({ id: personaId, name });
   publishSettingsScope();
 }
@@ -1742,16 +1758,19 @@ mountChatPreferences($("#chat-preferences"), {
 });
 mountSettingsWorkspace(settingsPanel, () => voiceCall.phase === "active");
 const pausedReminders = mountPausedReminders($("#paused-reminders-root"), {
+  language: () => ownCards.language(),
   resume: (reminderId, revision) =>
     resumeThroughBridge(
       (options) => Native.resumeReminder(options),
       enrolled && !suspended,
       reminderId,
       revision,
+      ownCards.language(),
     ),
   refresh: () => reminderStrip.refresh(),
 });
 const reminderStrip = mountReminderStrip($("#reminders-root"), {
+  language: () => ownCards.language(),
   load: async (watch) => {
     if (!enrolled || suspended) throw new Error("Not connected");
     const read = pausedReminders.beginRead();
@@ -4309,7 +4328,7 @@ questionForm.addEventListener("submit", (event) => {
     return custom ? [...values, custom] : values;
   });
   if (answers.some((answer) => !answer.length)) {
-    showError(new Error("Answer every question"));
+    showError(new Error(cardTexts(ownCards.language()).composer.answer));
     return;
   }
   void respondToQuestion(pending, answers).catch(showError);

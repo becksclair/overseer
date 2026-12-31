@@ -1,5 +1,7 @@
+import { cardTexts } from "./card-texts.ts";
 import type {
   PhoneDecisionCard,
+  VoiceLocale,
   PhoneDecisionOption,
   PhoneDecisionReplyRequest,
   PhoneDecisionReplyResponse,
@@ -15,6 +17,7 @@ export type PhoneDecisionReplyHandler = (
 ) => Promise<PhoneDecisionReplyResponse | void>;
 
 export type PhoneDecisionCardProps = {
+  language?: VoiceLocale | undefined;
   card: PhoneDecisionCard;
   focused?: boolean;
   /** Set by the host when this snapshot is older than the durable card. */
@@ -32,14 +35,16 @@ export type PhoneDecisionUrgencyCopy = {
 
 export function describePhoneDecisionUrgency(
   urgency: PhoneDecisionCard["urgency"],
+  language?: VoiceLocale,
 ): PhoneDecisionUrgencyCopy {
+  const copy = cardTexts(language).phone;
   switch (urgency) {
     case "high":
-      return { label: "High urgency", tone: "high" };
+      return { label: copy.high, tone: "high" };
     case "low":
-      return { label: "Low urgency", tone: "low" };
+      return { label: copy.low, tone: "low" };
     default:
-      return { label: "Normal urgency", tone: "normal" };
+      return { label: copy.normal, tone: "normal" };
   }
 }
 
@@ -64,68 +69,71 @@ function createClientRequestId(): string {
   return `phone-decision-${Date.now().toString(36)}-${fallbackRequestCounter.toString(36)}`;
 }
 
-function optionKindLabel(option: PhoneDecisionOption): string {
+function optionKindLabel(option: PhoneDecisionOption, language?: VoiceLocale): string {
+  const copy = cardTexts(language).phone;
   switch (option.kind) {
     case "yes":
-      return "Yes";
+      return copy.yes;
     case "no":
-      return "No";
+      return copy.no;
     default:
-      return "Other";
+      return copy.other;
   }
 }
 
-export function interpretReplyResponse(response: PhoneDecisionReplyResponse | void): {
+export function interpretReplyResponse(
+  response: PhoneDecisionReplyResponse | void,
+  language?: VoiceLocale,
+): {
   outcome?: LockedOutcome;
   error?: string;
 } {
+  const copy = cardTexts(language).phone;
   if (!response) {
-    return { outcome: { message: "Reply sent.", tone: "status" } };
+    return { outcome: { message: copy.sent, tone: "status" } };
   }
   switch (response.status) {
     case "accepted":
       if (!response.ok) {
-        return { error: response.note?.trim() || "The reply could not be confirmed." };
+        return { error: response.note?.trim() || copy.unconfirmed };
       }
       return {
-        outcome: { message: response.note?.trim() || "Reply sent.", tone: "status" },
+        outcome: { message: response.note?.trim() || copy.sent, tone: "status" },
       };
     case "already_answered":
       return {
         outcome: {
-          message: response.note?.trim() || "This decision was already answered.",
+          message: response.note?.trim() || copy.already,
           tone: "terminal",
         },
       };
     case "stale":
       return {
         outcome: {
-          message:
-            response.note?.trim() ||
-            "This decision has changed. Refresh to see the latest version.",
+          message: response.note?.trim() || copy.changed,
           tone: "terminal",
         },
       };
     case "expired":
       return {
         outcome: {
-          message: response.note?.trim() || "This decision has expired.",
+          message: response.note?.trim() || copy.expired,
           tone: "terminal",
         },
       };
     case "not_found":
       return {
         outcome: {
-          message: response.note?.trim() || "This decision is no longer available.",
+          message: response.note?.trim() || copy.gone,
           tone: "terminal",
         },
       };
     case "invalid":
       return {
-        error: response.note?.trim() || "The reply could not be sent. Check it and try again.",
+        error: response.note?.trim() || copy.check,
       };
     default:
-      return { error: "The reply could not be sent." };
+      return { error: copy.failed };
   }
 }
 
@@ -144,12 +152,14 @@ function answeredSummary(card: PhoneDecisionCard): {
 
 export function PhoneDecisionCard({
   card,
+  language,
   focused = false,
   stale = false,
   disabled = false,
   draft,
   onReply,
 }: PhoneDecisionCardProps) {
+  const copy = cardTexts(language).phone;
   const fieldId = useId();
   const [selectedOptionId, setSelectedOptionId] = useState("");
   const [freeText, setFreeText] = useState("");
@@ -197,7 +207,7 @@ export function PhoneDecisionCard({
     requestIdRef.current = null;
   }, [draft]);
 
-  const urgent = describePhoneDecisionUrgency(card.urgency);
+  const urgent = describePhoneDecisionUrgency(card.urgency, language);
   const expiredNow = expired || card.state === "expired" || isPast(card.expiresAt);
   const trimmedFreeText = freeText.trim();
   const selectedOption = card.options.find((option) => option.id === selectedOptionId);
@@ -212,11 +222,11 @@ export function PhoneDecisionCard({
     if (lockedOutcome) return lockedOutcome.message;
     if (card.state === "answered") return null;
     if (card.state === "superseded") {
-      return "This decision was superseded by a newer update.";
+      return copy.replaced;
     }
-    if (expiredNow) return "This decision expired.";
-    if (stale) return "This decision is out of date. Refresh to see the latest version.";
-    if (disabled) return "Replies are currently unavailable.";
+    if (expiredNow) return copy.past;
+    if (stale) return copy.stale;
+    if (disabled) return copy.disabled;
     return null;
   })();
 
@@ -241,19 +251,15 @@ export function PhoneDecisionCard({
     setError("");
     try {
       const response = await onReply(card, request);
-      const interpreted = interpretReplyResponse(response);
+      const interpreted = interpretReplyResponse(response, language);
       if (interpreted.outcome) {
         setLockedOutcome(interpreted.outcome);
         requestIdRef.current = null;
       } else {
-        setError(interpreted.error ?? "The reply could not be sent.");
+        setError(interpreted.error ?? copy.failed);
       }
     } catch (failure) {
-      setError(
-        failure instanceof Error && failure.message.trim()
-          ? failure.message
-          : "The reply could not be sent.",
-      );
+      setError(failure instanceof Error && failure.message.trim() ? failure.message : copy.failed);
     } finally {
       submittingRef.current = false;
       setBusy(false);
@@ -307,15 +313,15 @@ export function PhoneDecisionCard({
         <span className="phone-decision-card__state" data-state={card.state}>
           {card.state === "pending"
             ? !lockedOutcome
-              ? "Pending"
+              ? copy.pending
               : lockedOutcome.tone === "status"
-                ? "Answered"
-                : "Closed"
+                ? copy.answered
+                : copy.closed
             : card.state === "answered"
-              ? "Answered"
+              ? copy.answered
               : card.state === "expired"
-                ? "Expired"
-                : "Superseded"}
+                ? copy.timedOut
+                : copy.superseded}
         </span>
       </header>
 
@@ -323,24 +329,24 @@ export function PhoneDecisionCard({
         {card.question}
       </p>
       <p className="phone-decision-card__asked">
-        Asked <time dateTime={card.createdAt}>{when(card.createdAt)}</time>
+        {copy.asked} <time dateTime={card.createdAt}>{when(card.createdAt, language)}</time>
       </p>
 
       {card.state === "answered" ? (
         <div className="phone-decision-card__outcome" role="status">
           <p className="phone-decision-card__outcome-line">
             <Check size={15} aria-hidden="true" />
-            <span>Answered.</span>
+            <span>{copy.answeredStatus}</span>
           </p>
           {answered?.optionLabel && (
             <p className="phone-decision-card__answer" dir="auto">
-              <span className="phone-decision-card__answer-label">Selected</span>
+              <span className="phone-decision-card__answer-label">{copy.selected}</span>
               <strong>{answered.optionLabel}</strong>
             </p>
           )}
           {answered?.freeText && (
             <p className="phone-decision-card__answer" dir="auto">
-              <span className="phone-decision-card__answer-label">Reply</span>
+              <span className="phone-decision-card__answer-label">{copy.reply}</span>
               <span>{answered.freeText}</span>
             </p>
           )}
@@ -353,7 +359,7 @@ export function PhoneDecisionCard({
         >
           <p className="phone-decision-card__outcome-line">
             {lockedOutcome?.tone === "status" && <Check size={15} aria-hidden="true" />}
-            <span>{lockedMessage ?? "This decision is no longer pending."}</span>
+            <span>{lockedMessage ?? copy.ended}</span>
           </p>
         </div>
       ) : (
@@ -365,7 +371,7 @@ export function PhoneDecisionCard({
           }}
         >
           <fieldset className="phone-decision-card__options" disabled={controlsDisabled}>
-            <legend className="phone-decision-card__legend">Choose a reply</legend>
+            <legend className="phone-decision-card__legend">{copy.choose}</legend>
             <div className="phone-decision-card__option-list">
               {card.options.map((option) => {
                 const selected = selectedOptionId === option.id;
@@ -388,7 +394,7 @@ export function PhoneDecisionCard({
                     <span className="phone-decision-card__option-text">
                       <span className="phone-decision-card__option-label">{option.label}</span>
                       <span className="phone-decision-card__option-kind">
-                        {optionKindLabel(option)}
+                        {optionKindLabel(option, language)}
                       </span>
                     </span>
                   </label>
@@ -400,7 +406,7 @@ export function PhoneDecisionCard({
           {card.allowFreeText && (
             <div className="phone-decision-card__free-text">
               <label htmlFor={`${fieldId}-reply`} className="phone-decision-card__label">
-                Your reply
+                {copy.yourReply}
               </label>
               <textarea
                 id={`${fieldId}-reply`}
@@ -409,7 +415,7 @@ export function PhoneDecisionCard({
                 rows={3}
                 maxLength={600}
                 dir="auto"
-                placeholder={busy ? "Sending reply…" : "Type a reply…"}
+                placeholder={busy ? copy.sending : copy.type}
                 disabled={controlsDisabled}
                 aria-describedby={otherNeedsFreeText ? `${fieldId}-other-hint` : undefined}
                 onChange={(event) => handleFreeTextChange(event.target.value)}
@@ -419,9 +425,7 @@ export function PhoneDecisionCard({
 
           {otherNeedsFreeText && (
             <p id={`${fieldId}-other-hint`} className="phone-decision-card__hint" role="status">
-              {card.allowFreeText
-                ? "Add a reply for the Other option to send."
-                : "The Other option requires free text, which this decision does not allow."}
+              {card.allowFreeText ? copy.needed : copy.noText}
             </p>
           )}
 
@@ -446,7 +450,7 @@ export function PhoneDecisionCard({
               disabled={!canSubmit}
             >
               <Send size={14} aria-hidden="true" />
-              <span>{error ? "Retry" : busy ? "Sending reply…" : "Send reply"}</span>
+              <span>{error ? copy.retry : busy ? copy.sending : copy.send}</span>
             </Button>
           </div>
         </form>

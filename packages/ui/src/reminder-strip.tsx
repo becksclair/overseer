@@ -1,3 +1,4 @@
+import { cardTexts } from "./card-texts.ts";
 import { Bell, Check, LoaderCircle } from "lucide-react";
 import { useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
@@ -12,8 +13,9 @@ function ReminderStrip({ feed, onRendered }: { feed: ReminderFeed; onRendered: (
   useEffect(() => feed.subscribe(setState), [feed]);
   useEffect(onRendered);
   if (state.items.length === 0) return null;
+  const copy = cardTexts(feed.language).reminders;
   return (
-    <section className="reminder-strip" aria-label="Reminders">
+    <section className="reminder-strip" aria-label={copy.title}>
       {state.items.map((item) => {
         const busy = state.acknowledging.has(item.id);
         const error = state.error?.itemId === item.id ? state.error.message : undefined;
@@ -29,18 +31,18 @@ function ReminderStrip({ feed, onRendered }: { feed: ReminderFeed; onRendered: (
             <Bell className="reminder-row__icon" aria-hidden="true" />
             <div className="reminder-row__copy">
               <strong>{item.title}</strong>
-              <time dateTime={item.dueAt}>{reminderDueLabel(item)}</time>
+              <time dateTime={item.dueAt}>{reminderDueLabel(item, feed.language)}</time>
               {error ? <span role="alert">{error}</span> : null}
             </div>
             <Button
               variant="outline"
               size="sm"
               disabled={busy}
-              aria-label={`Mark ${item.title} done`}
+              aria-label={copy.mark(item.title)}
               onClick={() => void feed.acknowledge(item.id)}
             >
               {busy ? <LoaderCircle aria-hidden="true" /> : <Check aria-hidden="true" />}
-              Done
+              {copy.done}
             </Button>
           </article>
         );

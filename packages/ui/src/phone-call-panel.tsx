@@ -1,4 +1,6 @@
+import { cardTexts } from "./card-texts.ts";
 import type {
+  VoiceLocale,
   ActivePhoneCallSnapshot,
   PhoneLineHangupResponse,
   PhoneLineTakeOverResponse,
@@ -25,6 +27,7 @@ export type PhoneCallPanelApi = {
 };
 
 export type PhoneCallPanelProps = {
+  language?: VoiceLocale | undefined;
   snapshot: ActivePhoneCallSnapshot | null;
   onWhisper: (instruction: string) => Promise<PhoneLineWhisperResponse>;
   onHangup: () => Promise<PhoneLineHangupResponse>;
@@ -38,74 +41,88 @@ export type PhoneCallPanelController = {
   close(): void;
 };
 
-export function describePhoneCallStatus(snapshot: ActivePhoneCallSnapshot): {
+export function describePhoneCallStatus(
+  snapshot: ActivePhoneCallSnapshot,
+  language?: VoiceLocale,
+): {
   label: string;
   tone: "live" | "ringing" | "locked" | "unlocked" | "ending" | "idle";
 } {
+  const copy = cardTexts(language).calls;
   if (!snapshot.active || snapshot.phase === "idle") {
-    return { label: "Idle", tone: "idle" };
+    return { label: copy.idle, tone: "idle" };
   }
   if (snapshot.phase === "ringing") {
-    return { label: "Ringing", tone: "ringing" };
+    return { label: copy.ringing, tone: "ringing" };
   }
   if (snapshot.phase === "dialing") {
-    return { label: "Dialing", tone: "ringing" };
+    return { label: copy.dialing, tone: "ringing" };
   }
   if (snapshot.phase === "ending") {
-    return { label: "Ending call…", tone: "ending" };
+    return { label: copy.ending, tone: "ending" };
   }
   if (snapshot.authState === "owner_locked") {
-    return { label: "Owner Verification Locked", tone: "locked" };
+    return { label: copy.locked, tone: "locked" };
   }
   if (snapshot.authState === "owner_unlocked") {
-    return { label: "Owner Unlocked", tone: "unlocked" };
+    return { label: copy.unlocked, tone: "unlocked" };
   }
-  return { label: "Live Call", tone: "live" };
+  return { label: copy.live, tone: "live" };
 }
 
-export function describePhoneLineAudioTransport(snapshot: ActivePhoneCallSnapshot): {
+export function describePhoneLineAudioTransport(
+  snapshot: ActivePhoneCallSnapshot,
+  language?: VoiceLocale,
+): {
   label: string;
   healthy: boolean;
 } {
+  const copy = cardTexts(language).calls;
   if (snapshot.nativeAudio?.active) {
     if (snapshot.nativeAudio.mode === "priv_app") {
-      return { label: "Native audio (Root)", healthy: true };
+      return { label: copy.root, healthy: true };
     }
     if (snapshot.nativeAudio.mode === "shizuku") {
-      return { label: "Native audio (Shizuku)", healthy: true };
+      return { label: copy.shizuku, healthy: true };
     }
   }
-  return describeVocalisHealth(snapshot.vocalis);
+  return describeVocalisHealth(snapshot.vocalis, language);
 }
 
-export function describeVocalisHealth(vocalis: ActivePhoneCallSnapshot["vocalis"]): {
+export function describeVocalisHealth(
+  vocalis: ActivePhoneCallSnapshot["vocalis"],
+  language?: VoiceLocale,
+): {
   label: string;
   healthy: boolean;
 } {
+  const copy = cardTexts(language).calls;
   switch (vocalis.status) {
     case "connected":
       return {
-        label: vocalis.usingCachedIp ? "Vocalis connected · fast IP" : "Vocalis connected",
+        label: vocalis.usingCachedIp ? copy.fast : copy.connected,
         healthy: true,
       };
     case "connecting":
-      return { label: "Vocalis connecting…", healthy: false };
+      return { label: copy.connecting, healthy: false };
     case "reconnecting":
-      return { label: "Vocalis reconnecting…", healthy: false };
+      return { label: copy.reconnecting, healthy: false };
     case "error":
-      return { label: "Vocalis error", healthy: false };
+      return { label: copy.error, healthy: false };
     default:
-      return { label: "Vocalis offline", healthy: false };
+      return { label: copy.offline, healthy: false };
   }
 }
 
 export function PhoneCallPanel({
+  language,
   snapshot,
   onWhisper,
   onHangup,
   onTakeOver,
   showWhenIdle = false,
 }: PhoneCallPanelProps) {
+  const copy = cardTexts(language).calls;
   const [whisperText, setWhisperText] = useState("");
   const [whisperBusy, setWhisperBusy] = useState(false);
   const [hangupBusy, setHangupBusy] = useState(false);
@@ -136,15 +153,15 @@ export function PhoneCallPanel({
     return null;
   }
 
-  const status = describePhoneCallStatus(snapshot);
-  const vocalis = describePhoneLineAudioTransport(snapshot);
+  const status = describePhoneCallStatus(snapshot, language);
+  const vocalis = describePhoneLineAudioTransport(snapshot, language);
   const personaLabel = snapshot.personaDisplayName ?? "Marta Serrano";
-  const callerLabel = snapshot.callerNumber?.trim() || "Unknown caller";
+  const callerLabel = snapshot.callerNumber?.trim() || copy.unknown;
   const directionLabel =
     snapshot.callDirection === "outbound"
-      ? "Outbound"
+      ? copy.outbound
       : snapshot.callDirection === "inbound"
-        ? "Inbound"
+        ? copy.inbound
         : null;
   const controlsDisabled =
     !snapshot.active || snapshot.phase === "ending" || snapshot.phase === "idle";
@@ -172,16 +189,16 @@ export function PhoneCallPanel({
       const result = await onWhisper(trimmed);
       if (result.ok) {
         setWhisperText("");
-        setFeedback({ text: "Silent whisper sent.", isError: false });
+        setFeedback({ text: copy.sent, isError: false });
       } else {
         setFeedback({
-          text: result.reason ?? "Could not send whisper.",
+          text: result.reason ?? copy.failed,
           isError: true,
         });
       }
     } catch (error) {
       setFeedback({
-        text: error instanceof Error ? error.message : "Could not send whisper.",
+        text: error instanceof Error ? error.message : copy.failed,
         isError: true,
       });
     } finally {
@@ -205,16 +222,16 @@ export function PhoneCallPanel({
     try {
       const result = await onHangup();
       if (result.ok) {
-        setFeedback({ text: "Call ended.", isError: false });
+        setFeedback({ text: copy.ended, isError: false });
       } else {
         setFeedback({
-          text: result.reason ?? "Could not hang up call.",
+          text: result.reason ?? copy.hangupFailed,
           isError: true,
         });
       }
     } catch (error) {
       setFeedback({
-        text: error instanceof Error ? error.message : "Could not hang up call.",
+        text: error instanceof Error ? error.message : copy.hangupFailed,
         isError: true,
       });
     } finally {
@@ -240,16 +257,16 @@ export function PhoneCallPanel({
     try {
       const result = await onTakeOver();
       if (result.ok) {
-        setFeedback({ text: "Call handed off to your phone.", isError: false });
+        setFeedback({ text: copy.handed, isError: false });
       } else {
         setFeedback({
-          text: result.reason ?? "Could not take over call.",
+          text: result.reason ?? copy.takeFailed,
           isError: true,
         });
       }
     } catch (error) {
       setFeedback({
-        text: error instanceof Error ? error.message : "Could not take over call.",
+        text: error instanceof Error ? error.message : copy.takeFailed,
         isError: true,
       });
     } finally {
@@ -262,7 +279,7 @@ export function PhoneCallPanel({
     <section
       className="phone-call-panel"
       role="region"
-      aria-label="Live phone call monitor"
+      aria-label={copy.monitor}
       data-phase={snapshot.phase}
       data-tone={status.tone}
       data-auth-state={snapshot.authState ?? "none"}
@@ -296,7 +313,7 @@ export function PhoneCallPanel({
               onClick={() => void handleTakeOverClick()}
             >
               <PhoneForwarded size={14} aria-hidden="true" />
-              <span>{takeOverBusy ? "Handing off…" : "Take Over"}</span>
+              <span>{takeOverBusy ? copy.handingOff : copy.takeOver}</span>
             </Button>
           )}
           <Button
@@ -308,7 +325,7 @@ export function PhoneCallPanel({
             onClick={() => void handleHangupClick()}
           >
             <PhoneOff size={14} aria-hidden="true" />
-            <span>{hangupBusy ? "Ending…" : "Hang up"}</span>
+            <span>{hangupBusy ? copy.hangingUp : copy.hangUp}</span>
           </Button>
         </div>
       </header>
@@ -319,7 +336,7 @@ export function PhoneCallPanel({
           {directionLabel && <span className="phone-call-panel__pill">{directionLabel}</span>}
         </div>
         <div className="phone-call-panel__persona">
-          <span className="phone-call-panel__persona-label">Persona</span>
+          <span className="phone-call-panel__persona-label">{copy.persona}</span>
           <strong>{personaLabel}</strong>
         </div>
       </div>
@@ -329,21 +346,21 @@ export function PhoneCallPanel({
         className="phone-call-panel__transcript"
         role="log"
         aria-live="polite"
-        aria-label="Live phone call transcript"
+        aria-label={copy.transcript}
       >
         {snapshot.transcript.length === 0 ? (
-          <p className="phone-call-panel__empty">Waiting for call audio transcript…</p>
+          <p className="phone-call-panel__empty">{copy.waiting}</p>
         ) : (
           snapshot.transcript.map((entry) => (
             <div key={entry.id} className="phone-call-panel__turn" data-role={entry.role}>
               <span className="phone-call-panel__turn-role">
                 {entry.role === "caller"
-                  ? "Caller"
+                  ? copy.caller
                   : entry.role === "assistant"
                     ? personaLabel
                     : entry.role === "whisper"
-                      ? "Whisper"
-                      : "System"}
+                      ? copy.whisper
+                      : copy.system}
               </span>
               <span className="phone-call-panel__turn-text" dir="auto">
                 {entry.text}
@@ -358,7 +375,7 @@ export function PhoneCallPanel({
         onSubmit={(e) => void handleWhisperSubmit(e)}
       >
         <label htmlFor={inputId} className="phone-call-panel__sr-only">
-          Silent whisper instruction to {personaLabel}
+          {copy.instruction} {personaLabel}
         </label>
         <input
           id={inputId}
@@ -366,7 +383,7 @@ export function PhoneCallPanel({
           className="phone-call-panel__whisper-input"
           value={whisperText}
           onChange={(event) => setWhisperText(event.target.value)}
-          placeholder={`Whisper silently to ${personaLabel}…`}
+          placeholder={`${copy.placeholder} ${personaLabel}…`}
           maxLength={1000}
           disabled={whisperBusy || hangupBusy || takeOverBusy || controlsDisabled}
           autoComplete="off"
@@ -385,12 +402,12 @@ export function PhoneCallPanel({
           }
         >
           <Send size={14} aria-hidden="true" />
-          <span>{whisperBusy ? "Sending…" : "Whisper"}</span>
+          <span>{whisperBusy ? copy.sending : copy.whisper}</span>
         </Button>
       </form>
 
       <div className="phone-call-panel__footer">
-        <span className="phone-call-panel__hint">Silent guidance — never spoken verbatim</span>
+        <span className="phone-call-panel__hint">{copy.hint}</span>
         {feedback && (
           <span
             className="phone-call-panel__feedback"
@@ -412,6 +429,7 @@ export function PhoneCallPanel({
 export function mountPhoneCallPanel(
   container: HTMLElement,
   api: PhoneCallPanelApi,
+  language?: () => VoiceLocale | undefined,
 ): PhoneCallPanelController {
   let root: Root | null = createRoot(container);
   let snapshot: ActivePhoneCallSnapshot | null = null;
@@ -421,6 +439,7 @@ export function mountPhoneCallPanel(
     if (closed || !root) return;
     root.render(
       <PhoneCallPanel
+        language={snapshot ? language?.() : undefined}
         snapshot={snapshot}
         onWhisper={async (instruction) => {
           const result = await api.whisper({
