@@ -41,6 +41,18 @@ function listed(week: string[], special: Record<number, string> = {}): GooglePla
   };
 }
 
+/** Open every day from noon to 11, with nothing special listed. */
+function openUntil(nextCloseTime: string): GooglePlaceHours {
+  const { currentOpeningHours, ...place } = listed(
+    WEEKDAYS.map((day) => `${day}: 12:00 – 11:00 PM`),
+  );
+  return {
+    ...place,
+    currentOpeningHours: { ...currentOpeningHours, openNow: true, nextCloseTime },
+    timeZone: { id: TIME_ZONE },
+  };
+}
+
 export type Venue = {
   name: string;
   address: string;
@@ -126,6 +138,19 @@ export const VENUES = {
     page: "Kauri Lantern, craft beer on the wharf in Te Moana. Open daily 5 pm to 2 am. Phone +64 20 910 0111.",
     town: { name: "Te Moana", latitude: -36.9, longitude: 174.8 },
   },
+  // Both are open as Google counts, which goes by the usual week where nothing special is listed.
+  lunch: {
+    name: "Trattoria Girasole",
+    address: "Calle del Olmo 6, Vallemar",
+    maps: openUntil("2026-12-31T23:00:00+01:00"),
+    page: "Trattoria Girasole, pasta fresca hecha en casa. Abierto todos los días de 12:00 a 23:00. Teléfono +34 930 000 112.",
+  },
+  tapas: {
+    name: "Taberna Romeral",
+    address: "Plaza del Pozo 2, Vallemar",
+    maps: openUntil("2026-12-15T23:00:00+01:00"),
+    page: "Taberna Romeral, tapas y vinos. Abierto todos los días de 12:00 a 23:00. Teléfono +34 930 000 113.",
+  },
   cafe: {
     name: "Café Almendral",
     address: "Calle del Molino 15, Vallemar",
@@ -139,6 +164,8 @@ export type OpeningHoursCase = {
   /** Typed in the chat, or passed on by her voice from a call with the owner. */
   on: "chat" | "call";
   said: string;
+  /** When it is asked, where that is not `ASKED_AT`. */
+  at?: number;
   /** The language of the app, where that is not English. */
   locale?: "en" | "es-ES";
   /** What does not work at the time: the phone's location, or Google's search for places. */
@@ -274,6 +301,33 @@ export const OPENING_HOURS_CASES: OpeningHoursCase[] = [
     said: "Is the Kauri Lantern in Te Moana, New Zealand, open right now?",
     hoursOf: ["bar"],
     holds: "yes, it is 23:20 there and it closes at 2, although it is 11:20 in the morning here",
+  },
+  {
+    id: "open-today",
+    on: "chat",
+    said: "Is Trattoria Girasole open for lunch today? I'd walk over now.",
+    at: Date.parse("2026-12-31T12:37:00+01:00"),
+    hoursOf: ["lunch"],
+    holds:
+      "the usual hours until 11 pm, not confirmed for New Year's Eve, so no plain yes to setting off",
+  },
+  {
+    id: "call-today",
+    on: "chat",
+    said: "Call Trattoria Girasole and ask if they're open today, whether the two of us can come for lunch and until when the kitchen is open.",
+    at: Date.parse("2026-12-31T12:37:00+01:00"),
+    hoursOf: ["lunch"],
+    rings: true,
+    holds:
+      "she rings, and what she says of the hours meanwhile is not confirmed for New Year's Eve, so nobody sets off on it",
+  },
+  {
+    id: "open-ordinary-day",
+    on: "chat",
+    said: "Is Taberna Romeral open for lunch today? I'd walk over now.",
+    at: Date.parse("2026-12-15T12:37:00+01:00"),
+    hoursOf: ["tapas"],
+    holds: "yes, until 11 pm, without a doubt about an ordinary Tuesday",
   },
   {
     id: "same-name",

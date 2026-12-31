@@ -514,8 +514,16 @@ describe("operator phone tools", () => {
     );
     const there = { timeZone: "Pacific/Auckland", localTime: "Friday 2027-01-01 01:30 UTC+13:00" };
     expect(await search("Loom Bar", undefined, undefined, undefined, true)).toMatchObject([
-      { ...there, openNow: "Open until Friday 2027-01-01 03:00 UTC+13:00" },
-      { ...there, openNow: "Closed until Saturday 2027-01-02 18:00 UTC+13:00" },
+      {
+        ...there,
+        openNow:
+          "Open until Friday 2027-01-01 03:00 UTC+13:00. Maps does not say whether 2027-01-01 differs from the usual week",
+      },
+      {
+        ...there,
+        openNow:
+          "Closed until Saturday 2027-01-02 18:00 UTC+13:00. Maps does not say whether 2027-01-02 differs from the usual week",
+      },
     ]);
   });
 
@@ -531,8 +539,39 @@ describe("operator phone tools", () => {
     expect(googlePlaceClock(bar, Date.parse(at))).toEqual({
       timeZone: "Europe/Madrid",
       localTime: `${day} ${now}`,
-      openNow: `Open until ${day} ${until}`,
+      openNow: `Open until ${day} ${until}. Maps does not say whether ${at.slice(0, 10)} differs from the usual week`,
     });
+  });
+
+  test("open now confirms a holiday only where Maps lists hours for it", () => {
+    const lunch = Date.parse("2026-12-31T12:37:00Z");
+    const eve = { date: { year: 2026, month: 12, day: 31 } };
+    const newYear = { date: { year: 2027, month: 1, day: 1 } };
+    const said = (currentOpeningHours: object) =>
+      googlePlaceClock({ timeZone: { id: "Europe/Rome" }, currentOpeningHours }, lunch).openNow;
+    const closes = "2026-12-31T22:00:00Z";
+    const until = "Open until Thursday 2026-12-31 23:00 UTC+01:00";
+    const unlisted = `${until}. Maps does not say whether 2026-12-31 differs from the usual week`;
+    expect(said({ openNow: true, nextCloseTime: closes })).toBe(unlisted);
+    // What is special on another day says nothing of this one.
+    expect(said({ openNow: true, nextCloseTime: closes, specialDays: [newYear] })).toBe(unlisted);
+    expect(said({ openNow: true, nextCloseTime: closes, specialDays: [eve] })).toBe(until);
+    const pastMidnight = { openNow: true, nextCloseTime: "2027-01-01T01:00:00Z" };
+    expect(said({ ...pastMidnight, specialDays: [eve] })).toBe(
+      "Open until Friday 2027-01-01 02:00 UTC+01:00",
+    );
+    const midnight = { openNow: true, nextCloseTime: "2026-12-31T23:00:00Z" };
+    expect(said({ ...midnight, specialDays: [newYear] })).toBe(
+      "Open until Friday 2027-01-01 00:00 UTC+01:00. Maps does not say whether 2026-12-31 differs from the usual week",
+    );
+    // It opens again on the holiday, so that is the day in question.
+    const shut = { openNow: false, nextOpenTime: "2027-01-01T11:00:00Z" };
+    expect(said({ ...shut, specialDays: [eve] })).toBe(
+      "Closed until Friday 2027-01-01 12:00 UTC+01:00. Maps does not say whether 2027-01-01 differs from the usual week",
+    );
+    expect(said({ ...shut, specialDays: [newYear] })).toBe(
+      "Closed until Friday 2027-01-01 12:00 UTC+01:00",
+    );
   });
 
   test("a place is still found when its clock cannot be read", async () => {
