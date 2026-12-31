@@ -1419,6 +1419,56 @@ function* textsIn(value: unknown): Generator<string> {
     for (const one of Object.values(value)) yield* textsIn(one);
 }
 
+/** What somebody finishes themselves in the app that opens. Nothing goes out before that. */
+const ONLY_PREPARES: ReadonlySet<string> = new Set([
+  "SEND",
+  "SENDTO",
+  "INSERT",
+  "EDIT",
+  "INSERT_OR_EDIT",
+]);
+/**
+ * The web addresses that an app may open for this request, each as it can be meant. An address can be
+ * a parameter of another scheme or a text to search for. A bare host is left out, because the name of
+ * an Android package looks the same.
+ */
+export function addressesOpenedBy(request: {
+  action?: unknown;
+  data?: unknown;
+  extras?: unknown;
+}): string[][] {
+  const { action, data, extras } = request;
+  if (
+    ONLY_PREPARES.has(
+      String(action)
+        .trim()
+        .replace(/^android\.intent\.action\./u, ""),
+    )
+  )
+    return [];
+  const url = typeof data === "string" ? URL.parse(data.trim()) : null;
+  if (url && /^https?:$/u.test(url.protocol)) return [[url.href], ...addressesOpenedBy({ extras })];
+  const texts = new Set<string>();
+  const add = (text: string) => {
+    texts.add(text);
+    let decoded = decodeValidPercentEscapes(text);
+    for (let pass = 0; decoded.decodedAny && pass < 3; pass++) {
+      texts.add(decoded.decoded);
+      decoded = decodeValidPercentEscapes(decoded.decoded);
+    }
+  };
+  for (const text of textsIn([data, extras])) {
+    add(text);
+    for (const value of URL.parse(text)?.searchParams.values() ?? []) add(value);
+  }
+  return [...texts].flatMap((text) => {
+    const hasScheme = /https?:\/\//iu.test(text);
+    return wordsWithAddresses(text).filter(
+      (word) => hasScheme || word.some((address) => address !== `${new URL(address).origin}/`),
+    );
+  });
+}
+
 /** Text without the differences that an address can have between a query and a result. */
 const foldAddress = (text: string) =>
   decodeValidPercentEscapes(text)

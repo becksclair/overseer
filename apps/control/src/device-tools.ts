@@ -23,6 +23,18 @@ export type CallMotion = {
   observedAt: string; // ISO-8601 UTC timestamp when confirmed/reported
 };
 
+/** What an app is to do, in Android's own terms. Android tells which apps can. */
+export type AndroidRequest = {
+  kind: "run_intent";
+  action: string;
+  data?: string;
+  /** From a phone: "phone-file:…". */
+  file?: string;
+  type?: string;
+  app?: string;
+  extras?: Record<string, string | number | boolean | string[] | number[]>;
+};
+
 export type PhoneAction =
   | { kind: "open_link"; url: string }
   | { kind: "find_intents"; app: string; query?: string }
@@ -34,6 +46,7 @@ export type PhoneAction =
       mediaType?: "artist" | "track" | "playlist";
       artist?: string;
     }
+  | AndroidRequest
   | { kind: "location" }
   | { kind: "local_context" }
   /** Session-scoped desktop-only visual triggers; never exposed as a tool. */
@@ -56,6 +69,14 @@ export type IntentCandidate = {
   action: "launch" | "play_from_search" | "search" | "view";
   description: string;
 };
+/** What an app takes from others, as its own manifest puts it. */
+export type AcceptedIntent = {
+  actions: string[];
+  schemes?: string[];
+  hosts?: string[];
+  paths?: string[];
+  types?: string[];
+};
 
 export type PhoneResult = {
   status:
@@ -74,6 +95,11 @@ export type PhoneResult = {
   /** Set if it is not the device that asked. */
   device?: "paired_phone";
   candidates?: IntentCandidate[];
+  accepts?: AcceptedIntent[];
+  /** How many more there are than one answer holds. */
+  acceptsNotShown?: number;
+  /** Those that could take what another one did not, or that have a similar name. */
+  apps?: { app: string; label: string }[];
   snapshotId?: string;
   text?: string;
   appName?: string;
@@ -157,17 +183,46 @@ export const deviceTools = [
   {
     name: "find_android_intents",
     description:
-      "Discover actions the named Android app offers on their phone. Optionally describe the desired action in query. Choose a matching candidate.",
+      "Discover what the named app on their Android phone can do. candidates are ready to run by their id. accepts is all that its manifest takes from others: actions, with the link schemes, hosts, paths and file types that go with them. Describe the desired action in query to see what fits first.",
     validateRawArguments: true as const,
     inputSchema: z.strictObject({ app: boundedText, query: boundedText.optional() }),
   },
   {
     name: "run_android_intent",
     description:
-      "Run an Android intent candidate from this conversation. For play_from_search, query is the media name. Optionally set mediaType and, for a track, artist. Launch and view take only candidateId. It opens at once, also over another app and while a call goes on. Receipts distinguish an activity opened, a request sent, playback scheduled for after_call, or a notification awaiting a tap.",
+      "Have an app on their Android phone do something. Say what in Android's own terms: an action such as VIEW, EDIT, SEND, SET_TIMER or android.settings.WIFI_SETTINGS, with a link in data or a file, and whatever else that action takes in extras. Android finds the app, or asks the owner if several can. Name app only if it matters which one. If none takes it, apps lists those that could. VIEW shows a file and uploads nothing. SEND hands a text or file to an app that is ready to send it, or to upload it as Drive does, and the owner does the rest. " +
+      "Or give a candidateId from find_android_intents. For play_from_search, query is the media name. Optionally set mediaType and, for a track, artist. " +
+      "It opens at once, also over another app and while a call goes on. Receipts distinguish an activity opened, a request sent, playback scheduled for after_call, or a notification awaiting a tap.",
     validateRawArguments: true as const,
     inputSchema: z.strictObject({
-      candidateId: z.guid(),
+      action: boundedText
+        .optional()
+        .describe("Without a dot it stands for one of android.intent.action."),
+      data: z.string().min(1).max(4096).optional().describe("An address of any scheme."),
+      file: z
+        .string()
+        .min(1)
+        .max(4096)
+        .optional()
+        .describe(
+          "As save_to_phone takes it. One that is not on the phone yet is saved there first.",
+        ),
+      type: boundedText.optional().describe("MIME type, if the file does not tell."),
+      app: boundedText.optional().describe("Its name or package."),
+      extras: z
+        .record(
+          boundedText,
+          z.union([
+            z.string(),
+            z.number(),
+            z.boolean(),
+            z.array(z.string()),
+            z.array(z.number().int()),
+          ]),
+        )
+        .optional()
+        .describe('By their full names, such as "android.intent.extra.TEXT".'),
+      candidateId: z.guid().optional(),
       query: boundedText.optional(),
       mediaType: z.enum(["artist", "track", "playlist"]).optional(),
       artist: boundedText.optional(),
@@ -353,6 +408,23 @@ export function createDeviceActions<Asker>(options: {
       }
       case "run_android_intent": {
         const { mediaType } = args;
+        if (args.action !== undefined) {
+          const { action, ...rest } = args as Omit<AndroidRequest, "kind">;
+          if (["candidateId", "query", "mediaType", "artist"].some((key) => key in args))
+            return failure("Supply either a candidateId or an action of Android's.");
+          if (rest.file !== undefined && rest.data !== undefined)
+            return failure("Supply either data or a file.");
+          const result = await options.dispatch(asker, {
+            kind: "run_intent",
+            action: action.trim(),
+            ...rest,
+          });
+          if (result.message === "Invalid phone action.")
+            return failure(
+              "Overseer on this phone is from before it could do this. It needs the update. open_link and the actions that find_android_intents finds still work.",
+            );
+          return toolResult(result, result.status === "unavailable");
+        }
         if (
           !isIntentCandidateId(args.candidateId) ||
           (args.query !== undefined && !shortText(args.query)) ||
@@ -365,7 +437,7 @@ export function createDeviceActions<Asker>(options: {
           )
         )
           return failure(
-            "Supply a discovered candidateId. For typed media, supply its name as query and choose artist, track or playlist. Only a track accepts an additional artist name.",
+            "Supply an action of Android's or a discovered candidateId. For typed media, supply its name as query and choose artist, track or playlist. Only a track accepts an additional artist name.",
           );
         const result = await options.dispatch(asker, {
           kind: "run_intent",

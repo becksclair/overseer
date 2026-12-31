@@ -517,6 +517,15 @@ test("what cannot be saved is said without waking the phone", async () => {
   expect(f.asked).toEqual([]);
 });
 
+// PhoneMediaTest has the same one, because the phone checks it before another app opens the file.
+test("a reference tells the phone which file it stands for", () => {
+  const odd = file(3, 'Entrada “A” "B" \\ ñ.pdf', { addedAt: "2026-12-31T13:08:14Z" });
+  expect(phoneFileReference("x", odd)).toBe("phone-file:x/3/JDMiQOA_9PNz");
+  expect(phoneFileReference("x", { ...odd, addedAt: undefined })).toBe(
+    "phone-file:x/3/L_D78QHDMe-O",
+  );
+});
+
 test("a reference never opens a file that took the place of the one she found", async () => {
   let now = file(3, "Ticket.pdf");
   const f = phones(() => [

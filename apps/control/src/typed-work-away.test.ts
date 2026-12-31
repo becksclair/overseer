@@ -3,24 +3,29 @@
  * connection, and an approval it needs waits for them. What ends it otherwise still does.
  */
 import { afterEach, describe, expect, setSystemTime, test } from "bun:test";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { HeldByApproval } from "@overseer/provider-openai";
 import { until } from "@overseer/test-support";
 import { AndroidHandoffs } from "./android-handoffs.ts";
-import { enrollPhone, outcomes, useBrainDaemon } from "./brain-driver-daemon.ts";
+import { enrollPhone, onCleanup, outcomes, useBrainDaemon } from "./brain-driver-daemon.ts";
 import { command, task } from "./brain-driver-fixture.ts";
 import { startSession } from "./main-conversation-fixture.ts";
 import type { Ledger } from "./ledger.ts";
-import { PhoneFiles } from "./phone-files.ts";
+import { phoneFileReference, PhoneFiles } from "./phone-files.ts";
 import { openCall } from "./phone-runtime-fixture.ts";
 import { type Card, send, startTypedWork, type Step, waitsAgain } from "./typed-work-fixture.ts";
 
 useBrainDaemon();
 afterEach(() => void setSystemTime());
 
-const PHONE = "phone";
+const PHONE = "00000000-0000-4000-8000-00000000000f";
 const FILE = Buffer.from("Menu").toString("base64");
 const CANDIDATE = "00000000-0000-4000-8000-000000000001";
 const HOUR = 60 * 60_000;
+
+type PhoneQuery = NonNullable<ReturnType<PhoneFiles["accept"]>>[number];
 
 async function phoneWork(
   sessionId = "trip",
@@ -204,29 +209,15 @@ describe("typed work while the owner is away", () => {
   );
 });
 
-test("an app opens for the owner while another one covers Overseer", async () => {
-  const asked: object[] = [];
+/** A request that waits until another app covers Overseer. The phone still answers when it is woken. */
+async function covered(instruction: string, answer: (query: PhoneQuery) => object) {
   let files!: PhoneFiles;
   const share = (device: string) =>
     files.accept(device, { revision: Date.now(), photos: "on", files: "on" }) ?? [];
   const away = await phoneWork("trip", (ledger) => {
     files = new PhoneFiles(ledger.database, undefined, async (device) => {
-      for (const query of share(device)) {
-        if (query.kind !== "act") throw new Error(`The phone was asked to ${query.kind}`);
-        asked.push(query.action);
-        const { id, action } = query;
-        const candidates = [
-          { id: CANDIDATE, app: "Clock", label: "Clock", action: "launch", description: "Open it" },
-        ];
-        files.answer(device, {
-          id,
-          kind: "acted",
-          result:
-            action.kind === "find_intents"
-              ? { status: "intents", candidates }
-              : { status: action.kind === "open_link" ? "awaiting_tap" : "opened" },
-        });
-      }
+      for (const query of share(device))
+        files.answer(device, { id: query.id, ...answer(query) } as never);
     });
     return files;
   });
@@ -235,30 +226,88 @@ test("an app opens for the owner while another one covers Overseer", async () =>
   const actions = { phoneActions: 1, intentActions: 1 };
   const owner = await away.work.owner(away.sessionId, PHONE, actions);
   const finish = away.keepBusy();
-  const url = "https://example.org/clip";
   owner.socket.send({
     ...task(away.sessionId, owner.socket.epoch, "first", "Plan the week"),
     source: "android",
   });
   await until(() => away.requests.length === 1);
-  await owner.leave("clip", `Open my clock app and then ${url}`, []);
+  await owner.leave("next", instruction, []);
   await away.gone(owner);
-  away.follow([
+  /** What she was told in the end. */
+  const uses = async (tools: Parameters<typeof away.follow>[0]) => {
+    away.follow(tools);
+    finish();
+    await until(() => away.state("next") === "completed");
+    return away.lastRequest();
+  };
+  return { uses };
+}
+
+test("an app opens for the owner while another one covers Overseer", async () => {
+  const asked: object[] = [];
+  const url = "https://example.org/clip";
+  const { uses } = await covered(`Open my clock app and then ${url}`, (query) => {
+    if (query.kind !== "act") throw new Error(`The phone was asked to ${query.kind}`);
+    const { action } = query;
+    asked.push(action);
+    const candidates = [
+      { id: CANDIDATE, app: "Clock", label: "Clock", action: "launch", description: "Open it" },
+    ];
+    const accepts = [{ actions: ["SET_TIMER"] }];
+    const result =
+      action.kind === "find_intents"
+        ? { status: "intents", candidates, accepts, acceptsNotShown: 0 }
+        : { status: action.kind === "open_link" ? "awaiting_tap" : "opened" };
+    return { kind: "acted", result };
+  });
+  const told = await uses([
     ["find_android_intents", { app: "Clock" }],
     ["run_android_intent", { candidateId: CANDIDATE }],
     ["open_link", { url }],
   ]);
-  finish();
-  await until(() => away.state("clip") === "completed");
   expect(asked).toEqual([
     { kind: "find_intents", app: "Clock" },
     { kind: "run_intent", candidateId: CANDIDATE },
     { kind: "open_link", url },
   ]);
-  const told = away.lastRequest();
-  expect(told).toContain("opened");
-  expect(told).toContain("awaiting_tap");
+  for (const part of ["opened", "awaiting_tap", "SET_TIMER"]) expect(told).toContain(part);
   expect(told).not.toContain("paired_phone");
+});
+
+test("a file of this computer is put on the phone and opens there, in one step", async () => {
+  const folder = mkdtempSync(join(tmpdir(), "opens-file-"));
+  onCleanup(() => rmSync(folder, { recursive: true }));
+  const path = join(folder, "Ticket.pdf");
+  writeFileSync(path, "%PDF-1.4");
+  const saved = {
+    id: 5,
+    name: "Ticket.pdf",
+    folder: "Download",
+    type: "application/pdf",
+    bytes: 8,
+  };
+  const asked: object[] = [];
+  const { uses } = await covered("Open my ticket in Drive", (query) => {
+    asked.push(query);
+    if (query.kind === "save") return { kind: "saved", file: saved };
+    const result = {
+      status: "unavailable",
+      message: "Clock does not take this.",
+      apps: [{ app: "example.drive", label: "Drive" }],
+    };
+    return { kind: "acted", result };
+  });
+  const told = await uses([
+    ["run_android_intent", { action: "VIEW", file: path, app: "Clock" }],
+    ["run_android_intent", { action: "VIEW", file: join(folder, "Other.pdf") }],
+  ]);
+  const file = phoneFileReference(PHONE, saved);
+  expect(asked).toMatchObject([
+    { kind: "save", name: "Ticket.pdf" },
+    { kind: "act", action: { kind: "run_intent", action: "VIEW", file, app: "Clock" } },
+  ]);
+  // She can use it again, and hears who could take it.
+  for (const part of [file, "example.drive", "Nothing was saved."]) expect(told).toContain(part);
 });
 
 test("a phone action needed while the phone is away says so, and is not taken for a finished request", async () => {

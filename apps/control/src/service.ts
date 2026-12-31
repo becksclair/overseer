@@ -13,6 +13,7 @@ import type { RingAgain } from "./after-call-turn.ts";
 import { ringVenueAgain } from "./ring-venue-again-tool.ts";
 import { bindStandingTools, type RuleWord, standingTools } from "./standing-instructions.ts";
 import {
+  addressesOpenedBy,
   PUBLIC_WEB_FETCH_TOOL_NAME,
   PUBLIC_WEB_TOOL_NAMES,
   isTypedIn,
@@ -173,7 +174,10 @@ import {
   filesUpdate,
   phoneFileReadNames,
   saveToPhone,
+  deviceOf,
+  isPhoneFile,
   type PhoneFiles,
+  type SavedOnPhone,
   type SaveToPhone,
 } from "./phone-files.ts";
 import { MAX_FILE_BYTES } from "./worker-files.ts";
@@ -715,7 +719,11 @@ const COMES_WITH_REQUEST: ReadonlySet<string> = new Set([
   "standing-instructions",
 ]);
 /** The tools that open an address that she gives. */
-const OPENS_ADDRESS: ReadonlySet<string> = new Set([PUBLIC_WEB_FETCH_TOOL_NAME, "open_link"]);
+const OPENS_ADDRESS: ReadonlySet<string> = new Set([
+  PUBLIC_WEB_FETCH_TOOL_NAME,
+  "open_link",
+  "run_android_intent",
+]);
 /** Tools that only tell of the owner's own setup, or that they did their job. */
 const RECEIPTS: ReadonlySet<string> = new Set([LIST_PLUGINS_TOOL_NAME, "open_link", "open_map"]);
 /** How the app says that it can change the calendar. One from before could not change every event. */
@@ -1080,7 +1088,7 @@ export type ControlServiceOptions = {
     task: { sessionId: string; taskId: string; onLine: boolean },
     input: SaveToPhone,
     signal?: AbortSignal,
-  ) => Promise<unknown>;
+  ) => Promise<SavedOnPhone | { kind: string; reason: string }>;
   /** Asks about the phone screen that the owner shares, on this call or on another one of theirs. */
   lookAtPhoneScreen?: (
     sessionId: string,
@@ -3447,7 +3455,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
     message: "Their phone is not connected. Overseer has to be open on it.",
   };
   /** The app that offered an action or has music waiting. Another phone knows nothing of it. */
-  type PhoneApp = { deviceId: string | undefined; sessionId: string | undefined };
+  type PhoneApp = { deviceId: string | undefined; sessionId?: string | undefined };
   const phoneAppOf = (data: SocketData): PhoneApp => ({
     deviceId: data.principal.kind === "device" ? data.principal.deviceId : undefined,
     sessionId: data.sessionId,
@@ -3512,15 +3520,22 @@ export function createControlService(options: ControlServiceOptions = {}) {
       const needsIntents =
         kind === "find_intents" || kind === "run_intent" || kind === "cancel_after_call_playback";
       const own = askedOn(asker);
-      const known =
+      const known: PhoneApp | undefined =
         kind === "run_intent"
-          ? intentPhones.get(action.candidateId)
+          ? "candidateId" in action
+            ? intentPhones.get(action.candidateId)
+            : action.file === undefined
+              ? undefined
+              : { deviceId: deviceOf(action.file) }
           : kind === "cancel_after_call_playback"
             ? playbackPhones.get(asker.sessionId)
             : undefined;
       const isKnown = (data: SocketData) => {
         const { deviceId, sessionId } = phoneAppOf(data);
-        return !known || (deviceId === known.deviceId && sessionId === known.sessionId);
+        return (
+          !known ||
+          (deviceId === known.deviceId && (!known.sessionId || sessionId === known.sessionId))
+        );
       };
       function answered(by: PhoneApp, result: PhoneResult) {
         for (const { id } of result.candidates ?? []) intentPhones.set(id, by);
@@ -9261,21 +9276,28 @@ export function createControlService(options: ControlServiceOptions = {}) {
        */
       const refusedAddress = (tool: string, args: unknown): string | undefined => {
         if (!OPENS_ADDRESS.has(tool)) return;
-        const { url: given, offset } = (args ?? {}) as { url?: unknown; offset?: unknown };
+        const { url: given, offset, ...rest } = (args ?? {}) as Record<string, unknown>;
         if (tool === PUBLIC_WEB_FETCH_TOOL_NAME && offset !== undefined) return;
-        const url = String(given);
         const words = typedWords();
-        const isGiven =
-          tool === "open_link"
-            ? webAddresses.isGivenLink(url, words)
-            : webAddresses.isGiven(url, words);
-        if (progress?.().isOwnerSilent)
-          return isGiven && (webAddresses.isOffered(url) || isTypedIn(words, url))
+        const refused = (url: string) => {
+          const isGiven =
+            tool === PUBLIC_WEB_FETCH_TOOL_NAME
+              ? webAddresses.isGiven(url, words)
+              : webAddresses.isGivenLink(url, words);
+          if (progress?.().isOwnerSilent)
+            return isGiven && (webAddresses.isOffered(url) || isTypedIn(words, url))
+              ? undefined
+              : LINK_IN_OWN_CHECK;
+          return isGiven || mayOpenUngiven(url, drawnOn(), webAddresses, words)
             ? undefined
-            : LINK_IN_OWN_CHECK;
-        return isGiven || mayOpenUngiven(url, drawnOn(), webAddresses, words)
-          ? undefined
-          : HER_ADDRESS;
+            : HER_ADDRESS;
+        };
+        if (tool !== "run_android_intent") return refused(String(given));
+        // Punctuation after an address can belong to it or not, so one way to read it is enough.
+        for (const meant of addressesOpenedBy(rest)) {
+          const reasons = meant.map(refused);
+          if (reasons.every(Boolean)) return reasons[0];
+        }
       };
       const readOutside = ({
         untrustedSources = [],
@@ -9456,26 +9478,56 @@ export function createControlService(options: ControlServiceOptions = {}) {
           const active = () =>
             (isPrivate ? askedNow() : publicAsksStill()) && !call.signal?.aborted;
           if (!active()) return denied;
+          const taken =
+            name === "run_android_intent" ? await ontoPhone(args, call.signal) : { args };
+          if ("reason" in taken) return { kind: "denied", reason: taken.reason };
+          if (!active()) return denied;
           const result = await deviceAction(
             askerFor(call.signal),
             name,
-            args,
+            taken.args,
             call.signal,
             JSON.stringify([sessionId, expected.threadGeneration]),
           );
           if (!active()) return denied;
           noteRead(name);
-          const { candidates } = result.structuredContent as { candidates?: unknown[] };
-          hasReadApp ||= !!candidates?.length;
+          const { candidates, accepts, apps } = result.structuredContent as PhoneResult;
+          hasReadApp ||= [candidates, accepts, apps].some((told) => !!told?.length);
           const source =
             name !== "find_nearby_place" || result.isError
               ? "device"
               : args && typeof args === "object" && "center" in args && args.center !== undefined
                 ? "places_web"
                 : "nearby_places";
-          return { kind: "untrusted", source, data: result.structuredContent };
+          const data = result.structuredContent;
+          return {
+            kind: "untrusted",
+            source,
+            data: "file" in taken ? { ...data, savedOnPhoneAs: taken.file } : data,
+          };
         },
       };
+      /** An app can open only what is on its phone, so anything else is saved there first. */
+      async function ontoPhone(
+        args: unknown,
+        signal?: AbortSignal,
+      ): Promise<{ args: unknown; file?: string } | { reason: string }> {
+        const { action, data, file } = (args ?? {}) as Record<string, unknown>;
+        // What cannot be asked for in any case is not worth a file on the phone.
+        if (typeof file !== "string" || !action || data !== undefined) return { args };
+        if (isPhoneFile(file))
+          return deviceOf(file)
+            ? { args }
+            : { reason: "This is no file of a paired phone. Take it from find_phone_files." };
+        if (!savesToPhone) return { reason: "Files cannot be put on their phone here." };
+        const asked = { sessionId, taskId: expected.taskId, onLine: unlocked };
+        const saved = await savesToPhone(asked, { files: [file] }, signal);
+        if ("reason" in saved) return saved;
+        const [onPhone] = saved.files;
+        return onPhone?.saved === true && onPhone.file
+          ? { args: { ...(args as object), file: onPhone.file }, file: onPhone.file }
+          : { reason: `Nothing was opened, because the file is not on the phone. ${onPhone?.why}` };
+      }
       const fromOwnerLine = unlocked || bindOptions?.fromOwnerLine === true;
       const bindApprovals = (more: Parameters<PluginApprovals["bind"]>[4] = {}) =>
         pluginApprovals.bind(

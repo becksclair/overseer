@@ -16,12 +16,20 @@ record PhoneAction(String id, String kind, String destination, String label, Int
         this(id, kind, destination, label, null);
     }
 
-    record IntentRequest(String app, String candidateId, String query, String mediaType, String artist) {
+    /** Either an action that was discovered before, or one in Android's own terms. */
+    record IntentRequest(String app, String candidateId, String query, String mediaType, String artist,
+            AndroidRequest android) {
+        private IntentRequest(String app, String candidateId, String query, String mediaType, String artist) {
+            this(app, candidateId, query, mediaType, artist, null);
+        }
+
         private static final Set<String> FIND_KEYS = Set.of("kind", "app", "query");
         private static final Set<String> RUN_KEYS = Set.of("kind", "candidateId", "query", "mediaType", "artist");
 
-        static IntentRequest parse(String kind, JSONObject action) {
+        static IntentRequest parse(String kind, JSONObject action) throws JSONException {
             boolean find = "find_intents".equals(kind);
+            if (!find && action.has("action"))
+                return new IntentRequest(null, null, null, null, null, AndroidRequest.parse(action));
             var allowed = find ? FIND_KEYS : RUN_KEYS;
             for (var keys = action.keys(); keys.hasNext();)
                 if (!allowed.contains(keys.next())) throw new IllegalArgumentException("Unknown intent argument");
