@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { voiceLevels } from "./record-dictation.ts";
 import { createDictation, insertDictation, type Piece } from "./dictation.ts";
 
 test("dictation inserts at the caret without swallowing typed text or punctuation", () => {
@@ -12,8 +13,10 @@ test("dictation inserts at the caret without swallowing typed text or punctuatio
 
 function fixture(transcribe: (audio: Blob) => Promise<string>) {
   const saved: Piece[] = [];
+  const active: boolean[] = [];
   const delivered: { text: string; send: boolean }[] = [];
   const control = createDictation({
+    recording: (value) => active.push(value),
     record: async (append) => {
       append({ file: 0, data: new Blob(["first"]), seconds: 1 });
       return async () => {
@@ -30,7 +33,7 @@ function fixture(transcribe: (audio: Blob) => Promise<string>) {
     deliver: (text, send) => delivered.push({ text, send }),
     changed: () => {},
   });
-  return { control, saved, delivered };
+  return { control, saved, delivered, active };
 }
 test("Send waits for the last audio and submits the completed message once", async () => {
   const { control, delivered, saved } = fixture(async (audio) => audio.text());
@@ -69,4 +72,49 @@ test("cancel while transcribing discards the audio and ignores a late reply", as
   await finished;
   expect(delivered).toEqual([]);
   expect(saved).toHaveLength(0);
+});
+
+test("silence is a successful empty transcript, with no retry or queued send", async () => {
+  const { control, delivered, saved } = fixture(async () => "  ");
+  await control.start();
+  await control.finish(true);
+  expect(control.state).toBe("silent");
+  expect(control.handlesSubmit()).toBe(false);
+  expect(saved).toHaveLength(0);
+  expect(delivered).toHaveLength(0);
+});
+
+test("a failed recording stays available while a separate typed message is sent", async () => {
+  let offline = true;
+  const { control, delivered, saved } = fixture(async () => {
+    if (offline) throw new Error("offline");
+    return "Ciao";
+  });
+  await control.start();
+  await control.finish(true);
+  expect(control.handlesSubmit()).toBe(false);
+  expect(saved).toHaveLength(2);
+  offline = false;
+  await control.retry();
+  expect(delivered).toEqual([{ text: "Ciao", send: false }]);
+});
+
+test("a mobile interruption releases the screen and explains why capture ended", async () => {
+  const { control, delivered, active } = fixture(async () => "Before the interruption");
+  await control.start();
+  expect(active).toEqual([true]);
+  await control.interrupt();
+  expect(active).toEqual([true, false]);
+  expect(control.state).toBe("stopped");
+  expect(delivered).toEqual([{ text: "Before the interruption", send: false }]);
+});
+
+test("speech moves only the wave for its own band, silence flattens all three", () => {
+  const bins = new Float32Array(512).fill(-Infinity);
+  expect(voiceLevels(bins, 50)).toEqual([0, 0, 0]);
+  bins[3] = -48;
+  expect(voiceLevels(bins, 50)).toEqual([0.5, 0, 0]);
+  bins[20] = -28;
+  bins[90] = -38;
+  expect(voiceLevels(bins, 50)).toEqual([0.5, 1, 0.75]);
 });

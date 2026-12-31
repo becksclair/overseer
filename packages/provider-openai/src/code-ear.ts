@@ -678,6 +678,10 @@ export function createDictationTranscriber(options: TranscriberOptions) {
     const { model, minuteUsd } = RECOGNISERS[0];
     const body = new FormData();
     body.set("model", model);
+    body.set(
+      "prompt",
+      "The speaker mixes English, Spanish and Italian within a sentence. Keep each word in the language spoken. Do not translate. Write numbers as digits.",
+    );
     body.set("file", audio, audio.type.startsWith("audio/mp4") ? "message.mp4" : "message.webm");
     return transcribeFile(options, body, model, minuteUsd, seconds, signal);
   };

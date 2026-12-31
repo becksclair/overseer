@@ -324,6 +324,7 @@ type NativeBridge = {
     settings: VoiceSettings;
   }): Promise<DefaultSettingsRecord>;
   previewVoice(options: VoicePreviewRequest): Promise<unknown>;
+  dictationActive(options: { active: boolean }): Promise<void>;
   transcribeDictation(options: { base64: string; type: string; seconds: number }): Promise<unknown>;
   /** Android only. */
   readAloud(options: ReadAloudRequest): Promise<unknown>;
@@ -1305,6 +1306,8 @@ const dictation = mountDictation({
   send: sendTaskButton,
   language: () => lastIdentity?.cardLanguage,
   update: updateComposer,
+  mobile: true,
+  recording: (active) => void Native.dictationActive({ active }).catch(showError),
   open: () => chatDrawerController.open(),
   microphone: async () => {
     await requestMicrophone();

@@ -287,6 +287,7 @@ if (regionOverlay) {
       page: (options: { limit: number; before?: string }) =>
         ipcRenderer.invoke("conversation-page", options),
       updates: (after: string) => ipcRenderer.invoke("conversation-updates", after),
+      dictationActive: (active: boolean) => ipcRenderer.send("dictation-active", active),
       transcribeDictation: (audio: ArrayBuffer, type: string, seconds: number) =>
         ipcRenderer.invoke("transcribe-dictation", audio, type, seconds),
       readAloud: (options: unknown) => ipcRenderer.invoke("read-aloud", options),

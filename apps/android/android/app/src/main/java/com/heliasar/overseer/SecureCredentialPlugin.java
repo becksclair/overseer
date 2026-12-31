@@ -2099,6 +2099,14 @@ public class SecureCredentialPlugin extends Plugin {
     }
 
     @PluginMethod
+    public void dictationActive(PluginCall call) {
+        getActivity().runOnUiThread(() -> {
+            getBridge().getWebView().setKeepScreenOn(Boolean.TRUE.equals(call.getBoolean("active")));
+            call.resolve();
+        });
+    }
+
+    @PluginMethod
     public void transcribeDictation(PluginCall call) {
         runHttp(call, previewIo, device -> {
             byte[] audio = Base64.decode(call.getString("base64"), Base64.NO_WRAP);

@@ -1,5 +1,13 @@
 export type Piece = { file: number; data: Blob; seconds: number };
-type State = "idle" | "opening" | "recording" | "transcribing" | "failed" | "unavailable";
+type State =
+  | "idle"
+  | "opening"
+  | "recording"
+  | "transcribing"
+  | "failed"
+  | "unavailable"
+  | "stopped"
+  | "silent";
 type Stop = () => Promise<void>;
 type Options = {
   record(
@@ -12,6 +20,7 @@ type Options = {
   transcribe(audio: Blob, seconds: number): Promise<string>;
   deliver(text: string, send: boolean): void;
   changed(): void;
+  recording(active: boolean): void;
 };
 
 export function insertDictation(draft: string, at: number, words: string) {
@@ -29,18 +38,21 @@ export function createDictation(options: Options) {
   let stop: Stop | undefined;
   let pieces: Piece[] = [];
   let send = false;
+  let interrupted = false;
   const change = (next: State) => {
+    if ((state === "recording") !== (next === "recording")) options.recording(next === "recording");
     state = next;
     options.changed();
   };
-  function reset() {
+  function reset(next: State = "idle") {
     take.abort();
     stop = undefined;
     pieces = [];
     options.clear();
     send = false;
     take = new AbortController();
-    change("idle");
+    interrupted = false;
+    change(next);
   }
   async function transcribe() {
     const { signal } = take;
@@ -55,12 +67,11 @@ export function createDictation(options: Options) {
         );
         const text = await options.transcribe(audio, file.at(-1)!.seconds);
         if (signal.aborted) return;
-        if (!text.trim()) throw new Error("No transcript");
-        words.push(text.trim());
+        if (text.trim()) words.push(text.trim());
       }
-      if (!words.length) return change("unavailable");
+      if (!words.length) return reset("silent");
       options.deliver(words.join(" "), send);
-      reset();
+      reset(interrupted ? "stopped" : "idle");
     } catch {
       if (!signal.aborted) change("failed");
     }
@@ -73,7 +84,18 @@ export function createDictation(options: Options) {
     await stop!();
     if (!signal.aborted) await transcribe();
   }
+  async function interrupt() {
+    if (state === "opening") reset();
+    if (state !== "recording") return;
+    interrupted = true;
+    await finish(false);
+  }
+  function handlesSubmit() {
+    return state === "opening" || state === "recording" || state === "transcribing";
+  }
   return {
+    interrupt,
+    handlesSubmit,
     get state() {
       return state;
     },
@@ -83,7 +105,7 @@ export function createDictation(options: Options) {
       change("failed");
     },
     async start() {
-      if (state !== "idle" && state !== "unavailable") return;
+      if (handlesSubmit() || state === "failed") return;
       const { signal } = take;
       change("opening");
       try {
@@ -93,7 +115,7 @@ export function createDictation(options: Options) {
             pieces.push(piece);
             options.save(piece);
           },
-          () => void finish(false),
+          () => void interrupt(),
           signal,
         );
         if (signal.aborted) return;
@@ -106,6 +128,7 @@ export function createDictation(options: Options) {
     finish,
     async retry() {
       if (state !== "failed") return;
+      send = false;
       change("transcribing");
       await transcribe();
     },

@@ -1359,6 +1359,17 @@ function createWindow() {
     now: Date.now,
     sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
   });
+  let dictating = false;
+  let cameraActive = false;
+  const syncThrottling = () => {
+    if (!offscreen && !window.webContents.isDestroyed())
+      window.webContents.setBackgroundThrottling(!cameraActive && !dictating);
+  };
+  window.webContents.ipc.on("dictation-active", (event, active: boolean) => {
+    if (!fromDesktopPage(event)) return;
+    dictating = active;
+    syncThrottling();
+  });
   const cameraHost = createCameraHost(
     {
       connection: () => {
@@ -1396,8 +1407,8 @@ function createWindow() {
       canShowCamera: () => bubbleController?.canShowCamera() ?? false,
       onActive: (active) => {
         bubbleController?.setCameraActive(active);
-        if (!offscreen && !window.webContents.isDestroyed())
-          window.webContents.setBackgroundThrottling(!active);
+        cameraActive = active;
+        syncThrottling();
       },
       onStopped: (cameraId, reason) => {
         if (!window.webContents.isDestroyed())

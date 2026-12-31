@@ -2826,6 +2826,8 @@ const dictation = mountDictation({
   language: () => ownCards.language(),
   update: updateComposerAvailability,
   open: () => setChatDrawer(true),
+  mobile: false,
+  recording: (active) => window.overseer.conversation.dictationActive(active),
   microphone: () => openMicrophone(),
   async upload(audio, seconds) {
     const result = await window.overseer.conversation.transcribeDictation(

@@ -11,6 +11,8 @@ export function mountDictation(options: {
   send: HTMLButtonElement;
   language(): VoiceLocale | undefined;
   microphone(): Promise<MediaStream>;
+  mobile: boolean;
+  recording(active: boolean): void;
   upload(audio: Blob, seconds: number): Promise<unknown>;
   update(): void;
   open(): void;
@@ -28,7 +30,7 @@ export function mountDictation(options: {
   const pill = document.createElement("div");
   pill.className = "dictation";
   pill.hidden = true;
-  pill.innerHTML = `<span role="status"></span><canvas aria-hidden="true" width="320" height="72"></canvas>
+  pill.innerHTML = `<span role="status"></span><canvas class="halo-wave" aria-hidden="true" width="400" height="72"></canvas>
     <button type="button" class="retry"></button>
     <button type="button" class="discard"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="m6 6 12 12M6 18 18 6"/></svg></button>`;
   form.append(pill);
@@ -50,8 +52,16 @@ export function mountDictation(options: {
   let blocked = true;
   let loading = false;
   const control = createDictation({
+    recording: options.recording,
     record: async (append, interrupted, signal) =>
-      recordDictation(await options.microphone(), canvas, append, interrupted, signal),
+      recordDictation(
+        await options.microphone(),
+        canvas,
+        append,
+        interrupted,
+        signal,
+        options.mobile,
+      ),
     save(piece) {
       const key = [owner!, index++];
       void transact("dictation", "readwrite", (store) => store.put(piece, key)).catch(() => {});
@@ -86,14 +96,12 @@ export function mountDictation(options: {
     },
     changed: options.update,
   });
-  const interrupt = () => {
-    if (control.state === "opening") control.cancel();
-    else void control.finish(false);
-  };
-  document.addEventListener("visibilitychange", () => {
-    if (document.hidden && control.state === "recording") interrupt();
-  });
-  window.addEventListener("pagehide", interrupt);
+  // Electron also hides a window that another window completely covers.
+  if (options.mobile)
+    document.addEventListener("visibilitychange", () => {
+      if (document.hidden && control.state === "recording") void control.interrupt();
+    });
+  window.addEventListener("pagehide", () => void control.interrupt());
   for (const item of [button, retry, discard])
     item.addEventListener("mousedown", (event) => event.preventDefault());
   button.addEventListener("click", () => {
@@ -139,41 +147,46 @@ export function mountDictation(options: {
       owner = undefined;
     },
     submit() {
-      if (control.state === "idle" || control.state === "unavailable") return false;
+      if (!control.handlesSubmit()) return false;
       void control.finish(true);
       return true;
     },
     update(inCall: boolean) {
       blocked = inCall;
-      if (inCall) interrupt();
+      if (inCall && (control.state === "recording" || control.state === "opening"))
+        void control.interrupt();
       const { state } = control;
       const { composer, chat, voiceNote } = cardTexts(options.language());
       const recording = state === "recording";
       button.hidden = inCall;
       button.disabled =
-        !owner || loading || inCall || (state !== "idle" && state !== "unavailable" && !recording);
+        !owner ||
+        loading ||
+        inCall ||
+        state === "failed" ||
+        (control.handlesSubmit() && !recording);
       button.title = button.ariaLabel = recording ? composer.stopDictation : composer.dictate;
       button.toggleAttribute("data-recording", recording);
       pill.hidden = state === "idle";
       canvas.hidden = !recording;
       status.classList.toggle("dictation-recording", recording);
-      status.textContent = recording
-        ? composer.recording
-        : state === "opening"
-          ? composer.openingMic
-          : state === "transcribing"
-            ? voiceNote.transcribing
-            : state === "failed"
-              ? composer.audioSaved
-              : state === "unavailable"
-                ? composer.noMic
-                : "";
+      status.textContent = {
+        idle: "",
+        recording: composer.recording,
+        opening: composer.openingMic,
+        transcribing: voiceNote.transcribing,
+        failed: composer.audioSaved,
+        unavailable: composer.noMic,
+        stopped: composer.recordingStopped,
+        silent: composer.nothingHeard,
+      }[state];
       retry.hidden = state !== "failed";
       retry.textContent = chat.retry;
-      discard.ariaLabel = state === "unavailable" ? chat.dismiss : composer.cancelDictation;
+      discard.ariaLabel =
+        control.handlesSubmit() || state === "failed" ? composer.cancelDictation : chat.dismiss;
       return {
         recording,
-        busy: state === "opening" || state === "transcribing" || state === "failed",
+        busy: control.handlesSubmit() && !recording,
       };
     },
   };

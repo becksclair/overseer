@@ -34,6 +34,8 @@ test("only a paired client can send compressed dictation, billed once by duratio
     expect(await (await post("paired")).json()).toEqual({ text: "Ciao, ¿cómo estás?" });
     expect(upload!.get("model")).toBe("gpt-transcribe");
     expect(upload!.has("language")).toBe(false);
+    expect(upload!.has("languages[]")).toBe(false);
+    expect(upload!.get("prompt")).toContain("Write numbers as digits");
     expect(await (upload!.get("file") as File).text()).toBe("compressed");
     expect(costs).toEqual([0.00225]);
   } finally {

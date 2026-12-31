@@ -76,7 +76,7 @@ Allow reflow and system zoom. Use 44 px minimum touch targets, visible focus, ac
 
 ### Chat dictation
 
-Place the microphone immediately before Send. During capture it becomes a square Stop control. Center a raised pill above the input and reserve its height at the end of the transcript. Draw the recent microphone levels as columns of rose dots. With reduced motion show only the current level. Keep Cancel within the pill and the keyboard and composer still.
+Place the microphone immediately before Send. During capture it becomes a square Stop control. Center a raised pill above the input and reserve its height at the end of the transcript. Use the three dotted thinking waves for low, middle and high microphone frequencies. Silence flattens them and stops their travel. With reduced motion, their height alone responds. Keep Cancel within the pill and the keyboard and composer still.
 
 Stop inserts the words at the caret for editing. Send finishes dictation and submits the message. Replace the meter with a quiet transcription status, then offer retry if the recording could not be transcribed. A call takes over the microphone and leaves the words in the draft.
 

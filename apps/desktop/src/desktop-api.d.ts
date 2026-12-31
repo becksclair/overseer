@@ -292,6 +292,7 @@ interface Window {
     conversation: {
       page(options: { limit: number; before?: string }): Promise<SettingsResponse>;
       updates(after: string): Promise<SettingsResponse>;
+      dictationActive(active: boolean): void;
       transcribeDictation(
         audio: ArrayBuffer,
         type: string,

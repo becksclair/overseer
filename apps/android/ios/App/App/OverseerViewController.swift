@@ -149,7 +149,8 @@ final class DevicePlugin: CAPPlugin, CAPBridgedPlugin {
     "previewHistoryDeletion", "retryHistoryDeletion",
     "objectives",
     "getSessionPlan", "replaceSessionPlan", "patchSessionPlanItem",
-    "getSettingsCapabilities", "getDefaultSettings", "patchDefaultSettings", "previewVoice", "transcribeDictation",
+    "getSettingsCapabilities", "getDefaultSettings", "patchDefaultSettings", "previewVoice",
+    "dictationActive", "transcribeDictation",
     "getOwnWriting", "putOwnWriting", "getStandingInstructions", "changeStandingInstruction",
     "getWorkerProfiles", "putWorkerProfiles",
     "getPhoneLineSettings", "putPhoneLineSettings", "getReminders",
@@ -365,6 +366,13 @@ final class DevicePlugin: CAPPlugin, CAPBridgedPlugin {
   @objc func getSettingsCapabilities(_ call: CAPPluginCall) { execute(call) }
   @objc func getDefaultSettings(_ call: CAPPluginCall) { execute(call) }
   @objc func patchDefaultSettings(_ call: CAPPluginCall) { execute(call) }
+  @objc func dictationActive(_ call: CAPPluginCall) {
+    DispatchQueue.main.async {
+      UIApplication.shared.isIdleTimerDisabled = call.getBool("active") == true
+      call.resolve()
+    }
+  }
+
   @objc func transcribeDictation(_ call: CAPPluginCall) { execute(call) }
   @objc func previewVoice(_ call: CAPPluginCall) { execute(call) }
   @objc func getWorkerProfiles(_ call: CAPPluginCall) { execute(call) }

@@ -2234,8 +2234,9 @@ summary.chat-agent-heading::-webkit-details-marker {
   overflow-wrap: anywhere;
 }
 .task-form .dictation canvas {
-  width: 144px;
-  height: 32px;
+  width: min(200px, 60vw);
+  height: 36px;
+  flex-shrink: 1;
   min-width: 0;
   color: var(--halo-accent);
 }
