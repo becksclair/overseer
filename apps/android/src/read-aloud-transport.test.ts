@@ -11,9 +11,12 @@ describe("reading aloud", () => {
     const desktop = await read("../../desktop/src/desktop-app.ts");
     const start = desktop.slice(desktop.indexOf("async function startSession()"));
     expect(start.slice(0, start.indexOf("\n}"))).toContain("chatTimeline.stopReading()");
-    for (const app of [android, desktop]) expect(app).toContain('"Not during a call"');
+    for (const app of [android, desktop])
+      expect(app).toContain("cardTexts(ownCards.language()).chat.blocked");
     // The microphone is let go a moment after the call has ended.
-    expect(desktop).toContain('blocked: () => (running || microphone ? "Not during a call"');
+    expect(desktop).toMatch(
+      /blocked: \(\) =>\s+running \|\| microphone \? cardTexts\(ownCards\.language\(\)\)\.chat\.blocked/,
+    );
   });
 
   test("any call on this phone keeps it from being read, and a stop still arrives", async () => {

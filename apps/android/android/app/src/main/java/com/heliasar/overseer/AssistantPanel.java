@@ -165,7 +165,7 @@ final class AssistantPanel extends FrameLayout {
     void persona(CallPersona persona, long connectedAt, boolean muted) {
         var language = persona.language();
         move.setText(language.text("Move", "Mover", "Sposta"));
-        end.setText(language.text("End", "Colgar", "Chiudi"));
+        end.setText(language.text("End", "Colgar", "Termina"));
         hide.setText(language.text("Hide", "Ocultar", "Nascondi"));
         stop.setContentDescription(language.text("End call", "Colgar", "Riaggancia"));
         name.setText(persona.name());
