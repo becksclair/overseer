@@ -32,6 +32,7 @@ type Other =
   | "desktopSpeechEnded"
   | "desktopSpeechStarted"
   | "finishPhoneSpeech"
+  | "finishPhoneTranscript"
   | "followLateResult"
   | "followResult"
   | "forgetConversation"
