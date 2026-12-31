@@ -138,8 +138,8 @@ const asCharacters = (args: unknown): unknown =>
     typeof part === "string" ? decodeHtmlEntities(part) : part,
   );
 
-function money(total: number, currency: string): string {
-  const shown = new Intl.NumberFormat("en-GB", {
+function money(total: number, currency: string, locale = "en-GB"): string {
+  const shown = new Intl.NumberFormat(locale, {
     style: "currency",
     currency,
     currencyDisplay: "code",
@@ -291,6 +291,10 @@ export async function askToBuy(
   const { changed, order } = checked;
   const { shop, items, total, currency, delivery, pay_with, commits_to } = order;
   const price = money(total, currency);
+  const localPrice = {
+    "es-ES": money(total, currency, "es-ES"),
+    "it-IT": money(total, currency, "it-IT"),
+  };
   const lines = {
     shop,
     items: items.map(({ name, quantity }) => `${quantity} × ${name}`).join("\n"),
@@ -324,12 +328,27 @@ export async function askToBuy(
       shop: onCard("shop"),
       items: onCard("items").replaceAll("\n", ", "),
       price,
+      localPrice,
       isChanged: changed !== undefined,
       ...(worker && { worker }),
     },
     permissionTier: "ask",
     decision: "require_approval",
-    ...(details && { details }),
+    ...(details && {
+      details: {
+        ...details,
+        details: (language) =>
+          details
+            .details(language)
+            .map((line) =>
+              language !== "en" &&
+              line.label === ORDER_LABELS[language].total &&
+              line.value === price
+                ? { label: line.label, value: localPrice[language] }
+                : line,
+            ),
+      },
+    }),
     ...(signal && { signal }),
     refuse: (why) => (reason = why),
     answered: (given) => (answer = given),

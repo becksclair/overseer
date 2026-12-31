@@ -1,35 +1,69 @@
+import type { VoiceLocale } from "@overseer/protocol";
+import { clockIn } from "./owner-clock.ts";
 import { isCoordinates, type Coordinates } from "./phone-places.ts";
 
 // WMO weather interpretation codes returned by Open-Meteo.
-const conditions: Record<number, string> = {
-  0: "clear",
-  1: "mostly clear",
-  2: "partly cloudy",
-  3: "overcast",
-  45: "fog",
-  48: "rime fog",
-  51: "light drizzle",
-  53: "drizzle",
-  55: "heavy drizzle",
-  56: "light freezing drizzle",
-  57: "heavy freezing drizzle",
-  61: "light rain",
-  63: "rain",
-  65: "heavy rain",
-  66: "light freezing rain",
-  67: "heavy freezing rain",
-  71: "light snow",
-  73: "snow",
-  75: "heavy snow",
-  77: "snow grains",
-  80: "light rain showers",
-  81: "rain showers",
-  82: "heavy rain showers",
-  85: "light snow showers",
-  86: "heavy snow showers",
-  95: "thunderstorms",
-  96: "thunderstorms with light hail",
-  99: "thunderstorms with heavy hail",
+const conditions: Record<number, Record<VoiceLocale, string>> = {
+  0: { en: "clear", "es-ES": "despejado", "it-IT": "sereno" },
+  1: { en: "mostly clear", "es-ES": "casi despejado", "it-IT": "quasi sereno" },
+  2: { en: "partly cloudy", "es-ES": "intervalos nubosos", "it-IT": "parzialmente nuvoloso" },
+  3: { en: "overcast", "es-ES": "cubierto", "it-IT": "coperto" },
+  45: { en: "fog", "es-ES": "niebla", "it-IT": "nebbia" },
+  48: { en: "rime fog", "es-ES": "niebla con escarcha", "it-IT": "nebbia con galaverna" },
+  51: { en: "light drizzle", "es-ES": "llovizna débil", "it-IT": "pioviggine leggera" },
+  53: { en: "drizzle", "es-ES": "llovizna", "it-IT": "pioviggine" },
+  55: { en: "heavy drizzle", "es-ES": "llovizna intensa", "it-IT": "pioviggine intensa" },
+  56: {
+    en: "light freezing drizzle",
+    "es-ES": "llovizna engelante débil",
+    "it-IT": "pioviggine gelata leggera",
+  },
+  57: {
+    en: "heavy freezing drizzle",
+    "es-ES": "llovizna engelante intensa",
+    "it-IT": "pioviggine gelata intensa",
+  },
+  61: { en: "light rain", "es-ES": "lluvia débil", "it-IT": "pioggia debole" },
+  63: { en: "rain", "es-ES": "lluvia", "it-IT": "pioggia" },
+  65: { en: "heavy rain", "es-ES": "lluvia intensa", "it-IT": "pioggia intensa" },
+  66: {
+    en: "light freezing rain",
+    "es-ES": "lluvia engelante débil",
+    "it-IT": "pioggia gelata debole",
+  },
+  67: {
+    en: "heavy freezing rain",
+    "es-ES": "lluvia engelante intensa",
+    "it-IT": "pioggia gelata intensa",
+  },
+  71: { en: "light snow", "es-ES": "nevada débil", "it-IT": "neve debole" },
+  73: { en: "snow", "es-ES": "nieve", "it-IT": "neve" },
+  75: { en: "heavy snow", "es-ES": "nevada intensa", "it-IT": "neve intensa" },
+  77: { en: "snow grains", "es-ES": "nieve granulada", "it-IT": "neve granulosa" },
+  80: { en: "light rain showers", "es-ES": "chubascos débiles", "it-IT": "rovesci deboli" },
+  81: { en: "rain showers", "es-ES": "chubascos", "it-IT": "rovesci" },
+  82: { en: "heavy rain showers", "es-ES": "chubascos fuertes", "it-IT": "rovesci intensi" },
+  85: {
+    en: "light snow showers",
+    "es-ES": "chubascos débiles de nieve",
+    "it-IT": "rovesci deboli di neve",
+  },
+  86: {
+    en: "heavy snow showers",
+    "es-ES": "chubascos fuertes de nieve",
+    "it-IT": "rovesci intensi di neve",
+  },
+  95: { en: "thunderstorms", "es-ES": "tormentas", "it-IT": "temporali" },
+  96: {
+    en: "thunderstorms with light hail",
+    "es-ES": "tormentas con granizo pequeño",
+    "it-IT": "temporali con grandine piccola",
+  },
+  99: {
+    en: "thunderstorms with heavy hail",
+    "es-ES": "tormentas con granizo grande",
+    "it-IT": "temporali con grandine grossa",
+  },
 };
 
 export const WEATHER_TTL_MS = 30 * 60_000;
@@ -98,7 +132,7 @@ export async function fetchLocalWeather(
       return;
     const time = current.time * 1_000;
     if (!isCurrentObservation(time)) return;
-    const condition = conditions[current.weather_code];
+    const condition = conditions[current.weather_code]?.en;
     return {
       observedAt: time,
       readings: {
@@ -112,4 +146,39 @@ export async function fetchLocalWeather(
     // Weather enrichment is best effort. Network errors can include the request coordinates.
     return;
   }
+}
+
+export function localWeatherBrief(
+  locality: string,
+  measured: WeatherObservation,
+  fetchedAt: number,
+  locale: VoiceLocale = "en",
+  zone?: string,
+  summary?: string,
+) {
+  const { observedAt, readings } = measured;
+  const clock = clockIn(zone, false, locale);
+  const checked =
+    locale === "en"
+      ? new Date(fetchedAt).toISOString()
+      : clock.full(new Date(fetchedAt).toISOString());
+  const prefix = {
+    en: `Weather for ${locality} (checked ${checked}): `,
+    "es-ES": `Tiempo en ${locality} (consultado el ${checked}): `,
+    "it-IT": `Meteo a ${locality} (controllato il ${checked}): `,
+  }[locale];
+  let observation = measured.brief;
+  if (readings && locale !== "en") {
+    const condition = conditions[readings.wmoCode]?.[locale];
+    const at = clock.full(new Date(observedAt).toISOString());
+    const temperature = readings.temperatureC.toLocaleString(locale);
+    const apparent = readings.apparentTemperatureC.toLocaleString(locale);
+    observation =
+      (locale === "es-ES"
+        ? `Open-Meteo, ${at}: ${temperature} °C (sensación térmica de ${apparent} °C)`
+        : `Open-Meteo, ${at}: ${temperature} °C (percepiti ${apparent} °C)`) +
+      (condition ? ", " + condition : "") +
+      ".";
+  }
+  return { fetchedAt, observedAt, observation, brief: prefix + (summary ?? observation) };
 }

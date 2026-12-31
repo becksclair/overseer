@@ -1879,7 +1879,9 @@ export class PhoneErrandStore {
   answerDecisionCard(
     rawRequest: PhoneDecisionReplyRequest,
     nowIso = new Date().toISOString(),
+    locale: VoiceLocale = "en",
   ): PhoneDecisionReplyResponse {
+    const words = errandTexts(locale).decisionReply;
     const canonicalNow = toCanonicalUtcIso(nowIso);
     const parsed = phoneDecisionReplyRequestSchema.safeParse(rawRequest);
     if (!parsed.success) {
@@ -1901,7 +1903,7 @@ export class PhoneErrandStore {
         return {
           ok: false,
           status: "not_found" as const,
-          note: "Decision card not found.",
+          note: words.missing,
         };
       }
 
@@ -1914,10 +1916,7 @@ export class PhoneErrandStore {
           status: "already_answered" as const,
           card,
           ...(card.errandId ? { errandId: card.errandId } : {}),
-          note:
-            row.idempotency_key === idempotencyKey
-              ? "Decision reply already recorded for this request."
-              : "Decision card was already answered.",
+          note: row.idempotency_key === idempotencyKey ? words.already : words.answered,
         };
       }
 
@@ -1927,7 +1926,7 @@ export class PhoneErrandStore {
           status: "stale" as const,
           card,
           ...(card.errandId ? { errandId: card.errandId } : {}),
-          note: "Decision card has been superseded by a newer revision.",
+          note: words.newer,
         };
       }
 
@@ -1937,7 +1936,7 @@ export class PhoneErrandStore {
           status: "expired" as const,
           card,
           ...(card.errandId ? { errandId: card.errandId } : {}),
-          note: "Decision card has expired.",
+          note: words.expired,
         };
       }
 
@@ -1947,7 +1946,7 @@ export class PhoneErrandStore {
           status: "stale" as const,
           card,
           ...(card.errandId ? { errandId: card.errandId } : {}),
-          note: "Decision card revision or nonce is stale.",
+          note: words.stale,
         };
       }
 
@@ -1967,7 +1966,7 @@ export class PhoneErrandStore {
           ok: false,
           status: "invalid" as const,
           card,
-          note: "Free-text replies are not enabled for this decision card.",
+          note: words.noText,
         };
       }
 
@@ -1977,7 +1976,7 @@ export class PhoneErrandStore {
           (option) => option.id === request.selectedOptionId && option.kind === "other",
         )
       ) {
-        return { ok: false, status: "invalid" as const, note: "Provide instructions for Other." };
+        return { ok: false, status: "invalid" as const, note: words.other };
       }
       const answerPayload = {
         ...(request.selectedOptionId ? { selectedOptionId: request.selectedOptionId } : {}),

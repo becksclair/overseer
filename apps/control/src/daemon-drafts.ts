@@ -1,3 +1,5 @@
+import { cardRefusals } from "./card-reasons.ts";
+import { cardLanguage } from "./card-language.ts";
 import type { Database } from "bun:sqlite";
 import {
   draftCardControlMessageSchema,
@@ -287,7 +289,8 @@ export class DaemonDrafts {
         const scope = this.authenticate(command, currentScope);
         const key = daemonToolScopeKey(scope);
         const base = this.revision(draftId, baseRevision);
-        if (!base || base.scope_key !== key) throw new Error("Draft is stale or unavailable");
+        if (!base || base.scope_key !== key)
+          throw new Error(cardRefusals.stale[cardLanguage(this.ledger, command.sessionId)]);
         if (base.response_command_id === command.commandId) return this.receiptFor(command, base);
         if (
           base.status !== "pending" ||
@@ -295,9 +298,10 @@ export class DaemonDrafts {
           base.channel !== this.transport?.channel ||
           !reviewedCard(base, scope.taskId)
         )
-          throw new Error("Draft revision is stale");
+          throw new Error(cardRefusals.revision[cardLanguage(this.ledger, command.sessionId)]);
         const now = this.now();
-        if (base.expires_at <= now) throw new Error("Draft expired");
+        if (base.expires_at <= now)
+          throw new Error(cardRefusals.expired[cardLanguage(this.ledger, command.sessionId)]);
         if (this.ledger.commandResult(command))
           throw new Error("Draft command ID was already used");
 
@@ -307,7 +311,8 @@ export class DaemonDrafts {
           body,
         });
         const hash = draftRevisionHash(base.channel, message);
-        if (hash === base.revision_hash) throw new Error("Edit does not change the draft");
+        if (hash === base.revision_hash)
+          throw new Error(cardRefusals.unchanged[cardLanguage(this.ledger, command.sessionId)]);
         this.supersede(base, command.commandId);
         this.insertRevision(
           scope,
@@ -345,11 +350,13 @@ export class DaemonDrafts {
       .transaction((): DraftRow | DraftReceipt => {
         const key = daemonToolScopeKey(this.authenticate(command, currentScope));
         const row = this.revision(draftId, revision);
-        if (!row || row.scope_key !== key) throw new Error("Draft is stale or unavailable");
+        if (!row || row.scope_key !== key)
+          throw new Error(cardRefusals.stale[cardLanguage(this.ledger, command.sessionId)]);
         if (row.response_command_id === command.commandId) return this.receiptFor(command, row);
         if (row.status !== "pending" || row.revision_hash !== revisionHash)
-          throw new Error("Draft revision is stale");
-        if (row.expires_at <= this.now()) throw new Error("Draft expired");
+          throw new Error(cardRefusals.revision[cardLanguage(this.ledger, command.sessionId)]);
+        if (row.expires_at <= this.now())
+          throw new Error(cardRefusals.expired[cardLanguage(this.ledger, command.sessionId)]);
         if (this.ledger.commandResult(command))
           throw new Error("Draft command ID was already used");
         const claim = this.database
@@ -465,7 +472,7 @@ export class DaemonDrafts {
       row.session_id !== command.sessionId ||
       row.owner_id !== cardHolder(owner)
     )
-      throw new Error("Draft is stale or unavailable");
+      throw new Error(cardRefusals.stale[cardLanguage(this.ledger, command.sessionId)]);
     return this.receiptFor(command, row);
   }
 
@@ -485,11 +492,13 @@ export class DaemonDrafts {
   }
 
   private receiptFor(command: DraftRespondCommand | DraftEditCommand, row: DraftRow): DraftReceipt {
-    if (row.response_command_id === null) throw new Error("Draft has no committed receipt");
+    if (row.response_command_id === null)
+      throw new Error(cardRefusals.receipt[cardLanguage(this.ledger, command.sessionId)]);
     if (row.response_command_id !== command.commandId)
-      throw new Error("Draft was already answered");
+      throw new Error(cardRefusals.answered[cardLanguage(this.ledger, command.sessionId)]);
     const receipt = this.ledger.commandResult(command);
-    if (!receipt) throw new Error("Draft has no committed receipt");
+    if (!receipt)
+      throw new Error(cardRefusals.receipt[cardLanguage(this.ledger, command.sessionId)]);
     return { duplicate: true, outcome: receipt.outcome };
   }
 

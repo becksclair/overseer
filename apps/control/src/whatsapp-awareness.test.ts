@@ -248,3 +248,40 @@ test.each([true, false])(
     expect(items[1]!.text).toContain("At two?");
   },
 );
+
+test.each([
+  ["es-ES", "Nota de voz", "Videollamada perdida"],
+  ["it-IT", "Messaggio vocale", "Videochiamata persa"],
+] as const)("WhatsApp labels in %s keep the sender’s words", async (locale, voice, missed) => {
+  const time = "2026-11-20T14:00:00.000Z";
+  const { items } = await whatsappUnread(
+    async () => ({
+      chats: [
+        {
+          id: "dm",
+          name: "Nora",
+          kind: "direct",
+          messages: [
+            {
+              chat_id: "dm",
+              time,
+              from_me: false,
+              id: "1",
+              kind: "audio",
+              attachment: { id: "a", voice_note: true },
+            },
+          ],
+          missed_calls: [{ time, media: "video", call_id: "2" }],
+        },
+      ],
+    }),
+    "Europe/Madrid",
+    undefined,
+    undefined,
+    locale,
+  );
+  expect(items.map((item) => item.text)).toEqual([
+    expect.stringContaining("WhatsApp · Nora · " + voice),
+    expect.stringContaining("WhatsApp · Nora · " + missed),
+  ]);
+});

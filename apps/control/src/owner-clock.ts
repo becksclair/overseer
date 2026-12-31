@@ -101,20 +101,25 @@ export class OwnerClock {
 
 const formats = new Map<string, { day: Intl.DateTimeFormat; time: Intl.DateTimeFormat }>();
 /** How times are written for a model, beside what the owner said, by the same clock. */
-export function clockIn(timeZone: string | undefined, withSeconds = false) {
-  const key = `${timeZone ?? ""}${withSeconds ? " s" : ""}`;
+export function clockIn(
+  timeZone: string | undefined,
+  withSeconds = false,
+  locale: VoiceLocale = "en",
+) {
+  const language = locale === "en" ? "en-GB" : locale;
+  const key = `${language}:${timeZone ?? ""}${withSeconds ? " s" : ""}`;
   let format = formats.get(key);
   if (!format) {
     const zone = timeZone ? { timeZone } : {};
     format = {
-      day: new Intl.DateTimeFormat("en-GB", {
+      day: new Intl.DateTimeFormat(language, {
         ...zone,
         weekday: "short",
         day: "numeric",
         month: "short",
         year: "numeric",
       }),
-      time: new Intl.DateTimeFormat("en-GB", {
+      time: new Intl.DateTimeFormat(language, {
         ...zone,
         hour: "2-digit",
         minute: "2-digit",

@@ -861,6 +861,14 @@ documents: private
       locale: "es-ES",
     });
 
+    const italian = await builder.prepareOwnerBriefing({
+      sessionId: "s-it",
+      timeZone: "Europe/Rome",
+      locale: "it-IT",
+    });
+    expect(italian.instructionsBlock).toContain("In attesa di Bex");
+    expect(italian.instructionsBlock).toContain("in attesa di approvazione o risposta");
+    expect(italian.greetingHint).toContain("Sembrava stanca");
     expect(briefing.instructionsBlock).toContain(
       "Hora actual: sábado, 19 de diciembre, las 9:45 de la mañana.",
     );

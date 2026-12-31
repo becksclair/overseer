@@ -75,7 +75,9 @@ describe("what she asks", () => {
     const english = asked[0]!.details!.details("en");
     for (const language of ["es-ES", "it-IT"] as const) {
       const here = asked[0]!.details!.details(language);
-      expect(here.map(({ value }) => value)).toEqual(english.map(({ value }) => value));
+      expect(here.map(({ value }) => value)).toEqual(
+        english.map(({ value, label }) => (label === "Total" ? "23,40 EUR" : value)),
+      );
       const same = here.filter(({ label }, line) => label === english[line]!.label);
       expect(same.map(({ label }) => label)).toEqual(language === "es-ES" ? ["Total"] : []);
     }

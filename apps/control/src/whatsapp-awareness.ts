@@ -70,6 +70,8 @@ const activity = z.object({
 });
 
 export type WhatsAppUpdate = {
+  // One delivery can reach several calls, each with its own persona.
+  labels?: (language: VoiceLocale) => { title: string; summary: string };
   key: string;
   whatsappMessage?: { chatId: string; messageId: string };
   whatsappAudio?: WhatsAppAudio;
@@ -102,22 +104,32 @@ export function messageAudio(m: Message): WhatsAppAudio | undefined {
   };
 }
 
-export function messageLabel(m: Message): string {
-  if (m.kind !== "audio") return m.kind;
-  return m.attachment?.voice_note ? "Voice note" : "Audio";
+export function messageLabel(m: Message, locale: VoiceLocale = "en"): string {
+  const words = TEXTS[locale];
+  if (m.kind === "audio") return m.attachment?.voice_note ? words.voice : "Audio";
+  if (locale === "en") return m.kind;
+  const labels: Record<string, string> = words.media;
+  return Object.hasOwn(labels, m.kind) ? labels[m.kind]! : words.message;
 }
 
-function describe(c: z.infer<typeof chat>, m: Message): WhatsAppUpdate {
-  const name = oneLine(c.name) || "WhatsApp contact";
+function describe(c: z.infer<typeof chat>, m: Message, locale: VoiceLocale): WhatsAppUpdate {
+  const name = oneLine(c.name);
   const sender = c.kind === "group" ? oneLine(m.sender_name ?? "") : "";
-  const text = oneLine(m.text || m.transcript?.text || messageLabel(m)) || "Message";
+  const labels = (language: VoiceLocale) => {
+    const text =
+      oneLine(m.text || m.transcript?.text || messageLabel(m, language)) || TEXTS[language].message;
+    return {
+      title: "WhatsApp · " + (name || TEXTS[language].contact),
+      summary: sender ? sender + " · " + text : text,
+    };
+  };
   return {
+    ...labels(locale),
+    ...(!name || !(m.text || m.transcript?.text)?.trim() ? { labels } : {}),
     key: key(c.id, "message", m.id),
     whatsappMessage: { chatId: c.id, messageId: m.id },
     whatsappAudio: messageAudio(m),
     time: m.time,
-    title: "WhatsApp · " + name,
-    summary: sender ? sender + " · " + text : text,
   };
 }
 
@@ -147,6 +159,7 @@ async function inbox(
   read: WhatsAppRead,
   actionable: boolean,
   signal: AbortSignal,
+  locale: VoiceLocale,
   chatId?: string,
 ) {
   const updates: WhatsAppUpdate[] = [];
@@ -172,15 +185,19 @@ async function inbox(
             )
           )
             continue;
-          updates.push(describe(c, m));
+          updates.push(describe(c, m, locale));
         }
       if (!group && !actionable)
         for (const call of c.missed_calls ?? []) {
+          const labels = (language: VoiceLocale) => ({
+            title: "WhatsApp · " + oneLine(c.name),
+            summary: TEXTS[language].missed(oneLine(call.media)),
+          });
           updates.push({
             key: key(c.id, "call", call.call_id),
             time: call.time,
-            title: "WhatsApp · " + oneLine(c.name),
-            summary: "Missed " + oneLine(call.media) + " call",
+            labels,
+            ...labels(locale),
           });
         }
     }
@@ -191,11 +208,15 @@ async function inbox(
 /** A message as the voice model reads it. An edit or a finished transcript changes its version. */
 export const whatsappText = (u: WhatsAppUpdate) => u.title + " · " + u.summary;
 
-export const whatsappItem = (u: WhatsAppUpdate, clock: Clock, actionable = false): AmbientItem => ({
+export const whatsappItem = (
+  u: WhatsAppUpdate,
+  clock: Clock,
+  actionable = false,
+  locale: VoiceLocale = "en",
+): AmbientItem => ({
   key: u.key,
   text:
-    (actionable ? "May need a reply · " : "") +
-    [clock.full(u.time), u.title, u.summary].join(" · "),
+    (actionable ? TEXTS[locale].reply : "") + [clock.full(u.time), u.title, u.summary].join(" · "),
   version: u.key + "\n" + u.summary,
 });
 
@@ -204,23 +225,25 @@ export async function whatsappUnread(
   timeZone: string | undefined,
   onError?: (error: unknown) => void,
   onReady?: (items: AmbientItem[]) => void,
+  locale: VoiceLocale = "en",
 ) {
   const signal = AbortSignal.timeout(20_000);
   const load = async (actionable: boolean) => {
     try {
-      return await inbox(read, actionable, signal);
+      return await inbox(read, actionable, signal, locale);
     } catch (error) {
       if (signal.aborted) throw error;
       await Bun.sleep(250);
-      return inbox(read, actionable, signal);
+      return inbox(read, actionable, signal, locale);
     }
   };
   const facts = new Map<string, AmbientItem>();
-  const clock = clockIn(timeZone);
+  const clock = clockIn(timeZone, false, locale);
   const publish = async (actionable: boolean) => {
     const updates = await load(actionable);
     for (const u of updates)
-      if (actionable || !facts.has(u.key)) facts.set(u.key, whatsappItem(u, clock, actionable));
+      if (actionable || !facts.has(u.key))
+        facts.set(u.key, whatsappItem(u, clock, actionable, locale));
     if (updates.length) onReady?.([...facts.values()]);
   };
   const results = await Promise.allSettled([publish(false), publish(true)]);
@@ -240,6 +263,7 @@ export async function whatsappUpdates(
   ledger?: Ledger,
   pending?: Map<string, { id: string; time: number; text: string }>,
 ) {
+  const locale = ledger ? ownerLanguage(ledger) : "en";
   const event = activity.parse(data);
   const chatId = event.chat_id;
   if (event.chat_kind === "self") return [];
@@ -250,12 +274,12 @@ export async function whatsappUpdates(
     subscribedAt ? Math.floor(Date.parse(time.parse(subscribedAt)) / 1000) * 1000 : 0,
   );
   if (event.chat_kind === "group") {
-    const mentions = await inbox(read, true, signal, chatId);
+    const mentions = await inbox(read, true, signal, locale, chatId);
     return mentions.filter((m) => Date.parse(m.time) >= start);
   }
   const updates: WhatsAppUpdate[] = [];
   if (event.kinds.includes("missed_call")) {
-    const missed = await inbox(read, false, signal, chatId);
+    const missed = await inbox(read, false, signal, locale, chatId);
     updates.push(...missed.filter((m) => Date.parse(m.time) >= start));
   }
   if (event.kinds.includes("message")) {
@@ -337,7 +361,7 @@ export async function whatsappUpdates(
         const candidate = match && match.time <= at ? match : undefined;
         const quoted = !!candidate && !!m.quote?.id;
         updates.push({
-          ...describe(direct, m),
+          ...describe(direct, m, locale),
           chatKey,
           sentAt: candidate?.time,
           sentText: candidate?.text,
@@ -351,33 +375,79 @@ export async function whatsappUpdates(
   return updates;
 }
 
-/** What the owner reads. The update itself is for the model. */
 const TEXTS = {
   en: {
+    voice: "Voice note",
+    contact: "WhatsApp contact",
+    message: "Message",
+    reply: "May need a reply · ",
+    missed: (media: string) => "Missed " + media + " call",
+    media: {},
     title: "WhatsApp send failed",
     summary: "A message could not be sent. Check the draft before retrying.",
     lockScreen: "Open Overseer to review a WhatsApp update.",
   },
   "es-ES": {
+    voice: "Nota de voz",
+    contact: "Contacto de WhatsApp",
+    message: "Mensaje",
+    reply: "Puede que tengas que responder · ",
+    missed: (media: string) => (media === "video" ? "Videollamada perdida" : "Llamada perdida"),
+    media: {
+      image: "Foto",
+      photo: "Foto",
+      video: "Vídeo",
+      text: "Mensaje",
+      document: "Documento",
+      location: "Ubicación",
+      contact: "Contacto",
+      sticker: "Sticker",
+      poll: "Encuesta",
+    },
     title: "WhatsApp · No se ha podido enviar",
     summary: "No se ha podido enviar un mensaje. Revisa el borrador antes de volver a intentarlo.",
     lockScreen: "Abre Overseer para ver una novedad de WhatsApp.",
   },
   "it-IT": {
+    voice: "Messaggio vocale",
+    contact: "Contatto WhatsApp",
+    message: "Messaggio",
+    reply: "Forse c’è da rispondere · ",
+    missed: (media: string) => (media === "video" ? "Videochiamata persa" : "Chiamata persa"),
+    media: {
+      image: "Foto",
+      photo: "Foto",
+      video: "Video",
+      text: "Messaggio",
+      document: "Documento",
+      location: "Posizione",
+      contact: "Contatto",
+      sticker: "Adesivo",
+      poll: "Sondaggio",
+    },
     title: "WhatsApp · Invio non riuscito",
     summary: "Non è stato possibile inviare un messaggio. Controlla la bozza prima di riprovare.",
     lockScreen: "Apri Overseer per vedere una novità su WhatsApp.",
   },
 } satisfies Record<VoiceLocale, unknown>;
 
-export function whatsappFailure(proposal: string, timestamp: string): WhatsAppUpdate {
+export function whatsappFailure(
+  proposal: string,
+  timestamp: string,
+  locale: VoiceLocale = "en",
+): WhatsAppUpdate {
   return {
     key: key("failed", proposal),
     time: timestamp,
     failed: true,
-    title: TEXTS.en.title,
-    summary: TEXTS.en.summary,
+    title: TEXTS[locale].title,
+    summary: TEXTS[locale].summary,
+    labels: (language) => ({ title: TEXTS[language].title, summary: TEXTS[language].summary }),
   };
+}
+
+export function whatsAppForCall(update: WhatsAppUpdate, language: VoiceLocale) {
+  return update.labels ? { ...update, ...update.labels(language) } : update;
 }
 
 export function unseenWhatsApp(ledger: Ledger, updates: WhatsAppUpdate[]) {
