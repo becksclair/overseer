@@ -39,8 +39,11 @@ final class WearConversation {
     }
 
     static JSONObject identity(JSONObject persona) throws JSONException {
+        // The protocol intentionally omits Italian. Match personaSummaryLanguage on the phone.
+        String id = persona.optString("id");
+        boolean italian = "renata".equals(id) || "renata-public".equals(id);
         return new JSONObject().put("name", persona.getString("displayName"))
-            .put("language", persona.optString("language", "en"));
+            .put("language", persona.optString("language", italian ? "it-IT" : "en"));
     }
 
     static String path(JSONObject request) throws JSONException {

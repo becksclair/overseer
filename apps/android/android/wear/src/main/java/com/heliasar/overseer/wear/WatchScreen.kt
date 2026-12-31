@@ -36,6 +36,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -56,6 +57,9 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.wear.compose.foundation.pager.HorizontalPager
 import androidx.wear.compose.foundation.pager.PagerState
+import androidx.wear.compose.foundation.requestFocusOnHierarchyActive
+import androidx.wear.compose.foundation.rotary.RotaryScrollableDefaults
+import androidx.wear.compose.foundation.rotary.rotaryScrollable
 import androidx.wear.compose.material.HorizontalPageIndicator
 import androidx.wear.compose.material.MaterialTheme
 import androidx.wear.compose.material.PageIndicatorState
@@ -373,13 +377,19 @@ internal fun ChatMessagesScreen(
     val state = rememberLazyListState()
     // LazyColumn keeps the first visible key, even when a new message arrives at the bottom.
     val latest = chat.messages.lastOrNull()?.id
-    val follow = remember(latest) { !state.canScrollBackward }
-    LaunchedEffect(latest) {
+    val follow = remember(latest, chat.error) { !state.canScrollBackward }
+    LaunchedEffect(latest, chat.error) {
         if (follow && latest != null) state.scrollToItem(0)
     }
     LazyColumn(
         state = state,
-        modifier = Modifier.fillMaxSize(),
+        modifier = Modifier.fillMaxSize()
+            .requestFocusOnHierarchyActive()
+            .rotaryScrollable(
+                RotaryScrollableDefaults.behavior(state),
+                remember { FocusRequester() },
+                reverseDirection = true,
+            ),
         reverseLayout = true,
         contentPadding = PaddingValues(horizontal = 24.dp, vertical = 38.dp),
         verticalArrangement = Arrangement.spacedBy(7.dp, Alignment.Bottom),

@@ -12,6 +12,13 @@ import org.junit.Test;
 import static org.junit.Assert.*;
 
 public class WearPhoneServiceTest {
+    @Test public void omittedItalianLanguageMatchesThePhone() throws Exception {
+        for (String id : new String[]{"renata", "renata-public"}) {
+            JSONObject persona = new JSONObject().put("id", id).put("displayName", "Renata");
+            assertEquals("it-IT", WearConversation.identity(persona).getString("language"));
+        }
+    }
+
     @Test public void oldWatchMustUpdateBeforeSelectingOrCalling() throws Exception {
         JSONObject old = new JSONObject().put("sessionId", "old");
         assertTrue(WearPhoneService.requiresUpdate(WearProtocol.OLD_THREADS, new JSONObject()));
@@ -35,7 +42,11 @@ public class WearPhoneServiceTest {
         }
     }
 
-    @Test public void theWatchSaysWhenTheOpenAiAccountIsOutOfCredits() {
+    @Test public void theWatchSaysWhenTheOpenAiAccountIsOutOfCredits() throws Exception {
+        var call = new WearCallBinding("node", "session", "id", 1);
+        assertFalse(WearPhoneService.ended(call, "Goodbye").has("error"));
+        assertEquals(AssistantVoiceControl.OUT_OF_CREDITS,
+            WearPhoneService.ended(call, AssistantVoiceControl.OUT_OF_CREDITS).getString("error"));
         assertTrue(WearPhoneService.problem(new SecureCredentialPlugin.HttpStatusException(402)).contains("out of credits"));
         assertEquals("Phone could not reach this conversation. Try again.",
             WearPhoneService.problem(new SecureCredentialPlugin.HttpStatusException(429)));

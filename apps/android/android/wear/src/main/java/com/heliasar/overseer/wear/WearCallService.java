@@ -125,7 +125,7 @@ public final class WearCallService extends Service {
 
     static boolean matches(String node, JSONObject body) { return state.matches(node, body); }
     static void remoteEnded(String node, JSONObject body) {
-        if (current != null && state.matches(node, body)) current.finishCall("");
+        if (current != null && state.matches(node, body)) current.finishCall(body.optString("error"));
     }
     static void remoteAnalysisMode(String node, JSONObject body) {
         Object active = body.opt("active");

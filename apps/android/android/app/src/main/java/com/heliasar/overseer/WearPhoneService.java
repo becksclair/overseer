@@ -43,7 +43,9 @@ public final class WearPhoneService extends WearableListenerService {
             .callTimeout(30, TimeUnit.SECONDS).build();
         // A slow history read must never hold up a hangup or a call offer.
         static final ExecutorService CHAT = Executors.newSingleThreadExecutor();
-        static final WearConversation CONVERSATION = new WearConversation(HTTP);
+        // Recover stale connections on read-only requests after the watch sleeps.
+        static final WearConversation CONVERSATION = new WearConversation(
+            HTTP.newBuilder().retryOnConnectionFailure(true).build());
     }
     private static final int MAX_WEAR_BYTES = 95_000;
     private static final String CALLS = "/v1/openai/calls";
@@ -71,7 +73,7 @@ public final class WearPhoneService extends WearableListenerService {
                 if (saved != null) {
                     try {
                         finish(c, device, saved);
-                        notifyEnded(c, saved);
+                        notifyEnded(c, saved, "");
                     } catch (Exception unavailable) {
                         Log.w("OverseerWear", "Could not confirm watch hangup before clearing enrollment");
                     }
@@ -81,7 +83,7 @@ public final class WearPhoneService extends WearableListenerService {
                 prefs(c).edit().clear().apply();
                 if (remaining != null) {
                     closeControl(remaining.call());
-                    notifyEnded(c, remaining);
+                    notifyEnded(c, remaining, "");
                 }
                 return null;
             }).get();
@@ -323,7 +325,7 @@ public final class WearPhoneService extends WearableListenerService {
             active = false;
         }
         if (active && (control != null || !enrollmentRevoked(c))) checkLater(c, saved, 0);
-        else endAndNotify(c, saved);
+        else endAndNotify(c, saved, "");
     }
 
     // A detached bootstrap cannot receive the daemon's device-revoked close frame.
@@ -338,20 +340,26 @@ public final class WearPhoneService extends WearableListenerService {
         return false;
     }
 
-    private static void endAndNotify(Context c, WearCallBinding saved) {
+    private static void endAndNotify(Context c, WearCallBinding saved, String reason) {
         if (!saved.equals(binding(c))) return;
         try {
             finish(c, SecureCredentialPlugin.config(c), saved);
-            notifyEnded(c, saved);
+            notifyEnded(c, saved, reason);
         } catch (Exception offline) {
             // Keep this exact fence until the daemon can confirm the hangup.
             checkLater(c, saved, 1);
         }
     }
 
-    private static void notifyEnded(Context c, WearCallBinding saved) {
+    static JSONObject ended(WearCallBinding saved, String reason) throws JSONException {
+        JSONObject body = saved.identity();
+        if (AssistantVoiceControl.OUT_OF_CREDITS.equals(reason)) body.put("error", reason);
+        return body;
+    }
+
+    private static void notifyEnded(Context c, WearCallBinding saved, String reason) {
         try {
-            Wearable.getMessageClient(c).sendMessage(saved.node(), WearProtocol.ENDED, bytes(saved.identity()));
+            Wearable.getMessageClient(c).sendMessage(saved.node(), WearProtocol.ENDED, bytes(ended(saved, reason)));
         } catch (JSONException invalid) {
             Log.w("OverseerWear", "Could not encode watch hangup");
         }
@@ -447,7 +455,7 @@ public final class WearPhoneService extends WearableListenerService {
                             && epoch == frame.optInt("connectionEpoch", epoch)) {
                         Network.IO.execute(() -> {
                             WearCallBinding saved = binding(context);
-                            if (saved != null && call.equals(saved.call())) endAndNotify(context, saved);
+                            if (saved != null && call.equals(saved.call())) endAndNotify(context, saved, frame.optString("reason"));
                         });
                     } else if ("phone.action".equals(type)
                             && session.equals(frame.optString("sessionId"))
@@ -507,7 +515,7 @@ public final class WearPhoneService extends WearableListenerService {
                 control = null;
                 if (!revoked) return;
                 WearCallBinding saved = binding(context);
-                if (saved != null && call.equals(saved.call())) endAndNotify(context, saved);
+                if (saved != null && call.equals(saved.call())) endAndNotify(context, saved, "");
             });
         }
     }

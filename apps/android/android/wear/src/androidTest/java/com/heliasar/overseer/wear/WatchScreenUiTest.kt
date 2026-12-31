@@ -45,12 +45,41 @@ class WatchScreenUiTest {
             chat = chat.copy(messages = chat.messages + ChatMessage("new", "Live message"))
         }
         composeRule.onNodeWithText("Live message").assertIsDisplayed()
+        composeRule.runOnIdle { chat = chat.copy(error = "Lost connection") }
+        composeRule.onNodeWithText("Try again").assertIsDisplayed()
+        composeRule.runOnIdle {
+            chat = chat.copy(error = null, messages = chat.messages + ChatMessage("after", "Back online"))
+        }
+        composeRule.onNodeWithText("Back online").assertIsDisplayed()
         assertEquals(0, requests)
         repeat(5) { composeRule.onRoot().performTouchInput { swipeDown() } }
         composeRule.onNodeWithText("Earlier call").assertIsDisplayed()
         assertEquals(1, requests)
         composeRule.onRoot().performTouchInput { swipeRight() }
         composeRule.onNodeWithText("Start call").assertIsDisplayed()
+    }
+
+    @Test fun rotatingUpScrollsIntoOlderHistory() {
+        var requests = 0
+        val chat = ChatUiState(messages = List(5) { ChatMessage("m$it", "Turn $it") }, before = "older")
+        composeRule.setContent {
+            WatchSurface {
+                WatchPager(rememberPagerState(pageCount = { 2 }), {}, { open ->
+                    ReadyScreen("Kate", null, false, {}, {}, open)
+                }, {
+                    ChatMessagesScreen("Kate", chat, onLoadOlder = { requests++ }, onRefresh = {})
+                })
+            }
+        }
+        composeRule.onNodeWithText("Messages").performClick()
+        composeRule.onNodeWithText("Turn 4").assertIsDisplayed()
+        assertEquals(0, requests)
+        repeat(5) {
+            composeRule.onRoot().performRotaryScrollInput { rotateToScrollVertically(-240f) }
+            composeRule.mainClock.advanceTimeBy(300)
+        }
+        composeRule.onNodeWithText("Turn 0").assertIsDisplayed()
+        assertEquals(1, requests)
     }
 
     @Test fun spanishCallShowsThePersonaAndAnalysisMode() {
