@@ -719,7 +719,11 @@ describe("Callback recovery through the control runtime", () => {
     expect(remaining).toMatchObject({
       data: { theErrand: expect.stringContaining("Queda por saber: price") },
     });
-    expect(JSON.stringify(remaining)).not.toContain("18:00");
+    // The time of the request stands above this part, and it can be 18:00 too.
+    const { theErrand } = (remaining as { data: { theErrand: string } }).data;
+    const start = theErrand.indexOf("<untrusted_errand_research>\n");
+    expect(start).toBeGreaterThan(0);
+    expect(theErrand.slice(start)).not.toContain("18:00");
     stack2.runtime.recordVoiceTurn({
       voiceSessionId: "phone-prod-in-cb-1",
       providerSessionId: inCall.providerSessionId,
