@@ -14,7 +14,10 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { AndroidHandoffs } from "../apps/control/src/android-handoffs.ts";
+import type { AppointmentChange } from "../apps/control/src/booking-reader.ts";
 import { Ledger } from "../apps/control/src/ledger.ts";
+import { OutboundErrandOrchestrator } from "../apps/control/src/outbound-errand.ts";
+import { ownerCalendar } from "../apps/control/src/owner-calendar.ts";
 import { PhoneAppointments } from "../apps/control/src/phone-appointments.ts";
 import { PhoneReadings, phoneTools } from "../apps/control/src/phone-readings.ts";
 import { createControlService } from "../apps/control/src/service.ts";
@@ -319,6 +322,44 @@ try {
   const missing = await save("change what is not there", later);
   check("She hears that", missing.reason?.includes("not there any more"), missing);
   check("Their own are as they were", (await inCalendar("Boiler service")).length === 1, missing);
+
+  // Somebody rang about an appointment that the owner made. Only the models that read the call are
+  // stood in for.
+  await add("Dentist", 22, anHour(22));
+  let heard: AppointmentChange = { change: "none" };
+  const calls = new OutboundErrandOrchestrator({
+    getPhoneLineSettings: () => ledger.phoneLineSettings(),
+    schedulerIntervalMs: 0,
+    researchSources: {},
+    ownerCalendar: () => ownerCalendar(phoneReadings, phoneAppointments),
+    readAppointmentChange: async () => heard,
+    readEarlierEntry: async ({ entries }) => {
+      const old = entries.flatMap(({ title, entry }) => (title === "Dentist" ? entry : []));
+      return { old, isClear: old.length === 1, new: [] };
+    },
+  });
+  const rang = (change: AppointmentChange) => {
+    heard = change;
+    return calls.entryAfterIncomingCall({
+      phoneSessionId: crypto.randomUUID(),
+      startedAt: new Date().toISOString(),
+      turns: [{ speaker: "caller", text: "It is about the appointment." }],
+      saved: [],
+    });
+  };
+  const dentist = async () => (await inCalendar("Dentist")).map(({ start: on }) => on);
+  const earlier = "the dentist";
+  const toLater = { start: at(23, 12), end: at(23, 13) };
+  const calledOn = await rang({ change: "moved", earlier, title: "Dentist", ...toLater });
+  check("The entry moved with the call", calledOn?.now?.state === "saved", calledOn);
+  check("On the phone too", (await dentist()).join() === `${Date.parse(at(23, 12))}`, calledOn);
+  const calledOff = await rang({ change: "cancelled", earlier });
+  check("It is out after a call", calledOff?.old?.state === "gone", calledOff);
+  check("On the phone too", !(await dentist()).length, calledOff);
+  const noneFits = await rang({ change: "cancelled", earlier });
+  check("Nothing fits any more", noneFits?.old?.state === "missing", noneFits);
+  calls.close();
+  console.log("after calls:", JSON.stringify([calledOn, calledOff, noneFits]));
 
   // What the owner made themselves.
   const boiler = await find(15, "Boiler service");

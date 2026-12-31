@@ -17,6 +17,7 @@ import {
   voiceTurnLeg,
 } from "@overseer/protocol";
 import { phoneHandoffDialogue } from "@overseer/provider-openai";
+import type { AnsweredCall } from "./booking-reader.ts";
 import { callClock } from "./call-clock.ts";
 import type { IncomingCallReader } from "./call-summary.ts";
 import {
@@ -37,7 +38,10 @@ import {
   buildScrubbedTranscriptEntries,
   CALL_WORK_WAIT_MS,
   type CallAppointment,
+  type EarlierEntry,
+  earlierEntryNews,
   type IncomingCallRecord,
+  savedOf,
   slotKey,
 } from "./outbound-errand.ts";
 import { callOf, recordSources } from "./source-labels.ts";
@@ -74,6 +78,8 @@ export function createIncomingCalls(database: Database): void {
     "ended_at",
     // The appointments that she asked to save for the caller, each a `CallAppointment` by its times.
     "appointments",
+    // What became of an entry that the owner had, if the call moved or cancelled it: an `EarlierEntry`.
+    "earlier_entry",
   ])
     if (!columns.some(({ name }) => name === column))
       database.exec(`ALTER TABLE incoming_calls ADD COLUMN ${column} TEXT`);
@@ -91,6 +97,7 @@ type IncomingCall = {
   endedBy: "assistant" | null;
   endedAt: string | null;
   appointments: string | null;
+  earlierEntry: string | null;
 };
 
 const openCalls = (database: Database, callId?: string) =>
@@ -98,7 +105,7 @@ const openCalls = (database: Database, callId?: string) =>
     .query<IncomingCall, [string | null]>(`
       SELECT call_id AS callId, session_id AS sessionId, voice_call AS voiceCall, number, assistant,
         is_locked AS isLocked, started_at AS startedAt, after_sequence AS after,
-        ended_by AS endedBy, ended_at AS endedAt, appointments
+        ended_by AS endedBy, ended_at AS endedAt, appointments, earlier_entry AS earlierEntry
       FROM incoming_calls WHERE reported IS NULL AND (?1 IS NULL OR call_id = ?1)
       ORDER BY started_at
     `)
@@ -261,6 +268,13 @@ export class IncomingCallReports {
         voiceCall: string,
         record: IncomingCallRecord,
       ) => Promise<void> | undefined;
+      /** Brings the owner's calendar up to date if the call moved or cancelled what was in it. */
+      changedEntry?: (call: {
+        phoneSessionId: string;
+        startedAt: string;
+        turns: AnsweredCall["turns"];
+        saved: readonly CallAppointment[];
+      }) => Promise<EarlierEntry | undefined> | undefined;
       onError?: ((error: unknown) => void) | undefined;
       /** The daemon is closing. The next one goes on with what was not told. */
       isClosing: () => boolean;
@@ -281,7 +295,7 @@ export class IncomingCallReports {
     startedAt,
   }: Omit<
     IncomingCall,
-    "callId" | "isLocked" | "after" | "endedBy" | "endedAt" | "appointments"
+    "callId" | "isLocked" | "after" | "endedBy" | "endedAt" | "appointments" | "earlierEntry"
   > & {
     isLocked: boolean;
   }): string {
@@ -424,6 +438,26 @@ export class IncomingCallReports {
       .get(by, callId)?.sessionId;
   }
 
+  /** It is written down at once, as a report that is begun again must not look for it anew. */
+  async #changedEntry(
+    { callId, sessionId, startedAt, earlierEntry }: IncomingCall,
+    turns: AnsweredCall["turns"],
+    appointments: readonly CallAppointment[],
+  ): Promise<EarlierEntry | undefined> {
+    if (earlierEntry) return JSON.parse(earlierEntry) as EarlierEntry;
+    const entry = await this.options.changedEntry?.({
+      phoneSessionId: sessionId,
+      startedAt,
+      turns,
+      saved: savedOf(appointments),
+    });
+    if (entry)
+      this.#database
+        .query("UPDATE incoming_calls SET earlier_entry = ? WHERE call_id = ?")
+        .run(JSON.stringify(entry), callId);
+    return entry;
+  }
+
   /** `trouble` is why she lost her voice on it, or never had one. */
   async #report(call: IncomingCall, trouble?: VoiceTrouble): Promise<void> {
     const { ledger, isClosing, workOf, workWaitMs = CALL_WORK_WAIT_MS } = this.options;
@@ -456,11 +490,23 @@ export class IncomingCallReports {
         timeStyle: "short",
         timeZone,
       }).format(new Date(time));
-    const saves = appointmentsIn(appointments).map((appointment) => {
-      const { start, end } = appointment;
-      const at = `${clock(start, { dateStyle: "full" })}–${clock(end, {})}`;
-      return appointmentNews(appointment, at, locale);
-    });
+    const turns = transcript.map(({ role, text: words }) => ({
+      speaker: role === "caller" ? ("caller" as const) : ("assistant" as const),
+      text: words,
+    }));
+    const asked = appointmentsIn(appointments);
+    const entry = isHeard && !isUnspoken ? await this.#changedEntry(call, turns, asked) : undefined;
+    if (isClosing()) return;
+    // The entry says what stands at these times, or that nothing does.
+    const told = new Set([entry?.now?.start ?? [], entry?.replaced ?? []].flat().map(Date.parse));
+    const saves = asked
+      .filter(({ start, state }) => state === "unconfirmed" || !told.has(Date.parse(start)))
+      .map((appointment) => {
+        const { start, end } = appointment;
+        const at = `${clock(start, { dateStyle: "full" })}–${clock(end, {})}`;
+        return appointmentNews(appointment, at, locale);
+      });
+    if (entry) saves.push(earlierEntryNews(entry, locale));
     const reading = isHeard
       ? await this.options
           .read?.(
@@ -468,10 +514,7 @@ export class IncomingCallReports {
               callClock: callClock(startedAt, this.options.timeZone),
               assistant,
               number,
-              turns: transcript.map(({ role, text: words }) => ({
-                speaker: role === "caller" ? "caller" : "assistant",
-                text: words,
-              })),
+              turns,
               ...((work || isOpen) && {
                 afterCall: {
                   findings: work?.findings ?? [],
@@ -495,13 +538,13 @@ export class IncomingCallReports {
       quoted(`${role === "caller" ? text.caller : text.assistant}: ${words}`),
     );
     // A daemon that was killed can have lost words that a request still has.
-    const asked = !isHeard && work ? lastRequest(this.#database, work) : undefined;
-    const requested = asked && (phoneHandoffDialogue(asked) ?? asked);
+    const request = !isHeard && work ? lastRequest(this.#database, work) : undefined;
+    const requested = request && (phoneHandoffDialogue(request) ?? request);
     const words = requested
       ? quoted(scrubPersonalData(requested, { reportOf: cardsIn(requested) }))
       : dialogue.join("\n");
     const isRead = reading !== undefined && !isUnspoken;
-    const isQuoted = !reading && !isUnspoken && !isLocked && (isHeard || !!asked);
+    const isQuoted = !reading && !isUnspoken && !isLocked && (isHeard || !!request);
     const errands = [
       ...saved.map(({ errand: { venueName, goal }, isConfirmed }) =>
         text[isConfirmed ? "saved" : "unconfirmed"](venueName, goal),

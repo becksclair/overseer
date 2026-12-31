@@ -487,6 +487,7 @@ import { brainObjectiveRunner, type ObjectiveBrain } from "./objective-runner.ts
 import { MessageWakes } from "./message-wakes.ts";
 import { freshCallNotes } from "./fresh-call-notes.ts";
 import { considerMessages } from "./message-runner.ts";
+import { ownerCalendar } from "./owner-calendar.ts";
 import { ownerReads } from "./owner-reads.ts";
 import { paCalendarCreateEventToolName } from "./phone-calendar-tools.ts";
 import { ObjectiveMessages } from "./objective-messages.ts";
@@ -1686,6 +1687,8 @@ export type OperatorRuntimeOptions = Omit<
   /** Whether a request on a phone call is only to end that call. */
   judgeCallEnd?: import("@overseer/provider-openai").CallEndJudge;
   readBooking?: import("./booking-reader.ts").BookingReader;
+  readEarlierEntry?: import("./booking-reader.ts").EarlierEntryReader;
+  readAppointmentChange?: import("./booking-reader.ts").AppointmentChangeReader;
   readCallBack?: import("./callback-reader.ts").CallBackReader;
   readAppointment?: import("./booking-reader.ts").AppointmentReader;
   summarizeCall?: import("./call-summary.ts").CallSummarizer;
@@ -4468,6 +4471,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       outboundErrands?.saveAfterRestart(sessionId, record, async () =>
         eventsOfCall(ledger, sessionId, voiceCall),
       ),
+    changedEntry: (call) => outboundErrands?.entryAfterIncomingCall(call),
     onError: options.onError,
     isClosing: () => closing,
   });
@@ -14701,6 +14705,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       researchSources: options.outboundResearchSources,
       preCallResearch: options.preCallResearch,
       readBooking: options.readBooking,
+      readEarlierEntry: options.readEarlierEntry,
+      readAppointmentChange: options.readAppointmentChange,
       readCallBack: options.readCallBack,
       readAppointment: options.readAppointment,
       incomingCall: (sessionId) => {
@@ -14713,6 +14719,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       chatLocale: (chat) => service.ownerChatLanguage(chat),
       timeZone: options.phoneTimeZone,
       ownerTimeZone: () => options.ownerClock?.timeZone,
+      ownerCalendar: () =>
+        options.phoneReadings &&
+        options.phoneAppointments &&
+        ownerCalendar(options.phoneReadings, options.phoneAppointments),
       bookingCalendar: (phoneSessionId, isAuthorized) =>
         options.phoneCalendar?.(phoneSessionId, ledger.phoneLineSettings(), isAuthorized),
       callWork: {

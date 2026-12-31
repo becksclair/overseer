@@ -264,6 +264,13 @@ export class PhoneAppointments {
     return this.phones().length > 0;
   }
 
+  /** The phone that one of these was saved on, or else the one that a new event goes to. */
+  phoneOf(events: readonly string[]) {
+    const devices = new Set(events.map((id) => this.#row(id)?.device));
+    const phones = this.phones();
+    return (phones.find(({ id }) => devices.has(id)) ?? phones[0])?.id;
+  }
+
   /** What the phone still has to do, now that it asks. */
   open(device: string) {
     // It shares again, so nothing more comes of what it was at when it stopped.

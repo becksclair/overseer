@@ -325,13 +325,17 @@ export class PhoneReadings {
     return { ageSeconds: age < 0 ? null : Math.floor(age / 1000), lastKnown: !recent(age) };
   }
 
-  /** What each phone has on these days, or why that is unknown. */
-  async #days(wanted: Days, isForOwner: boolean, signal?: AbortSignal) {
+  /** What one phone has on these days, for the owner. */
+  onPhone = async (id: string, wanted: Days) =>
+    (await this.#days(wanted, true, undefined, id)).at(0);
+
+  /** What each phone has on these days, or only one, or why that is unknown. */
+  async #days(wanted: Days, isForOwner: boolean, signal?: AbortSignal, only?: string) {
     const answers = new Map(
       await Promise.all(
-        this.#phones("calendar").map(
-          async (phone) => [phone.id, await this.#ask(phone, wanted, signal)] as const,
-        ),
+        this.#phones("calendar")
+          .filter(({ id }) => !only || id === only)
+          .map(async (phone) => [phone.id, await this.#ask(phone, wanted, signal)] as const),
       ),
     );
     // What a phone answers now is new, also if its clock is ahead.

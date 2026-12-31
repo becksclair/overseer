@@ -151,6 +151,30 @@ const EN = {
     endEstimated: "Nobody said when it ends, so the end is an estimate.",
     unchecked: "It was not checked against what was said on the call.",
   },
+  /** An entry that stood in the calendar before a call moved or cancelled it. */
+  earlierEntry: {
+    moved: (title: string, from: string, to: string, calendar?: string) =>
+      `"${title}" has moved in your calendar${calendar ? ` "${calendar}"` : ""}, from ${from} to ${to}.`,
+    moving: (title: string, from: string, to: string) =>
+      `"${title}" is still on ${from}, because your phone could not move it to ${to} yet. It does that once it can, and I will tell you.`,
+    gone: (title: string, from: string) =>
+      `"${title}" on ${from} has been taken out of your calendar.`,
+    kept: (title: string, from: string) =>
+      `"${title}" on ${from} is still in your calendar, because your phone could not take it out yet. It does that once it can, and I will tell you.`,
+    failed: (title: string, from: string) =>
+      `"${title}" on ${from} is still in your calendar, because it could not be changed. Please take it out yourself.`,
+    entry: (title: string, from: string) => `"${title}" on ${from}`,
+    missing:
+      "The call changed an earlier appointment, but I found no entry for that in your calendar.",
+    unclear: (maybe: string) =>
+      `The old entry of the appointment that the call changed is still in your calendar, because it is not certain which one it is: ${maybe}. Please take it out yourself.`,
+    left: (entries: string) =>
+      `As long as the new time is not in your calendar, what was there before stays: ${entries}. Please take it out yourself once the new time is in.`,
+    unread:
+      "I could not read all of your calendar. If it has an old entry for the appointment that the call changed, that is still there, so please check.",
+    unsure:
+      "It is not certain that the call changed the earlier appointment, so its entry in your calendar is as it was. Please check it.",
+  },
   /** An appointment that was asked for on a call that came in. */
   appointment: {
     saved: (at: string, calendar?: string) =>
@@ -576,6 +600,28 @@ const ES: ErrandTexts = {
     endEstimated: "Nadie dijo cuándo termina, así que la hora de fin es una estimación.",
     unchecked: "No se ha comprobado con lo que se dijo en la llamada.",
   },
+  earlierEntry: {
+    moved: (title, from, to, calendar) =>
+      `«${title}» ha cambiado de hora en tu calendario${calendar ? ` «${calendar}»` : ""}: antes, ${from}; ahora, ${to}.`,
+    moving: (title, from, to) =>
+      `«${title}» sigue el ${from}, porque tu teléfono aún no ha podido pasarlo a este momento: ${to}. Lo hará en cuanto pueda, y te lo diré.`,
+    gone: (title, from) => `«${title}», del ${from}, ya no está en tu calendario.`,
+    kept: (title, from) =>
+      `«${title}», del ${from}, sigue en tu calendario, porque tu teléfono aún no ha podido quitarlo. Lo hará en cuanto pueda, y te lo diré.`,
+    failed: (title, from) =>
+      `«${title}», del ${from}, sigue en tu calendario, porque no se ha podido cambiar. Quítalo tú, por favor.`,
+    entry: (title, from) => `«${title}», del ${from}`,
+    missing:
+      "La llamada ha cambiado una cita anterior, pero no he encontrado nada de ella en tu calendario.",
+    unclear: (maybe) =>
+      `Lo que tenías apuntado de la cita que ha cambiado la llamada sigue en tu calendario, porque no es seguro cuál es: ${maybe}. Quítalo tú, por favor.`,
+    left: (entries) =>
+      `Mientras la nueva hora no esté en tu calendario, sigue ahí lo de antes: ${entries}. Quítalo tú, por favor, cuando la nueva ya esté.`,
+    unread:
+      "No he podido leer todo tu calendario. Si tenías apuntada la cita que ha cambiado la llamada, sigue ahí a la hora de antes, así que compruébalo, por favor.",
+    unsure:
+      "No es seguro que la llamada haya cambiado la cita anterior, así que en tu calendario sigue como estaba. Compruébalo, por favor.",
+  },
   appointment: {
     saved: (at, calendar) =>
       `La cita del ${at} está en tu calendario${calendar ? ` «${calendar}»` : ""}.`,
@@ -987,6 +1033,28 @@ const IT: ErrandTexts = {
     checkTime: "Controlla che l’orario sia ancora quello.",
     endEstimated: "Nessuno ha detto quando finisce, quindi l’ora di fine è indicativa.",
     unchecked: "Non è stato verificato rispetto a quanto detto al telefono.",
+  },
+  earlierEntry: {
+    moved: (title, from, to, calendar) =>
+      `«${title}» è stato spostato nel tuo calendario${calendar ? ` «${calendar}»` : ""}. Prima: ${from}. Adesso: ${to}.`,
+    moving: (title, from, to) =>
+      `«${title}» è ancora com’era (${from}), perché il tuo telefono non ha ancora potuto spostarlo a: ${to}. Lo farà appena può, e te lo dirò.`,
+    gone: (title, from) => `«${title}» (${from}) è stato tolto dal tuo calendario.`,
+    kept: (title, from) =>
+      `«${title}» (${from}) è ancora nel tuo calendario, perché il tuo telefono non ha ancora potuto toglierlo. Lo farà appena può, e te lo dirò.`,
+    failed: (title, from) =>
+      `«${title}» (${from}) è ancora nel tuo calendario, perché non è stato possibile modificarlo. Toglilo tu, per favore.`,
+    entry: (title, from) => `«${title}» (${from})`,
+    missing:
+      "La telefonata ha cambiato un appuntamento che avevi, ma nel tuo calendario non l’ho trovato.",
+    unclear: (maybe) =>
+      `Quello che avevi segnato per l’appuntamento cambiato dalla telefonata è ancora nel tuo calendario, perché non è certo quale sia: ${maybe}. Toglilo tu, per favore.`,
+    left: (entries) =>
+      `Finché il nuovo orario non è nel tuo calendario, resta quello che c’era prima: ${entries}. Toglilo tu, per favore, quando il nuovo ci sarà.`,
+    unread:
+      "Non ho potuto leggere tutto il tuo calendario. Se avevi segnato l’appuntamento cambiato dalla telefonata, è ancora lì all’orario di prima, quindi controlla, per favore.",
+    unsure:
+      "Non è certo che la telefonata abbia cambiato l’appuntamento che avevi, quindi nel tuo calendario è rimasto com’era. Controlla, per favore.",
   },
   appointment: {
     saved: (at, calendar) =>
