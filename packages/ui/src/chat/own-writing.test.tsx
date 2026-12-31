@@ -5,23 +5,47 @@ import { OwnWritingSetting } from "./own-writing.tsx";
 
 const realDocument = globalThis.document;
 const realSetInterval = globalThis.setInterval;
+const realClearInterval = globalThis.clearInterval;
+const realObserver = globalThis.MutationObserver;
+let changed: () => void;
+let tick: (() => void) | undefined;
 beforeEach(() => {
-  globalThis.document = Object.assign(new EventTarget(), { hidden: false }) as Document;
-  globalThis.setInterval = (() => 0) as unknown as typeof setInterval;
+  globalThis.document = Object.assign(new EventTarget(), {
+    hidden: false,
+    documentElement: { dataset: { settingsPage: "chat" } },
+  }) as unknown as Document;
+  globalThis.MutationObserver = class {
+    constructor(callback: () => void) {
+      changed = callback;
+    }
+    observe() {}
+    disconnect() {}
+  } as unknown as typeof MutationObserver;
+  tick = undefined;
+  globalThis.setInterval = ((callback: () => void) => {
+    tick = callback;
+    return 1;
+  }) as unknown as typeof setInterval;
+  globalThis.clearInterval = (() => {
+    tick = undefined;
+  }) as typeof clearInterval;
 });
 afterEach(() => {
   globalThis.document = realDocument;
   globalThis.setInterval = realSetInterval;
+  globalThis.clearInterval = realClearInterval;
+  globalThis.MutationObserver = realObserver;
 });
 
 async function mount(saved: OwnWriting | undefined, put: (update: OwnWritingUpdate) => unknown) {
   const updates: OwnWritingUpdate[] = [];
-  const server = { saved, answer: undefined as Promise<OwnWriting> | undefined };
+  const server = { reads: 0, saved, answer: undefined as Promise<OwnWriting> | undefined };
   const view = mountComponent(
     OwnWritingSetting,
     {
       api: {
         async get() {
+          server.reads++;
           if (server.answer) return server.answer;
           if (!server.saved) throw new Error("No connection");
           return server.saved;
@@ -157,4 +181,39 @@ test("a slow read does not bring back what a later one has replaced", async () =
   slow.resolve({ revision: 1, enabled: true });
   await settle();
   expect(box().props.checked).toBe(false);
+});
+
+test("only the visible Chat settings page reads the shared switch", async () => {
+  const page = document.documentElement.dataset;
+  delete page.settingsPage;
+  const { server, look, box, settle } = await mount({ revision: 1, enabled: true }, refused);
+  await look();
+  expect(server.reads).toBe(0);
+  expect(tick).toBeUndefined();
+
+  page.settingsPage = "chat";
+  changed();
+  await settle();
+  expect(box().props.checked).toBe(true);
+  server.saved = { revision: 2, enabled: false };
+  tick!();
+  await settle();
+  expect(box().props.checked).toBe(false);
+  expect(server.reads).toBe(2);
+
+  Object.assign(document, { hidden: true });
+  await look();
+  expect(tick).toBeUndefined();
+  page.settingsPage = "voice";
+  changed();
+  Object.assign(document, { hidden: false });
+  await look();
+  expect(server.reads).toBe(2);
+  expect(tick).toBeUndefined();
+  page.settingsPage = "chat";
+  changed();
+  expect(server.reads).toBe(3);
+  delete page.settingsPage;
+  changed();
+  expect(tick).toBeUndefined();
 });
