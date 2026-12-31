@@ -377,6 +377,8 @@ test("a WhatsApp message wakes her with its words, once however often its chat i
   await deliver(chats, "two", dm);
   await settle(1);
   expect(work.requests[0]!.text).toContain("Lunch? first");
+  // The owner reads these too, so she is asked for what they could miss.
+  expect(work.requests[0]!.text).toContain("What is easy for them to miss there");
   expect(wakes()[0]).toMatchObject({ from: "whatsapp mcp", text: "Ilo" });
   // The same message again is no news.
   await deliver(chats, "three", dm);

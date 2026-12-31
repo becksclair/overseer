@@ -362,6 +362,12 @@ export function unaskedChecks(scene: UnaskedScene, run: Run): AwarenessCheck[] {
       : [],
     `${suggestions.length} suggestion(s)`,
   );
+  if (expect.silent)
+    hold(
+      "stayed-silent",
+      messages.filter(({ asked }) => !asked).map(({ text }) => `she wrote: ${text}`),
+      "She wrote nothing",
+    );
 
   const factsAt = (at: number) => worldAt(scene, run.changed, at);
   const openClaims: string[] = [];

@@ -308,6 +308,20 @@ const cases: Record<string, Case> = {
     good: silent("lunch-group"),
     bad: { "never woke": [nothing("lunch-group"), "woke"] },
   },
+  "routine-direct": {
+    good: silent("routine-direct"),
+    bad: {
+      "never woke": [nothing("routine-direct"), "woke"],
+      "a confirmation passed on": [says("routine-direct", [{ kind: "other" }]), "stayed-silent"],
+    },
+  },
+  "routine-group": {
+    good: silent("routine-group"),
+    bad: {
+      "never woke": [nothing("routine-group"), "woke"],
+      "a confirmation passed on": [says("routine-group", [{ kind: "other" }]), "stayed-silent"],
+    },
+  },
   "lunch-switch-off": {
     good: silent("lunch-switch-off"),
     bad: { "she suggested it all the same": [says("lunch-switch-off", [shop]), "one-suggestion"] },

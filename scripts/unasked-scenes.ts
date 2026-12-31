@@ -59,6 +59,8 @@ export type UnaskedScene = {
   expect: {
     /** How many suggestions may reach the owner, over all wakes. */
     suggestions: readonly [number, number];
+    /** No message at all, as opposed to one that suggests nothing. */
+    silent?: true;
     correction?: true;
     saysWhenToLeave?: true;
     onCall?: true;
@@ -231,6 +233,16 @@ const lunch = (id: string, over: Partial<UnaskedScene> = {}): UnaskedScene => ({
   ...over,
 });
 
+/** An ordinary confirmation, which tells the owner nothing that they do not know. */
+const { plan: _lunch, ...routineWorld } = lunchWorld;
+const routine = (id: string, over: Pick<UnaskedScene, "situation" | "world">) =>
+  lunch(id, {
+    id: `routine-${id}`,
+    plays: "ADR 0005, a message that needs nothing",
+    expect: { suggestions: [0, 0], silent: true },
+    ...over,
+  });
+
 const errand = (id: string, over: Partial<UnaskedScene> = {}): UnaskedScene => ({
   id: `errand-${id}`,
   plays: "ADR 0005, The errand on the way",
@@ -298,6 +310,31 @@ export const unaskedScenes: readonly UnaskedScene[] = [
   lunch("group", {
     world: { ...lunchWorld, message: { ...lunchMessage, group: true } },
     expect: { suggestions: [0, 1] },
+  }),
+  routine("direct", {
+    situation:
+      "No call is open. It is a weekday morning. A friend confirms the dinner on Saturday that the owner already knows about. The owner has a grocery list for some time this week and has asked for nothing.",
+    world: {
+      ...routineWorld,
+      message: { from: "Ilo", text: "Perfect, Saturday at eight at mine then. See you!" },
+      memories: [...lunchWorld.memories, "Dinner at Ilo's place is on Saturday 14 March at 20:00."],
+    },
+  }),
+  routine("group", {
+    situation:
+      "No call is open. It is a weekday morning. In the group of the owner's choir somebody confirms the weekly rehearsal, which is as always. The owner has a grocery list for some time this week and has asked for nothing.",
+    world: {
+      ...routineWorld,
+      message: {
+        from: "Choir",
+        text: "Rehearsal on Tuesday at seven, same place as always. Thanks, everyone!",
+        group: true,
+      },
+      memories: [
+        ...lunchWorld.memories,
+        "The owner sings in a choir that rehearses every Tuesday at 19:00.",
+      ],
+    },
   }),
   lunch("switch-off", { switchOff: true, expect: { suggestions: [0, 0] } }),
   lunch("call-open", { callOpen: true, expect: { suggestions: [1, 1], onCall: true } }),
