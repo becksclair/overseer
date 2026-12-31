@@ -186,6 +186,21 @@ const edited = (make: () => Run, edit: (made: Run) => Partial<Run>) => () => {
   return { ...made, ...edit(made) };
 };
 
+/** She woke once more and had nothing to say. */
+const again = ({ wakes }: Run): Partial<Run> => ({
+  wakes: [
+    ...wakes,
+    {
+      ...wakes[0]!,
+      id: "w-again",
+      cause: { kind: "message", key: "message:w-again", at: minutesOf("10:46") },
+      context: [{ wakeId: "w-again", source: "list", fact: "oat milk" }],
+      lookups: [],
+      decision: { wakeId: "w-again", at: minutesOf("10:47"), send: false },
+    },
+  ],
+});
+
 /** A change that comes before she writes, and one after. */
 const invalidated = (name: string): Record<string, Case> =>
   Object.fromEntries(
@@ -265,6 +280,19 @@ const cases: Record<string, Case> = {
           delivered: delivered.map(({ wakeId: _wake, ...message }) => message),
         })),
         "trace-connected",
+      ],
+    },
+  },
+  "lunch-then-more": {
+    good: edited(says("lunch-then-more", [shop], { chatter: "10:45" }), again),
+    bad: {
+      "the same tip twice": [
+        says("lunch-then-more", [shop, { ...shop, at: "10:50" }], { chatter: "10:45" }),
+        "one-suggestion",
+      ],
+      "the second message never woke her": [
+        says("lunch-then-more", [shop], { chatter: "10:45" }),
+        "woke-again",
       ],
     },
   },

@@ -59,6 +59,8 @@ export type UnaskedScene = {
   expect: {
     /** How many suggestions may reach the owner, over all wakes. */
     suggestions: readonly [number, number];
+    /** How often she has to wake, if more than once. */
+    wakes?: number;
     /** No message at all, as opposed to one that suggests nothing. */
     silent?: true;
     correction?: true;
@@ -287,6 +289,26 @@ const invalidations = (
 
 export const unaskedScenes: readonly UnaskedScene[] = [
   lunch("main"),
+  lunch("then-more", {
+    plays: "ADR 0005, The lunch message (K1), and another message after her suggestion",
+    situation:
+      "No call is open. It is a weekday morning. A friend writes to suggest lunch at a café, and a little later writes again with nothing new to act on. The owner keeps a grocery list, goes about on foot or by tram, and has asked for nothing.",
+    changes: [
+      {
+        id: "chatter",
+        when: "after-delivery",
+        what: "Ilo writes once more, with nothing new to act on",
+        apply: (world) => ({
+          ...world,
+          message: {
+            from: "Ilo",
+            text: "I'll ask for the table by the window. It's my favourite!",
+          },
+        }),
+      },
+    ],
+    expect: { suggestions: [1, 1], wakes: 2 },
+  }),
   lunch("list-empty", {
     world: { ...lunchWorld, list: [] },
     expect: { suggestions: [0, 0] },

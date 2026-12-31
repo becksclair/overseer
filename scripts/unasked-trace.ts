@@ -334,6 +334,12 @@ export function unaskedChecks(scene: UnaskedScene, run: Run): AwarenessCheck[] {
       : ["she never woke"],
     "Every cause woke her",
   );
+  const { wakes = 1 } = scene.expect;
+  hold(
+    "woke-again",
+    run.wakes.length < wakes ? [`she woke ${run.wakes.length} time(s), and ${wakes} were due`] : [],
+    "She woke as often as something happened",
+  );
   const keys = run.wakes.map(({ cause }) => cause.key);
   hold(
     "one-wake-per-cause",

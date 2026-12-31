@@ -434,6 +434,26 @@ test("after many events a call and the chat get what she told the owner, and non
   expect(next.split(`You: ${offer}`)).toHaveLength(2);
 });
 
+test("an event's turn has what an earlier one told the owner, also after a restart", async () => {
+  using clock = stoppedClock();
+  const { work, connect, subscribe, deliver, settle } = await owner(clock);
+  const mailbox = subscribe();
+  const tip = "The market beside the café has your oat milk.";
+  work.follow([{ says: tip }]);
+  await deliver(mailbox, "one", { from: "Ilo", text: "Lunch at one?" });
+  await settle(1);
+  await clock.through(work.restart());
+  await clock.through(connect());
+
+  const asked = work.requests.length;
+  work.follow([NOTHING]);
+  await deliver(mailbox, "two", { from: "Ilo", text: "I got the window table." });
+  await settle(2);
+  const [event] = work.requests.slice(asked);
+  for (const words of [tip, "window table"]) expect(event!.text).toContain(words);
+  expect(event!.text).not.toContain("Lunch at one?");
+});
+
 test("what a helper found for an event comes with the event, which the thread does not keep", async () => {
   using clock = stoppedClock();
   const { work, onCall, subscribe, deliver, settle } = await owner(clock);
