@@ -605,7 +605,6 @@ final class PhoneLineNativeWebRtcSession {
     private final AtomicBoolean metricsNotified = new AtomicBoolean(false);
     private final AtomicBoolean drainedInitialRxBacklog = new AtomicBoolean(false);
     private final BorrowedMicrophone microphone = new BorrowedMicrophone();
-    private final HoldNews holdNews = new HoldNews();
     private final CountDownLatch audioTeardownDone = new CountDownLatch(1);
     private final TxFrameGate txGate = new TxFrameGate(TX_QUEUE_CAPACITY);
     private final MediaGate mediaGate = new MediaGate();
@@ -621,13 +620,9 @@ final class PhoneLineNativeWebRtcSession {
     private volatile double outputGainDb = 0.0;
     private volatile String sessionId;
     private volatile int connectionEpoch = -1;
-    private volatile boolean ownerSpeech;
-    private volatile boolean isHoldUnderstood;
     private volatile boolean openAiCallCreated;
 
-    private volatile WebSocket controlSocket;
-    private volatile int controlSequence;
-    private volatile int controlReopens;
+    private final PhoneLineControl control;
     private volatile PhoneLineNativeAudioEngine localEngine;
     private volatile IPhoneLineNativeAudioService shizukuService;
     private volatile Shizuku.UserServiceArgs shizukuArgs;
@@ -684,6 +679,33 @@ final class PhoneLineNativeWebRtcSession {
                 : PhoneLineCallState.DIRECTION_INBOUND;
         this.allowBluetoothListenIn = allowBluetoothListenIn;
         this.listener = listener;
+        control = new PhoneLineControl(Clients.WS, this.callDirection, new PhoneLineControl.Call() {
+            @Override public Request request() throws Exception {
+                return controlRequest(SecureCredentialPlugin.config(PhoneLineNativeWebRtcSession.this.appContext, pairing));
+            }
+
+            @Override public boolean isUnderway() {
+                return openAiCallCreated;
+            }
+
+            @Override public void resumed(int epoch) {
+                connectionEpoch = epoch;
+            }
+
+            @Override public void ended(String reason) {
+                stop(reason);
+            }
+
+            @Override public void later(Runnable reopen, long delayMs) {
+                mainHandler.postDelayed(() -> {
+                    try {
+                        workerExecutor.execute(reopen);
+                    } catch (RejectedExecutionException ignored) {
+                        // The call ended meanwhile.
+                    }
+                }, delayMs);
+            }
+        });
         String resolvedDeviceId = "android-device";
         try {
             if (SecureCredentialPlugin.hasStoredEnrollment(this.appContext)) {
@@ -876,17 +898,7 @@ final class PhoneLineNativeWebRtcSession {
 
     /** Lets the assistant know how it stands now, if that is news to her. */
     void tellHold() {
-        synchronized (holdNews) {
-            WebSocket socket = controlSocket;
-            boolean isListening = isHoldUnderstood && socket != null && duplexPipesStarted;
-            boolean onHold = mediaGate.isOnHold();
-            if (!holdNews.isNews(onHold, isListening)) return;
-            try {
-                socket.send(buildPhoneHold(sessionId, connectionEpoch, onHold).toString());
-            } catch (JSONException err) {
-                Log.w(TAG, "Failed building phone hold message: " + err.getMessage());
-            }
-        }
+        if (duplexPipesStarted) control.hold(mediaGate::isOnHold);
     }
 
     /** What the assistant was told of a hold. */
@@ -1048,8 +1060,7 @@ final class PhoneLineNativeWebRtcSession {
                 this.shizukuConnection = null;
                 peer = this.rtcPeer;
                 this.rtcPeer = null;
-                ws = this.controlSocket;
-                this.controlSocket = null;
+                ws = control.close();
                 sid = this.sessionId;
                 epoch = this.connectionEpoch;
                 shouldDeleteCall = this.openAiCallCreated && sid != null && epoch > 0;
@@ -1133,9 +1144,8 @@ final class PhoneLineNativeWebRtcSession {
                 if (closed.get()) return;
                 this.sessionId = ack.sessionId;
                 this.connectionEpoch = ack.connectionEpoch;
-                this.ownerSpeech = ack.ownerSpeech;
-                this.isHoldUnderstood = ack.phoneHold;
             }
+            control.begun(ack.sessionId, ack.connectionEpoch, ack.ownerSpeech, ack.phoneHold);
             duplexMonitor.setSessionId(ack.sessionId);
 
             // 2. When using Shizuku, pre-bind the UserService during local prewarm (without
@@ -1482,93 +1492,6 @@ final class PhoneLineNativeWebRtcSession {
             .put("ownerSpeech", 1).put("phoneHold", 1).put("callUnderway", 1);
     }
 
-    /**
-     * The voice does not run over this connection, so a call that has begun goes on while it is opened
-     * again. A phone that changes networks loses it, and a proxy can close it at any time.
-     */
-    private void lostControl(WebSocket lost, String reason) {
-        synchronized (stateLock) {
-            if (closed.get() || controlSocket != lost) return;
-            if (openAiCallCreated) {
-                long delay = Math.min(10_000L, 250L << Math.min(controlReopens++, 6));
-                mainHandler.postDelayed(() -> {
-                    try {
-                        workerExecutor.execute(() -> reopenControl(lost));
-                    } catch (RejectedExecutionException ignored) {
-                        // The call ended meanwhile.
-                    }
-                }, delay);
-                return;
-            }
-        }
-        stop(reason);
-    }
-
-    private void reopenControl(WebSocket lost) {
-        try {
-            Request request = controlRequest(SecureCredentialPlugin.config(appContext, pairing));
-            synchronized (stateLock) {
-                if (closed.get() || controlSocket != lost) return;
-                controlSocket = Clients.WS.newWebSocket(request, new ResumedControl());
-            }
-        } catch (Exception unpaired) {
-            stop("control_ws_closed");
-        }
-    }
-
-    private final class ResumedControl extends WebSocketListener {
-        @Override public void onOpen(@NonNull WebSocket ws, @NonNull Response response) {
-            try {
-                ws.send(buildControlResume(sessionId, controlSequence, callDirection).toString());
-            } catch (JSONException impossible) {
-                throw new IllegalStateException(impossible);
-            }
-        }
-
-        @Override public void onMessage(@NonNull WebSocket ws, @NonNull String text) {
-            try {
-                JSONObject msg = new JSONObject(text);
-                noteSequence(msg);
-                switch (msg.optString("type")) {
-                    case "session" -> {
-                        if (!msg.optString("sessionId").equals(sessionId)) return;
-                        connectionEpoch = msg.getInt("connectionEpoch");
-                        controlReopens = 0;
-                        tellHold();
-                    }
-                    case "error" -> {
-                        JSONObject error = msg.optJSONObject("error");
-                        // The daemon no longer has this call, unless it is only busy.
-                        if (error != null && "unavailable".equals(error.optString("code"))) ws.cancel();
-                        else stop("control_ws_closed");
-                    }
-                    case "phone_call_ended" -> stop("daemon_phone_call_ended");
-                    default -> {}
-                }
-            } catch (JSONException ignored) {
-                // Ignore non-JSON frames.
-            }
-        }
-
-        @Override public void onClosing(@NonNull WebSocket ws, int code, @NonNull String reason) {
-            ws.close(1000, null);
-        }
-
-        @Override public void onClosed(@NonNull WebSocket ws, int code, @NonNull String reason) {
-            lostControl(ws, "control_ws_closed");
-        }
-
-        @Override public void onFailure(@NonNull WebSocket ws, @NonNull Throwable t, Response response) {
-            if (response != null && (response.code() == 401 || response.code() == 403)) stop("control_ws_failed");
-            else lostControl(ws, "control_ws_failed");
-        }
-    }
-
-    private void noteSequence(JSONObject msg) {
-        JSONObject event = "event".equals(msg.optString("type")) ? msg.optJSONObject("event") : null;
-        if (event != null) controlSequence = Math.max(controlSequence, event.optInt("sequence"));
-    }
-
     private SessionAck openControlSession(SecureCredentialPlugin.DeviceConfig config) throws Exception {
         if (closed.get()) return null;
         String allocatedSessionId = "phone-line-native-" + UUID.randomUUID();
@@ -1599,7 +1522,7 @@ final class PhoneLineNativeWebRtcSession {
             public void onMessage(@NonNull WebSocket ws, @NonNull String text) {
                 try {
                     JSONObject msg = new JSONObject(text);
-                    noteSequence(msg);
+                    control.noteSequence(msg);
                     String type = msg.optString("type", "");
                     if ("session".equals(type)
                             && allocatedSessionId.equals(msg.optString("sessionId", ""))) {
@@ -1639,7 +1562,7 @@ final class PhoneLineNativeWebRtcSession {
                     errorRef.set("Control WebSocket closed before session ack");
                     ackLatch.countDown();
                 } else {
-                    lostControl(ws, "control_ws_closed");
+                    control.lost(ws, "control_ws_closed");
                 }
             }
 
@@ -1649,19 +1572,12 @@ final class PhoneLineNativeWebRtcSession {
                     errorRef.set("Control WebSocket failed: " + t.getMessage());
                     ackLatch.countDown();
                 } else {
-                    lostControl(ws, "control_ws_failed");
+                    control.lost(ws, "control_ws_failed");
                 }
             }
         });
 
-        boolean alreadyClosed;
-        synchronized (stateLock) {
-            alreadyClosed = closed.get();
-            if (!alreadyClosed) {
-                this.controlSocket = socket;
-            }
-        }
-        if (alreadyClosed) {
+        if (!control.opened(socket)) {
             closeWebSocketQuietly(socket);
             return null;
         }
@@ -1946,10 +1862,8 @@ final class PhoneLineNativeWebRtcSession {
             if (heardKeys != null) heardKeys.accept(chunk, offset);
             double rms = PhoneLineDuplexMonitor.computePcm16Rms(chunk, 0, offset);
             OwnerSpeech event = duplexMonitor.onRxFrame(offset, rms, System.currentTimeMillis());
-            if (ownerSpeech && event != null) mainHandler.post(() -> {
-                WebSocket socket = controlSocket;
-                if (!closed.get() && socket != null && mediaGate.allowCaptureToModel())
-                    socket.send(OwnerSpeechCapture.frame(sessionId, connectionEpoch, event).toString());
+            if (event != null) mainHandler.post(() -> {
+                if (mediaGate.allowCaptureToModel()) control.speech(event);
             });
         }
         if (offset < capacity) {
