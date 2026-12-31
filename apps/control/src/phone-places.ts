@@ -50,12 +50,16 @@ export type GooglePlaceHours = {
   timeZone?: { id?: string };
 };
 
+/** From a time as `googlePlaceClock` writes it. */
+const dateOf = (time: string | undefined) => time?.split(" ")[1];
+
 /**
  * The time at the place, and whether it is open. Google's week begins today, so only its next closing
- * time still knows the special hours of last night at a bar that is open past midnight.
+ * time still knows the special hours of last night at a bar that is open past midnight. Google takes
+ * the usual week for a date without special hours, which on a holiday sounds like a confirmation.
  */
 export function googlePlaceClock(place: GooglePlaceHours, atMs: number): PlaceClock {
-  const { openNow, nextOpenTime, nextCloseTime } = place.currentOpeningHours ?? {};
+  const { openNow, nextOpenTime, nextCloseTime, specialDays } = place.currentOpeningHours ?? {};
   const timeZone = place.timeZone?.id;
   // With the offset, because on the night the clocks go back an hour comes twice.
   const there = (at: string | number | undefined) => {
@@ -75,13 +79,25 @@ export function googlePlaceClock(place: GooglePlaceHours, atMs: number): PlaceCl
   };
   const localTime = there(atMs);
   const changes = there(openNow ? nextCloseTime : nextOpenTime);
+  // Whoever is open past midnight still goes by the hours of the day before.
+  const dates = [openNow ? dateOf(localTime) : undefined, dateOf(changes)].filter(Boolean);
+  const special = new Set((specialDays ?? []).map(({ date }) => isoDate(date)));
+  const unlisted = dates.some((date) => special.has(date)) ? undefined : dates[0];
   return {
     ...(localTime && { timeZone, localTime }),
     ...(openNow !== undefined && {
-      openNow: (openNow ? "Open" : "Closed") + (changes ? ` until ${changes}` : ""),
+      openNow:
+        (openNow ? "Open" : "Closed") +
+        (changes ? ` until ${changes}` : "") +
+        (unlisted ? `, with no special hours listed for ${unlisted}` : ""),
     }),
   };
 }
+
+const isoDate = (date: { year?: number; month?: number; day?: number } | undefined) =>
+  date?.year && date.month && date.day
+    ? new Date(Date.UTC(date.year, date.month - 1, date.day)).toISOString().slice(0, 10)
+    : undefined;
 
 const splitWeekday = (description: string): [day: string | undefined, hours: string] => {
   const [, day, hours] = /^(\w+):\s+(.+)$/u.exec(description.trim()) ?? [];
@@ -98,12 +114,12 @@ export function googlePlaceHours(place: GooglePlaceHours): string | undefined {
   const upcoming = (place.currentOpeningHours?.weekdayDescriptions ?? []).map(splitWeekday);
   const dated = new Set<string>();
   for (const { date } of place.currentOpeningHours?.specialDays ?? []) {
-    if (!date?.year || !date.month || !date.day) continue;
-    const at = new Date(Date.UTC(date.year, date.month - 1, date.day));
-    const weekday = at.toLocaleDateString("en", { weekday: "long", timeZone: "UTC" });
-    const hours = upcoming.find(([day]) => day === weekday)?.[1];
+    const day = isoDate(date);
+    if (!day) continue;
+    const weekday = new Date(day).toLocaleDateString("en", { weekday: "long", timeZone: "UTC" });
+    const hours = upcoming.find(([name]) => name === weekday)?.[1];
     dated.add(weekday);
-    parts.push(`${weekday} ${at.toISOString().slice(0, 10)}: ${hours || "special hours unknown"}`);
+    parts.push(`${weekday} ${day}: ${hours || "special hours unknown"}`);
   }
 
   const usual = (place.regularOpeningHours?.weekdayDescriptions ?? []).map(splitWeekday);
@@ -298,4 +314,4 @@ export const placeSource = () =>
 export const MORE_PLACES = "There are more matches than these. A more exact query brings others.";
 /** What every search for places says of itself, whoever has it. */
 export const PLACE_HOURS_HELP =
-  "Set includeHours to request Google Maps opening hours: the usual week, and before it the special hours of the next seven days, each with its date. Those confirm that date. The usual week alone does not confirm a holiday or a day next to one. The days are those at the place: localTime is the time there, and openNow says until when it is open or closed. OpenStreetMap has no hours here, and looks for a category only within 10 km of the center.";
+  "Set includeHours to request Google Maps opening hours: the usual week, and before it the special hours of the next seven days, each with its date. Those confirm that date. The usual week alone does not confirm a holiday or a day next to one. The days are those at the place: localTime is the time there, and openNow says until when it is open or closed. Where it lists no special hours for the date, it goes by the usual week and confirms no more than that. OpenStreetMap has no hours here, and looks for a category only within 10 km of the center.";

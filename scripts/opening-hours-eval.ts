@@ -115,9 +115,9 @@ const openStreetMap: NamedPlaceSearch = async (query) =>
     Object.assign(placeOf(venue), { name: venue.name, address: venue.address }),
   );
 
-export const placeSearch = (hasGoogle: boolean, isDown = false) =>
+export const placeSearch = (hasGoogle: boolean, isDown = false, atMs = ASKED_AT) =>
   hasGoogle
-    ? googlePlaceSearch("stand-in", isDown ? googleIsDown : google, () => ASKED_AT)
+    ? googlePlaceSearch("stand-in", isDown ? googleIsDown : google, () => atMs)
     : openStreetMap;
 
 /** The public web, which knows the places by their own pages alone. */
@@ -226,12 +226,12 @@ const callIn = (calls: Called[]) =>
 
 function toolsFor(
   at: number,
-  { without }: OpeningHoursCase,
+  { without, at: askedAt }: OpeningHoursCase,
   hasGoogle: boolean,
   calls: Called[],
 ): OperatorToolBinding {
   const act = createDeviceActions({
-    search: placeSearch(hasGoogle, without === "google"),
+    search: placeSearch(hasGoogle, without === "google", askedAt),
     dispatch: async (_asker: undefined, { kind }) => {
       if (kind !== "location") return { status: "opened" };
       if (without === "location")
@@ -315,9 +315,12 @@ function toolsFor(
 }
 
 /** What each request is told of the device and of opening hours, as the daemon puts it together. */
-function contextOf({ locale = "en" }: OpeningHoursCase, tools: OperatorToolBinding["tools"]) {
+function contextOf(
+  { locale = "en", at = ASKED_AT }: OpeningHoursCase,
+  tools: OperatorToolBinding["tools"],
+) {
   const prompts = controlPrompts(locale);
-  const clock = prompts.localClock(localClock(ASKED_AT, { timeZone: TIME_ZONE }));
+  const clock = prompts.localClock(localClock(at, { timeZone: TIME_ZONE }));
   const device = prompts.conversationDeviceIdentity(prompts.surfaceAndroidPhone, "", "", clock);
   const hours = hoursFrom(new Set(tools.map(({ name }) => name)));
   return [

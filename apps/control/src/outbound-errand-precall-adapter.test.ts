@@ -701,7 +701,8 @@ describe("createDaemonPreCallSources", () => {
     );
     const [found] = await sources.places!(makeQuery(), AbortSignal.timeout(GIVE_UP_MS));
     expect(found!.openingHours).toBe("Friday: 6:00 PM – 1:00 AM");
-    expect(found!.snippet).toContain("Open until Friday 2027-01-01 03:00 UTC+13:00, checked ");
+    expect(found!.snippet).toContain("Open until Friday 2027-01-01 03:00 UTC+13:00, ");
+    expect(found!.snippet).toMatch(/, checked \w+ \d{4}-/u);
     // A date and an offset are no number to call.
     expect(result.phoneNumber).toBeUndefined();
   });
