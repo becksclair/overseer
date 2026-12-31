@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { readFile, writeFile } from "node:fs/promises";
+import type { InboxAlert } from "@overseer/protocol";
 
 /** What a notification leads to in the desktop window. */
 export type AlertTarget = { reminderId: string } | { itemId: string } | { cardId: string };
@@ -26,6 +27,8 @@ export type Alert = {
   key: string;
   title: string;
   body: string;
+  /** How the job ended that it is about. */
+  ended?: "finished" | "failed";
   /** The other entries that it stands for. */
   covers?: string[];
 };
@@ -36,10 +39,9 @@ type Pending = {
     itemId: string;
     errandId?: string;
     job?: string;
-    kind?: string;
-    lockScreenSummary?: string;
+    alert?: InboxAlert;
   }[];
-  pendingDecisions: { cardId: string; revision: number }[];
+  pendingDecisions: { cardId: string; revision: number; alert?: InboxAlert }[];
   reminders: { id: string; title: string }[];
 };
 
@@ -48,9 +50,13 @@ const REFUSED_RETRY_MS = 5 * 60_000;
 /** The daemon takes this many receipts in one request. */
 const MAX_RECEIPTS = 250;
 
-const generic = (key: string, body: string) => ({ key, title: "Overseer", body });
+/** Who wrote and what, as the daemon worded it, or a sentence of ours if it is too old to. */
+const written = (key: string, alert: InboxAlert | undefined, sentence: string) => ({
+  key,
+  title: alert?.title ?? "Overseer",
+  body: alert?.text ?? sentence,
+});
 
-/** The wording of the phone's notifications. Only the body of a reminder is private. */
 function alerts({ items, pendingDecisions, reminders }: Pending): Alert[] {
   return [
     ...reminders.map(({ id, title }) => ({
@@ -58,17 +64,13 @@ function alerts({ items, pendingDecisions, reminders }: Pending): Alert[] {
       title: "Reminder",
       body: title,
     })),
-    ...pendingDecisions.map(({ cardId, revision }) =>
-      generic(`card:${cardId}:${revision}`, "A phone errand needs your decision."),
+    ...pendingDecisions.map(({ cardId, revision, alert }) =>
+      written(`card:${cardId}:${revision}`, alert, "A phone errand needs your decision."),
     ),
-    ...items.map(({ itemId, errandId, job, kind, lockScreenSummary }) =>
-      generic(
-        `item:${itemId}`,
-        kind === "assistant_message" && lockScreenSummary
-          ? lockScreenSummary
-          : resultBody(errandId, job),
-      ),
-    ),
+    ...items.map(({ itemId, errandId, job, alert }) => ({
+      ...written(`item:${itemId}`, alert, resultBody(errandId, job)),
+      ...((job === "finished" || job === "failed") && { ended: job }),
+    })),
   ];
 }
 
@@ -77,23 +79,24 @@ function resultBody(errandId: string | undefined, job: string | undefined) {
     return errandId
       ? "A phone errand has a result for you."
       : "Open Overseer to review this update.";
-  if (job === "finished") return FINISHED;
-  if (job === "failed") return FAILED;
+  if (job === "finished") return "A job you handed over is finished.";
+  if (job === "failed") return "A job you handed over could not be finished.";
   return "A job you handed over needs your decision.";
 }
-const FINISHED = "A job you handed over is finished.";
-const FAILED = "A job you handed over could not be finished.";
 
 /** Several jobs that ended while nobody was at the computer alert once, and not all at the same time. */
 function joinResults(due: Alert[]): Alert[] {
-  const ended = due.filter(({ body }) => body === FINISHED || body === FAILED);
+  const ended = due.filter((alert) => alert.ended);
   const [first, ...others] = ended;
   if (!first || !others.length) return due;
-  const became = ended.every(({ body }) => body === FINISHED) ? "are finished" : "have ended";
+  const became = ended.every((alert) => alert.ended === "finished") ? "are finished" : "have ended";
   return [
     ...due.filter((alert) => !ended.includes(alert)),
     {
-      ...generic(first.key, `${ended.length} jobs you handed over ${became}.`),
+      key: first.key,
+      title: `${ended.length} jobs you handed over ${became}.`,
+      // The beginning of each.
+      body: ended.map(({ body }) => body.split("\n")[0]).join("\n"),
       covers: others.map(({ key }) => key),
     },
   ];

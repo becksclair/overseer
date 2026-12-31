@@ -2369,6 +2369,13 @@ export class PhoneErrandStore {
     return row ? rowToInboxItem(row) : undefined;
   }
 
+  inboxItem(itemId: string): PhoneInboxItem | undefined {
+    const row = this.#database
+      .query<PhoneInboxItemRow, [string]>("SELECT * FROM phone_inbox_items WHERE item_id = ?")
+      .get(itemId);
+    return row ? rowToInboxItem(row) : undefined;
+  }
+
   /** The item with this key, also if the owner has read it, for as long as it is in the inbox. */
   currentInboxItem(dedupeKey: string): PhoneInboxItem | undefined {
     const row = this.#database

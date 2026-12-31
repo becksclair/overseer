@@ -103,6 +103,13 @@ export const whatsappAudioSchema = z
   .strict();
 export type WhatsAppAudio = z.infer<typeof whatsappAudioSchema>;
 
+/**
+ * What a notification says: who wrote, and what. The daemon adds it to an entry that alerts the owner,
+ * for an app that asked for it, as older apps reject the field. It is not saved.
+ */
+export const inboxAlertSchema = z.strictObject({ title: z.string(), text: z.string() });
+export type InboxAlert = z.infer<typeof inboxAlertSchema>;
+
 export const phoneInboxItemSchema = z
   .object({
     itemId: boundedSafeString(128),
@@ -140,6 +147,7 @@ export const phoneInboxItemSchema = z
     expiresAt: z.iso.datetime({ offset: true }),
     reviewedAt: z.iso.datetime({ offset: true }).optional(),
     dedupeKey: boundedSafeString(200),
+    alert: inboxAlertSchema.optional(),
   })
   .strict();
 
@@ -300,6 +308,7 @@ export const phoneDecisionCardSchema = z
     selectedOptionId: boundedSafeString(80).optional(),
     freeTextReply: boundedSafeString(600).optional(),
     singleUseNonce: boundedSafeString(128),
+    alert: inboxAlertSchema.optional(),
   })
   .strict();
 

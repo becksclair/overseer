@@ -35,6 +35,21 @@ function ownerChat(ledger: Ledger, sessionId?: string): string | undefined {
   return asked && isChat(asked) ? asked : newestOwnerSession(database);
 }
 
+const chatPersona = (ledger: Ledger, sessionId?: string) => {
+  const chat = ownerChat(ledger, sessionId);
+  return chat ? ledger.personaSnapshot(chat) : ledger.defaultPersona();
+};
+
+/** Who writes to the owner in the chat where they read what belongs to this session. */
+export function ownerPersona(ledger: Ledger, sessionId?: string) {
+  try {
+    return chatPersona(ledger, sessionId);
+  } catch {
+    // A conversation can predate persona snapshots.
+    return ledger.defaultPersona();
+  }
+}
+
 /**
  * The language in which the owner reads what belongs to this session: that of the persona of its
  * chat, or before the first chat, of the voice that they chose for new ones. What they have to know
@@ -42,12 +57,7 @@ function ownerChat(ledger: Ledger, sessionId?: string): string | undefined {
  */
 export function cardLanguage(ledger: Ledger, sessionId?: string): VoiceLocale {
   try {
-    const chat = ownerChat(ledger, sessionId);
-    return personaLanguage(
-      chat
-        ? ledger.personaSnapshot(chat)
-        : ledger.personaPackage(ledger.defaultSettings().settings.persona_id),
-    );
+    return personaLanguage(chatPersona(ledger, sessionId));
   } catch {
     return "en";
   }

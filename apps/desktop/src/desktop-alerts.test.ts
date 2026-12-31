@@ -122,6 +122,8 @@ async function ended(jobs: [string, string][], saved: Alert[] = []) {
   return all;
 }
 
+const byMarta = (text: string) => ({ title: "Marta", text });
+
 describe("desktop alerts", () => {
   test("shows an entry once, reports it, and takes it down once it is handled elsewhere", async () => {
     const { state, reported, created, removed, opened, requests } = setup();
@@ -166,7 +168,7 @@ describe("desktop alerts", () => {
         ["ferry", "failed"],
         ["menu", "finished"],
       ]);
-      expect(created).toMatchObject([{ body: "3 jobs you handed over have ended." }]);
+      expect(created).toMatchObject([{ title: "3 jobs you handed over have ended." }]);
       expect([...reported]).toEqual(["item:plan", "item:ferry", "item:menu"]);
       state.current = ["item:ferry", "item:menu"];
       await pass(10_000);
@@ -184,9 +186,12 @@ describe("desktop alerts", () => {
         ["tickets", "needs_decision"],
         ["menu", "finished"],
       ]);
-      expect(created.map(({ body }) => body).toSorted()).toEqual([
-        "2 jobs you handed over are finished.",
-        "A job you handed over needs your decision.",
+      expect(created.map(({ title, body }) => [title, body]).toSorted()).toEqual([
+        [
+          "2 jobs you handed over are finished.",
+          "A job you handed over is finished.\nA job you handed over is finished.",
+        ],
+        ["Overseer", "A job you handed over needs your decision."],
       ]);
     });
 
@@ -197,7 +202,7 @@ describe("desktop alerts", () => {
       ]);
       const { created } = await ended([["menu", "finished"]], first.state.saved);
       expect(created).toMatchObject([
-        { body: "2 jobs you handed over are finished.", silent: true },
+        { title: "2 jobs you handed over are finished.", silent: true },
       ]);
     });
 
@@ -276,7 +281,27 @@ describe("desktop alerts", () => {
     expect(state.saved).toEqual([]);
   });
 
-  test("announces results and decisions without what they say", async () => {
+  test("shows who wrote and what, and the beginning of each of several results", async () => {
+    const { state, created } = setup();
+    state.reminders = [];
+    state.extra = {
+      current: ["x"],
+      items: [
+        { itemId: "a", errandId: "e", alert: byMarta("Óptica Sur\nLas gafas están listas.") },
+        { itemId: "b", job: "finished", alert: byMarta("Ya hay limones.\n• 2 kg") },
+        { itemId: "c", job: "finished", alert: byMarta("El plan está hecho.") },
+      ],
+      pendingDecisions: [{ cardId: "1", revision: 3, alert: byMarta("¿A las nueve?") }],
+    };
+    await settle();
+    expect(created.map(({ title, body }) => [title, body])).toEqual([
+      ["Marta", "¿A las nueve?"],
+      ["Marta", "Óptica Sur\nLas gafas están listas."],
+      ["2 jobs you handed over are finished.", "Ya hay limones.\nEl plan está hecho."],
+    ]);
+  });
+
+  test("has a sentence of its own for a daemon that sends no text", async () => {
     const { state, created } = setup();
     state.reminders = [];
     state.extra = {

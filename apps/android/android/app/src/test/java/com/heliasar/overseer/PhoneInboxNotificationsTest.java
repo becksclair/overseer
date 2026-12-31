@@ -7,7 +7,6 @@ import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
 import android.app.PendingIntent;
-import androidx.core.app.NotificationCompat;
 import com.getcapacitor.JSObject;
 import java.time.Instant;
 import java.util.ArrayList;
@@ -23,7 +22,8 @@ public class PhoneInboxNotificationsTest {
     private static final long NOW = Instant.parse("2026-12-19T10:00:00Z").toEpochMilli();
     private static final String FUTURE = "2026-12-19T12:00:00Z";
     private static final String PAST = "2026-12-19T09:59:59Z";
-    private static final String PRIVATE_TEXT = "PRIVATE-TITLE-PHONE-QUESTION-ANSWER";
+    /** What an entry says elsewhere. A notification shows only what the daemon has it say. */
+    private static final String OTHER_TEXT = "TITLE-PHONE-QUESTION-ANSWER";
 
     private static JSONObject item(
         String itemId,
@@ -36,9 +36,9 @@ public class PhoneInboxNotificationsTest {
             .put("kind", "callback_update")
             .put("priority", priority)
             .put("state", state)
-            .put("title", PRIVATE_TEXT)
-            .put("summary", PRIVATE_TEXT)
-            .put("lockScreenSummary", PRIVATE_TEXT)
+            .put("title", OTHER_TEXT)
+            .put("summary", OTHER_TEXT)
+            .put("lockScreenSummary", OTHER_TEXT)
             .put("actions", actions == null ? new JSONArray() : actions)
             .put("expiresAt", expiresAt);
         if (itemId != null) item.put("itemId", itemId);
@@ -57,14 +57,18 @@ public class PhoneInboxNotificationsTest {
             .put("cardId", cardId)
             .put("sessionId", "owner-1")
             .put("revision", revision)
-            .put("title", PRIVATE_TEXT)
-            .put("question", PRIVATE_TEXT)
-            .put("lockScreenPrompt", PRIVATE_TEXT)
+            .put("title", OTHER_TEXT)
+            .put("question", OTHER_TEXT)
+            .put("lockScreenPrompt", OTHER_TEXT)
             .put("urgency", urgency)
             .put("state", state)
             .put("options", options == null ? new JSONArray() : options)
             .put("allowFreeText", true)
             .put("expiresAt", expiresAt);
+    }
+
+    private static JSONObject says(JSONObject entry, String title, String text) throws Exception {
+        return entry.put("alert", new JSONObject().put("title", title).put("text", text));
     }
 
     private static JSONArray kinds(Object... kinds) throws Exception {
@@ -76,7 +80,7 @@ public class PhoneInboxNotificationsTest {
             } else {
                 array.put(new JSONObject()
                     .put("id", "opt-" + index)
-                    .put("label", PRIVATE_TEXT)
+                    .put("label", OTHER_TEXT)
                     .put("kind", kind));
             }
         }
@@ -209,7 +213,7 @@ public class PhoneInboxNotificationsTest {
     }
 
     @Test
-    public void extractsOnlyGenericYesNoOtherActionsAndNeverRetainsPrivateCopy() throws Exception {
+    public void extractsOnlyYesNoAndOtherActionsWithOpaqueTokens() throws Exception {
         JSONArray itemActions = kinds("other", "open", "yes", "callback", "yes", "cancel", "no");
         JSONArray cardOptions = kinds("other", "no", "yes", "no");
         JSONObject snapshot = snapshot(
@@ -262,13 +266,6 @@ public class PhoneInboxNotificationsTest {
             assertFalse(token.contains("card-1"));
         }
 
-        assertFalse(PhoneInboxNotifications.NOTIFICATION_TITLE.contains("PRIVATE"));
-        assertFalse(PhoneInboxNotifications.NOTIFICATION_BODY.contains("PRIVATE"));
-        assertFalse(PhoneInboxNotifications.CHANNEL_NAME.contains("PRIVATE"));
-        assertFalse(PhoneInboxNotifications.CHANNEL_DESCRIPTION.contains("PRIVATE"));
-        assertEquals("Overseer", PhoneInboxNotifications.NOTIFICATION_TITLE);
-        assertEquals("Open Overseer to review this update.", PhoneInboxNotifications.NOTIFICATION_BODY);
-        assertTrue(PhoneInboxNotifications.NOTIFICATION_LOCAL_ONLY);
         assertEquals(
             PendingIntent.FLAG_IMMUTABLE,
             PhoneInboxNotifications.PENDING_INTENT_FLAGS & PendingIntent.FLAG_IMMUTABLE
@@ -277,7 +274,41 @@ public class PhoneInboxNotificationsTest {
     }
 
     @Test
-    public void announcesErrandsOnTheLockScreenWithoutTheirContent() throws Exception {
+    public void showsWhoWroteAndWhatForEveryKind() throws Exception {
+        String answer = "Ya hay limones.\n\n• 2 kg · 3 €";
+        List<PhoneInboxNotifications.Candidate> selected = PhoneInboxNotifications.select(snapshot(
+            new JSONArray()
+                .put(says(item("chat", "high", "unread", FUTURE, kinds()).put("kind", "assistant_message"), "Marta", answer))
+                .put(says(item("job", "high", "unread", FUTURE, kinds()).put("job", "finished"), "Marta", answer))
+                .put(says(item("errand", "high", "unread", FUTURE, kinds()).put("errandId", "errand-1"), "Marta", answer))
+                .put(says(item("whatsapp", "high", "unread", FUTURE, kinds()), "WhatsApp · Mira", answer)),
+            new JSONArray().put(says(card("card-1", 1, "pending", "high", FUTURE, kinds("yes")), "Marta", "¿A las nueve?"))
+        ), NOW);
+        assertEquals(
+            List.of("Marta", "Marta", "Marta", "WhatsApp · Mira", "Marta"),
+            selected.stream().map(entry -> PhoneInboxNotifications.title(entry, CallPersona.Language.EN)).toList());
+        assertEquals(
+            List.of(answer, answer, answer, answer, "¿A las nueve?"),
+            selected.stream().map(PhoneInboxNotifications::body).toList());
+
+        // Android removes them on a reboot, and they come back as they were.
+        PhoneInboxNotifications.Tracker ended = new PhoneInboxNotifications.Tracker();
+        for (PhoneInboxNotifications.Candidate entry : selected) commit(ended, entry);
+        PhoneInboxNotifications.Tracker started = new PhoneInboxNotifications.Tracker();
+        started.restore(new JSONArray(ended.stored().toString()));
+        PhoneInboxNotifications.Candidate chat = started.entriesSnapshot().get(0).candidate();
+        assertEquals("Marta", chat.from);
+        assertEquals(answer, chat.text);
+        // Other words for the same entry do not alert again.
+        for (PhoneInboxNotifications.Tracker tracker : List.of(ended, started)) {
+            assertTrue(tracker.plan(PhoneInboxNotifications.select(snapshot(new JSONArray()
+                .put(says(item("chat", "high", "unread", FUTURE, kinds()), "Marta", "Ya no quedan."))
+            , null), NOW), NOW).fresh.isEmpty());
+        }
+    }
+
+    @Test
+    public void anEntryWithoutTextHasTheWordsOfItsKind() throws Exception {
         List<PhoneInboxNotifications.Candidate> selected = PhoneInboxNotifications.select(snapshot(
             new JSONArray()
                 .put(item("errand", "high", "unread", FUTURE, kinds()).put("errandId", "errand-1"))
@@ -295,19 +326,15 @@ public class PhoneInboxNotificationsTest {
             var language = CallPersona.Language.of(tag);
             for (var kind : PhoneInboxNotifications.Kind.values()) {
                 assertNotEquals(kind.body(CallPersona.Language.EN), kind.body(language));
-                assertFalse(kind.body(language).contains(PRIVATE_TEXT));
             }
             assertEquals(tag.equals("es-ES") ? "Sí" : "Sì",
                 PhoneInboxNotifications.actionLabel(PhoneInboxNotifications.Action.YES, language));
         }
-        // PRIVATE follows the owner's lock screen setting. SECRET never appears there.
-        assertEquals(NotificationCompat.VISIBILITY_PRIVATE, PhoneInboxNotifications.visibility(errand));
-        assertEquals(NotificationCompat.VISIBILITY_PRIVATE, PhoneInboxNotifications.visibility(decision));
-        assertEquals(NotificationCompat.VISIBILITY_SECRET, PhoneInboxNotifications.visibility(message));
+        assertEquals("Overseer", PhoneInboxNotifications.title(message, CallPersona.Language.EN));
     }
 
     @Test
-    public void announcesHowAJobStandsWithoutItsContent() throws Exception {
+    public void aJobWithoutTextSaysHowItStands() throws Exception {
         // The worker gets only the status, and the open app the whole item.
         List<PhoneInboxNotifications.Candidate> selected = PhoneInboxNotifications.select(snapshot(
             new JSONArray()
@@ -324,23 +351,8 @@ public class PhoneInboxNotificationsTest {
                 "A job you handed over needs your decision."),
             selected.stream().map(PhoneInboxNotifications::body).toList());
         for (PhoneInboxNotifications.Candidate job : selected) {
-            assertEquals(NotificationCompat.VISIBILITY_PRIVATE, PhoneInboxNotifications.visibility(job));
             assertTrue(job.kind.followed());
         }
-    }
-
-    @Test
-    public void chatNoticesNameTheAssistantWithoutExposingTheMessage() throws Exception {
-        JSONObject notice = item("chat", "high", "unread", FUTURE, kinds())
-            .put("kind", "assistant_message").put("lockScreenSummary", "Mira wrote to you.")
-            .put("summary", "Private plans");
-        PhoneInboxNotifications.Candidate message = PhoneInboxNotifications.select(
-            snapshot(new JSONArray().put(notice), null), NOW).get(0);
-        assertEquals(PhoneInboxNotifications.Kind.MESSAGE, message.kind);
-        assertEquals("Mira wrote to you.", PhoneInboxNotifications.body(message));
-        assertEquals(NotificationCompat.VISIBILITY_PRIVATE, PhoneInboxNotifications.visibility(message));
-        assertEquals("chat", message.itemId);
-        assertTrue(message.kind.followed());
     }
 
     @Test
@@ -354,8 +366,7 @@ public class PhoneInboxNotificationsTest {
         assertEquals(List.of("reminder:vet"), selected.stream().map(entry -> entry.key).toList());
         PhoneInboxNotifications.Candidate vet = selected.get(0);
         assertEquals("Call the vet", PhoneInboxNotifications.body(vet));
-        // The lock screen shows the generic public version unless the owner allows private content.
-        assertEquals(NotificationCompat.VISIBILITY_PRIVATE, PhoneInboxNotifications.visibility(vet));
+        assertEquals("Reminder", PhoneInboxNotifications.title(vet, CallPersona.Language.EN));
 
         PhoneInboxNotifications.Tracker tracker = new PhoneInboxNotifications.Tracker();
         String open = commit(tracker, vet).get(PhoneInboxNotifications.Action.OPEN);
@@ -366,7 +377,7 @@ public class PhoneInboxNotificationsTest {
 
         PhoneInboxNotifications.Tracker started = new PhoneInboxNotifications.Tracker();
         started.restore(new JSONArray(tracker.stored().toString()));
-        assertEquals("Call the vet", started.entriesSnapshot().get(0).candidate().title);
+        assertEquals("Call the vet", started.entriesSnapshot().get(0).candidate().text);
         JSObject target = PhoneInboxNotifications.targetResult(started.consume(open, NOW));
         assertEquals(Set.of("action", "reminderId"), keys(target));
         assertEquals("vet", target.getString("reminderId"));
@@ -383,13 +394,17 @@ public class PhoneInboxNotificationsTest {
         tracker.restore(new JSONArray()
             .put(new JSONObject(entry.toString()).put("key", "item:1").put("itemId", "1").put("errand", true))
             .put(new JSONObject(entry.toString()).put("key", "item:2").put("itemId", "2").put("errand", false))
-            .put(new JSONObject(entry.toString()).put("key", "card:3:1").put("cardId", "3").put("errand", true)));
+            .put(new JSONObject(entry.toString()).put("key", "card:3:1").put("cardId", "3").put("errand", true))
+            .put(new JSONObject(entry.toString()).put("key", "reminder:4").put("itemId", "4")
+                .put("kind", "REMINDER").put("title", "Call the vet")));
         assertEquals(
             List.of(
                 PhoneInboxNotifications.Kind.ERRAND,
                 PhoneInboxNotifications.Kind.UPDATE,
-                PhoneInboxNotifications.Kind.DECISION),
+                PhoneInboxNotifications.Kind.DECISION,
+                PhoneInboxNotifications.Kind.REMINDER),
             tracker.entriesSnapshot().stream().map(stored -> stored.kind).toList());
+        assertEquals("Call the vet", tracker.entriesSnapshot().get(3).text);
     }
 
     @Test
@@ -404,7 +419,6 @@ public class PhoneInboxNotificationsTest {
         String no = commit(ended, candidate(selected, "card:card-1:2"))
             .get(PhoneInboxNotifications.Action.NO);
         String stored = ended.stored().toString();
-        assertFalse(stored.contains(PRIVATE_TEXT));
 
         PhoneInboxNotifications.Tracker started = new PhoneInboxNotifications.Tracker();
         started.restore(new JSONArray(stored));
@@ -437,6 +451,7 @@ public class PhoneInboxNotificationsTest {
         List<PhoneInboxNotifications.Candidate> selected = PhoneInboxNotifications.select(snapshot(
             new JSONArray()
                 .put(item("read", "high", "unread", FUTURE, kinds()).put("errandId", "errand-1"))
+                .put(item("not-sent", "high", "unread", FUTURE, kinds()).put("kind", "whatsapp"))
                 .put(item("message", "high", "unread", FUTURE, kinds())),
             new JSONArray().put(card("card-1", 1, "pending", "high", FUTURE, kinds("yes")))
         ), NOW);
@@ -445,13 +460,42 @@ public class PhoneInboxNotificationsTest {
 
         // A daemon that does not list them says nothing about them.
         assertTrue(tracker.retireSettled(null).isEmpty());
-        assertEquals(List.of("item:read"),
+        assertEquals(List.of("item:read", "item:not-sent"),
             tracker.retireSettled(new JSONArray().put("card:card-1:1").put("card:card-2:1"))
                 .stream().map(entry -> entry.key).toList());
         assertEquals(List.of("card:card-1:1"),
             tracker.retireSettled(new JSONArray().put("card:card-1:2"))
                 .stream().map(entry -> entry.key).toList());
         assertTrue(tracker.contains("item:message"));
+    }
+
+    @Test
+    public void newWordsReplaceThoseOfAPostedEntryOnlyWhileItIsUp() throws Exception {
+        PhoneInboxNotifications.Tracker tracker = new PhoneInboxNotifications.Tracker();
+        var before = PhoneInboxNotifications.select(snapshot(new JSONArray().put(
+            says(item("whatsapp", "high", "unread", FUTURE, kinds()), "Marta", "Lo envío ahora.")
+        ), null), NOW);
+        var after = PhoneInboxNotifications.select(snapshot(new JSONArray().put(
+            says(item("whatsapp", "high", "unread", FUTURE, kinds()), "Marta", "Enviado.")
+        ), null), NOW);
+        var fromOlderDaemon = PhoneInboxNotifications.select(snapshot(new JSONArray().put(
+            item("whatsapp", "high", "unread", FUTURE, kinds())
+        ), null), NOW);
+        commit(tracker, before.get(0));
+
+        assertTrue(tracker.plan(before, NOW).reworded.isEmpty());
+        assertTrue(tracker.plan(fromOlderDaemon, NOW).reworded.isEmpty());
+        PhoneInboxNotifications.Tracker.Plan plan = tracker.plan(after, NOW);
+        assertTrue(plan.fresh.isEmpty());
+        assertEquals("Enviado.", plan.reworded.get(0).text);
+
+        tracker.close("item:whatsapp");
+        assertTrue(tracker.plan(after, NOW).reworded.isEmpty());
+    }
+
+    @Test
+    public void collapsedTextRunsItsLinesTogether() {
+        assertEquals("Listo. Hay tres. • Uno", PhoneInboxNotifications.oneLine("Listo.\n\nHay tres.\n• Uno"));
     }
 
     @Test
@@ -526,7 +570,7 @@ public class PhoneInboxNotificationsTest {
         List<PhoneInboxNotifications.Candidate> many = new ArrayList<>();
         for (int index = 0; index < PhoneInboxNotifications.MAX_TRACKED_ENTRIES + 75; index++) {
             many.add(new PhoneInboxNotifications.Candidate(
-                "item:" + index, PhoneInboxNotifications.Kind.UPDATE, null, "item-" + index, null, 0, NOW + 60_000L,
+                "item:" + index, PhoneInboxNotifications.Kind.UPDATE, null, null, "item-" + index, null, 0, NOW + 60_000L,
                 List.of(PhoneInboxNotifications.Action.YES)
             ));
         }
@@ -615,7 +659,7 @@ public class PhoneInboxNotificationsTest {
 
         PhoneInboxNotifications.Tracker expiring = new PhoneInboxNotifications.Tracker();
         PhoneInboxNotifications.Candidate soon = new PhoneInboxNotifications.Candidate(
-            "card:soon:1", PhoneInboxNotifications.Kind.DECISION, null, null, "soon", 1, NOW + 1_000L,
+            "card:soon:1", PhoneInboxNotifications.Kind.DECISION, null, null, null, "soon", 1, NOW + 1_000L,
             List.of(PhoneInboxNotifications.Action.YES)
         );
         LinkedHashMap<PhoneInboxNotifications.Action, String> soonTokens = commit(expiring, soon);

@@ -1062,8 +1062,8 @@ When a coding job in T3 Code asks something, its inbox item has all of its quest
 The owner answers there, on any of their devices, by choice or in their own words. One request can hold
 several questions. Nothing goes out until each of them has an answer.
 
-- **It asks for no approval.** The item is the same one that alerts today, and the lock screen says no
-  more than before. The question does not appear in the chat unless Kate writes about it.
+- **It asks for no approval.** The item is the same one that alerts today. The question
+  does not appear in the chat unless Kate writes about it.
 - **An agent wrote it.** The question is shown in full and as plain text. Links in it don't open.
 - **The same path as other cards.** `conversation.cards` carries these questions in `inbox`, which older
   apps ignore. An answer is a `conversation.answer` with a `QuestionRespond` command. Older apps keep

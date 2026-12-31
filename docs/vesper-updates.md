@@ -179,7 +179,7 @@ The installer discovers the paired iPad UDID and local Apple Development team, w
 
 ### When the iPad app cannot be renewed
 
-The updater tells you through the Phone inbox of the daemon on the release Mac, which alerts the companion phone, the iPad and the Mac. The notification itself says only to open Overseer. The inbox item names the reason, what to do and when the app expires.
+The updater tells you through the Phone inbox of the daemon on the release Mac, which alerts the companion phone, the iPad and the Mac. The notification and the inbox item name the reason, what to do and when the app expires.
 
 - An Apple account that Xcode no longer has is reported as soon as a build finds it, and once more when less than a day is left.
 - A build that fails for another reason is reported once it has kept failing for six hours with two days or less left, and once more when less than a day is left.

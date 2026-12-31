@@ -1,4 +1,10 @@
-import { withoutApparition, apparitionFallback, MEDIA_ENDING, mediaKind } from "@overseer/protocol";
+import {
+  withoutApparition,
+  apparitionFallback,
+  EDITABLE_TABLE_FENCE,
+  MEDIA_ENDING,
+  mediaKind,
+} from "@overseer/protocol";
 import { basename } from "node:path";
 import { fileURLToPath } from "node:url";
 import { fromMarkdown } from "mdast-util-from-markdown";
@@ -283,4 +289,74 @@ export function readAloudText(
     if (note) paragraphs.push(blocks(note.children));
   }
   return { text: paragraphs.filter(Boolean).join("\n\n"), leftOut };
+}
+
+/**
+ * A chat message as text alone, for a notification: every word that is shown, without the marks of
+ * the Markdown. Its lines stay, a list keeps its signs, and a row of a table is a line.
+ */
+export function plainText(text: string): string {
+  const source = withoutApparition(text);
+
+  const inline = (nodes: readonly MarkdownNode[]) => nodes.map(plain).join("");
+  const blocks = (nodes: readonly MarkdownNode[], between = "\n\n") =>
+    nodes
+      .map((node) => plain(node).trim())
+      .filter(Boolean)
+      .join(between);
+
+  function plain(node: MarkdownNode): string {
+    switch (node.type) {
+      case "definition":
+      case "footnoteReference":
+      case "thematicBreak":
+        return "";
+      // The chat shows the words between two tags, but no tag and no block of HTML.
+      case "html":
+        return /^<br\s*\/?>$/iu.test(node.value.trim()) ? "\n" : "";
+      case "break":
+        return "\n";
+      case "image":
+      case "imageReference":
+        return node.alt ?? "";
+      case "link":
+        return inline(node.children) || node.url;
+      case "inlineMath":
+        // Two amounts, as in "$5 and $10", look like one.
+        return source.slice(node.position!.start.offset, node.position!.end.offset);
+      case "code":
+        if (node.lang === EDITABLE_TABLE_FENCE) return plainText(node.value);
+        // The chat draws it.
+        return node.lang === "mermaid" ? "" : node.value;
+      case "table":
+        return node.children
+          .map((row) =>
+            row.children
+              // An empty cell stays, or what follows it would seem to be in its column.
+              .map((cell) => inline(cell.children).replace(/\s+/gu, " ").trim() || "–")
+              .join(" · "),
+          )
+          .join("\n");
+      case "list":
+        return node.children
+          .map((item, index) => {
+            const sign =
+              typeof item.checked === "boolean"
+                ? item.checked
+                  ? "☑"
+                  : "☐"
+                : node.ordered
+                  ? `${(node.start ?? 1) + index}.`
+                  : "•";
+            return `${sign} ${blocks(item.children, "\n").replaceAll("\n", "\n  ")}`;
+          })
+          .join("\n");
+      case "blockquote":
+      case "footnoteDefinition":
+        return blocks(node.children);
+      default:
+        return "children" in node ? inline(node.children) : "value" in node ? node.value : "";
+    }
+  }
+  return blocks(parseShown(source).children);
 }
