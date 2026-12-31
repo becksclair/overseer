@@ -10,6 +10,7 @@ import android.os.Handler;
 import android.os.Looper;
 import android.os.StrictMode;
 import android.os.SystemClock;
+import android.provider.MediaStore;
 import androidx.core.app.NotificationCompat;
 import com.getcapacitor.JSObject;
 import java.util.LinkedHashMap;
@@ -21,6 +22,7 @@ import java.util.concurrent.Executors;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import org.json.JSONArray;
+import org.json.JSONException;
 
 /**
  * Opens other apps for the owner, whichever part of Overseer was asked: the app, or a call from the
@@ -35,6 +37,8 @@ final class PhoneApps {
     private static final long REFUSED_WITHIN_MS = 1_000;
     /** The SDK does not name this class. */
     private static final String REFUSAL = "android.os.strictmode.BackgroundActivityLaunchViolation";
+
+    private static final int ACCEPTED_CHARS = 12_000;
 
     private static PhoneApps instance;
     /** While the app is in front, Android lets it open others. */
@@ -121,7 +125,10 @@ final class PhoneApps {
             switch (action.kind()) {
                 case "cancel_after_call_playback" -> finish.accept(cancelPlayback(sessionId, voiceCallId));
                 case "find_intents" -> findIntents(sessionId, action, current, finish);
-                case "run_intent" -> runIntent(sessionId, voiceCallId, action, finish);
+                case "run_intent" -> {
+                    if (action.intentRequest().android() == null) runIntent(sessionId, voiceCallId, action, finish);
+                    else runRequest(sessionId, voiceCallId, action, current, finish);
+                }
                 default -> open(action, finish);
             }
         } catch (ActivityNotFoundException | SecurityException error) {
@@ -140,10 +147,16 @@ final class PhoneApps {
         var request = action.intentRequest();
         intentDiscovery.execute(() -> {
             try {
-                var candidates = AndroidIntentCatalog.find(app, request.app(), request.query());
+                var pm = app.getPackageManager();
+                var apps = AndroidIntentCatalog.named(pm, request.app());
+                if (apps.isEmpty()) throw AndroidIntentCatalog.unknown(pm, request.app());
+                var candidates = AndroidIntentCatalog.find(app, apps, request.query());
+                var accepted = AndroidIntentCatalog.accepted(app, apps.keySet(), request.query());
                 main.post(() -> {
-                    if (current.getAsBoolean()) finish.accept(rememberIntents(sessionId, candidates));
+                    if (current.getAsBoolean()) finish.accept(accept(rememberIntents(sessionId, candidates), accepted));
                 });
+            } catch (AndroidRequest.Untaken unknown) {
+                main.post(() -> finish.accept(unknown.result()));
             } catch (Exception failure) {
                 main.post(() -> finish.accept(PhoneActions.unavailable("Could not read the app’s available actions.")));
             }
@@ -162,6 +175,48 @@ final class PhoneApps {
         }
         while (intentChoices.size() > 256) intentChoices.remove(intentChoices.keySet().iterator().next());
         return new JSObject().put("status", "intents").put("candidates", items);
+    }
+
+    /** As much as fits one reading. She is told of the rest, and can ask for something more specific. */
+    private static JSObject accept(JSObject found, List<AndroidIntentCatalog.Accepted> accepted) {
+        JSONArray shown = new JSONArray();
+        int room = ACCEPTED_CHARS;
+        for (var one : accepted) {
+            JSObject item = one.json();
+            room -= item.toString().length();
+            if (room < 0 && shown.length() > 0) break;
+            shown.put(item);
+        }
+        return found.put("accepts", shown).put("acceptsNotShown", accepted.size() - shown.length());
+    }
+
+    /** What she put in Android's own terms. The app that takes it is looked for off the main thread. */
+    private void runRequest(String sessionId, String voiceCallId, PhoneAction action, BooleanSupplier current,
+            Consumer<JSObject> finish) {
+        var request = action.intentRequest().android();
+        intentDiscovery.execute(() -> {
+            try {
+                var target = request.target(app);
+                main.post(() -> {
+                    if (!current.getAsBoolean()) return;
+                    try {
+                        start(sessionId, voiceCallId, action.id(), target.intent(), target.label(), result -> finish.accept(
+                            target.choosing() && "opened".equals(result.optString("status"))
+                                ? result.put("message", "Android asks the owner which app to use.") : result));
+                    } catch (RuntimeException refused) {
+                        finish.accept(refusedBecause(refused));
+                    }
+                });
+            } catch (AndroidRequest.Untaken untaken) {
+                main.post(() -> finish.accept(untaken.result()));
+            } catch (JSONException | RuntimeException refused) {
+                main.post(() -> finish.accept(refusedBecause(refused)));
+            }
+        });
+    }
+
+    private static JSObject refusedBecause(Exception refused) {
+        return PhoneActions.unavailable("Android refused it: " + refused.getMessage());
     }
 
     private void runIntent(String sessionId, String voiceCallId, PhoneAction action, Consumer<JSObject> finish) {
@@ -183,17 +238,24 @@ final class PhoneApps {
             finish.accept(PhoneActions.unavailable("The app no longer offers that action."));
             return;
         }
-        boolean playback = "play_from_search".equals(candidate.action());
+        start(sessionId, voiceCallId, action.id(), intent, candidate.label(), finish);
+    }
+
+    /** `label` names the app, if it is known which one. */
+    private void start(String sessionId, String voiceCallId, String requestId, Intent intent, String label,
+            Consumer<JSObject> finish) {
+        boolean playback = MediaStore.INTENT_ACTION_MEDIA_PLAY_FROM_SEARCH.equals(intent.getAction());
         var language = CallPersona.language(app);
-        String prefix = playback ? language.text("Play in ", "Reproducir en ", "Riproduci in ")
-            : language.text("Open ", "Abrir ", "Apri ");
-        var destination = new Destination(action.id(), intent, prefix + candidate.label());
+        String title = label == null ? language.text("Choose an app", "Elige una app", "Scegli un’app")
+            : (playback ? language.text("Play in ", "Reproducir en ", "Riproduci in ")
+                : language.text("Open ", "Abrir ", "Apri ")) + label;
+        var destination = new Destination(requestId, intent, title);
         if (!playback) launch(destination, "opened", finish);
         else if (voiceCallId == null) requestPlayback(destination, false, finish);
         else if (!voiceCallId.equals(AssistantVoice.runningCall()))
             finish.accept(PhoneActions.unavailable("The voice call is no longer active."));
         else {
-            pendingPlayback = new PendingPlayback(voiceCallId, sessionId, action.id(), intent, destination.title());
+            pendingPlayback = new PendingPlayback(voiceCallId, sessionId, requestId, intent, title);
             finish.accept(new JSObject().put("status", "after_call"));
         }
     }

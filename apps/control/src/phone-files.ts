@@ -154,6 +154,8 @@ const reference = z
   .transform((value) => (isPhoneFile(value) ? value.slice(SCHEME.length) : "").split("/"))
   .pipe(z.tuple([z.uuid(), z.string().regex(/^\d{1,16}$/u), z.string().regex(/^[\w-]{12}$/u)]))
   .transform(([device, id, fingerprint]) => ({ device, id: Number(id), fingerprint }));
+/** Which paired device has this file. */
+export const deviceOf = (file: string) => reference.safeParse(file).data?.device;
 const place = z
   .string()
   .transform((value) => value.split("|"))
@@ -238,6 +240,10 @@ export const saveToPhone = {
   validateRawArguments: true,
 } as const;
 export type SaveToPhone = z.infer<typeof saveToPhone.inputSchema>;
+/** What became of each file, with its reference if it is there. */
+export type SavedOnPhone = {
+  files: { saved: boolean | "unknown"; file?: string; why?: string }[];
+};
 /** All of them, for a list that has to name each. */
 export const phoneFileReadNames: ReadonlySet<string> = new Set([
   findPhoneFilesTool.name,
@@ -671,7 +677,7 @@ export class PhoneFiles {
           if (answer.kind === "saved") return { saved: true, ...this.#about(phone, answer.file) };
           return {
             name,
-            saved: "unknown",
+            saved: "unknown" as const,
             why: "The phone took the file but did not confirm that it saved it. find_phone_files can tell whether it is there.",
           };
         } catch (error) {

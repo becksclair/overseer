@@ -131,6 +131,39 @@ describe("operator phone tools", () => {
     ]);
   });
 
+  test("an app is asked for something in Android's own terms", async () => {
+    const { call, actions } = harness();
+    const run = (args: Record<string, unknown>) => call("run_android_intent", args);
+    const file = "phone-file:x/1/y";
+    for (const invalid of [
+      { action: "  ", candidateId: crypto.randomUUID() },
+      { action: "VIEW", candidateId: crypto.randomUUID() },
+      { action: "VIEW", query: "Song" },
+      { action: "VIEW", file, data: "geo:0,0" },
+      { data: "geo:0,0" },
+      { action: "VIEW", extras: { nested: { a: 1 } } },
+      { action: "VIEW", component: "example/.Private" },
+    ])
+      expect((await run(invalid)).isError).toBe(true);
+    expect(actions).toHaveLength(0);
+    const timer = {
+      action: "android.intent.action.SET_TIMER",
+      extras: {
+        "android.intent.extra.alarm.LENGTH": 600,
+        "android.intent.extra.alarm.SKIP_UI": true,
+      },
+    };
+    const asked = [
+      { action: "VIEW", data: "music://playlist/7", app: "Player" },
+      { action: "SEND", file, type: "application/pdf" },
+      timer,
+    ];
+    for (const one of asked) await run(one);
+    expect(actions.map(({ action }) => action)).toEqual(
+      asked.map((one) => Object.assign({ kind: "run_intent" }, one) as PhoneAction),
+    );
+  });
+
   test("a link is percent-encoded for the handset's strict URI parser without changing its target", async () => {
     const { call, actions } = harness();
     await call("open_link", { url: "https://fonts.googleapis.com/css2?family=Roboto|Lato" });
