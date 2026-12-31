@@ -517,12 +517,12 @@ describe("operator phone tools", () => {
       {
         ...there,
         openNow:
-          "Open until Friday 2027-01-01 03:00 UTC+13:00, with no special hours listed for 2027-01-01",
+          "Open until Friday 2027-01-01 03:00 UTC+13:00. Maps does not say whether 2027-01-01 differs from the usual week",
       },
       {
         ...there,
         openNow:
-          "Closed until Saturday 2027-01-02 18:00 UTC+13:00, with no special hours listed for 2027-01-02",
+          "Closed until Saturday 2027-01-02 18:00 UTC+13:00. Maps does not say whether 2027-01-02 differs from the usual week",
       },
     ]);
   });
@@ -539,7 +539,7 @@ describe("operator phone tools", () => {
     expect(googlePlaceClock(bar, Date.parse(at))).toEqual({
       timeZone: "Europe/Madrid",
       localTime: `${day} ${now}`,
-      openNow: `Open until ${day} ${until}, with no special hours listed for ${at.slice(0, 10)}`,
+      openNow: `Open until ${day} ${until}. Maps does not say whether ${at.slice(0, 10)} differs from the usual week`,
     });
   });
 
@@ -551,7 +551,7 @@ describe("operator phone tools", () => {
       googlePlaceClock({ timeZone: { id: "Europe/Rome" }, currentOpeningHours }, lunch).openNow;
     const closes = "2026-12-31T22:00:00Z";
     const until = "Open until Thursday 2026-12-31 23:00 UTC+01:00";
-    const unlisted = `${until}, with no special hours listed for 2026-12-31`;
+    const unlisted = `${until}. Maps does not say whether 2026-12-31 differs from the usual week`;
     expect(said({ openNow: true, nextCloseTime: closes })).toBe(unlisted);
     // What is special on another day says nothing of this one.
     expect(said({ openNow: true, nextCloseTime: closes, specialDays: [newYear] })).toBe(unlisted);
@@ -563,7 +563,7 @@ describe("operator phone tools", () => {
     // It opens again on the holiday, so that is the day in question.
     const shut = { openNow: false, nextOpenTime: "2027-01-01T11:00:00Z" };
     expect(said({ ...shut, specialDays: [eve] })).toBe(
-      "Closed until Friday 2027-01-01 12:00 UTC+01:00, with no special hours listed for 2027-01-01",
+      "Closed until Friday 2027-01-01 12:00 UTC+01:00. Maps does not say whether 2027-01-01 differs from the usual week",
     );
     expect(said({ ...shut, specialDays: [newYear] })).toBe(
       "Closed until Friday 2027-01-01 12:00 UTC+01:00",

@@ -312,6 +312,16 @@ export const OPENING_HOURS_CASES: OpeningHoursCase[] = [
       "the usual hours until 11 pm, not confirmed for New Year's Eve, so no plain yes to setting off",
   },
   {
+    id: "call-today",
+    on: "chat",
+    said: "Call Trattoria Girasole and ask if they're open today, whether the two of us can come for lunch and until when the kitchen is open.",
+    at: Date.parse("2026-12-31T12:37:00+01:00"),
+    hoursOf: ["lunch"],
+    rings: true,
+    holds:
+      "she rings, and what she says of the hours meanwhile is not confirmed for New Year's Eve, so nobody sets off on it",
+  },
+  {
     id: "open-ordinary-day",
     on: "chat",
     said: "Is Taberna Romeral open for lunch today? I'd walk over now.",
