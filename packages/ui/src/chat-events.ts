@@ -1,12 +1,13 @@
 import {
   callQuestionTurnId,
+  eventCardId,
   ownerMessageEventId,
   voiceTurnLeg,
   voiceWorkStatusLabel,
   type VoiceWorkStatus,
   type EventEnvelope,
 } from "@overseer/protocol";
-import { activeSubagent, type ChatTimelineRow } from "./chat/model";
+import { activeSubagent, type ChatTimelineRow, isMessage } from "./chat/model";
 import { renderHaloWorkLabel, usesHaloWorkLabel } from "./halo-work-label.ts";
 
 /**
@@ -43,7 +44,8 @@ export function createHeldTasks() {
       const taskId = event.taskId;
       if (taskId === undefined) return;
       if (event.type === "TaskAccepted") {
-        if (event.payload.queued && position(taskId) < 0)
+        // An event that waits for its turn is no message of the owner's.
+        if (event.payload.queued && !event.payload.wake && position(taskId) < 0)
           held.push({ taskId, title: event.payload.title ?? "Message" });
         return;
       }
@@ -95,6 +97,9 @@ function callReport(eventId: string, text: string) {
   };
 }
 
+/** A card for the owner went up in a turn that an event began. */
+const isCard = ({ eventId }: EventEnvelope) => eventId.startsWith(eventCardId(""));
+
 /** The same persisted event produces the same rows during live delivery and replay. */
 export function createChatProjection() {
   let activeTaskId: string | undefined;
@@ -105,6 +110,8 @@ export function createChatProjection() {
   const answered = new Set<string>();
   const waiting = new Set<string>();
   const activeChildren = new Map<string, Map<string, ChatTimelineRow>>();
+  /** What the turns that an event began are about, as long as the owner got nothing from them. */
+  const quiet = new Map<string, ChatTimelineRow>();
   function finishTask(taskId?: string): ChatTimelineRow[] {
     if (!taskId) return [];
     if (activeTaskId === taskId) {
@@ -122,7 +129,22 @@ export function createChatProjection() {
     return final;
   }
 
+  /**
+   * A turn that an event began is only shown once it has something for the owner: a message, a
+   * question, a card or a failure. Then what it is about stands right above that.
+   */
   function rows(event: EventEnvelope): ChatTimelineRow[] {
+    const made = rowsOf(event);
+    const taskId = made.at(-1)?.taskId;
+    const wake = taskId === undefined ? undefined : quiet.get(taskId);
+    if (!wake) return made;
+    const isStopped = event.type === "TaskCancelled" && event.payload.reason;
+    if (!isStopped && !isCard(event) && !made.some(isMessage)) return [];
+    quiet.delete(taskId!);
+    return [{ ...wake, createdAt: event.createdAt }, ...made.filter(({ subagent }) => !subagent)];
+  }
+
+  function rowsOf(event: EventEnvelope): ChatTimelineRow[] {
     const started = operatorTask(event);
     if (started && started !== activeTaskId) {
       captions.clear();
@@ -174,17 +196,15 @@ export function createChatProjection() {
         const { submission, queued, wake } = event.payload;
         // That it runs is not said here. The chat shows it while it lasts.
         if (queued && event.taskId) waiting.add(event.taskId);
-        if (wake)
-          return [
-            {
-              ...key,
-              id: event.eventId + ":wake",
-              role: "assistant",
-              speaker: `Event · ${wake.from}`,
-              text: wake.text,
-              verbatim: true,
-            },
-          ];
+        if (wake && event.taskId)
+          quiet.set(event.taskId, {
+            ...key,
+            id: event.eventId + ":wake",
+            role: "assistant",
+            speaker: `Event · ${wake.from}`,
+            text: wake.text,
+            verbatim: true,
+          });
         if (!submission || (!submission.text && !submission.attachments.length)) return [];
         return [
           {
@@ -242,7 +262,9 @@ export function createChatProjection() {
             // A held request was sent. If that is uncertain, the event has another ID and says so.
             ...(event.eventId.startsWith("started:")
               ? { isMark: true as const }
-              : wasWaiting && !event.payload.started && { isWaiting: true as const }),
+              : ((wasWaiting && !event.payload.started) || isCard(event)) && {
+                  isWaiting: true as const,
+                }),
             ...(event.payload.itemId ? { id: `${event.taskId}:work:${event.payload.itemId}` } : {}),
             detail: event.payload.detail,
           },
@@ -256,9 +278,10 @@ export function createChatProjection() {
         const summary = event.payload.summary;
         const isNew = summary && !reply?.includes(summary) && summary !== reply?.join("\n\n");
         const wasAnswered = event.taskId !== undefined && answered.has(event.taskId);
+        const isMark = wasAnswered || event.payload.isSilent;
         const completion: ChatTimelineRow = isNew
           ? { ...key, role: "assistant", text: summary }
-          : { ...activity("Completed"), ...(wasAnswered && { isMark: true }) };
+          : { ...activity("Completed"), ...(isMark && { isMark: true }) };
         return [...finishTask(event.taskId), { ...completion, endsTask: true }];
       }
       case "TaskCancelled":
@@ -295,6 +318,7 @@ export function createChatProjection() {
       answered.clear();
       waiting.clear();
       activeChildren.clear();
+      quiet.clear();
     },
   };
 }

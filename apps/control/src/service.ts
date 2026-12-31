@@ -7664,8 +7664,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
             const tasks = ledger
               .queuedTaskDispatches()
               .filter(
-                ({ sessionId, taskId }) =>
-                  sessionId === init.sessionId && !awaitsAnswer.has(taskId),
+                ({ sessionId, taskId, wake }) =>
+                  sessionId === init.sessionId && !wake && !awaitsAnswer.has(taskId),
               )
               .map(({ taskId, instruction }) => ({ taskId, title: requestTitle(instruction) }));
             if (tasks.length) socket.send(JSON.stringify({ type: "waiting_tasks", tasks }));

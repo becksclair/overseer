@@ -343,6 +343,7 @@ import {
   type UnconnectedModel,
   OPENAI_OUT_OF_CREDITS,
   type VoiceTrouble,
+  eventCardId,
   isParkedQuestionId,
   newParkedQuestionId,
 } from "@overseer/protocol";
@@ -8643,6 +8644,29 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     },
   });
 
+  /** The chat shows an event above the card that came of it, also when it is read again later. */
+  function noteEventCards(sessionId: string) {
+    if (closing) return;
+    for (const { slot } of allLines) {
+      const { task } = slot;
+      if (!task?.wake || task.sessionId !== sessionId) continue;
+      const eventId = eventCardId(task.commandId);
+      // A question is an event of its own.
+      const hasCard = () =>
+        service
+          .waitingCards(sessionId)
+          .some((card) => card.taskId === task.taskId && card.waitsFor === "approval");
+      if (ledger.hasEvent(eventId) || !hasCard()) continue;
+      append(task, {
+        eventId,
+        source: "operator",
+        ingestionPolicy: "eligible",
+        type: "TaskProgress",
+        payload: { message: controlPrompts(sessionLocale(sessionId)).waitsForCard },
+      });
+    }
+  }
+
   /** What she writes to the owner by herself once work has ended. */
   const ownPosts = new OwnPosts({
     ...(options.codingWorkers?.answerQuestion && {
@@ -12176,6 +12200,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       onCardsChanged(sessionId) {
         // Work that has ended does not wait with a card, whichever of them came first.
         drainSoon();
+        queueMicrotask(() => noteEventCards(sessionId));
         moveCards(sessionId);
       },
       showFiles,

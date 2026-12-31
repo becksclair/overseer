@@ -25,6 +25,8 @@ import {
   startCodexSseFixture,
 } from "../packages/brain-operator/src/testing/codex-sse-fixture.ts";
 import { freePort, until } from "../packages/test-support/src/index.ts";
+import { createChatProjection } from "../packages/ui/src/chat-events.ts";
+import { readable } from "../packages/ui/src/chat/model.ts";
 import { operatorHealth, publishedToken } from "./smoke-offline-startup.ts";
 
 const LETTER = `Dear Kate, ${"the ferns need care. ".repeat(4_700)}Did you water them?`;
@@ -366,6 +368,16 @@ const turns = () =>
       (SELECT envelope_json ->> '$.payload.text' FROM session_events
         WHERE envelope_json ->> '$.taskId' = task AND event_type = 'AssistantTurnFinal') AS said
     FROM began ORDER BY created_at`);
+/** What a chat that reads it all again shows of these turns, work lines included. */
+function shownInChat() {
+  const projection = createChatProjection();
+  const rows = inLedger<{ event: string }>(
+    "SELECT envelope_json AS event FROM session_events WHERE session_id = 'desk' ORDER BY sequence",
+  ).flatMap(({ event }) => projection.rows(JSON.parse(event)));
+  return readable(rows.map((row) => Object.assign(row, { id: row.id! }))).map(
+    (row) => row.speaker ?? row.text,
+  );
+}
 const ended = (count: number, what: string) =>
   until(() => turns().filter(({ end }) => end).length >= count, what);
 function check(what: string, isTrue: boolean, found?: unknown) {
@@ -417,6 +429,12 @@ async function withStandIns() {
   await apps.send("whatsapp.send_failed", "failed-1", { proposal_id: "draft" });
   await ended(3, "the turn for the failed message");
   check("a failed WhatsApp message wakes her too", woken.at(-1)!.includes("send_failed"));
+  const shown = shownInChat();
+  check(
+    "the chat shows the mail above her message, and nothing of the turns without one",
+    shown.length === 2 && shown[0]!.startsWith("Event · ") && shown[1] === REPLY,
+    shown,
+  );
 
   await apps.send("inbox", "mail-2", { mailbox: "kate", from: "kit", n: 2 });
   daemon!.kill("SIGKILL");

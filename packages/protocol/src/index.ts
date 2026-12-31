@@ -725,6 +725,7 @@ export {
   phoneInboxPrioritySchema,
   callOutcomeTurnId,
   callQuestionTurnId,
+  eventCardId,
   alertedCard,
   askedCard,
   codingQuestionKey,

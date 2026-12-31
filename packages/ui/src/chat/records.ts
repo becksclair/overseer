@@ -107,8 +107,9 @@ export function createRecords() {
       for (const entry of entries.values()) {
         if (entry.row.sessionId !== sessionId || !isReadable(entry.row.id)) continue;
         const covers = sequence !== undefined && entry.first <= sequence && sequence <= entry.last;
-        // A row of work can span many events, among them some that made a row of their own.
-        if (covers && (!exact || entry.last - entry.first < exact.last - exact.first))
+        // A row of work can span many events, among them some that made a row of their own. What an
+        // event says is the last row that it made.
+        if (covers && (!exact || entry.last - entry.first <= exact.last - exact.first))
           exact = entry;
         if (!closest || Math.abs(entry.at - place.at) < Math.abs(closest.at - place.at))
           closest = entry;

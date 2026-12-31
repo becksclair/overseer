@@ -1,11 +1,17 @@
 import { beforeEach, expect, test } from "bun:test";
-import { parseEditableMarkdownTable, voiceTurnId, type SessionCall } from "@overseer/protocol";
+import {
+  type EventEnvelope,
+  eventCardId,
+  parseEditableMarkdownTable,
+  type SessionCall,
+  voiceTurnId,
+} from "@overseer/protocol";
 import { ownClock } from "@overseer/test-support/clock";
 import { recordRoots } from "../component-fixture.ts";
 import type { TableEdits } from "../table-edits.ts";
 import type { Saved } from "./history.ts";
 import { createFakeConversation, refusal } from "./conversation-fixture.ts";
-import { entriesSince, isMessage, withCallCards, type WorkElsewhere } from "./model.ts";
+import { entriesSince, isMessage, readable, withCallCards, type WorkElsewhere } from "./model.ts";
 import { createConversation, type ConversationOptions, type Reach } from "./conversation.ts";
 
 const roots = recordRoots();
@@ -315,6 +321,53 @@ test("work of another device says where it waits, until it is over", async () =>
   await calm();
   expect(lines().slice(-1)).toEqual(["working on Studio: Book the ferry"]);
 });
+
+/** Every row, also those of work that are no messages. */
+const everyRow = () => readable(roots.lastElement().props.rows).map(({ text }) => text);
+
+test.each(["phone", "mac"])(
+  "events of apps on the %s leave nothing unless she has something to say, live and read anew",
+  async (leg) => {
+    const { daemon, conversation } = setup();
+    daemon.listen(conversation.message);
+    daemon.ask("phone", "Hello", "Hi");
+    await conversation.open();
+    await conversation.connected("phone");
+    const add = (type: EventEnvelope["type"], payload: unknown, taskId: string, extra = {}) => {
+      const event = daemon.add(leg, type, payload, { taskId, ...extra });
+      if (leg === "phone") conversation.event(event);
+    };
+    const begins = (taskId: string) => {
+      const wake = { from: "WhatsApp", text: taskId };
+      add("TaskAccepted", { title: `An event: ${taskId}`, queued: true, wake }, taskId);
+      add("TaskProgress", { message: "Sent to Brain", started: true }, taskId);
+      add("TaskProgress", { message: "read_mail", itemId: "call" }, taskId);
+    };
+    const before = everyRow();
+
+    begins("Quiet");
+    await calm();
+    expect([everyRow(), lines()]).toEqual([before, before]);
+    add("TaskCompleted", { isSilent: true }, "Quiet");
+    begins("Lunch");
+    // What they write meanwhile is not between the event and what she says to it.
+    for (const event of daemon.ask("phone", "And?", "Nothing yet")) conversation.event(event);
+    add("AssistantTurnFinal", { turnId: "said", text: "Ilo asks about lunch." }, "Lunch");
+    add("TaskCompleted", {}, "Lunch");
+    begins("Nora");
+    add("TaskProgress", { message: "Waits" }, "Nora", { eventId: eventCardId("nora") });
+    add("TaskCompleted", { isSilent: true }, "Nora");
+    await calm();
+    const messages = ["And?", "Nothing yet", "Lunch", "Ilo asks about lunch.", "Nora"];
+    const live = everyRow();
+    expect(live).toEqual([...before, ...messages]);
+
+    const again = setup({ daemon });
+    await again.conversation.open();
+    await calm();
+    expect(everyRow()).toEqual(live);
+  },
+);
 
 test("work is on this device only if that is certain, and not because of a name", async () => {
   const { daemon, conversation } = setup();

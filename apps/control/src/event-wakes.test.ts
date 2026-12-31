@@ -4,6 +4,7 @@
  */
 import { expect, test } from "bun:test";
 import type { OperatorToolBinding } from "@overseer/operator-contract";
+import { eventCardId } from "@overseer/protocol";
 import { stoppedClock } from "@overseer/test-support/clock";
 import { onCleanup, outcomes, useBrainDaemon } from "./brain-driver-daemon.ts";
 import { count, MAC, session } from "./chat-lane-fixture.ts";
@@ -355,6 +356,12 @@ test("an event is no word of the owner's, so a message to a person still needs t
   const [{ taskId } = { taskId: "" }] = wakes();
   const words = work.ledger.database.query("SELECT 1 FROM owner_words WHERE task_id = ?");
   expect(words.get(taskId)).toBeNull();
+  // The chat can tell from the ledger that a card came of it, and hears so only once.
+  const notes = () =>
+    work.ledger.replay(MAC, 0).events.filter(({ eventId }) => eventId.startsWith(eventCardId("")));
+  await clock.until(() => notes().length > 0);
+  await clock.pass(120_000);
+  expect(notes()).toEqual([expect.objectContaining({ taskId, type: "TaskProgress" })]);
 });
 
 test("a WhatsApp message wakes her with its words, once however often its chat is announced", async () => {
