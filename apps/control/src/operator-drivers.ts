@@ -169,8 +169,6 @@ export function brainForegroundPrompt(
     createHash("sha256").update(operator, "utf8").digest("hex") !== persona?.hashes?.operator
   )
     throw new Error("The session's persona snapshot has no valid operator projection");
-  // Never private owner rules, procedure discovery or general plugin discovery on such a call. How the
-  // owner's own Kate works for her is nothing for a caller either.
   if (options?.trustTier === "external_phone")
     return [
       options.externalPhoneContext ?? PHONE_WORK.role,

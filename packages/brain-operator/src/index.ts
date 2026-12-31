@@ -2588,7 +2588,10 @@ class BrainOperator implements OperatorContract {
           attachments,
           tools: runTools,
           reading,
-          ...(effectiveTrustTier === "owner" && standingInstructions && { standingInstructions }),
+          ...(standingInstructions &&
+            (effectiveTrustTier === "owner" || dispatchTrustTier === "external_phone") && {
+              standingInstructions,
+            }),
           ...(effectiveTrustTier === "owner" && isChat && { isChat }),
           effort,
           ...(skillOverride && { skillOverride }),
@@ -4016,7 +4019,7 @@ class BrainOperator implements OperatorContract {
   // transcript keep the original message, including during an overflow retry.
   #withDialogue(model: Model<any>, context: Parameters<MutableModels["streamSimple"]>[1]) {
     const rules = this.#standingInstructions?.();
-    if (rules && this.#deps.describeSaves)
+    if (rules && this.#trustTier === "owner" && this.#deps.describeSaves)
       context = { ...context, messages: withSaves(context.messages, this.#deps.describeSaves) };
     // GPT doubts a trace in the owner's role. Other models get it there, where its text says whose
     // it is: Claude's adapter would move a system message behind the next request.

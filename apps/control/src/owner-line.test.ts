@@ -956,13 +956,46 @@ test("on an unlocked line, the call and its work read the rules in the same time
   expect(at.work.requests[0]!.text).toContain(saved);
 });
 
-test.each([
-  ["a line that is still locked", line.callerNumber],
-  ["another caller", "+12025550177"],
-])("%s gets no standing rules", async (_who, from) => {
+test("on another caller's line the voice and the work get the current list, even when cleared", async () => {
+  const { calls, work, ask, finished } = await setup({
+    from: "+12025550177",
+    unlock: false,
+    before: (started) => saveRule(started, RULE),
+  });
+  const { updates } = listenTo({ calls });
+  expect(calls.created[0]!.persona.effectiveLiveInstructions).toContain(RULE);
+  const checkWork = async () => {
+    const before = finished();
+    await ask("Check the crossing.", []);
+    await until(() => finished() > before);
+    return work.requests.at(-1)!.text;
+  };
+  expect(await checkWork()).toContain(RULE);
+
+  const newer = "Give ferry times by arrival.";
+  await saveRule(work, newer);
+  expect(updates.at(-1)!.text).toContain(newer);
+  expect(updates.at(-1)!.text).not.toContain(RULE);
+  const next = await checkWork();
+  expect(next).toContain(newer);
+  expect(next).not.toContain(RULE);
+
+  const { id, revision } = work.ledger.standingInstructions.list()[0]!;
+  const response = await fetch(
+    `http://127.0.0.1:${work.runtime.port}/v1/settings/standing-instructions`,
+    {
+      method: "PUT",
+      body: JSON.stringify({ action: "delete", id, revision }),
+    },
+  );
+  expect(response.ok).toBe(true);
+  expect(updates.at(-1)!.text).toEndWith("\n[]");
+  expect(await checkWork()).not.toContain(newer);
+});
+
+test("a line that is still locked gets no standing rules", async () => {
   const { calls, work, say } = await setup({
     unlock: false,
-    from,
     before: (started) => saveRule(started, RULE),
   });
   const { given } = listenTo({ calls });
