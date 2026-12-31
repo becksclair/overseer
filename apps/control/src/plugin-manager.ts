@@ -50,8 +50,9 @@ import {
   PortableMcpScopeReviewRequired,
   portableMcpGrants,
   PluginOAuthCallbackRegistry,
+  PortableMcpCallbackRefusedError,
+  PortableMcpOutageError,
   startPortableMcpOAuthConnect,
-  type ExternalOAuthCallback,
   type OAuthConnectSession,
 } from "./portable-mcp-oauth.ts";
 import type { ApprovedSender } from "./plugin-approvals.ts";
@@ -171,6 +172,9 @@ export type PluginManagerOptions = {
    * busy. The desktop app gives up on an install after a minute.
    */
   backgroundWorkMs?: number;
+  /** The daemon's public address, where a sign-in can finish on any device. */
+  oauthInternetOrigin?: string;
+  /** Its address in the tailnet, for providers that do not take the public one. */
   oauthCallbackOrigin?: string;
   resolveOAuthCallbackOrigin?: () => Promise<string | undefined> | string | undefined;
 };
@@ -423,6 +427,10 @@ export class PluginManager {
           .slice(0, 256)
           .map((t) => t.name.slice(0, 160))
           .filter(Boolean);
+        const unreachable = this.options.pool.unreachable({
+          plugin: pkg.name,
+          server: server.name,
+        });
         const declaredSecretRefs = declaredSecretReferencesForServer(server.declaration);
         const allowedForServer = new Set(allowedRefsByServer[`${pkg.name}/${server.name}`] ?? []);
         const allowedSecretRefs = declaredSecretRefs.filter((ref) => allowedForServer.has(ref));
@@ -453,6 +461,7 @@ export class PluginManager {
           ...(declaredSecretRefs.length > 0 ? { secretReferences: declaredSecretRefs } : {}),
           ...(allowedSecretRefs.length > 0 ? { allowedSecretReferences: allowedSecretRefs } : {}),
           ...(lastError ? { lastError } : {}),
+          ...(unreachable ? { unreachable } : {}),
         });
       }
 
@@ -940,14 +949,15 @@ export class PluginManager {
   }
 
   /**
-   * Refetch the saved tools of remote servers, which can change without a new plugin version.
-   * Servers without a saved list load it on first use. Returns the plugins that were busy.
+   * Refetch the saved tools of remote servers, which can change without a new plugin version, and
+   * the first list of those the owner has signed in to or that could not be reached for it. Other
+   * servers without a saved list load it on first use. Returns the plugins that were busy.
    */
   async refreshTools(
     options: { only?: ReadonlySet<string>; signal?: AbortSignal } = {},
   ): Promise<string[]> {
     this.#assertOpen();
-    const { pool } = this.options;
+    const { pool, stateDirectory } = this.options;
     const { plugins } = await discoverPortablePluginPackages(this.#rootsForDiscovery());
     const busy: string[] = [];
     let changed = false;
@@ -956,7 +966,12 @@ export class PluginManager {
         if (options.only && !options.only.has(plugin)) return;
         for (const { name: server, declaration } of components.mcpServers) {
           const id = { plugin, server };
-          if (declaration.type !== "streamable-http" || !pool.getCachedTools(id)) continue;
+          if (declaration.type !== "streamable-http") continue;
+          if (!pool.getCachedTools(id) && !pool.unreachable(id)) {
+            const url = new URL(declaration.url).href;
+            const signIn = await readPortableMcpSignIn(stateDirectory, id, url, false);
+            if (signIn.status !== "connected") continue;
+          }
           // A subagent between two calls still relies on its session with the server.
           if (this.#busyReason(plugin)) return void busy.push(plugin);
           try {
@@ -1163,32 +1178,13 @@ export class PluginManager {
       );
     }
 
-    let externalCallback: ExternalOAuthCallback | undefined;
-    const rawCallbackOrigin =
-      this.options.oauthCallbackOrigin ??
-      (await Promise.resolve()
-        .then(() => this.options.resolveOAuthCallbackOrigin?.())
-        .catch(() => undefined));
-    if (!isCurrent()) {
-      releaseAttemptAbort();
-      throw new PluginManagerError(
-        "conflict",
-        "OAuth sign-in was superseded or cancelled before starting.",
-        409,
-      );
-    }
-    const callbackUrl = normalizeOAuthCallbackUrl(rawCallbackOrigin);
-    if (callbackUrl) {
-      externalCallback = this.#oauthCallbacks.forRedirectUrl(callbackUrl);
-    }
-
-    let session: OAuthConnectSession;
-    try {
-      session = await startPortableMcpOAuthConnect({
+    const { url: serverUrl, oauth } = resolved.target;
+    const connect = (callbackUrl: string | undefined) =>
+      startPortableMcpOAuthConnect({
         stateDirectory: this.options.stateDirectory,
         id: { plugin: request.plugin, server: request.server },
-        serverUrl: resolved.target.url,
-        oauth: resolved.target.oauth,
+        serverUrl,
+        oauth,
         readOnly: request.readOnly,
         scopeApproval: request.scopeApproval,
         scopeDecline: request.scopeDecline,
@@ -1196,8 +1192,43 @@ export class PluginManager {
         timeoutMs: this.options.oauthTimeoutMs,
         signal: attemptAbort.signal,
         fetchFn: this.options.fetchFn,
-        externalCallback,
+        externalCallback: callbackUrl
+          ? this.#oauthCallbacks.forRedirectUrl(callbackUrl)
+          : undefined,
       });
+    const tailnetCallback = async () => {
+      const origin =
+        this.options.oauthCallbackOrigin ??
+        (await Promise.resolve()
+          .then(() => this.options.resolveOAuthCallbackOrigin?.())
+          .catch(() => undefined));
+      if (!isCurrent())
+        throw new PluginManagerError(
+          "conflict",
+          "OAuth sign-in was superseded or cancelled before starting.",
+          409,
+        );
+      return normalizeOAuthCallbackUrl(origin);
+    };
+    // The provider of a client that was registered in advance only knows the address given there.
+    const isRegistered =
+      oauth?.client?.mode === "cimd" || (oauth?.client?.mode === "static" && oauth.client.clientId);
+    const internetCallback = isRegistered
+      ? undefined
+      : normalizeOAuthCallbackUrl(this.options.oauthInternetOrigin);
+
+    let session: OAuthConnectSession;
+    try {
+      session = internetCallback
+        ? await connect(internetCallback).catch(async (refusal: unknown) => {
+            const other =
+              refusal instanceof PortableMcpCallbackRefusedError && (await tailnetCallback());
+            if (!other) throw refusal;
+            return connect(other).catch((error: unknown) => {
+              throw error instanceof PortableMcpCallbackRefusedError ? refusal : error;
+            });
+          })
+        : await connect(await tailnetCallback());
     } catch (error) {
       releaseAttemptAbort();
       if (isCurrent() && error instanceof PortableMcpScopeReviewRequired) {
@@ -1210,7 +1241,7 @@ export class PluginManager {
       }
       const wrapped = this.#wrapError(error, 502);
       if (isCurrent()) {
-        this.#lastErrors.set(key, wrapped.message.slice(0, 300));
+        this.#noteFailedSignIn(request, error, wrapped.message.slice(0, 300));
         void this.#emitChange().catch(() => undefined);
       }
       throw wrapped;
@@ -1237,6 +1268,8 @@ export class PluginManager {
       };
     }
 
+    // There is a sign-in page, so what was down before has answered.
+    this.options.pool.noteReach(request);
     const connectId = randomUUID();
     const entry: PendingOAuthEntry = {
       connectId,
@@ -1261,7 +1294,7 @@ export class PluginManager {
         if (!isCurrent() || this.#pendingOAuth.get(key)?.connectId !== connectId) return;
         this.#pendingOAuth.delete(key);
         const msg = error instanceof Error ? error.message : "OAuth sign-in did not complete.";
-        this.#lastErrors.set(key, sanitizeBriefText(msg, 300));
+        this.#noteFailedSignIn(request, error, sanitizeBriefText(msg, 300));
         await this.#emitChange().catch(() => undefined);
       },
     );
@@ -1274,6 +1307,12 @@ export class PluginManager {
       connectId,
       callbackHost: session.callbackHost ?? "127.0.0.1",
     };
+  }
+
+  /** An outage is shown until the server is reached again, any other failure until the next sign-in. */
+  #noteFailedSignIn(id: { plugin: string; server: string }, error: unknown, message: string): void {
+    if (error instanceof PortableMcpOutageError) this.options.pool.noteReach(id, error.because);
+    else this.#lastErrors.set(serverKey(id.plugin, id.server), message);
   }
 
   handleOAuthCallback(url: URL): Promise<Response> {

@@ -97,6 +97,8 @@ function startMockOAuthServer(options: MockOAuthOptions = {}) {
         if (!clients.has(clientId) || method !== "S256" || !challenge) {
           return new Response("invalid_request", { status: 400 });
         }
+        if (!clients.get(clientId)?.redirectUris.includes(redirectUri))
+          return new Response("redirect_uri mismatch", { status: 400 });
         const code = `code-${codes.size + 1}`;
         codes.set(code, { challenge, clientId, redirectUri, scope });
         const callback = new URL(redirectUri);
@@ -415,7 +417,9 @@ test("external HTTPS callback surfaces token exchange failure and authorization 
     const cbResp = await registry.handleCallback(cbUrl);
     expect(cbResp.status).toBe(400);
     expect(await cbResp.text()).toContain("Authorization did not complete");
-    await expect(failingSession.waitForCompletion()).rejects.toThrow();
+    await expect(failingSession.waitForCompletion()).rejects.toThrow(
+      "You approved the sign-in, but the sign-in service did not complete it (forced_failure)",
+    );
 
     const retryAfterFail = await registry.handleCallback(cbUrl);
     expect(retryAfterFail.status).toBe(400);
@@ -435,7 +439,9 @@ test("external HTTPS callback surfaces token exchange failure and authorization 
       ),
     );
     expect(denyResp.status).toBe(400);
-    await expect(deniedSession.waitForCompletion()).rejects.toThrow("access_denied");
+    await expect(deniedSession.waitForCompletion()).rejects.toThrow(
+      "The sign-in was not approved (access_denied). Try again.",
+    );
 
     const replayAfterDeny = await registry.handleCallback(
       new URL(
@@ -791,12 +797,13 @@ describe.each([
     expect(late.refreshed).toEqual(["refresh-1"]);
   });
 
-  test("changes nothing while the owner is signing in again", async () => {
+  test("belongs to the sign-in that stands until the owner has signed in again", async () => {
     using late = await heldRenewal(refused);
     const session = await late.connect();
-    const stored = late.stored();
-    expect(await late.answer()).toBeInstanceOf(PortableMcpAuthRequiredError);
-    expect(late.stored()).toEqual(stored);
+    const answer = await late.answer();
+    if (refused) expect(answer).toBeInstanceOf(PortableMcpAuthRequiredError);
+    else expect(answer).toBe(200);
+    expect((await late.tokens())?.access_token).toBe(refused ? undefined : "late");
     await approve(session);
     expect(await late.tokens()).toMatchObject({ access_token: "access-2" });
   });
@@ -1177,3 +1184,93 @@ test.each([
     }
   },
 );
+
+test("a sign-in that starts while the server is down says so", async () => {
+  const down = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch: () => new Response("<html>origin is unregistered</html>", { status: 530 }),
+  });
+  const stateDirectory = mkdtempSync(join(tmpdir(), "overseer-oauth-down-"));
+  try {
+    await expect(
+      startPortableMcpOAuthConnect({
+        stateDirectory,
+        id: { plugin: "media-mcp", server: "media" },
+        serverUrl: `http://127.0.0.1:${down.port}/mcp`,
+        oauth: { type: "oauth", client: { mode: "dcr" } },
+      }),
+    ).rejects.toThrow(
+      "Could not start the sign-in. Its address answers, but the server behind it is down (error 530).",
+    );
+  } finally {
+    await down.stop(true);
+    rmSync(stateDirectory, { recursive: true, force: true });
+  }
+});
+
+/** Opens the sign-in page, approves, and follows the browser back to the daemon. */
+async function approveAt(registry: PluginOAuthCallbackRegistry, session: OAuthConnectSession) {
+  const page = await fetch(session.authorizationUrl!, { redirect: "manual" });
+  expect(page.status).toBe(302);
+  const back = new URL(page.headers.get("location")!);
+  expect((await registry.handleCallback(back)).status).toBe(200);
+  await session.waitForCompletion();
+  return `${back.origin}${back.pathname}`;
+}
+
+describe("once the daemon has another address", () => {
+  const id = { plugin: "media-mcp", server: "media" };
+  const oauth = { type: "oauth" as const, client: { mode: "dcr" as const } };
+  const tailnet = "https://computer.example.ts.net/v1/plugins/oauth/callback";
+  const internet = "https://overseer.example.com/v1/plugins/oauth/callback";
+
+  async function signedInOverTailnet(options: MockOAuthOptions = {}) {
+    const server = startMockOAuthServer(options);
+    const stateDirectory = mkdtempSync(join(tmpdir(), "overseer-oauth-moved-"));
+    const registry = new PluginOAuthCallbackRegistry();
+    const connect = (redirectUrl: string, force = false) =>
+      startPortableMcpOAuthConnect({
+        stateDirectory,
+        id,
+        serverUrl: server.mcpUrl,
+        oauth,
+        force,
+        externalCallback: registry.forRedirectUrl(redirectUrl),
+      });
+    await approveAt(registry, await connect(tailnet));
+    return {
+      connect,
+      approve: (session: OAuthConnectSession) => approveAt(registry, session),
+      tokens: () =>
+        createRuntimeOAuthProvider({ stateDirectory, id, serverUrl: server.mcpUrl }).tokens(),
+      [Symbol.dispose]() {
+        server[Symbol.dispose]();
+        rmSync(stateDirectory, { recursive: true, force: true });
+      },
+    };
+  }
+
+  test("reconnecting registers it, and an unfinished sign-in leaves the account connected", async () => {
+    using account = await signedInOverTailnet();
+    const before = await account.tokens();
+    // Without a new sign-in the account is renewed as before.
+    expect((await account.connect(internet)).alreadyAuthorized).toBe(true);
+    expect((await account.tokens())?.access_token).toBe("refreshed-1");
+
+    const abandoned = await account.connect(internet, true);
+    abandoned.cancel();
+    await expect(abandoned.waitForCompletion()).rejects.toThrow("cancelled");
+    expect(await account.tokens()).toMatchObject({ refresh_token: before?.refresh_token });
+
+    expect(await account.approve(await account.connect(internet, true))).toBe(internet);
+    expect((await account.tokens())?.access_token).toBe("access-2");
+  });
+
+  test("a sign-in that can no longer be renewed starts over at the new address", async () => {
+    using account = await signedInOverTailnet({
+      onRefresh: () => Response.json({ error: "server_error" }, { status: 500 }),
+    });
+    expect(await account.approve(await account.connect(internet))).toBe(internet);
+  });
+});

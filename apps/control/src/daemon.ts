@@ -963,6 +963,7 @@ async function startDaemon(
     stateDirectory: pluginStateDir,
     secretPlane: onePassword,
     eventCache: ledger.connectorEvents,
+    onReachabilityChange: () => void notifyPluginsChanged?.(),
     protectSecret: (secret) => {
       protectText(secret);
       flightRecorder.protect(secret);
@@ -1110,6 +1111,7 @@ async function startDaemon(
         : brainSubagents.isPluginBusy(pluginName)
           ? "Waiting for the current task to finish."
           : undefined,
+    oauthInternetOrigin: phoneAddresses.internet,
     resolveOAuthCallbackOrigin: async () => {
       try {
         return await resolveEnrollmentOrigin(true);

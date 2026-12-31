@@ -1114,9 +1114,12 @@ leaves the old version in place and never affects other plugins. A plugin is ski
 marketplace entry has no version or it was installed from somewhere else.
 
 A remote server can change its tools without a new plugin version. The hourly check refetches the
-tools of every enabled remote server that has been used, whichever marketplace it came from. It
-skips a plugin while it is in use and tries again a minute later. If a server is down or signed out,
-its last known tools stay.
+tools of every enabled remote server that has been used or signed in to, whichever marketplace it
+came from. It skips a plugin while it is in use and tries again a minute later. If a server is down
+or signed out, its last known tools stay.
+
+Settings, Plugins shows **Not reachable** and the cause while a plugin's server is down. It clears the
+next time Overseer reaches the server, and signing in again is not needed.
 
 Uninstalling a plugin, or replacing it from a different source, removes its approved secrets.
 Updating a plugin from another marketplace removes them only for servers whose address or command

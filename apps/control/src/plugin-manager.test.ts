@@ -20,7 +20,7 @@ const TINY_PNG = Buffer.from(
 function createSamplePluginDir(
   rootDir: string,
   name: string,
-  options: { mcpUrl?: string; logo?: string; logoBytes?: Buffer } = {},
+  options: { mcpUrl?: string; logo?: string; logoBytes?: Buffer; client?: object } = {},
 ) {
   const dir = join(rootDir, name);
   mkdirSync(join(dir, "skills", `${name}-skill`), { recursive: true });
@@ -58,7 +58,7 @@ function createSamplePluginDir(
             "com.openai": {
               auth: {
                 type: "oauth",
-                client: { mode: "dcr" },
+                client: options.client ?? { mode: "dcr" },
                 baseScopes: ["read"],
                 defaultScopes: ["read", "write"],
               },
@@ -776,6 +776,84 @@ test("PluginManager handles failing/invalid callback origin fallback, superseded
   } finally {
     releaseSlowOrigin();
     manager.close();
+    await workspace.close();
+  }
+});
+
+test("a sign-in returns to the public address, unless the provider only takes the tailnet one", async () => {
+  const workspace = pluginWorkspace(mkdtempSync(join(tmpdir(), "overseer-plugin-addresses-")));
+  const { dir, pluginsRoot, stateDirectory, ledger, grants, pool } = workspace;
+  const [internet, tailnet] = ["overseer.example.com", "computer.example.ts.net"];
+  let accepted = [internet, tailnet, "127.0.0.1"];
+  const provider = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const { origin, pathname } = new URL(String(input));
+    if (pathname.startsWith("/.well-known/oauth-protected-resource"))
+      return Response.json({ resource: `${origin}/mcp`, authorization_servers: [origin] });
+    if (pathname === "/.well-known/oauth-authorization-server")
+      return Response.json({
+        issuer: origin,
+        authorization_endpoint: `${origin}/authorize`,
+        token_endpoint: `${origin}/token`,
+        registration_endpoint: `${origin}/register`,
+        response_types_supported: ["code"],
+        code_challenge_methods_supported: ["S256"],
+      });
+    const { redirect_uris } = JSON.parse(String(init?.body)) as { redirect_uris: string[] };
+    return redirect_uris.every((uri) => accepted.includes(new URL(uri).hostname))
+      ? Response.json({ client_id: "registered", redirect_uris }, { status: 201 })
+      : Response.json(
+          { error: "invalid_redirect_uri", error_description: "Address not allowed" },
+          { status: 400 },
+        );
+  }) as typeof fetch;
+
+  const daemon = (addresses: { internet?: string; tailnet?: string }) =>
+    new PluginManager({
+      stateStore: ledger.plugins,
+      grants,
+      pool,
+      stateDirectory,
+      pluginsRoot,
+      fetchFn: provider,
+      ...(addresses.internet && { oauthInternetOrigin: `https://${addresses.internet}` }),
+      resolveOAuthCallbackOrigin: () => addresses.tailnet && `https://${addresses.tailnet}`,
+    });
+  const returnsTo = async (addresses: { internet?: string; tailnet?: string }, plugin: string) => {
+    const manager = daemon(addresses);
+    try {
+      const started = await manager.startOAuth({ plugin, server: "api" });
+      const back = new URL(started.authorizationUrl!).searchParams.get("redirect_uri")!;
+      expect(started.callbackHost).toBe(new URL(back).hostname);
+      return started.callbackHost;
+    } finally {
+      manager.close();
+    }
+  };
+
+  try {
+    const installer = daemon({});
+    const fixed = { mode: "static", clientId: "registered-by-hand" };
+    for (const source of [
+      createSamplePluginDir(dir, "notes"),
+      createSamplePluginDir(dir, "fixed", { client: fixed }),
+    ])
+      await installer.install({ source, enable: false }, { allowLocalPaths: true });
+    installer.close();
+
+    expect(await returnsTo({ internet, tailnet }, "notes")).toBe(internet);
+    expect(await returnsTo({ internet }, "notes")).toBe(internet);
+    expect(await returnsTo({ tailnet }, "notes")).toBe(tailnet);
+    expect(await returnsTo({}, "notes")).toBe("127.0.0.1");
+    // Its provider knows the address it was registered with by hand, and no other.
+    expect(await returnsTo({ internet, tailnet }, "fixed")).toBe(tailnet);
+
+    accepted = [];
+    await expect(returnsTo({ internet, tailnet }, "notes")).rejects.toThrow(
+      `refused to register Overseer at ${internet}: Address not allowed`,
+    );
+    accepted = [tailnet];
+    expect(await returnsTo({ internet, tailnet }, "notes")).toBe(tailnet);
+  } finally {
     await workspace.close();
   }
 });

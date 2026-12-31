@@ -18,6 +18,7 @@ import {
   type PluginPermissionRequest,
   type PluginPermissionTier,
   type PluginSecretAccessRequest,
+  type PluginServerSummary,
   type PluginsSnapshot,
   type PluginUninstallRequest,
 } from "@overseer/protocol";
@@ -221,6 +222,18 @@ function isLoopbackHost(host: string | undefined): boolean {
     normalized === "[::1]" ||
     /^127\.(?:[0-9]{1,3}\.){2}[0-9]{1,3}$/.test(normalized)
   );
+}
+
+export function PluginServerStatus({ server }: { server: PluginServerSummary }) {
+  if (server.oauthStatus === "connecting")
+    return <span className="plugin-pill">Waiting for sign-in…</span>;
+  if (server.unreachable)
+    return <span className="plugin-pill plugin-pill--warn">Not reachable</span>;
+  if (server.oauthStatus === "connected")
+    return <span className="plugin-pill plugin-pill--ok">Connected</span>;
+  if (server.oauthStatus === "needs_auth")
+    return <span className="plugin-pill plugin-pill--warn">Sign in required</span>;
+  return <span className="plugin-pill">Ready</span>;
 }
 
 export function shouldOpenPluginAuthUrlInBrowser(
@@ -859,7 +872,7 @@ export function PluginsPanel({ active, onBack, api, className }: PluginsPanelPro
           );
           setStatusMessage(
             remoteUnreachable
-              ? `Sign-in started on the daemon host (${result.callbackHost ?? "loopback"}) for ${plugin.displayName} (${serverName}). Set OVERSEER_PUBLIC_ORIGIN on the daemon host to sign in from remote devices, or complete it on that computer.`
+              ? `Sign-in started on the daemon host (${result.callbackHost ?? "loopback"}) for ${plugin.displayName} (${serverName}). To sign in from other devices, set OVERSEER_INTERNET_ORIGIN on the daemon host, or OVERSEER_PUBLIC_ORIGIN for Tailscale only. Otherwise complete it on that computer.`
               : `Sign-in started on the daemon host for ${plugin.displayName} (${serverName}). Complete it on your computer or via overseerd plugins mcp connect.`,
           );
         }
@@ -1158,15 +1171,7 @@ export function PluginsPanel({ active, onBack, api, className }: PluginsPanelPro
                       <div className="plugin-server-row" key={server.name}>
                         <div className="plugin-server-row__info">
                           <strong>{server.name}</strong>
-                          {server.oauthStatus === "connected" ? (
-                            <span className="plugin-pill plugin-pill--ok">Connected</span>
-                          ) : server.oauthStatus === "connecting" ? (
-                            <span className="plugin-pill">Waiting for sign-in…</span>
-                          ) : server.oauthStatus === "needs_auth" ? (
-                            <span className="plugin-pill plugin-pill--warn">Sign in required</span>
-                          ) : (
-                            <span className="plugin-pill">Ready</span>
-                          )}
+                          <PluginServerStatus server={server} />
                           {server.cachedToolCount > 0 ? (
                             <span className="plugin-card__meta">
                               {server.cachedToolCount} tools
@@ -1189,14 +1194,17 @@ export function PluginsPanel({ active, onBack, api, className }: PluginsPanelPro
                           <div className="plugin-server-row__actions">
                             {server.oauthStatus === "connected" ? (
                               <>
-                                <Button
-                                  variant="outline"
-                                  size="sm"
-                                  disabled={anyBusy}
-                                  onClick={() => void handleConnect(plugin, server.name, true)}
-                                >
-                                  Reconnect
-                                </Button>
+                                {/* While only the server is down, signing in again cannot help. */}
+                                {server.unreachable ? null : (
+                                  <Button
+                                    variant="outline"
+                                    size="sm"
+                                    disabled={anyBusy}
+                                    onClick={() => void handleConnect(plugin, server.name, true)}
+                                  >
+                                    Reconnect
+                                  </Button>
+                                )}
                                 <Button
                                   variant="ghost"
                                   size="sm"
@@ -1222,7 +1230,7 @@ export function PluginsPanel({ active, onBack, api, className }: PluginsPanelPro
                                   variant="ghost"
                                   size="sm"
                                   disabled={anyBusy}
-                                  onClick={() => void handleConnect(plugin, server.name, false)}
+                                  onClick={() => void handleConnect(plugin, server.name, true)}
                                 >
                                   Restart sign-in
                                 </Button>
@@ -1253,6 +1261,10 @@ export function PluginsPanel({ active, onBack, api, className }: PluginsPanelPro
                               handleSecretAccess(plugin, server.name, reference, allowed)
                             }
                           />
+                        ) : null}
+
+                        {server.unreachable ? (
+                          <p className="plugin-server-row__error">{server.unreachable}</p>
                         ) : null}
 
                         {server.lastError ? (

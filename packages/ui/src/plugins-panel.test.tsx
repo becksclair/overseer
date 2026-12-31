@@ -13,6 +13,7 @@ import {
   PluginScopeActions,
   PluginScopeReview,
   PluginServerSecretReferences,
+  PluginServerStatus,
   PluginUpdateStatus,
   PluginsPanel,
   formatConnectorEventArguments,
@@ -202,6 +203,19 @@ test("prunePendingAuthUrls drops completed, disconnected, and removed servers wh
       ],
     }),
   ).toBe(next);
+});
+
+test("a signed-in server that cannot be reached is not shown as connected", () => {
+  const server = {
+    name: "api",
+    type: "streamable-http" as const,
+    oauthStatus: "connected" as const,
+    cachedToolCount: 3,
+  };
+  const status = (more: { unreachable?: string }) =>
+    renderToStaticMarkup(<PluginServerStatus server={{ ...server, ...more }} />);
+  expect(status({})).toContain("Connected");
+  expect(status({ unreachable: "Its server did not answer in time." })).toContain("Not reachable");
 });
 
 const noopIsBusy = () => false;

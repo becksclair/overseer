@@ -1096,6 +1096,8 @@ test("Path 1 denies a remote plugin op:// reference unless explicitly authorized
     grants.enable(id, target.revision);
     await expect(pool.listTools(id)).rejects.toThrow(/authorized|allowedPluginSecretRefs/i);
     expect(resolvedCalls).toBe(0);
+    // Nothing was asked of the server, so nothing is known against it.
+    expect(pool.unreachable(id)).toBeUndefined();
   } finally {
     clearRuntimeSecrets();
     await pool.close();
