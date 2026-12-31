@@ -3,6 +3,7 @@ import { expect, test } from "bun:test";
 import type { OutgoingChat, OutgoingEmail } from "@overseer/protocol";
 import {
   approvedRepeat,
+  cardRefusals,
   askedBut,
   boughtBefore,
   declinedBefore,
@@ -414,3 +415,8 @@ test.each([
     expect(card.exact).toContain(differs.en);
   },
 );
+
+test("every card refusal has its own wording in each language", () => {
+  for (const words of Object.values(cardRefusals))
+    expect(new Set(Object.values(words)).size).toBe(3);
+});

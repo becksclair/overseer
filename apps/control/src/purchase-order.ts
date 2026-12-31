@@ -16,6 +16,8 @@ export type PurchaseOrder = {
   items: string;
   /** With its currency, as the card shows it. */
   price: string;
+  /** Only for display. The price used to compare orders stays the same. */
+  localPrice?: Record<"es-ES" | "it-IT", string>;
 };
 
 const SITE = /(?:https?:\/\/)?((?:[\p{L}\p{N}-]+\.)+\p{L}{2,})(?:[:/?#][^\s),;]*)?/giu;

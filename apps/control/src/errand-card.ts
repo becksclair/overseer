@@ -204,8 +204,10 @@ const dayName = (day: number, language: VoiceLocale) =>
     timeZone: "UTC",
   });
 
-const euros = (amount: number) =>
-  new Intl.NumberFormat("en-GB", { style: "currency", currency: "EUR" }).format(amount);
+const euros = (amount: number, language: VoiceLocale) =>
+  new Intl.NumberFormat(dateLocale(language), { style: "currency", currency: "EUR" }).format(
+    amount,
+  );
 const clock = (minuteOfDay: number) =>
   [Math.floor(minuteOfDay / 60), minuteOfDay % 60]
     .map((part) => String(part).padStart(2, "0"))
@@ -236,6 +238,7 @@ const moment = (iso: string, language: VoiceLocale, timeZone?: string) =>
 function terms(
   policy: PhoneErrandPolicy,
   texts: ErrandTexts,
+  language: VoiceLocale,
   action?: PhoneErrandMandate["action"],
 ) {
   const { permittedActions = [], approvedSubstitutions = [], standingPreferences } = policy;
@@ -246,7 +249,7 @@ function terms(
     permittedActions.length > 0 &&
     !standingPreferences?.length;
   const limit = (amount: number | undefined, unset?: string) =>
-    amount !== undefined ? euros(amount) : decides ? texts.spendsNothing : unset;
+    amount !== undefined ? euros(amount, language) : decides ? texts.spendsNothing : unset;
 
   const named = approvedSubstitutions.join("\n");
   const replaces = decides && named && policy.allowSubstitutions !== false;
@@ -303,7 +306,7 @@ export function errandCard(
       ? { [texts.agreesTo]: texts.onlyAsks }
       : mandate?.action === "status"
         ? { [texts.agreesTo]: texts.onlyAsksStatus }
-        : terms(policy, texts, mandate?.action)),
+        : terms(policy, texts, language, mandate?.action)),
     [texts.callsInstead(callsAgain)]: others?.join("\n"),
     [texts.notes]: orderOrDetails !== goal && orderOrDetails,
     [texts.preferredTime]: brief.preferredTime,

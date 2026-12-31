@@ -4,7 +4,7 @@ import { GIVE_UP_MS, until as waitUntil } from "@overseer/test-support";
 import { Ledger } from "./ledger.ts";
 import type { PortableMcpCallOutcome } from "./portable-mcp-pool.ts";
 import { WhatsAppAudioReader } from "./whatsapp-audio.ts";
-import { recordWhatsApp, whatsappUpdates } from "./whatsapp-awareness.ts";
+import { recordWhatsApp, whatsappUpdates, whatsAppForCall } from "./whatsapp-awareness.ts";
 
 ownClock();
 
@@ -73,6 +73,7 @@ async function receive(ledger: Ledger, voiceNote = true) {
     AbortSignal.timeout(GIVE_UP_MS),
   );
   recordWhatsApp(ledger, update!, false);
+  return update!;
 }
 
 test("a voice note arrives as pending and gains its transcript without being reordered", async () => {
@@ -81,7 +82,9 @@ test("a voice note arrives as pending and gains its transcript without being reo
       ? spoken("Nos vemos el jueves.")
       : outcome({ status: "pending", job_id: "job", retry_after_seconds: 0.01 }),
   );
-  await receive(ledger);
+  const delivery = await receive(ledger);
+  expect(whatsAppForCall(delivery, "es-ES").summary).toBe("Nota de voz");
+  expect(whatsAppForCall(delivery, "it-IT").summary).toBe("Messaggio vocale");
   const before = item();
   expect(before).toMatchObject({
     summary: "Voice note",

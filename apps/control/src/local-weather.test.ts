@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { callWeatherData, fetchLocalWeather } from "./local-weather.ts";
+import { localWeatherBrief, callWeatherData, fetchLocalWeather } from "./local-weather.ts";
 
 test("requests only a coarse weather area and returns timestamped conditions without coordinates", async () => {
   const time = Math.floor(Date.now() / 1000);
@@ -15,7 +15,14 @@ test("requests only a coarse weather area and returns timestamped conditions wit
     return response(current);
   };
   const center = { latitude: 12.30123, longitude: -4.60045 };
-  expect(await fetchLocalWeather(center, fetcher)).toEqual({
+  const sample = await fetchLocalWeather(center, fetcher);
+  expect(localWeatherBrief("Roma", sample!, Date.now(), "it-IT", "Europe/Rome").brief).toContain(
+    "percepiti 16 °C), pioggia debole",
+  );
+  expect(
+    localWeatherBrief("Madrid", sample!, Date.now(), "es-ES", "Europe/Madrid").brief,
+  ).toContain("sensación térmica de 16 °C), lluvia débil");
+  expect(sample).toEqual({
     observedAt: time * 1000,
     readings: { temperatureC: 17, apparentTemperatureC: 16, wmoCode: 61 },
     brief: `Open-Meteo current conditions at ${new Date(time * 1000).toISOString()}: 17 °C (feels like 16 °C), light rain.`,
