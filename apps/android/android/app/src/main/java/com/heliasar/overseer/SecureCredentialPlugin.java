@@ -2521,7 +2521,7 @@ public class SecureCredentialPlugin extends Plugin {
             return;
         }
         if (WearPhoneService.negotiating(sessionId)) {
-            call.reject("Your watch is connecting to this thread. Try again in a moment.", "CONTROL_UNAVAILABLE");
+            call.reject("Your watch is connecting. Try again in a moment.", "CONTROL_UNAVAILABLE");
             return;
         }
         closeControl();
@@ -2761,7 +2761,6 @@ public class SecureCredentialPlugin extends Plugin {
                                                 return () -> controlTimer.removeCallbacks(guarded);
                                             }, socket::send, socket::cancel);
                                         }
-                                        WearPhoneService.selected(getContext(), target.sessionId);
                                         if (target.voiceCallId != null)
                                             socket.send(CallLocality.sharingFrame(target.sessionId, target.epoch,
                                                 CallLocality.enabled(getContext())).toString());
@@ -2969,7 +2968,7 @@ public class SecureCredentialPlugin extends Plugin {
             if ("SessionReset".equals(type) || type.startsWith("HistoryDelete")) {
                 WearCallBinding wrist = WearPhoneService.binding(getContext());
                 if (wrist != null && wrist.blocksThreadChange(type, value)) {
-                    call.reject("End the watch call before changing its thread.", "WATCH_CALL_ACTIVE");
+                    call.reject("End the watch call before changing its history.", "WATCH_CALL_ACTIVE");
                     return;
                 }
             }

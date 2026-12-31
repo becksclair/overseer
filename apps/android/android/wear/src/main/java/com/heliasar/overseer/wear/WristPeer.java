@@ -9,9 +9,10 @@ import livekit.org.webrtc.audio.JavaAudioDeviceModule;
 import org.json.JSONException;
 import org.json.JSONObject;
 
-/** A fresh peer and a fixed phone/thread/call binding for the lifetime of one wrist call. */
+/** A fresh peer and a fixed phone/call binding for the lifetime of one wrist call. */
 final class WristPeer extends OpenAiRtcPeer {
     interface Listener {
+        void named(WearPhone.Persona persona);
         void connected();
         void finished(String error);
     }
@@ -55,14 +56,14 @@ final class WristPeer extends OpenAiRtcPeer {
             listener.finished("Watch audio offer was invalid.");
             return;
         }
-        JSONObject body = WearPhone.identity(binding.sessionId, binding.callId);
+        JSONObject body = WearPhone.identity(binding.callId);
         try {
             body.put("sdp", offer);
         } catch (JSONException impossible) {
             throw new IllegalStateException(impossible);
         }
         offerSent = true;
-        WearPhone.request(app, binding.nodeId, WearProtocol.OFFER, body, 60).addOnCompleteListener(task -> {
+        WearPhone.request(app, binding.persona.nodeId(), WearProtocol.OFFER, body, 60).addOnCompleteListener(task -> {
             if (ended) {
                 // END can reach the phone before OFFER. Retire a late answer against its original ids.
                 if (task.isSuccessful()) endOnPhone();
@@ -74,13 +75,14 @@ final class WristPeer extends OpenAiRtcPeer {
                 return;
             }
             JSONObject answer = task.getResult();
-            if (!binding.matches(binding.nodeId, answer) || !isAudioOnlySdp(answer.optString("sdp"))) {
+            if (!binding.matches(binding.persona.nodeId(), answer) || !isAudioOnlySdp(answer.optString("sdp"))) {
                 listener.finished("The phone returned an invalid call answer.");
                 return;
             }
             try {
+                listener.named(WearPhone.Persona.from(binding.persona.nodeId(), answer.getJSONObject("persona")));
                 acceptAnswer(answer.optString("sdp"), unused -> {});
-            } catch (RuntimeException error) {
+            } catch (RuntimeException | JSONException error) {
                 listener.finished("Unable to connect watch audio.");
             }
         });
@@ -112,8 +114,8 @@ final class WristPeer extends OpenAiRtcPeer {
     }
 
     private void endOnPhone() {
-        WearPhone.request(app, binding.nodeId, WearProtocol.END,
-                WearPhone.identity(binding.sessionId, binding.callId), 15)
+        WearPhone.request(app, binding.persona.nodeId(), WearProtocol.END,
+                WearPhone.identity(binding.callId), 15)
             .addOnFailureListener(error -> Log.w("OverseerWear", "Phone hangup was not acknowledged"));
     }
 }

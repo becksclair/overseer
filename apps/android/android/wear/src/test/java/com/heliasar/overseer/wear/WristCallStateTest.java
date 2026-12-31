@@ -6,14 +6,14 @@ import org.junit.Test;
 
 public class WristCallStateTest {
     private final WearCallService.State connecting = new WearCallService.State(
-        WearCallService.Phase.CONNECTING, "phone", "thread", "Work", "call", false, false, "");
+        WearCallService.Phase.CONNECTING, new WearPhone.Persona("phone", "Kate", "en"), "call", false, false, false, "");
 
-    @Test public void statusAndRemoteHangupRequireTheOriginatingPhoneThreadAndCall() throws Exception {
-        JSONObject identity = WearPhone.identity("thread", "call");
+    @Test public void statusAndRemoteHangupRequireTheOriginatingPhoneAndCall() throws Exception {
+        JSONObject identity = WearPhone.identity("call");
         assertTrue(connecting.matches("phone", identity));
         assertFalse(connecting.matches("other phone", identity));
-        assertFalse(connecting.matches("phone", WearPhone.identity("other thread", "call")));
-        assertFalse(connecting.matches("phone", WearPhone.identity("thread", "previous call")));
+        assertFalse(identity.has("sessionId"));
+        assertFalse(connecting.matches("phone", WearPhone.identity("previous call")));
         assertFalse(WearCallService.State.idle("").matches("phone", identity));
         assertFalse(WearCallService.State.idle("").matches("", new JSONObject()));
     }
@@ -25,7 +25,7 @@ public class WristCallStateTest {
         assertFalse(active.update(active.phase, true, false).microphoneEnabled());
         assertFalse(active.update(active.phase, false, true).microphoneEnabled());
         assertFalse(active.update(active.phase, true, true).microphoneEnabled());
-        assertEquals("thread", active.sessionId);
+        assertEquals("Kate", active.persona.name());
         assertEquals("call", active.callId);
     }
 
@@ -39,30 +39,5 @@ public class WristCallStateTest {
         assertFalse(analyzing.withAnalysisMode(false).analysisMode);
         assertFalse(analyzing.update(WearCallService.Phase.IDLE, false, false).analysisMode);
         assertFalse(WearCallService.State.idle("").withAnalysisMode(true).analysisMode);
-    }
-
-    @Test public void chatPageParsesMessagesAndPaginationMetadata() throws Exception {
-        org.json.JSONArray messages = new org.json.JSONArray()
-            .put(new org.json.JSONObject()
-                .put("id", "m1").put("sequence", 4).put("role", "user")
-                .put("text", "Any updates?").put("createdAt", "2026-12-18T07:00:00Z"))
-            .put(new org.json.JSONObject()
-                .put("id", "m2").put("sequence", 5).put("role", "assistant")
-                .put("text", "All green.").put("createdAt", "2026-12-18T07:00:05Z"));
-        org.json.JSONObject payload = new org.json.JSONObject()
-            .put("sessionId", "thread-1")
-            .put("assistantName", "Kate")
-            .put("messages", messages)
-            .put("hasMore", true)
-            .put("nextBeforeSequence", 4);
-
-        WearPhone.ChatPage page = new WearPhone.ChatPage(payload);
-        assertEquals("thread-1", page.sessionId);
-        assertEquals("Kate", page.assistantName);
-        assertEquals(2, page.messages.size());
-        assertTrue(page.messages.get(0).isUser());
-        assertFalse(page.messages.get(1).isUser());
-        assertTrue(page.hasMore);
-        assertEquals(Integer.valueOf(4), page.nextBeforeSequence);
     }
 }

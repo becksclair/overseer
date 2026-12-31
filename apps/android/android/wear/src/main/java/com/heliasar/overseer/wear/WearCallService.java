@@ -31,26 +31,17 @@ public final class WearCallService extends Service {
 
     public static final class State {
         public final Phase phase;
-        public final String sessionId;
-        public final String title;
+        public final WearPhone.Persona persona;
         public final String error;
         public final boolean muted;
         public final boolean interrupted;
         public final boolean analysisMode;
-        final String nodeId;
         final String callId;
 
-        State(Phase phase, String nodeId, String sessionId, String title, String callId,
-              boolean muted, boolean interrupted, String error) {
-            this(phase, nodeId, sessionId, title, callId, muted, interrupted, false, error);
-        }
-
-        State(Phase phase, String nodeId, String sessionId, String title, String callId,
+        State(Phase phase, WearPhone.Persona persona, String callId,
               boolean muted, boolean interrupted, boolean analysisMode, String error) {
             this.phase = phase;
-            this.nodeId = nodeId;
-            this.sessionId = sessionId;
-            this.title = title;
+            this.persona = persona;
             this.callId = callId;
             this.muted = muted;
             this.interrupted = interrupted;
@@ -58,20 +49,20 @@ public final class WearCallService extends Service {
             this.error = error;
         }
 
-        static State idle(String error) { return new State(Phase.IDLE, "", "", "", "", false, false, false, error); }
+        static State idle(String error) { return new State(Phase.IDLE, null, "", false, false, false, error); }
 
         State update(Phase phase, boolean muted, boolean interrupted) {
-            return new State(phase, nodeId, sessionId, title, callId, muted, interrupted,
+            return new State(phase, persona, callId, muted, interrupted,
                 phase != Phase.IDLE && analysisMode, "");
         }
 
         State withAnalysisMode(boolean active) {
-            return new State(phase, nodeId, sessionId, title, callId, muted, interrupted,
+            return new State(phase, persona, callId, muted, interrupted,
                 phase != Phase.IDLE && active, error);
         }
 
         boolean matches(String node, JSONObject body) {
-            return phase != Phase.IDLE && nodeId.equals(node) && sessionId.equals(body.optString("sessionId"))
+            return phase != Phase.IDLE && persona.nodeId().equals(node)
                 && callId.equals(body.optString("callId"));
         }
 
@@ -79,13 +70,11 @@ public final class WearCallService extends Service {
     }
 
     public interface Listener { void onState(State state); }
-    public interface MessageListener { void onMessage(String sessionId, WearPhone.ChatMessage message); }
 
     private static final int NOTIFICATION_ID = 1;
     private static final String CHANNEL = "overseer_wrist_call";
     private static final String START = "start", END = "end";
     private static final Set<Listener> observers = new LinkedHashSet<>();
-    private static final Set<MessageListener> messageObservers = new LinkedHashSet<>();
     // WearableListenerService may answer a status request on its binder looper.
     private static volatile State state = State.idle("");
     private static WearCallService current;
@@ -102,26 +91,19 @@ public final class WearCallService extends Service {
         observer.onState(state);
     }
     public static void removeListener(Listener observer) { observers.remove(observer); }
-    public static void observeMessages(MessageListener observer) { messageObservers.add(observer); }
-    public static void removeMessageListener(MessageListener observer) { messageObservers.remove(observer); }
-
     private static void publish(State next) {
         state = next;
         for (Listener listener : new ArrayList<>(observers)) listener.onState(next);
     }
 
-    public static void start(Context context, String nodeId, String sessionId, String title) {
+    public static void start(Context context, WearPhone.Persona persona) {
         if (state.phase != Phase.IDLE) return;
         if (context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             publish(State.idle("Allow microphone access to start a call."));
             return;
         }
-        if (nodeId.isEmpty() || sessionId.isEmpty()) {
-            publish(State.idle("Select a thread from your phone."));
-            return;
-        }
         String callId = UUID.randomUUID().toString();
-        publish(new State(Phase.CONNECTING, nodeId, sessionId, title, callId, false, false, ""));
+        publish(new State(Phase.CONNECTING, persona, callId, false, false, false, ""));
         try {
             context.startForegroundService(new Intent(context, WearCallService.class)
                 .setAction(START).putExtra("callId", callId));
@@ -151,20 +133,6 @@ public final class WearCallService extends Service {
             current.update(state.withAnalysisMode((Boolean) active));
         }
     }
-    static void remoteMessageAppended(String node, JSONObject body) {
-        if (!state.matches(node, body)) return;
-        JSONObject raw = body.optJSONObject("message");
-        if (raw == null) return;
-        try {
-            WearPhone.ChatMessage message = WearPhone.ChatMessage.fromJson(raw);
-            String sessionId = body.optString("sessionId", "");
-            for (MessageListener listener : new ArrayList<>(messageObservers)) {
-                listener.onMessage(sessionId, message);
-            }
-        } catch (org.json.JSONException ignored) {
-        }
-    }
-
     @Override public void onCreate() {
         super.onCreate();
         current = this;
@@ -216,6 +184,9 @@ public final class WearCallService extends Service {
             }
         } else audio.setSpeakerphoneOn(true);
         peer = new WristPeer(getApplicationContext(), main, state, new WristPeer.Listener() {
+            @Override public void named(WearPhone.Persona persona) {
+                update(new State(state.phase, persona, state.callId, state.muted, state.interrupted, state.analysisMode, ""));
+            }
             @Override public void connected() {
                 main.removeCallbacks(timeout);
                 update(state.update(Phase.ACTIVE, state.muted, state.interrupted));
@@ -244,7 +215,7 @@ public final class WearCallService extends Service {
         PendingIntent action = PendingIntent.getService(this, 0, end, PendingIntent.FLAG_IMMUTABLE);
         Notification.Builder builder = new Notification.Builder(this, CHANNEL)
             .setSmallIcon(android.R.drawable.stat_sys_phone_call)
-            .setContentTitle(state.title.isEmpty() ? "Overseer" : state.title)
+            .setContentTitle(state.persona == null ? "Overseer" : state.persona.name())
             .setContentText(state.phase == Phase.CONNECTING ? "Connecting…" : state.interrupted
                 ? "Audio paused" : state.muted ? "Microphone muted" : state.analysisMode
                 ? "Analysis mode" : "Voice call")

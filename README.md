@@ -987,13 +987,13 @@ adb -s "$PHONE_SERIAL" install -r apps/android/android/app/build/outputs/apk/deb
 adb -s "$WATCH_SERIAL" install -r apps/android/android/wear/build/outputs/apk/debug/wear-debug.apk
 ```
 
-Pair the watch with the phone in Wear OS, enroll the phone in Overseer, and create or open an OpenAI thread on the phone. Open Overseer on the watch, select the thread, tap **Start call**, and grant microphone access. The watch remembers the selected thread for that phone. Tap its title to switch threads before a call. **Mute** and **End call** are available on the watch, and the ongoing-call notification can reopen or end the call.
+Pair the watch with the phone in Wear OS and enroll the phone in Overseer. Open Overseer on the watch, tap **Start call** and grant microphone access. **Mute** and **End call** are available on the watch, and the ongoing-call notification can reopen or end the call. Tap **Messages** or swipe left to read the same conversation as on the phone, including call transcripts. Scroll up for earlier messages.
 
-The Wear Data Layer carries the thread list, signaling, and call control. The phone keeps its enrollment credential and can handle a wrist call with its screen locked. The watch connects directly to OpenAI over WebRTC using its microphone and speaker. Both APKs must use the same application ID and signing key for the Data Layer to connect. For emulator audio verification, see [the Wear microphone fixture](docs/testing/android-openai-voice.md#wear-emulator-audio).
+The Wear Data Layer carries the conversation, signaling and call control. The phone keeps its enrollment credential and can handle a wrist call with its screen locked. The watch connects directly to OpenAI over WebRTC using its microphone and speaker. Both APKs must use the same application ID and signing key for the Data Layer to connect. For emulator audio verification, see [the Wear microphone fixture](docs/testing/android-openai-voice.md#wear-emulator-audio).
 
 For physical QA from the Mac, pair it with the watch over wireless ADB once on the trusted Wi-Fi network. On Galaxy Watch, enable **ADB debugging**, **Wireless debugging**, and **Turn off automatic Wi-Fi** for the test session. Keeping Wi-Fi active uses more watch battery. [Samsung's setup guide](https://developer.samsung.com/health/sensor/guide/connect-watch.html)
 
-Use the ADB selector from the install step to set `WATCH_HARDWARE_SERIAL=$(adb -s "$WATCH_SERIAL" shell getprop ro.serialno)`. With the watch unlocked, its microphone permission granted, and the intended thread selected, run:
+Use the ADB selector from the install step to set `WATCH_HARDWARE_SERIAL=$(adb -s "$WATCH_SERIAL" shell getprop ro.serialno)`. With the watch unlocked and its microphone permission granted, run:
 
 ```bash
 python3 scripts/wear-start-call.py "$WATCH_HARDWARE_SERIAL" --package com.heliasar.overseer.dev

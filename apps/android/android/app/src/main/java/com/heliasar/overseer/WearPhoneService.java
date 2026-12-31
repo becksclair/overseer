@@ -13,17 +13,13 @@ import com.google.android.gms.wearable.WearableListenerService;
 import com.heliasar.overseer.wear.WearProtocol;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
-import java.util.ArrayList;
-import java.util.HashMap;
-import java.util.HashSet;
 import java.util.List;
-import java.util.Map;
-import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
@@ -33,7 +29,6 @@ import okhttp3.Request;
 import okhttp3.Response;
 import okhttp3.WebSocket;
 import okhttp3.WebSocketListener;
-import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
 
@@ -46,9 +41,11 @@ public final class WearPhoneService extends WearableListenerService {
             .followRedirects(false).retryOnConnectionFailure(false)
             .connectTimeout(6, TimeUnit.SECONDS).readTimeout(25, TimeUnit.SECONDS)
             .callTimeout(30, TimeUnit.SECONDS).build();
+        // A slow history read must never hold up a hangup or a call offer.
+        static final ExecutorService CHAT = Executors.newSingleThreadExecutor();
+        static final WearConversation CONVERSATION = new WearConversation(HTTP);
     }
     private static final int MAX_WEAR_BYTES = 95_000;
-    private static final int MAX_MESSAGES_HTTP_BYTES = 2 * 1024 * 1024;
     private static final String CALLS = "/v1/openai/calls";
     // Access to the bootstrap socket and retries is serialized on io.
     private static Bootstrap control;
@@ -63,10 +60,6 @@ public final class WearPhoneService extends WearableListenerService {
 
     static WearCallBinding binding(Context c) {
         return WearCallBinding.decode(prefs(c).getString("call", null));
-    }
-
-    static void selected(Context c, String sessionId) {
-        prefs(c).edit().putString("selected", sessionId).apply();
     }
 
     static void clearEnrollment(Context c, SecureCredentialPlugin.DeviceConfig device, Callable<Void> clearCredential)
@@ -131,28 +124,28 @@ public final class WearPhoneService extends WearableListenerService {
     }
 
     @Override public Task<byte[]> onRequest(String node, String path, byte[] request) {
-        if (!(WearProtocol.THREADS.equals(path) || WearProtocol.MESSAGES.equals(path)
-            || WearProtocol.OFFER.equals(path) || WearProtocol.END.equals(path)))
-            return null;
+        boolean chat = WearProtocol.PERSONA.equals(path) || WearProtocol.CONVERSATION.equals(path);
+        if (!chat && !WearProtocol.OLD_THREADS.equals(path) && !WearProtocol.OLD_MESSAGES.equals(path)
+            && !WearProtocol.OFFER.equals(path) && !WearProtocol.END.equals(path)) return null;
         Context app = getApplicationContext();
         String pairing = SecureCredentialPlugin.pairing(app);
-        return Tasks.call(Network.IO, () -> {
+        return Tasks.call(chat ? Network.CHAT : Network.IO, () -> {
             JSONObject response;
             try {
                 if (request == null || request.length > MAX_WEAR_BYTES)
                     throw new WristError("Invalid watch request.");
+                JSONObject body = new JSONObject(new String(request, StandardCharsets.UTF_8));
+                if (requiresUpdate(path, body)) throw new WristError("Update the watch app.");
                 if (!SecureCredentialPlugin.hasStoredEnrollment(app))
                     throw new WristError("Enroll Overseer on your phone first.");
-                JSONObject body = new JSONObject(new String(request, StandardCharsets.UTF_8));
                 var device = SecureCredentialPlugin.config(app, pairing);
-                if (WearProtocol.THREADS.equals(path)) {
-                    response = threads(app, device, body);
-                } else if (WearProtocol.MESSAGES.equals(path)) {
-                    response = messages(device, body);
+                if (WearProtocol.PERSONA.equals(path)) {
+                    response = Network.CONVERSATION.persona(device);
+                } else if (WearProtocol.CONVERSATION.equals(path)) {
+                    response = Network.CONVERSATION.page(device, node, body);
                 } else {
-                    String session = body.getString("sessionId");
                     String call = body.getString("callId");
-                    if (session.trim().isEmpty() || !UUID.fromString(call).toString().equals(call))
+                    if (!UUID.fromString(call).toString().equals(call))
                         throw new WristError("Invalid watch call.");
                     if (BuildConfig.DEBUG) {
                         boolean locked = app.getSystemService(KeyguardManager.class).isDeviceLocked();
@@ -160,8 +153,8 @@ public final class WearPhoneService extends WearableListenerService {
                         Log.d("OverseerWear", path + " call=" + call + " locked=" + locked + " interactive=" + interactive);
                     }
                     response = WearProtocol.OFFER.equals(path)
-                        ? offer(app, device, node, session, call, body.getString("sdp"))
-                        : end(app, device, node, session, call);
+                        ? offer(app, device, node, call, body.getString("sdp"))
+                        : end(app, device, node, call);
                 }
             } catch (Exception e) {
                 Log.w("OverseerWear", "Request failed on " + path + " (" + e.getClass().getSimpleName() + ")");
@@ -174,7 +167,7 @@ public final class WearPhoneService extends WearableListenerService {
     static String problem(Exception error) {
         if (error instanceof WristError) return error.getMessage();
         if (error instanceof SecureCredentialPlugin.HttpStatusException status) {
-            if (status.code == 401) return "Reconnect Overseer on your phone.";
+            if (status.code == 401 || status.code == 403) return "Reconnect Overseer on your phone.";
             if (status.code == 402) {
                 return AssistantVoiceControl.OUT_OF_CREDITS;
             }
@@ -182,302 +175,26 @@ public final class WearPhoneService extends WearableListenerService {
         return "Phone could not reach this conversation. Try again.";
     }
 
-    static JSONArray threadRows(JSONArray items) throws JSONException {
-        JSONArray rows = new JSONArray();
-        for (int i = 0; i < items.length(); i++) {
-            JSONObject item = items.getJSONObject(i);
-            if (available(item)) rows.put(row(item));
-        }
-        return rows;
+    static boolean requiresUpdate(String path, JSONObject body) {
+        return WearProtocol.OLD_THREADS.equals(path) || WearProtocol.OLD_MESSAGES.equals(path)
+            || (WearProtocol.OFFER.equals(path) && body.has("sessionId"));
     }
 
-    private static JSONObject row(JSONObject item) throws JSONException {
-        JSONObject library = item.optJSONObject("library");
-        String fallback = "Conversation with " + item.getJSONObject("persona").getString("displayName");
-        String title = library == null ? fallback : library.optString("title", fallback);
-        return new JSONObject().put("id", item.getString("sessionId")).put("title", title);
-    }
-
-    private static boolean available(JSONObject item) {
-        return "openai".equals(item.optString("provider")) && item.isNull("deletion");
-    }
-
-    private static JSONObject threads(Context c, SecureCredentialPlugin.DeviceConfig device, JSONObject body) throws Exception {
-        String cursor = body.optString("cursor", "");
-        String path = "/v1/sessions?view=library&limit=50";
-        if (!cursor.isEmpty()) {
-            if (cursor.length() > 4096) throw new WristError("Invalid thread page.");
-            path += "&cursor=" + SecureCredentialPlugin.encodePathComponent(cursor);
-        }
-        JSONObject page = request(device, path, "GET", null);
-        JSONArray rows = threadRows(page.getJSONArray("sessions"));
-        JSONObject result = new JSONObject().put("threads", rows);
-        if (!page.isNull("nextCursor")) result.put("nextCursor", page.getString("nextCursor"));
-        String selected = prefs(c).getString("selected", null);
-        if (!cursor.isEmpty() || selected == null) return result;
-
-        for (int i = 0; i < rows.length(); i++)
-            if (selected.equals(rows.getJSONObject(i).getString("id"))) return result.put("selectedId", selected);
-        try {
-            JSONObject item = request(device, "/v1/sessions/" + SecureCredentialPlugin.encodePathComponent(selected)
-                + "?view=library", "GET", null);
-            if (available(item)) {
-                rows.put(row(item));
-                result.put("selectedId", selected);
-            }
-        } catch (SecureCredentialPlugin.HttpStatusException gone) {
-            if (gone.code != 404) throw gone;
-        }
-        return result;
-    }
-
-    private static JSONObject messages(SecureCredentialPlugin.DeviceConfig device, JSONObject body) throws Exception {
-        String session = body.optString("sessionId", "").trim();
-        if (session.isEmpty()) throw new WristError("Invalid thread selection.");
-        int beforeSequence = 0;
-        if (body.has("beforeSequence") && !body.isNull("beforeSequence")) {
-            beforeSequence = body.optInt("beforeSequence", -1);
-            if (beforeSequence <= 0) throw new WristError("Invalid message page.");
-        }
-        String path = "/v1/sessions/" + SecureCredentialPlugin.encodePathComponent(session) + "/messages?limit=30";
-        if (beforeSequence > 0) path += "&beforeSequence=" + beforeSequence;
-        JSONObject page = SecureCredentialPlugin.executeRequest(
-            Network.HTTP, device, path, "GET", null, MAX_MESSAGES_HTTP_BYTES);
-        return packMessagesReply(page, MAX_WEAR_BYTES);
-    }
-
-    static JSONObject packMessagesReply(JSONObject page, int maxBytes) throws JSONException {
-        String sessionId = page.getString("sessionId");
-        String assistantName = page.optString("assistantName", "Overseer").trim();
-        if (assistantName.isEmpty()) assistantName = "Overseer";
-        JSONArray incoming = page.optJSONArray("messages");
-        int total = incoming == null ? 0 : incoming.length();
-        boolean sourceHasMore = page.optBoolean("hasMore", false);
-        Integer sourceNext = page.isNull("nextBeforeSequence") ? null : page.optInt("nextBeforeSequence", 0);
-        if (sourceNext != null && sourceNext <= 0) sourceNext = null;
-
-        List<JSONObject> normalized = new ArrayList<>(total);
-        for (int i = 0; i < total; i++) {
-            JSONObject item = incoming.getJSONObject(i);
-            String role = item.optString("role", "");
-            String text = item.optString("text", "").trim();
-            int sequence = item.optInt("sequence", 0);
-            if ((!"user".equals(role) && !"assistant".equals(role)) || text.isEmpty() || sequence <= 0) continue;
-            normalized.add(new JSONObject()
-                .put("id", item.getString("id"))
-                .put("sequence", sequence)
-                .put("role", role)
-                .put("text", text)
-                .put("createdAt", item.optString("createdAt", "")));
-        }
-
-        List<JSONObject> packed = new ArrayList<>();
-        int firstIncluded = normalized.size();
-        for (int i = normalized.size() - 1; i >= 0; i--) {
-            JSONObject candidateItem = normalized.get(i);
-            List<JSONObject> trial = new ArrayList<>(packed.size() + 1);
-            trial.add(candidateItem);
-            trial.addAll(packed);
-            boolean hasMore = sourceHasMore || i > 0;
-            Integer nextBefore = hasMore ? (i > 0 ? candidateItem.getInt("sequence") : sourceNext) : null;
-            JSONObject trialEnvelope = messagesEnvelope(sessionId, assistantName, trial, hasMore, nextBefore);
-            if (bytes(trialEnvelope).length <= maxBytes) {
-                packed = trial;
-                firstIncluded = i;
-                continue;
-            }
-            if (packed.isEmpty()) {
-                // Single message exceeds the Wear Data Layer transport limit; trim explicitly so the page still loads.
-                JSONObject clipped = fitSingleMessage(sessionId, assistantName, candidateItem, sourceHasMore || i > 0,
-                    (sourceHasMore || i > 0) ? (i > 0 ? candidateItem.getInt("sequence") : sourceNext) : null,
-                    maxBytes);
-                packed.add(clipped);
-                firstIncluded = i;
-            }
-            break;
-        }
-
-        boolean hasMore = !packed.isEmpty() && (sourceHasMore || firstIncluded > 0);
-        Integer nextBefore = hasMore
-            ? (firstIncluded > 0 ? packed.get(0).getInt("sequence") : sourceNext)
-            : null;
-        return messagesEnvelope(sessionId, assistantName, packed, hasMore, nextBefore);
-    }
-
-    private static JSONObject fitSingleMessage(
-        String sessionId, String assistantName, JSONObject item,
-        boolean hasMore, Integer nextBefore, int maxBytes
-    ) throws JSONException {
-        String original = item.getString("text");
-        String suffix = "… (continued on phone)";
-        int low = 0;
-        int high = original.length();
-        JSONObject best = null;
-        while (low <= high) {
-            int mid = (low + high) >>> 1;
-            int end = mid;
-            if (end > 0 && end < original.length() && Character.isHighSurrogate(original.charAt(end - 1))) end--;
-            String snippet = original.substring(0, end).trim() + suffix;
-            JSONObject candidate = new JSONObject(item.toString())
-                .put("text", snippet)
-                .put("truncated", true);
-            JSONObject env = messagesEnvelope(sessionId, assistantName, List.of(candidate), hasMore, nextBefore);
-            if (bytes(env).length <= maxBytes) {
-                best = candidate;
-                low = mid + 1;
-            } else {
-                high = mid - 1;
-            }
-        }
-        return best != null ? best : new JSONObject(item.toString()).put("text", suffix).put("truncated", true);
-    }
-
-    private static JSONObject messagesEnvelope(
-        String sessionId, String assistantName, List<JSONObject> items,
-        boolean hasMore, Integer nextBefore
-    ) throws JSONException {
-        JSONArray array = new JSONArray();
-        for (JSONObject item : items) array.put(item);
-        JSONObject out = new JSONObject()
-            .put("sessionId", sessionId)
-            .put("assistantName", assistantName)
-            .put("messages", array)
-            .put("hasMore", hasMore);
-        if (nextBefore != null) out.put("nextBeforeSequence", nextBefore);
-        return out;
-    }
-
-    static final class LiveChatTracker {
-        private String activeTaskId = "";
-        private final Set<String> observedTasks = new HashSet<>();
-        private final Map<String, List<String>> taskReplies = new HashMap<>();
-
-        static final class Result {
-            final JSONObject message;
-            final boolean verifyWithServer;
-
-            Result(JSONObject message, boolean verifyWithServer) {
-                this.message = message;
-                this.verifyWithServer = verifyWithServer;
-            }
-        }
-
-        Result apply(JSONObject event, boolean replay) throws JSONException {
-            String eventType = event.optString("type", "");
-            JSONObject payload = event.optJSONObject("payload");
-            String taskId = event.isNull("taskId") ? "" : event.optString("taskId", "");
-            boolean wasObserved = !taskId.isEmpty() && observedTasks.contains(taskId);
-            if ("TaskAccepted".equals(eventType)) {
-                if (!taskId.isEmpty()) observedTasks.add(taskId);
-                if (payload != null && !payload.optBoolean("queued", false)) activeTaskId = taskId;
-            } else if ("TaskProgress".equals(eventType) && payload != null && payload.optBoolean("started", false)) {
-                if (!taskId.isEmpty()) observedTasks.add(taskId);
-                activeTaskId = taskId;
-            } else if ("TaskCompleted".equals(eventType) || "TaskCancelled".equals(eventType)
-                || "TaskFailed".equals(eventType)) {
-                if (!taskId.isEmpty()) observedTasks.remove(taskId);
-                if (activeTaskId.equals(taskId)) activeTaskId = "";
-            }
-            JSONObject projected = liveChatMessage(event, activeTaskId, taskReplies);
-            if (replay || projected == null) return null;
-            boolean verify = "TaskCompleted".equals(eventType) && !taskId.isEmpty() && !wasObserved;
-            return new Result(projected, verify);
-        }
-    }
-
-    static JSONObject liveChatMessage(JSONObject event, String activeTaskId, Map<String, List<String>> taskReplies)
-        throws JSONException {
-        String type = event.optString("type", "");
-        int sequence = event.optInt("sequence", 0);
-        String eventId = event.optString("eventId", "");
-        String createdAt = event.optString("createdAt", "");
-        String taskId = event.isNull("taskId") ? "" : event.optString("taskId", "");
-        JSONObject payload = event.optJSONObject("payload");
-        if (payload == null || sequence <= 0 || eventId.isEmpty()) return null;
-
-        switch (type) {
-            case "UserTurnFinal": {
-                String text = payload.optString("text", "").trim();
-                return text.isEmpty() ? null : liveMessageRow(eventId, sequence, "user", text, createdAt);
-            }
-            case "TaskAccepted": {
-                JSONObject submission = payload.optJSONObject("submission");
-                if (submission == null) return null;
-                String text = submission.optString("text", "").trim();
-                if (text.isEmpty()) text = joinNames(submission.optJSONArray("attachments"), "filename");
-                return text.isEmpty() ? null : liveMessageRow(eventId + ":submission", sequence, "user", text, createdAt);
-            }
-            case "AssistantTurnFinal": {
-                String effectiveTask = !taskId.isEmpty() ? taskId
-                    : ("operator".equals(event.optString("source")) ? activeTaskId : "");
-                String rawText = payload.optString("text", "");
-                if (effectiveTask != null && !effectiveTask.isEmpty()) {
-                    taskReplies.computeIfAbsent(effectiveTask, ignored -> new ArrayList<>()).add(rawText);
-                }
-                if (payload.optBoolean("displayed", false)) return null;
-                String text = rawText.trim();
-                return text.isEmpty() ? null : liveMessageRow(eventId, sequence, "assistant", text, createdAt);
-            }
-            case "TaskDisplay": {
-                String text = payload.optString("text", "").trim();
-                if (text.isEmpty()) text = joinNames(payload.optJSONArray("assets"), "title");
-                return text.isEmpty() ? null : liveMessageRow(eventId, sequence, "assistant", text, createdAt);
-            }
-            case "TaskQuestion":
-            case "TaskApprovalRequired": {
-                String text = payload.optString("prompt", "").trim();
-                return text.isEmpty() ? null : liveMessageRow(eventId, sequence, "assistant", text, createdAt);
-            }
-            case "TaskCompleted": {
-                List<String> spoken = taskId.isEmpty() ? null : taskReplies.remove(taskId);
-                String rawSummary = payload.isNull("summary") ? null : payload.optString("summary", null);
-                String summary = rawSummary == null ? "" : rawSummary.trim();
-                boolean alreadySpoken = rawSummary != null && spoken != null
-                    && (spoken.contains(rawSummary) || rawSummary.equals(String.join("\n\n", spoken)));
-                return (summary.isEmpty() || alreadySpoken)
-                    ? null : liveMessageRow(eventId, sequence, "assistant", summary, createdAt);
-            }
-            case "TaskCancelled":
-            case "TaskFailed":
-            case "SessionError":
-                if (!taskId.isEmpty()) taskReplies.remove(taskId);
-                return null;
-            default:
-                return null;
-        }
-    }
-
-    private static String joinNames(JSONArray items, String field) {
-        if (items == null) return "";
-        StringBuilder out = new StringBuilder();
-        for (int i = 0; i < items.length(); i++) {
-            JSONObject item = items.optJSONObject(i);
-            String value = item == null ? "" : item.optString(field, "").trim();
-            if (value.isEmpty()) continue;
-            if (out.length() > 0) out.append(", ");
-            out.append(value);
-        }
-        return out.toString();
-    }
-
-    private static JSONObject liveMessageRow(String id, int sequence, String role, String text, String createdAt)
-        throws JSONException {
-        return new JSONObject()
-            .put("id", id)
-            .put("sequence", sequence)
-            .put("role", role)
-            .put("text", text)
-            .put("createdAt", createdAt);
+    static JSONObject bootstrap(JSONObject leg, String call, String watchName) throws JSONException {
+        return new JSONObject().put("type", leg.getString("mode")).put("provider", leg.getString("provider"))
+            .put("owner", "android").put("voiceCallId", call).put("sessionId", leg.getString("sessionId"))
+            .put("afterSequence", leg.getInt("afterSequence")).put("callLocality", 1)
+            .put("callDevice", new JSONObject().put("kind", "watch").put("name", watchName)
+                .put("timeZone", java.util.TimeZone.getDefault().getID()));
     }
 
     private static JSONObject offer(Context c, SecureCredentialPlugin.DeviceConfig device, String node,
-                                    String session, String call, String sdp) throws Exception {
+                                    String call, String sdp) throws Exception {
         try { CallMotion.syncRegistration(c); } catch (RuntimeException | LinkageError ignored) {}
         if (!SecureCredentialPlugin.isValidOpenAiSdp(sdp)) throw new WristError("Invalid watch audio offer.");
         Task<List<Node>> nodes = Wearable.getNodeClient(c).getConnectedNodes();
-        JSONObject item = request(device, "/v1/sessions/" + SecureCredentialPlugin.encodePathComponent(session), "GET", null);
-        if (!available(item) || !session.equals(item.getString("sessionId")))
-            throw new WristError("This thread is unavailable for OpenAI voice.");
+        JSONObject leg = Network.CONVERSATION.leg(device);
+        String session = leg.getString("sessionId");
         WearCallBinding opening = new WearCallBinding(node, session, call, 0);
         WearCallBinding previous = binding(c);
         if (previous != null) {
@@ -493,7 +210,7 @@ public final class WearPhoneService extends WearableListenerService {
             negotiatingSession = session;
             if (!SecureCredentialPlugin.pauseForWatch(session))
                 throw new WristError("Finish the call or connection on your phone first.");
-            control = new Bootstrap(c, device, opening, item.getInt("lastSequence"), watchName(nodes, node));
+            control = new Bootstrap(c, device, opening, leg, watchName(nodes, node));
             int epoch = control.establish();
             live = new WearCallBinding(node, session, call, epoch);
             save(c, live);
@@ -501,7 +218,7 @@ public final class WearPhoneService extends WearableListenerService {
             String remote = answer.getString("answerSdp");
             if (!SecureCredentialPlugin.isValidOpenAiSdp(remote))
                 throw new WristError("Invalid voice service answer.");
-            JSONObject result = live.identity().put("sdp", remote);
+            JSONObject result = live.identity().put("sdp", remote).put("persona", control.persona);
             if (bytes(result).length > MAX_WEAR_BYTES) throw new WristError("Voice service answer is too large.");
             checkLater(c, live, 0);
             return result;
@@ -531,9 +248,9 @@ public final class WearPhoneService extends WearableListenerService {
     }
 
     private static JSONObject end(Context c, SecureCredentialPlugin.DeviceConfig device, String node,
-                                  String session, String call) throws Exception {
+                                  String call) throws Exception {
         WearCallBinding saved = binding(c);
-        if (saved != null && saved.matches(node, session, call)) {
+        if (saved != null && saved.matches(node, call)) {
             try {
                 finish(c, device, saved);
             } catch (Exception failure) {
@@ -652,26 +369,6 @@ public final class WearPhoneService extends WearableListenerService {
         }
     }
 
-    private static void notifyMessageAppended(Context c, String node, String session, String call, JSONObject message) {
-        try {
-            JSONObject body = new JSONObject()
-                .put("sessionId", session)
-                .put("callId", call)
-                .put("message", message);
-            byte[] encoded = bytes(body);
-            if (encoded.length > MAX_WEAR_BYTES) {
-                JSONObject trimmed = fitSingleMessage(session, "Overseer", message, false, null, MAX_WEAR_BYTES - 256);
-                body.put("message", trimmed);
-                encoded = bytes(body);
-            }
-            if (encoded.length <= MAX_WEAR_BYTES) {
-                Wearable.getMessageClient(c).sendMessage(node, WearProtocol.MESSAGE_APPENDED, encoded);
-            }
-        } catch (JSONException invalid) {
-            Log.w("OverseerWear", "Could not encode watch chat message");
-        }
-    }
-
     private static byte[] bytes(JSONObject json) {
         return json.toString().getBytes(StandardCharsets.UTF_8);
     }
@@ -692,40 +389,36 @@ public final class WearPhoneService extends WearableListenerService {
         private final String session;
         private final String call;
         private final String watchName;
-        private final int cursor;
+        private final JSONObject leg;
+        private JSONObject persona;
         private final CountDownLatch gate = new CountDownLatch(1);
         private WebSocket socket;
         private int epoch;
         private boolean ready;
-        private final LiveChatTracker liveChat = new LiveChatTracker();
 
-        Bootstrap(Context c, SecureCredentialPlugin.DeviceConfig d, WearCallBinding fence, int cursor, String watchName) {
+        Bootstrap(Context c, SecureCredentialPlugin.DeviceConfig d, WearCallBinding fence, JSONObject leg, String watchName) {
             context = c;
             device = d;
             node = fence.node();
             session = fence.session();
             call = fence.call();
-            this.cursor = cursor;
+            this.leg = leg;
             this.watchName = watchName;
         }
 
         int establish() throws Exception {
-            Request request = new Request.Builder().url(device.origin().replaceAll("/$", "") + "/v1/control")
+            Request request = new Request.Builder().url(SecureCredentialPlugin.endpointFor(device, "/v1/control"))
                 .header("Authorization", "Bearer " + device.credential())
                 .header("X-Overseer-OpenAI-Dcid", "4").build();
             socket = Network.HTTP.newWebSocket(request, this);
             if (!gate.await(10, TimeUnit.SECONDS) || !ready)
-                throw new WristError("Could not resume this thread on your phone.");
+                throw new WristError("Could not start the call on your phone.");
             return epoch;
         }
 
         @Override public void onOpen(WebSocket ws, Response response) {
             try {
-                ws.send(new JSONObject().put("type", "resume").put("provider", "openai").put("owner", "android")
-                    .put("callDevice", new JSONObject().put("kind", "watch").put("name", watchName)
-                        .put("timeZone", java.util.TimeZone.getDefault().getID()))
-                    .put("voiceCallId", call).put("sessionId", session).put("afterSequence", cursor)
-                    .put("callLocality", 1).toString());
+                ws.send(bootstrap(leg, call, watchName).toString());
             } catch (JSONException e) {
                 gate.countDown();
             }
@@ -748,17 +441,14 @@ public final class WearPhoneService extends WearableListenerService {
                                 if (active instanceof Boolean) {
                                     notifyAnalysisMode(context, node, session, call, (Boolean) active);
                                 }
-                            } else {
-                                LiveChatTracker.Result tracked = liveChat.apply(event, false);
-                                if (tracked != null) {
-                                    if (tracked.verifyWithServer) {
-                                        forwardVerifiedCompletion(tracked.message.getInt("sequence"));
-                                    } else {
-                                        notifyMessageAppended(context, node, session, call, tracked.message);
-                                    }
-                                }
                             }
                         }
+                    } else if ("voice_call_ended".equals(type) && session.equals(frame.optString("sessionId"))
+                            && epoch == frame.optInt("connectionEpoch", epoch)) {
+                        Network.IO.execute(() -> {
+                            WearCallBinding saved = binding(context);
+                            if (saved != null && call.equals(saved.call())) endAndNotify(context, saved);
+                        });
                     } else if ("phone.action".equals(type)
                             && session.equals(frame.optString("sessionId"))
                             && epoch == frame.optInt("connectionEpoch")) {
@@ -786,18 +476,14 @@ public final class WearPhoneService extends WearableListenerService {
                         || !"openai".equals(frame.getString("provider"))
                         || !("android:" + device.deviceId()).equals(frame.getString("recipientId"))
                         || frame.getInt("openaiDataChannelId") != 4) throw new JSONException("Invalid session");
+                    persona = WearConversation.identity(frame.getJSONObject("persona"));
                     epoch = frame.getInt("connectionEpoch");
                 } else if ("error".equals(frame.optString("type"))) {
                     gate.countDown();
-                } else if ("event".equals(frame.optString("type")) && frame.optBoolean("replay")) {
-                    JSONObject event = frame.optJSONObject("event");
-                    if (event != null && session.equals(event.optString("sessionId"))) {
-                        liveChat.apply(event, true);
-                    }
                 } else if ("event".equals(frame.optString("type")) && !frame.optBoolean("replay")) {
                     JSONObject event = frame.getJSONObject("event");
                     if (epoch > 0 && session.equals(event.getString("sessionId")) && epoch == event.getInt("connectionEpoch")
-                        && "SessionReady".equals(event.optString("type")) && event.getJSONObject("payload").getBoolean("resumed")) {
+                        && "SessionReady".equals(event.optString("type"))) {
                         ready = true;
                         socket.send(CallLocality.sharingFrame(session, epoch, CallLocality.enabled(context)).toString());
                         gate.countDown();
@@ -812,25 +498,6 @@ public final class WearPhoneService extends WearableListenerService {
         @Override public void onClosed(WebSocket ws, int code, String reason) { disconnected(code == 4003); }
         @Override public void onFailure(WebSocket ws, Throwable t, Response response) {
             disconnected(response != null && (response.code() == 401 || response.code() == 403));
-        }
-
-        private void forwardVerifiedCompletion(int expectedSequence) {
-            Network.IO.execute(() -> {
-                if (control != this) return;
-                try {
-                    String path = "/v1/sessions/" + SecureCredentialPlugin.encodePathComponent(session) + "/messages?limit=1";
-                    JSONObject page = SecureCredentialPlugin.executeRequest(
-                        Network.HTTP, device, path, "GET", null, MAX_MESSAGES_HTTP_BYTES);
-                    JSONArray items = page.optJSONArray("messages");
-                    if (items == null || items.length() == 0) return;
-                    JSONObject latest = items.getJSONObject(items.length() - 1);
-                    if (latest.optInt("sequence", 0) == expectedSequence) {
-                        notifyMessageAppended(context, node, session, call, latest);
-                    }
-                } catch (Exception ignored) {
-                    // Refresh on the watch will reconcile if the verification lookup fails.
-                }
-            });
         }
 
         private void disconnected(boolean revoked) {

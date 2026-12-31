@@ -27,6 +27,7 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
     sourceSets.main.java.srcDir '../shared/src/main/java'
+    sourceSets.main.res.srcDir layout.buildDirectory.dir("generated/persona/res").get().asFile
 }
 
 dependencies {
@@ -48,3 +49,10 @@ dependencies {
     androidTestImplementation "androidx.test.espresso:espresso-core:$androidxEspressoCoreVersion"
     debugImplementation 'androidx.compose.ui:ui-test-manifest'
 }
+
+// All three owner personas share the portrait used by Android's call window.
+def copyPersonaPortrait = tasks.register("copyPersonaPortrait", Copy) {
+    from(rootProject.file("../../../packages/ui/src/media/kate.jpg")) { rename { "persona_portrait.jpg" } }
+    into layout.buildDirectory.dir("generated/persona/res/drawable-nodpi")
+}
+tasks.named("preBuild").configure { dependsOn(copyPersonaPortrait) }

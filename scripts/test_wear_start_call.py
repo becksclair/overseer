@@ -105,14 +105,11 @@ def button(text, bounds="[10,20][30,40]", enabled=True):
     return control
 
 
-def page(*nodes, picker=False):
+def page(*nodes):
     column = ET.Element(
         "node", {"package": "watch.app", "class": "android.widget.ScrollView"}
     )
-    if not picker:
-        ET.SubElement(
-            column, "node", {"class": "android.view.View", "clickable": "false"}
-        )
+    ET.SubElement(column, "node", {"class": "android.view.View", "clickable": "false"})
     column.extend(nodes)
     return (
         "<hierarchy>"
@@ -154,12 +151,12 @@ class WatchCallTest(unittest.TestCase):
             launcher.start_call("watch", "watch.app")
         return report.call_args.args[0]
 
-    def test_waits_for_pinned_thread_and_confirms_enabled_mute(self):
-        ready = page(button("Start call", "[0,0][10,10]"), button("Start call"))
+    def test_waits_for_phone_and_confirms_enabled_mute(self):
+        ready = page(text_node("Kate"), button("Start call"), button("Messages", "[0,0][10,10]"))
         result = self.run_pages(
             [
-                page(text_node("Threads unavailable"), button("Try again")),
-                page(text_node("Threads"), button("Start call"), picker=True),
+                page(text_node("Phone unavailable"), button("Try again")),
+                page(text_node("Connecting to phone…")),
                 ready,
                 RuntimeError("could not get idle state"),
                 ready,
@@ -178,11 +175,11 @@ class WatchCallTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "Phone could not reach"):
             self.run_pages(
                 [
-                    page(button("Threads"), button("Start call")),
+                    page(text_node("Kate"), button("Start call"), button("Messages")),
                     page(
-                        button("Threads"),
+                        text_node("Kate"),
                         text_node("Phone could not reach this conversation."),
-                        button("Start call"),
+                        button("Start call"), button("Messages"),
                     ),
                 ]
             )
@@ -197,7 +194,7 @@ class WatchCallTest(unittest.TestCase):
     def test_existing_connecting_call_that_ends_is_not_restarted(self):
         with self.assertRaisesRegex(RuntimeError, "call ended"):
             self.run_pages(
-                [call_page(False), page(button("Thread"), button("Start call"))]
+                [call_page(False), page(text_node("Kate"), button("Start call"), button("Messages"))]
             )
         self.assertFalse(any("tap" in cmd for cmd in self.commands))
 
@@ -207,7 +204,7 @@ class WatchCallTest(unittest.TestCase):
         )
         result = self.run_pages(
             [
-                page(button("Thread"), button("Start call")),
+                page(text_node("Kate"), button("Start call"), button("Messages")),
                 prompt,
                 prompt,
                 call_page(True),
@@ -228,7 +225,7 @@ class WatchCallTest(unittest.TestCase):
             )
         self.assertFalse(any("tap" in cmd for cmd in self.commands))
         with self.assertRaisesRegex(RuntimeError, "microphone"):
-            self.run_pages([page(button("Thread"), button("Open settings"))])
+            self.run_pages([page(text_node("Kate"), button("Open settings"), button("Messages"))])
         self.assertFalse(any("tap" in cmd for cmd in self.commands))
 
     def test_wrong_explicit_device_is_rejected(self):

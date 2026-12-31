@@ -25,11 +25,13 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
+import android.content.res.Configuration
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalResources
+import java.util.Locale
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -43,19 +45,17 @@ import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
-import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.wear.compose.foundation.lazy.ScalingLazyColumn
-import androidx.wear.compose.foundation.lazy.items
-import androidx.wear.compose.foundation.lazy.rememberScalingLazyListState
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.wear.compose.foundation.pager.HorizontalPager
 import androidx.wear.compose.foundation.pager.PagerState
-import androidx.wear.compose.foundation.pager.rememberPagerState
 import androidx.wear.compose.material.HorizontalPageIndicator
 import androidx.wear.compose.material.MaterialTheme
 import androidx.wear.compose.material.PageIndicatorState
@@ -99,19 +99,27 @@ private val UserAvatarFill = Brush.linearGradient(
 )
 
 internal data class ChatUiState(
-    val assistantName: String = "Overseer",
-    val messages: List<WearPhone.ChatMessage> = emptyList(),
+    val messages: List<ChatMessage> = emptyList(),
     val loading: Boolean = false,
-    val loadingOlder: Boolean = false,
-    val hasMore: Boolean = false,
+    val before: String? = null,
     val error: String? = null,
-    val scrollToLatestToken: Int = 0,
-    val prependToken: Int = 0,
-    val prependAnchorId: String? = null,
 )
 
 @Composable
-internal fun WatchSurface(analysisMode: Boolean = false, content: @Composable () -> Unit) {
+internal fun WatchSurface(analysisMode: Boolean = false, language: String? = null, content: @Composable () -> Unit) {
+    val context = LocalContext.current
+    val resources = remember(context, language) {
+        val configuration = Configuration(context.resources.configuration)
+        configuration.setLocale(Locale.forLanguageTag(language ?: "en"))
+        context.createConfigurationContext(configuration).resources
+    }
+    CompositionLocalProvider(LocalResources provides resources) {
+        WatchBackground(analysisMode, content)
+    }
+}
+
+@Composable
+private fun WatchBackground(analysisMode: Boolean, content: @Composable () -> Unit) {
     val top = if (analysisMode) AnalysisBackdrop else Color(0xFF211321)
     val glowPrimary = if (analysisMode) Color(0x3469B7E2) else Color(0x38D95FA0)
     val glowSecondary = if (analysisMode) Color(0x28356E96) else Color(0x2E6E46B8)
@@ -159,8 +167,12 @@ private fun RoundColumn(content: @Composable ColumnScope.() -> Unit) {
 }
 
 @Composable
-private fun Orb() {
-    Image(painterResource(R.drawable.overseer_icon), contentDescription = null, modifier = Modifier.size(34.dp))
+private fun Orb(name: String? = null) {
+    Image(
+        painterResource(if (name == null) R.drawable.overseer_icon else R.drawable.persona_portrait),
+        contentDescription = name,
+        modifier = Modifier.size(34.dp).clip(CircleShape),
+    )
 }
 
 @Composable
@@ -282,22 +294,13 @@ internal fun WatchPager(
 
 @Composable
 internal fun ReadyScreen(
-    title: String, notice: String?, showSettings: Boolean,
-    onChoose: () -> Unit, onStart: () -> Unit, onSettings: () -> Unit,
+    name: String, notice: String?, showSettings: Boolean,
+    onStart: () -> Unit, onSettings: () -> Unit,
     onOpenMessages: () -> Unit,
 ) {
     RoundColumn {
-        Orb()
-        Row(
-            Modifier.fillMaxWidth().clip(Pill)
-                .clickable(role = Role.Button, onClickLabel = stringResource(R.string.change_thread), onClick = onChoose)
-                .heightIn(min = 44.dp).padding(horizontal = 4.dp),
-            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.Center,
-        ) {
-            Title(title, Modifier.weight(1f, fill = false), maxLines = 2)
-            Spacer(Modifier.width(3.dp))
-            Image(painterResource(R.drawable.ic_change_thread), contentDescription = null, modifier = Modifier.size(16.dp))
-        }
+        Orb(name)
+        Title(name)
         notice?.let { Status(it) }
         if (showSettings) {
             Action(stringResource(R.string.app_settings), onSettings, Modifier.fillMaxWidth(), Rose)
@@ -341,9 +344,9 @@ private fun AnalysisModeBadge() {
 internal fun CallScreen(call: WearCallService.State, onMute: () -> Unit, onEnd: () -> Unit) {
     val connected = call.phase == WearCallService.Phase.ACTIVE
     RoundColumn {
-        Orb()
+        Orb(call.persona.name)
         if (call.analysisMode) AnalysisModeBadge()
-        Title(call.title, maxLines = 2)
+        Title(call.persona.name)
         Status(stringResource(when {
             !connected -> R.string.connecting
             call.interrupted -> R.string.audio_paused
@@ -362,116 +365,43 @@ internal fun CallScreen(call: WearCallService.State, onMute: () -> Unit, onEnd: 
 
 @Composable
 internal fun ChatMessagesScreen(
-    threadTitle: String,
+    assistantName: String,
     chat: ChatUiState,
     onLoadOlder: () -> Unit,
     onRefresh: () -> Unit,
 ) {
-    val state = rememberScalingLazyListState(initialCenterItemIndex = 0)
-    val prefixCount = 1 + if (chat.hasMore) 1 else 0
-    var handledPrependToken by remember { mutableIntStateOf(chat.prependToken) }
-
-    LaunchedEffect(chat.scrollToLatestToken) {
-        if (chat.scrollToLatestToken > 0 && chat.messages.isNotEmpty()) {
-            state.scrollToItem(prefixCount + chat.messages.lastIndex)
-        }
+    val state = rememberLazyListState()
+    // LazyColumn keeps the first visible key, even when a new message arrives at the bottom.
+    val latest = chat.messages.lastOrNull()?.id
+    val follow = remember(latest) { !state.canScrollBackward }
+    LaunchedEffect(latest) {
+        if (follow && latest != null) state.scrollToItem(0)
     }
-    LaunchedEffect(chat.prependToken) {
-        if (chat.prependToken != handledPrependToken) {
-            handledPrependToken = chat.prependToken
-            val anchorIndex = chat.prependAnchorId?.let { id ->
-                chat.messages.indexOfFirst { it.id == id }
-            } ?: -1
-            if (anchorIndex >= 0) {
-                state.scrollToItem(prefixCount + anchorIndex)
-            }
-        }
-    }
-
-    ScalingLazyColumn(
+    LazyColumn(
         state = state,
         modifier = Modifier.fillMaxSize(),
-        autoCentering = null,
-        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 28.dp, bottom = 36.dp),
-        verticalArrangement = Arrangement.spacedBy(7.dp),
+        reverseLayout = true,
+        contentPadding = PaddingValues(horizontal = 24.dp, vertical = 38.dp),
+        verticalArrangement = Arrangement.spacedBy(7.dp, Alignment.Bottom),
     ) {
-        item(key = "header") {
-            Text(
-                text = threadTitle,
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 2.dp)
-                    .semantics { heading() },
-                color = Muted,
-                fontSize = 13.sp,
-                fontWeight = FontWeight.SemiBold,
-                textAlign = TextAlign.Center,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-            )
+        if (chat.error != null) {
+            item(key = "retry") {
+                GlassAction(stringResource(R.string.retry), onRefresh, Modifier.fillMaxWidth())
+            }
+            item(key = "error") { Status(chat.error) }
         }
-
-        if (chat.hasMore) {
-            item(key = "load-older") {
-                GlassAction(
-                    label = stringResource(R.string.load_older_messages),
-                    onClick = onLoadOlder,
-                    modifier = Modifier.fillMaxWidth(),
-                    enabled = !chat.loadingOlder && !chat.loading,
-                )
-            }
+        items(chat.messages.asReversed(), key = { it.id }) { message ->
+            GlassMessageFragment(message, assistantName)
         }
-
-        when {
-            chat.loading && chat.messages.isEmpty() -> {
-                item(key = "loading") {
-                    GlassNoticeCard(title = stringResource(R.string.loading_messages))
-                }
+        if (chat.before != null) {
+            item(key = "older") {
+                LaunchedEffect(chat.before) { onLoadOlder() }
+                GlassAction(stringResource(R.string.load_older_messages), onLoadOlder, Modifier.fillMaxWidth())
             }
-            chat.error != null && chat.messages.isEmpty() -> {
-                item(key = "error") {
-                    GlassNoticeCard(
-                        title = stringResource(R.string.messages_unavailable),
-                        detail = chat.error,
-                    )
-                }
-                item(key = "retry") {
-                    GlassAction(
-                        label = stringResource(R.string.retry),
-                        onClick = onRefresh,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                }
-            }
-            chat.messages.isEmpty() -> {
-                item(key = "empty") {
-                    GlassNoticeCard(
-                        title = stringResource(R.string.no_messages),
-                        detail = stringResource(R.string.no_messages_detail),
-                    )
-                }
-                item(key = "refresh-empty") {
-                    GlassAction(
-                        label = stringResource(R.string.refresh_messages),
-                        onClick = onRefresh,
-                        modifier = Modifier.fillMaxWidth(),
-                        enabled = !chat.loading,
-                    )
-                }
-            }
-            else -> {
-                items(chat.messages, key = { it.id }) { message ->
-                    GlassMessageFragment(message = message, assistantName = chat.assistantName)
-                }
-                if (chat.error != null) {
-                    item(key = "inline-error") { Status(chat.error) }
-                }
-                item(key = "refresh") {
-                    GlassAction(
-                        label = stringResource(R.string.refresh_messages),
-                        onClick = onRefresh,
-                        modifier = Modifier.fillMaxWidth(),
-                        enabled = !chat.loading && !chat.loadingOlder,
-                    )
-                }
+        } else if (chat.messages.isEmpty() && chat.error == null) {
+            item(key = "empty") {
+                if (chat.loading) GlassNoticeCard(stringResource(R.string.loading_messages))
+                else GlassNoticeCard(stringResource(R.string.no_messages), stringResource(R.string.no_messages_detail))
             }
         }
     }
@@ -508,13 +438,13 @@ private fun GlassNoticeCard(title: String, detail: String? = null) {
 }
 
 @Composable
-private fun GlassMessageFragment(message: WearPhone.ChatMessage, assistantName: String) {
-    val isUser = message.isUser()
+private fun GlassMessageFragment(message: ChatMessage, assistantName: String) {
+    val isUser = message.isUser
     val shape = if (isUser) UserFragmentShape else OverseerFragmentShape
     val fill = if (isUser) UserGlassFill else OverseerGlassFill
     val border = if (isUser) UserGlassBorder else OverseerGlassBorder
     val speakerColor = if (isUser) UserAccent else Accent
-    val speakerLabel = if (isUser) stringResource(R.string.you) else assistantName
+    val speakerLabel = if (isUser) stringResource(R.string.you) else message.speaker ?: assistantName
 
     Box(
         modifier = Modifier
@@ -553,7 +483,7 @@ private fun GlassMessageFragment(message: WearPhone.ChatMessage, assistantName: 
                     Spacer(Modifier.width(6.dp))
                     UserAvatar()
                 } else {
-                    OverseerAvatar()
+                    OverseerAvatar(assistantName)
                     Spacer(Modifier.width(6.dp))
                     Text(
                         text = speakerLabel,
@@ -578,7 +508,7 @@ private fun GlassMessageFragment(message: WearPhone.ChatMessage, assistantName: 
 }
 
 @Composable
-private fun OverseerAvatar() {
+private fun OverseerAvatar(assistantName: String) {
     Box(
         modifier = Modifier
             .size(22.dp)
@@ -588,8 +518,8 @@ private fun OverseerAvatar() {
         contentAlignment = Alignment.Center,
     ) {
         Image(
-            painter = painterResource(R.drawable.overseer_icon),
-            contentDescription = stringResource(R.string.overseer_avatar),
+            painter = painterResource(R.drawable.persona_portrait),
+            contentDescription = assistantName,
             modifier = Modifier.size(18.dp).clip(CircleShape),
         )
     }
@@ -620,37 +550,5 @@ internal fun MessageScreen(title: Int, detail: String? = null, action: Int? = nu
         Title(stringResource(title))
         detail?.let { Status(it) }
         if (action != null) Action(stringResource(action), onClick, Modifier.fillMaxWidth())
-    }
-}
-
-@Composable
-internal fun ThreadPicker(
-    threads: List<WearPhone.ThreadItem>, selectedId: String?, loading: Boolean, hasOlder: Boolean,
-    error: String?, onChoose: (WearPhone.ThreadItem) -> Unit, onOlder: () -> Unit, onRefresh: () -> Unit,
-) {
-    val state = rememberScalingLazyListState(initialCenterItemIndex = 0)
-    ScalingLazyColumn(
-        state = state, modifier = Modifier.fillMaxSize(), autoCentering = null,
-        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 28.dp),
-        verticalArrangement = Arrangement.spacedBy(4.dp),
-    ) {
-        item { Title(stringResource(R.string.threads), Modifier.padding(bottom = 4.dp)) }
-        items(threads, key = { it.id }) { thread ->
-            val current = thread.id == selectedId
-            val color = if (current) Accent else Ink
-            Box(
-                Modifier.fillMaxWidth().clip(Pill).background(Surface)
-                    .semantics { selected = current }.clickable(role = Role.Button) { onChoose(thread) }
-                    .heightIn(min = 48.dp).padding(horizontal = 14.dp, vertical = 7.dp),
-                contentAlignment = Alignment.CenterStart,
-            ) {
-                Text(thread.title, color = color, fontSize = 15.sp, maxLines = 3, overflow = TextOverflow.Ellipsis)
-            }
-        }
-        if (error != null) item { Status(error) }
-        if (hasOlder) item {
-            Action(stringResource(R.string.load_older), onOlder, Modifier.fillMaxWidth(), enabled = !loading)
-        }
-        item { Action(stringResource(R.string.refresh), onRefresh, Modifier.fillMaxWidth(), enabled = !loading) }
     }
 }
