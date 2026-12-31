@@ -713,6 +713,25 @@ describe("VoiceOrb", () => {
     expect(harness.createdCanvases[3]!.width).toBe(480);
   });
 
+  test("standby reuses constant uniforms until the first audio frame", () => {
+    const webgl = new FakeWebGl();
+    const harness = installDomHarness({ webgl });
+    const orb = new VoiceOrb();
+    orb.setState({ phase: "active", activity: "idle" });
+    webgl.calls.length = 0;
+    harness.flush(harness.now + 40);
+    expect(webgl.calls.filter(({ name }) => name === "drawArrays")).toHaveLength(3);
+    expect(webgl.calls.filter(({ name }) => name.startsWith("uniform"))).toHaveLength(9);
+    expect(uniform1fValue(webgl, "u_time")).toBeGreaterThan(0);
+
+    webgl.calls.length = 0;
+    orb.setAudioBands({ low: 1, mid: 1, high: 1, overall: 1 });
+    orb.setState({ phase: "active", activity: "speaking" });
+    harness.flush(harness.now + 40);
+    expect(uniform4fvValue(webgl, "u_audio")[0]).toBeGreaterThan(0);
+    expect(webgl.calls.filter(({ name }) => name === "uniform3f")).toHaveLength(6);
+  });
+
   test("softens the glow and saves pixels only where the stylesheet covers the orb", () => {
     const webgl = new FakeWebGl();
     const harness = installDomHarness({ webgl, devicePixelRatio: 2 });

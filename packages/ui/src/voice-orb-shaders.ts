@@ -354,10 +354,12 @@ void main() {
   uv.y -= 0.03;
 
   highp vec2 stNoise = uv * 1.25;
-  vec2 q = vec2(
-    fbmFast(stNoise * 0.5 + 0.075 * (time + u_cumulativeAudio.w * 0.175 * overallSoundScale)),
-    fbmFast(stNoise * 0.5 + 0.075 * (time + u_cumulativeAudio.x * 0.136 * overallSoundScale))
-  );
+  // Before any audio, both axes sample exactly the same two noise texels.
+  float qx = fbmFast(stNoise * 0.5 + 0.075 * (time + u_cumulativeAudio.w * 0.175 * overallSoundScale));
+  vec2 q = vec2(qx);
+  if (u_cumulativeAudio.x != 0.0 || u_cumulativeAudio.w != 0.0) {
+    q.y = fbmFast(stNoise * 0.5 + 0.075 * (time + u_cumulativeAudio.x * 0.136 * overallSoundScale));
+  }
   vec2 r = vec2(
     fbmFast(
       stNoise + q + vec2(0.3, 9.2) + 0.15 * (time + u_cumulativeAudio.y * 0.234 * overallSoundScale)
