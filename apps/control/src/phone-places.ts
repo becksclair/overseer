@@ -79,17 +79,16 @@ export function googlePlaceClock(place: GooglePlaceHours, atMs: number): PlaceCl
   };
   const localTime = there(atMs);
   const changes = there(openNow ? nextCloseTime : nextOpenTime);
-  // Whoever is open past midnight still goes by the hours of the day before.
-  const dates = [openNow ? dateOf(localTime) : undefined, dateOf(changes)].filter(Boolean);
-  const special = new Set((specialDays ?? []).map(({ date }) => isoDate(date)));
-  const unlisted = dates.some((date) => special.has(date)) ? undefined : dates[0];
+  // Closing at midnight is part of today, whatever is listed for tomorrow.
+  const day = dateOf(openNow ? localTime : changes);
+  const isListed = specialDays?.some(({ date }) => isoDate(date) === day);
   return {
     ...(localTime && { timeZone, localTime }),
     ...(openNow !== undefined && {
       openNow:
         (openNow ? "Open" : "Closed") +
         (changes ? ` until ${changes}` : "") +
-        (unlisted ? `. Maps does not say whether ${unlisted} differs from the usual week` : ""),
+        (day && !isListed ? `. Maps does not say whether ${day} differs from the usual week` : ""),
     }),
   };
 }

@@ -231,6 +231,7 @@ function toolsFor(
   calls: Called[],
 ): OperatorToolBinding {
   const act = createDeviceActions({
+    now: () => askedAt ?? ASKED_AT,
     search: placeSearch(hasGoogle, without === "google", askedAt),
     dispatch: async (_asker: undefined, { kind }) => {
       if (kind !== "location") return { status: "opened" };

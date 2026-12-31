@@ -560,6 +560,10 @@ describe("operator phone tools", () => {
     expect(said({ ...pastMidnight, specialDays: [eve] })).toBe(
       "Open until Friday 2027-01-01 02:00 UTC+01:00",
     );
+    const midnight = { openNow: true, nextCloseTime: "2026-12-31T23:00:00Z" };
+    expect(said({ ...midnight, specialDays: [newYear] })).toBe(
+      "Open until Friday 2027-01-01 00:00 UTC+01:00. Maps does not say whether 2026-12-31 differs from the usual week",
+    );
     // It opens again on the holiday, so that is the day in question.
     const shut = { openNow: false, nextOpenTime: "2027-01-01T11:00:00Z" };
     expect(said({ ...shut, specialDays: [eve] })).toBe(
