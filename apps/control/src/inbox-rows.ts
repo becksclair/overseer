@@ -1,5 +1,6 @@
 import {
   alertedCard,
+  assistantMessageSequence,
   inboxQuestionLink,
   inboxRowLink,
   PHONE_INBOX_SUMMARY_MAX,
@@ -64,8 +65,11 @@ const lastSavedFirst = (a: PhoneInboxItem, b: PhoneInboxItem) =>
   Date.parse(b.updatedAt) - Date.parse(a.updatedAt);
 
 const fits = (text: string) => text.length <= PHONE_INBOX_SUMMARY_MAX;
-const linkTo = (items: readonly PhoneInboxItem[]) =>
-  inboxRowLink(items.map(({ itemId }) => itemId));
+const linkTo = (items: readonly PhoneInboxItem[], message?: number) =>
+  inboxRowLink(
+    items.map(({ itemId }) => itemId),
+    message,
+  );
 
 const paragraphs = (text: string) => text.split(/\n{2,}/).map((part) => part.trim());
 /** Whether each paragraph of what is `said` stands in the text already. */
@@ -124,7 +128,8 @@ export class InboxRows {
     }
     // One that has no place in the row of its request can get it while a device still shows it alone.
     const alone = (item: PhoneInboxItem): InboxRow => {
-      const deepLink = this.options.ledger.requests.ofItem(item) && linkTo([item]);
+      const deepLink =
+        this.options.ledger.requests.ofItem(item) && linkTo([item], assistantMessageSequence(item));
       return { row: deepLink ? { ...item, deepLink } : item, items: [item] };
     };
     return [...new Set(items.map((item) => rows.get(item) ?? alone(item)))];
@@ -212,17 +217,20 @@ export class InboxRows {
       outcomes.length > 0 ? beginningOf(short.text, PHONE_INBOX_SUMMARY_MAX, locale) : lead.summary;
     let summary = top?.text ?? cut();
 
+    const isFailed = state === "failed" && lead.job?.status === "finished";
+    /** What she wrote to them is still that in its row. */
+    const message = isFailed ? undefined : assistantMessageSequence(lead);
     // One that does not fit any more keeps a row of its own.
     const shown = [lead];
     for (const item of others) {
       const text = says(summary, item.summary) ? "" : dated(item, said);
       const longer = text ? `${summary}\n\n${text}` : summary;
-      if (!fits(longer) || !linkTo([...shown, item])) continue;
+      if (!fits(longer) || !linkTo([...shown, item], message)) continue;
       summary = longer;
       shown.push(item);
     }
     const items = [...shown];
-    for (const item of over) if (linkTo([...items, item])) items.push(item);
+    for (const item of over) if (linkTo([...items, item], message)) items.push(item);
 
     // It alerts by what was saved last of what they have not read. That can be about something from
     // before the newest, such as a correction of what they were told on a call.
@@ -231,7 +239,6 @@ export class InboxRows {
       .filter((item) => isUnread(item) && isLoud(item))
       .toSorted(lastSavedFirst);
     const { itemId, dedupeKey } = alerting ?? lead;
-    const isFailed = state === "failed" && lead.job?.status === "finished";
     const { reviewedAt, ...asSaved } = lead;
     return {
       items,
@@ -256,7 +263,10 @@ export class InboxRows {
                   : "high",
             }
           : reviewedAt && { reviewedAt }),
-        deepLink: linkTo([alerting ?? lead, ...items.filter((item) => item.itemId !== itemId)])!,
+        deepLink: linkTo(
+          [alerting ?? lead, ...items.filter((item) => item.itemId !== itemId)],
+          message,
+        )!,
       },
     };
   }

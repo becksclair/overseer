@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, test } from "bun:test";
 import {
+  assistantMessageSequence,
   cardItemKey,
   inboxEntries,
   inboxRef,
@@ -1117,6 +1118,38 @@ describe("the inbox", () => {
     const row = shown().find(({ itemId }) => itemId === answer.itemId)!;
     expect(PhoneInboxItemSchema.parse(row)).toEqual(row);
     expect(row.deepLink).toContain("?also=");
+  });
+
+  test("opens a message of hers in the chat, also with what came before it in the same row", () => {
+    const { ask, save, items, alerts, shown, rows, all } = inbox();
+    const task = ask();
+    const wrote = "Kate wrote to you.";
+    const says = (sequence: number, text: string) =>
+      save(task, `${sequence}`, text, {
+        title: wrote,
+        eventSequence: sequence,
+        message: { sequence },
+      });
+    const opens = () => shown().map((row) => assistantMessageSequence(row));
+    const first = says(17, "The charger is in the red bag.");
+    expect(opens()).toEqual([17]);
+    const alert = { kind: "assistant_message", lockScreenSummary: wrote };
+    expect(alerts()).toMatchObject([{ ...alert, itemId: first.itemId }]);
+
+    clock(20);
+    const second = says(21, "It is in the shed after all.");
+    const [row] = shown() as [PhoneInboxItem];
+    expect(opens()).toEqual([21]);
+    expect(PhoneInboxItemSchema.parse(row)).toEqual(row);
+    expect(alerts()).toMatchObject([{ ...alert, itemId: second.itemId }]);
+    expect(inboxRowOf([row], first.itemId)).toBe(row);
+    rows.read(inboxRef(row), all());
+    expect(items().map(({ state }) => state)).toEqual(["read", "read"]);
+
+    // What a helper found later is not in that message, so the inbox shows both.
+    clock(40);
+    save(task, "workers", "The shed is locked.", { priority: "normal" });
+    expect(opens()).toEqual([undefined]);
   });
 
   test("leads to the row from the notification of a question that is over", () => {

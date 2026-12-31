@@ -6,7 +6,11 @@ import { expect, test } from "bun:test";
 import { useBrainDaemon } from "../apps/control/src/brain-driver-daemon.ts";
 import { MAC, session } from "../apps/control/src/chat-lane-fixture.ts";
 import type { Ledger } from "../apps/control/src/ledger.ts";
-import { assistantMessageSequence } from "../packages/protocol/src/index.ts";
+import {
+  assistantMessageSequence,
+  inboxForDisplay,
+  type PhoneInboxSnapshot,
+} from "../packages/protocol/src/index.ts";
 import { stoppedClock } from "../packages/test-support/src/clock.ts";
 import { createChatProjection } from "../packages/ui/src/chat-events.ts";
 import { readable } from "../packages/ui/src/chat/model.ts";
@@ -65,8 +69,11 @@ for (const [shape, type, record] of [
     await clock.until(() => events().some((event) => event.type === "TaskCompleted"));
     await clock.pass(5 * 60_000);
 
-    const [item, ...others] = ledger.phoneErrands.listInboxItems();
+    // As the apps get it.
+    const inbox = await fetch(`http://127.0.0.1:${work.runtime.port}/v1/phone-inbox`);
+    const [item, ...others] = inboxForDisplay((await inbox.json()) as PhoneInboxSnapshot).items;
     expect(others).toEqual([]);
+    expect(item).toMatchObject({ kind: "assistant_message", summary: WORDS, state: "unread" });
     const sequence = assistantMessageSequence(item!)!;
     expect(events().find((event) => event.sequence === sequence)?.type).toBe(type);
 
