@@ -74,6 +74,12 @@ Allow reflow and system zoom. Use 44 px minimum touch targets, visible focus, ac
 - Every pane scrolls with the same thin bar from `packages/ui/src/scrollbar.css`: a 3 px thumb on a clear track, faint at rest and stronger under the pointer. A touch screen keeps the system's own. Never style a scroll bar for one pane.
 - The composer is a quiet rounded input with a bottom-aligned send action. Keep the user's attachment and task actions. The effort of Brain is set in Settings only. When the call already shows progress, do not repeat it in the transcript. Text-only work still needs feedback.
 
+### Chat dictation
+
+Place the microphone immediately before Send. During capture it becomes a square Stop control. Center a raised pill above the input and reserve its height at the end of the transcript. Draw the recent microphone levels as columns of rose dots. With reduced motion show only the current level. Keep Cancel within the pill and the keyboard and composer still.
+
+Stop inserts the words at the caret for editing. Send finishes dictation and submits the message. Replace the meter with a quiet transcription status, then offer retry if the recording could not be transcribed. A call takes over the microphone and leaves the words in the draft.
+
 ## Settings and cost
 
 ![Settings showing the current call beside next-session defaults](halo/settings-tablet.png)

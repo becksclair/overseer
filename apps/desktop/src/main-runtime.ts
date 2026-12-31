@@ -2603,6 +2603,16 @@ ipcMain.handle("settings-voice-preview", (_event, options) => {
   });
 });
 
+ipcMain.handle(
+  "transcribe-dictation",
+  (_event, audio: ArrayBuffer, type: string, seconds: number) =>
+    controlHttpRequest(`/v1/dictation?seconds=${seconds}`, {
+      method: "POST",
+      headers: { "content-type": type },
+      body: audio,
+      signal: AbortSignal.timeout(10 * 60_000),
+    }),
+);
 ipcMain.handle("read-aloud", (_event, options) => {
   const request = readAloudRequestSchema.safeParse(options);
   if (!request.success) return { available: false, reason: "Invalid reading" };

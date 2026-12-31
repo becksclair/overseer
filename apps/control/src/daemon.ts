@@ -26,6 +26,7 @@ import {
   createToolIntentJudge,
   createBackgroundJudge,
   createCodeEar,
+  createDictationTranscriber,
   createCodeJudge,
   createLastWordsJudge,
   createPromiseJudge,
@@ -1691,6 +1692,11 @@ async function startDaemon(
         style,
         signal: shutdown.signal,
       }),
+    transcribeDictation: createDictationTranscriber({
+      apiKey: openAiApiKey,
+      fetch: checks.wrap(),
+      onUsage: onAuxiliaryUsage,
+    }),
     generateReadAloud: ({ signal, ...input }) =>
       readAloudWithOpenAi({
         ...input,

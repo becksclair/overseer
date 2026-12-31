@@ -157,7 +157,12 @@ import {
 import { type KeyPress, PhoneMenuReader } from "./phone-keypad.ts";
 import { withMarkedCodes, withSpokenCodes } from "./spoken-codes.ts";
 export type { KeyPress };
-export { codesAsWritten, createCodeEar, writtenCodes } from "./code-ear.ts";
+export {
+  codesAsWritten,
+  createCodeEar,
+  createDictationTranscriber,
+  writtenCodes,
+} from "./code-ear.ts";
 export { lastWordsOfCaller, phoneHandoff, phoneHandoffDialogue };
 export { createPassphraseSpeller } from "./passphrase-speller.ts";
 export { withMarkedCodes, withSpokenCodes };

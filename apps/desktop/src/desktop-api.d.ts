@@ -292,6 +292,11 @@ interface Window {
     conversation: {
       page(options: { limit: number; before?: string }): Promise<SettingsResponse>;
       updates(after: string): Promise<SettingsResponse>;
+      transcribeDictation(
+        audio: ArrayBuffer,
+        type: string,
+        seconds: number,
+      ): Promise<SettingsResponse>;
       readAloud(options: import("@overseer/protocol").ReadAloudRequest): Promise<SettingsResponse>;
     };
     history: {

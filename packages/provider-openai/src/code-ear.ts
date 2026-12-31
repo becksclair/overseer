@@ -661,35 +661,64 @@ export function createTranscriber(options: TranscriberOptions) {
     body.set("model", model);
     body.set("language", language.slice(0, 2));
     body.set("file", wav(pcm), "said.wav");
-    const response = await (options.fetch ?? fetch)(
-      "https://api.openai.com/v1/audio/transcriptions",
-      {
-        method: "POST",
-        redirect: "error",
-        headers: { authorization: `Bearer ${options.apiKey}` },
-        signal: AbortSignal.timeout(options.timeoutMs ?? 6_000),
-        body,
-      },
-    );
-    if (!response.ok) {
-      await response.body?.cancel().catch(() => {});
-      throw new Error(`Transcription responded with HTTP ${response.status}`);
-    }
-    const { text } = (await response.json()) as { text?: unknown };
-    // Billed by the length of the clip, so the tokens it reports are left out.
-    options.onUsage?.({
-      provider: "openai",
+    return transcribeFile(
+      options,
+      body,
       model,
-      createdAt: new Date().toISOString(),
-      requestId: crypto.randomUUID(),
-      inputTokens: 0,
-      cachedInputTokens: 0,
-      cacheWriteTokens: 0,
-      outputTokens: 0,
-      reportedCostUsd: (pcm.byteLength / (EAR_SAMPLE_RATE_HZ * 2 * 60)) * minuteUsd,
-    });
-    return String(text ?? "");
+      minuteUsd,
+      pcm.byteLength / (EAR_SAMPLE_RATE_HZ * 2),
+      AbortSignal.timeout(options.timeoutMs ?? 6_000),
+    );
   };
+}
+
+/** A finished message can switch languages even within one sentence. */
+export function createDictationTranscriber(options: TranscriberOptions) {
+  return (audio: Blob, seconds: number, signal: AbortSignal) => {
+    const { model, minuteUsd } = RECOGNISERS[0];
+    const body = new FormData();
+    body.set("model", model);
+    body.set("file", audio, audio.type.startsWith("audio/mp4") ? "message.mp4" : "message.webm");
+    return transcribeFile(options, body, model, minuteUsd, seconds, signal);
+  };
+}
+
+async function transcribeFile(
+  options: TranscriberOptions,
+  body: FormData,
+  model: string,
+  minuteUsd: number,
+  seconds: number,
+  signal: AbortSignal,
+) {
+  const response = await (options.fetch ?? fetch)(
+    "https://api.openai.com/v1/audio/transcriptions",
+    {
+      method: "POST",
+      redirect: "error",
+      headers: { authorization: `Bearer ${options.apiKey}` },
+      signal,
+      body,
+    },
+  );
+  if (!response.ok) {
+    await response.body?.cancel().catch(() => {});
+    throw new Error(`Transcription responded with HTTP ${response.status}`);
+  }
+  const { text } = (await response.json()) as { text?: unknown };
+  // Billed by the length of the clip, so the tokens it reports are left out.
+  options.onUsage?.({
+    provider: "openai",
+    model,
+    createdAt: new Date().toISOString(),
+    requestId: crypto.randomUUID(),
+    inputTokens: 0,
+    cachedInputTokens: 0,
+    cacheWriteTokens: 0,
+    outputTokens: 0,
+    reportedCostUsd: (seconds / 60) * minuteUsd,
+  });
+  return String(text ?? "");
 }
 
 export function createCodeEar(

@@ -2098,6 +2098,18 @@ public class SecureCredentialPlugin extends Plugin {
         });
     }
 
+    @PluginMethod
+    public void transcribeDictation(PluginCall call) {
+        runHttp(call, previewIo, device -> {
+            byte[] audio = Base64.decode(call.getString("base64"), Base64.NO_WRAP);
+            String path = "/v1/dictation?seconds=" + call.getDouble("seconds");
+            RequestBody file = RequestBody.create(audio, MediaType.get(call.getString("type")));
+            try (Response response = executeBytes(Clients.UPLOAD, device, path, "POST", file, null)) {
+                return new JSONObject(response.body().string());
+            }
+        });
+    }
+
     /** Goes on while the screen is locked, because what is read aloud does. */
     @PluginMethod
     public void readAloud(PluginCall call) {

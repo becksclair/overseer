@@ -8,6 +8,7 @@ import {
   type ChatTimelineRow,
 } from "@overseer/ui/chat";
 import { createConversation, type Reach } from "@overseer/ui/conversation";
+import { mountDictation } from "@overseer/ui/dictation";
 import { createDraft } from "@overseer/ui/draft";
 import { createLegConnection, type Route } from "@overseer/ui/leg-connection";
 import {
@@ -2819,6 +2820,23 @@ function resizeTaskInput() {
   taskInput.style.height = `${Math.min(taskInput.scrollHeight, lineHeight * 6 + 20)}px`;
 }
 
+const dictation = mountDictation({
+  input: taskInput,
+  send: sendTaskButton,
+  language: () => ownCards.language(),
+  update: updateComposerAvailability,
+  open: () => setChatDrawer(true),
+  microphone: () => openMicrophone(),
+  async upload(audio, seconds) {
+    const result = await window.overseer.conversation.transcribeDictation(
+      await audio.arrayBuffer(),
+      audio.type.split(";")[0]!,
+      seconds,
+    );
+    if (!result.available) throw new Error(result.reason);
+    return result.body;
+  },
+});
 function updateComposerAvailability() {
   const uploading = [...composerAttachments.values()].some((item) => item.state === "uploading");
   const readyCount = [...composerAttachments.values()].filter(
@@ -2828,7 +2846,8 @@ function updateComposerAvailability() {
   const canCompose = !pendingLookupTaskId;
   const btwQuestion = parseBtwCommand(taskInput.value);
   const canBtw = btwQuestion !== null && !isConnectionBusy;
-  const hasText = taskInput.value.trim().length > 0;
+  const { recording, busy } = dictation.update(running || !!microphone);
+  const hasText = recording || taskInput.value.trim().length > 0;
   const active = activeTaskId();
   const held = ownWork.waiting();
   renderWaitingMessages([
@@ -2849,7 +2868,8 @@ function updateComposerAvailability() {
   addAttachmentButton.disabled =
     !canCompose || isConnectionBusy || uploading || readyCount >= MAX_ATTACHMENT_FILES;
   const sendBlock = composerSendBlock(composerAttachments.values());
-  sendTaskButton.disabled = (!canCompose && !canBtw) || !hasText || (!canBtw && !!sendBlock);
+  sendTaskButton.disabled =
+    busy || (!canCompose && !canBtw) || !hasText || (!canBtw && !!sendBlock);
   if (sendBlock) sendTaskButton.title = sendBlock;
   else sendTaskButton.removeAttribute("title");
   reportDesktopIdleState();
@@ -4404,6 +4424,7 @@ async function endCall() {
   peer = undefined;
   eventChannel = undefined;
   microphone = undefined;
+  updateComposerAvailability();
   remoteAudio = undefined;
   remoteAudioSource = undefined;
   remoteAudioGateGain = undefined;
@@ -4882,6 +4903,7 @@ async function restoreUnsent() {
   overseer = overseers.at(address) ?? (await recognised);
   void conversation.restore(overseer);
   const left = draft.open(overseer);
+  void dictation.restore(overseer);
   const earlier = localStorage.getItem(EARLIER_DRAFT_KEY);
   setComposerText([earlier, left.text, taskInput.value].filter(Boolean).join("\n\n"));
   const missing = left.lostFiles.map(missingFile);
@@ -5053,6 +5075,7 @@ async function submitLookup(
 
 taskForm.addEventListener("submit", (event) => {
   event.preventDefault();
+  if (dictation.submit()) return;
   setChatDrawer(true);
   ownerCards.settle();
   const instruction = taskInput.value.trim();
