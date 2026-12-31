@@ -71,6 +71,7 @@
                 <action android:name="com.google.android.gms.wearable.REQUEST_RECEIVED" />
                 <data android:scheme="wear" android:host="*" android:path="/overseer/wear/v1/watch" />
                 <data android:scheme="wear" android:host="*" android:path="/overseer/wear/v1/debugging" />
+                <data android:scheme="wear" android:host="*" android:path="/overseer/wear/v1/stop_update" />
             </intent-filter>
         </service>
         <service android:name=".WatchUpdateReceiver" android:exported="true">

@@ -13,6 +13,7 @@ import android.os.Build;
 import java.io.EOFException;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.InterruptedIOException;
 import java.io.OutputStream;
 import org.json.JSONException;
 import org.json.JSONObject;
@@ -21,13 +22,16 @@ import org.json.JSONObject;
 public final class WatchInstaller extends BroadcastReceiver {
     private static final String CHANNEL = "update";
     private static final int NOTICE = 41;
+    private static final String ATTEMPT = "attempt";
+    /** The attempt that this process receives. Another one, or none, ends it. */
+    private static volatile String current = "";
     private static volatile long received;
 
     /** How the last update went, for the phone to ask. The attempt is the phone's name for it. */
     static JSONObject state(Context context) throws JSONException {
         SharedPreferences saved = context.getSharedPreferences("update", 0);
         return new JSONObject()
-            .put("attempt", saved.getString("attempt", ""))
+            .put("attempt", saved.getString(ATTEMPT, ""))
             .put("state", saved.getString("state", ""))
             .put("received", received)
             .put("status", saved.getInt("status", 0))
@@ -35,24 +39,32 @@ public final class WatchInstaller extends BroadcastReceiver {
     }
 
     static void begin(Context context, String attempt) {
-        context.getSharedPreferences("update", 0).edit().putString("attempt", attempt).commit();
+        context.getSharedPreferences("update", 0).edit().putString(ATTEMPT, attempt).commit();
         received = 0;
-        save(context, "receiving", 0, null);
+        current = attempt;
+        save(context, attempt, "receiving", 0, null);
     }
 
-    private static void save(Context context, String state, int status, String detail) {
-        context.getSharedPreferences("update", 0).edit()
+    static void stop(String attempt) {
+        if (attempt.equals(current)) current = "";
+    }
+
+    /** What an earlier attempt still reports is not about the one that the phone asks for. */
+    private static void save(Context context, String attempt, String state, int status, String detail) {
+        SharedPreferences saved = context.getSharedPreferences("update", 0);
+        if (!saved.getString(ATTEMPT, "").equals(attempt)) return;
+        saved.edit()
             .putString("state", state).putInt("status", status)
             .putString("detail", detail == null ? "" : detail).commit();
     }
 
-    static void failed(Context context, Exception failure) {
-        save(context, "failed", failure instanceof SecurityException
+    static void failed(Context context, String attempt, Exception failure) {
+        save(context, attempt, "failed", failure instanceof SecurityException
             ? PackageInstaller.STATUS_FAILURE_BLOCKED : PackageInstaller.STATUS_FAILURE,
             failure.getMessage());
     }
 
-    static void install(Context context, InputStream apk, long size) throws IOException {
+    static void install(Context context, String attempt, InputStream apk, long size) throws IOException {
         PackageInstaller installer = context.getPackageManager().getPackageInstaller();
         // An interrupted transfer leaves its copy behind.
         for (PackageInstaller.SessionInfo left : installer.getMySessions())
@@ -68,15 +80,19 @@ public final class WatchInstaller extends BroadcastReceiver {
         try (PackageInstaller.Session session = installer.openSession(id)) {
             try (OutputStream out = session.openWrite("base.apk", 0, size)) {
                 byte[] buffer = new byte[64 * 1024];
-                for (int count; (count = apk.read(buffer)) != -1; received += count)
+                long written = 0;
+                for (int count; (count = apk.read(buffer)) != -1;) {
+                    if (!attempt.equals(current)) throw new InterruptedIOException("The phone stopped the update");
                     out.write(buffer, 0, count);
-                if (received != size) throw new EOFException("The phone stopped sending");
+                    received = written += count;
+                }
+                if (written != size) throw new EOFException("The phone stopped sending");
                 session.fsync(out);
             }
-            save(context, "installing", 0, null);
+            save(context, attempt, "installing", 0, null);
             int flags = Build.VERSION.SDK_INT >= 31 ? PendingIntent.FLAG_MUTABLE : 0;
             session.commit(PendingIntent.getBroadcast(context, id,
-                new Intent(context, WatchInstaller.class), flags).getIntentSender());
+                new Intent(context, WatchInstaller.class).putExtra(ATTEMPT, attempt), flags).getIntentSender());
         } catch (IOException | RuntimeException failure) {
             installer.abandonSession(id);
             throw failure;
@@ -87,14 +103,15 @@ public final class WatchInstaller extends BroadcastReceiver {
         int status = intent.getIntExtra(PackageInstaller.EXTRA_STATUS, PackageInstaller.STATUS_FAILURE);
         // Then this process is about to end, and the new version answers the phone.
         if (status == PackageInstaller.STATUS_SUCCESS) return;
+        String attempt = intent.getStringExtra(ATTEMPT);
         if (status != PackageInstaller.STATUS_PENDING_USER_ACTION) {
-            save(context, "failed", status,
+            save(context, attempt, "failed", status,
                 intent.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE));
             return;
         }
         Intent confirm = intent.getParcelableExtra(Intent.EXTRA_INTENT);
         if (confirm == null) return;
-        save(context, "confirm", status, null);
+        save(context, attempt, "confirm", status, null);
         askOwner(context, confirm.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
     }
 

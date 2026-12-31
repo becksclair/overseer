@@ -19,6 +19,8 @@ public final class WearProtocol {
     public static final String DEBUGGING = BASE + "debugging";
     /** Phone to watch: a channel with the watch APK. Its size and the attempt follow in the path. */
     public static final String UPDATE = BASE + "update/";
+    /** Phone to watch: drop the attempt named in the data. A closed channel still delivers what was sent. */
+    public static final String STOP_UPDATE = BASE + "stop_update";
 
     private WearProtocol() {}
 }

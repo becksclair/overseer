@@ -21,6 +21,9 @@ public final class WatchUpdateListener extends WearableListenerService {
                     .put("update", WatchInstaller.state(this));
             } else if (WearProtocol.DEBUGGING.equals(path)) {
                 reply = new JSONObject().put("on", turnOnDebugging());
+            } else if (WearProtocol.STOP_UPDATE.equals(path)) {
+                WatchInstaller.stop(new String(data, StandardCharsets.UTF_8));
+                reply = new JSONObject();
             } else {
                 return null;
             }

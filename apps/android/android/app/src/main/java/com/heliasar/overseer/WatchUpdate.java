@@ -271,10 +271,12 @@ final class WatchUpdate {
             return null;
         });
 
+        boolean isDone = false;
         try {
-            return isInstalledByWatch(to, attempt, size, sending);
+            isDone = isInstalledByWatch(to, attempt, size, sending);
+            return isDone;
         } finally {
-            link.stopSending();
+            if (!isDone) link.stopSending(to.node(), attempt);
         }
     }
 

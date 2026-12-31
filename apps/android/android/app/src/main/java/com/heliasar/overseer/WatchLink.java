@@ -86,8 +86,9 @@ final class WatchLink {
         }
     }
 
-    /** The watch drops what it has got if it is not all of it. */
-    void stopSending() {
+    void stopSending(String node, String attempt) {
+        Wearable.getMessageClient(app)
+            .sendRequest(node, WearProtocol.STOP_UPDATE, attempt.getBytes(StandardCharsets.UTF_8));
         ChannelClient.Channel channel = sending;
         sending = null;
         if (channel != null) Wearable.getChannelClient(app).close(channel);

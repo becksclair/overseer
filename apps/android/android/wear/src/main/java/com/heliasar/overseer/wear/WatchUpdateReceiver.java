@@ -15,16 +15,17 @@ public final class WatchUpdateReceiver extends WearableListenerService {
     @Override public void onChannelOpened(ChannelClient.Channel channel) {
         if (!channel.getPath().startsWith(WearProtocol.UPDATE)) return;
         String[] update = channel.getPath().substring(WearProtocol.UPDATE.length()).split("/");
-        WatchInstaller.begin(this, update[1]);
+        String attempt = update[1];
+        WatchInstaller.begin(this, attempt);
         ChannelClient channels = Wearable.getChannelClient(this);
         PowerManager.WakeLock awake = getSystemService(PowerManager.class)
             .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "overseer:update");
         awake.acquire(TimeUnit.MINUTES.toMillis(20));
         try (InputStream apk = Tasks.await(channels.getInputStream(channel))) {
-            WatchInstaller.install(this, apk, Long.parseLong(update[0]));
+            WatchInstaller.install(this, attempt, apk, Long.parseLong(update[0]));
         } catch (Exception failure) {
             Log.w("OverseerWear", "Could not take the update", failure);
-            WatchInstaller.failed(this, failure);
+            WatchInstaller.failed(this, attempt, failure);
         } finally {
             channels.close(channel);
             awake.release();
