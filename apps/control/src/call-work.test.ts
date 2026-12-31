@@ -1943,6 +1943,25 @@ test("the writer sets how the calendar stands apart, but only for the report of 
   expect(asked.map((system) => system.includes('"calendar"'))).toEqual([true, false]);
 });
 
+test("a finding from before the calendar was seen to does not count against what they were told", async () => {
+  const asked: string[] = [];
+  const write = createCallWorkWriter({
+    ask: async (system) => {
+      asked.push(system);
+      return JSON.stringify({ report: "Bring the papers." });
+    },
+  });
+  const work = {
+    isPlaced: false,
+    isPartOfReport: true,
+    findings: [{ outcome: "answered", text: "The calendar save was not confirmed." }],
+  } as const;
+  const toldAlready = 'Calendar: Event saved in "Home" for Friday at 17:00.';
+  await write({ ...work, toldAlready }, "en", "phone");
+  await write(work, "en", "phone");
+  expect(asked.map((system) => system.includes("is out of date"))).toEqual([true, false]);
+});
+
 /** A call on which the yard agrees to a slot, with an app at hand that could save it. */
 async function books(
   options: Partial<OperatorRuntimeOptions> = {},

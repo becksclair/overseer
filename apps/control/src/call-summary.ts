@@ -304,6 +304,7 @@ const workPrompt = (work: CallFindings, locale: VoiceLocale) => {
             (isPartOfReport
               ? ""
               : " If a finding is in there already, one short sentence with its result is enough."),
+          'What "toldAlready" says was done in the calendar is done. A finding which says that this was not done, or not confirmed yet, is out of date there, so leave that out.',
         ]
       : []),
     ...(tellsCalendar(work)
