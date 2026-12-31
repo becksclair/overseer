@@ -225,6 +225,26 @@ public class SecureCredentialPluginTest {
     }
 
     @Test
+    public void attachmentUploadsUseTheirOwnSendBufferBeforeConnecting() throws IOException {
+        var factory = SecureCredentialPlugin.Clients.UPLOAD.socketFactory();
+        assertNotSame(SecureCredentialPlugin.Clients.REQUEST.socketFactory(), factory);
+        try (var socket = factory.createSocket()) {
+            assertFalse(socket.isConnected());
+            assertEquals(128 * 1024, socket.getSendBufferSize());
+        }
+    }
+
+    @Test
+    public void anUploadAllowsTimeForTheQueuedBodyToReachTheComputerBeforeItAnswers() {
+        var client = SecureCredentialPlugin.Clients.UPLOAD;
+        long wireTimeMs = (long) ChatPhoto.MAX_BYTES * 8 * 1000 / 1_000_000;
+        assertTrue(client.readTimeoutMillis() > wireTimeMs);
+        assertTrue(client.writeTimeoutMillis() > wireTimeMs);
+        assertFalse(client.retryOnConnectionFailure());
+        assertEquals("UPLOAD_TIMEOUT", SecureCredentialPlugin.safeCode(new IOException("UPLOAD_TIMEOUT")));
+    }
+
+    @Test
     public void aRefusedPageKeepsTheStatusThatTheChatDecidesBy() {
         var config = new SecureCredentialPlugin.DeviceConfig("https://overseer.invalid", "device", "Phone", "credential");
         for (int status : new int[] {401, 404, 409}) {

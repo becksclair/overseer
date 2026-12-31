@@ -13,16 +13,19 @@ final class ControlHeartbeat {
     private final Predicate<String> send;
     private final Runnable disconnect;
     private final boolean negotiated;
+    private final boolean interactive;
     private Runnable pending;
     private Runnable cancel;
     private final LongSupplier now;
     private long nextCheck;
     private boolean checking;
     private boolean busy;
+    private boolean uploading;
 
-    ControlHeartbeat(boolean negotiated, LongSupplier now, BiFunction<Runnable, Long, Runnable> schedule, Predicate<String> send,
+    ControlHeartbeat(boolean negotiated, boolean interactive, LongSupplier now, BiFunction<Runnable, Long, Runnable> schedule, Predicate<String> send,
                      Runnable disconnect) {
-        this.negotiated = negotiated;
+        this.negotiated = negotiated || interactive;
+        this.interactive = interactive;
         this.now = now;
         this.schedule = schedule;
         this.send = send;
@@ -32,7 +35,7 @@ final class ControlHeartbeat {
 
     private void idle() {
         checking = false;
-        nextCheck = now.getAsLong() + (negotiated && !busy ? 20_000 : 5_000);
+        nextCheck = now.getAsLong() + (negotiated && !interactive && !busy ? 20_000 : 5_000);
         scheduleCheck();
     }
 
@@ -48,6 +51,10 @@ final class ControlHeartbeat {
             }
         };
         cancel = schedule.apply(pending, delay);
+    }
+
+    void uploading(boolean value) {
+        uploading = value;
     }
 
     void busy(boolean value) {
@@ -72,15 +79,21 @@ final class ControlHeartbeat {
         }
         checking = true;
         nextCheck = Long.MAX_VALUE;
+        // The check shares the phone's uplink queue with the photo, even if it went out first.
         after(5_000, () -> {
-            stop();
-            disconnect.run();
+            if (uploading && !interactive) after(15_000, this::expire);
+            else expire();
         });
     }
 
+    private void expire() {
+        stop();
+        disconnect.run();
+    }
+
     boolean received(String type, String requestId) {
-        boolean reply = negotiated ? "control.alive".equals(type)
-            : "phone_line.active_call.response".equals(type) && "native-heartbeat".equals(requestId);
+        boolean reply = "control.alive".equals(type) || (!negotiated
+            && "phone_line.active_call.response".equals(type) && "native-heartbeat".equals(requestId));
         if (pending != null && checking && reply) {
             checking = false;
             if (nextCheck == Long.MAX_VALUE) idle();

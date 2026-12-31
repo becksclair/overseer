@@ -138,8 +138,12 @@ export function installCalls(catalogItem) {
       await holdDisconnect;
       return { closed: true };
     },
-    uploadChatAttachment({ filename }) {
-      qa.uploads.push({ filename, sessionId: session.sessionId });
+    prepareChatPhoto({ base64 }) {
+      return { preview: base64 };
+    },
+    async uploadChatAttachment({ filename, connectionEpoch }) {
+      qa.uploads.push({ filename, sessionId: session.sessionId, connectionEpoch });
+      await qa.holdUpload?.promise;
       return { attachment: { id: `upload-${filename}` } };
     },
     async sendControl({ message }) {

@@ -736,6 +736,19 @@ button:active:not(:disabled) {
   width: 14rem;
 }
 
+#attachment-menu {
+  width: max-content;
+}
+
+#attachment-menu button {
+  text-align: start;
+  overflow-wrap: anywhere;
+}
+
+#attachment-menu svg {
+  flex-shrink: 0;
+}
+
 .action-menu button {
   display: flex;
   align-items: center;
@@ -948,4 +961,40 @@ button.release-update:enabled {
 }
 .chat-drawer[data-open="false"] .release-update {
   display: none;
+}
+
+#upload-status:empty {
+  display: none;
+}
+#upload-status,
+#photo-status {
+  grid-column: 1 / -1;
+  color: var(--t3-foreground-secondary);
+  font-size: 0.85rem;
+  overflow-wrap: anywhere;
+}
+#picked-files .picked-photo {
+  position: relative;
+  padding: 0;
+  border-radius: 0.75rem;
+  background: var(--t3-secondary);
+  border: 1px solid var(--t3-border);
+  overflow: hidden;
+}
+.picked-photo img {
+  display: block;
+  width: 4.5rem;
+  height: 4.5rem;
+  object-fit: cover;
+}
+.picked-photo span {
+  position: absolute;
+  top: 0.15rem;
+  right: 0.15rem;
+  width: 1.4rem;
+  line-height: 1.4rem;
+  border-radius: 50%;
+  font-size: 1.2rem;
+  background: var(--t3-composer-surface);
+  color: var(--t3-foreground);
 }

@@ -9,3 +9,8 @@ test("a file that is not attached says whether its type or the connection is the
     "clip.mp4 was not sent. Check the connection and try again.",
   );
 });
+
+test("failed conversions and slow uploads give different advice", () => {
+  expect(uploadProblem("21.heic", { code: "HTTP_415" })).toContain("Try a JPEG copy");
+  expect(uploadProblem("21.heic", { code: "UPLOAD_TIMEOUT" })).toContain("upload timed out");
+});

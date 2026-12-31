@@ -53,8 +53,14 @@ const original = (filename: string) => ({
 
 const standIn = async (heic: Uint8Array) => {
   const maxBytes = Math.max(heic.byteLength, STAND_IN_BYTES);
-  const copy = await photoCopy(heic, { maxBytes }).catch(() => undefined);
-  return copy?.bytes;
+  try {
+    const copy = await photoCopy(heic, { maxBytes });
+    if (!copy) throw new Error("No displayable picture");
+    return copy.bytes;
+  } catch (error) {
+    console.warn("HEIC conversion failed", error instanceof Error ? error.message : String(error));
+    throw new UnsupportedAttachmentError("Could not convert the HEIC photo", { cause: error });
+  }
 };
 
 export class UnsupportedAttachmentError extends Error {}
@@ -100,6 +106,7 @@ export class AttachmentStore {
     body: ReadableStream<Uint8Array> | null;
     filename: string;
     assertLive?: () => void;
+    onProgress?: () => void;
   }): Promise<AttachmentMetadata> {
     await this.ready();
     if (!input.body) throw new Error("Attachment body is required");
@@ -135,6 +142,7 @@ export class AttachmentStore {
           }
         hash.update(bytes);
         await handle.write(bytes);
+        input.onProgress?.();
       }
       if (validText)
         try {

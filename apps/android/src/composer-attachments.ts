@@ -1,6 +1,11 @@
 /** Why a file was not attached. The native side passes on only the daemon's status. */
 export function uploadProblem(filename: string, error: unknown) {
-  return (error as { code?: unknown }).code === "HTTP_415"
+  const code = (error as { code?: unknown })?.code;
+  if (code === "UPLOAD_TIMEOUT")
+    return `${filename} was not sent. The upload timed out. Try again.`;
+  if (code === "HTTP_415" && /\.hei[cf]$/i.test(filename))
+    return `${filename} was not sent. Overseer could not read this photo. Try a JPEG copy.`;
+  return code === "HTTP_415"
     ? `${filename} was not sent. Overseer does not support this type of file. Remove it to send the rest.`
     : `${filename} was not sent. Check the connection and try again.`;
 }

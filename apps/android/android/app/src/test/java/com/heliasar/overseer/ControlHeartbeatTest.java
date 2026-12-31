@@ -28,7 +28,7 @@ public class ControlHeartbeatTest {
     }
 
     private ControlHeartbeat start(boolean negotiated) {
-        return new ControlHeartbeat(negotiated, () -> now, this::later, sent::add, () -> disconnected = true);
+        return new ControlHeartbeat(negotiated, false, () -> now, this::later, sent::add, () -> disconnected = true);
     }
 
     @Test public void threeChecksPerIdleMinuteAndNoneAfterSuspend() {
@@ -71,6 +71,44 @@ public class ControlHeartbeatTest {
         assertEquals(13, sent.size());
         pass(1);
         assertEquals(14, sent.size());
+    }
+
+    @Test public void theReplyQueuedBehindAPhotoCanStillArriveAndTheNextCheckIsFastAgain() {
+        var control = start(true);
+        control.busy(true);
+        pass(5000);
+        control.uploading(true);
+        pass(6600);
+        assertFalse(disconnected);
+        assertTrue(control.received("control.alive", ""));
+        control.uploading(false);
+        pass(10_000);
+        assertTrue(disconnected);
+    }
+
+    @Test public void evenDuringAnUploadAMissingReplyEndsTheConnection() {
+        var control = start(true);
+        control.busy(true);
+        control.uploading(true);
+        pass(25_000);
+        assertTrue(disconnected);
+    }
+
+    @Test public void callAndVisitChecksStayFastEvenWhenTheComposerIsIdle() {
+        var control = new ControlHeartbeat(false, true, () -> now, this::later, sent::add, () -> disconnected = true);
+        control.busy(false);
+        control.uploading(true);
+        // Upload receipts come back on the control socket while our checks are queued behind the body.
+        for (int i = 0; i < 10; i++) {
+            pass(5000);
+            assertEquals(i + 1, sent.size());
+            assertEquals(ControlHeartbeat.CHECK, sent.get(i));
+            assertTrue(control.received("control.alive", ""));
+        }
+        pass(9999);
+        assertFalse(disconnected);
+        pass(1);
+        assertTrue(disconnected);
     }
 
     @Test public void aDeadIdleSocketGetsFiveSecondsToAnswer() {

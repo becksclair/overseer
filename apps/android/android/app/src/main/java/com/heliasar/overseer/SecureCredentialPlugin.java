@@ -122,12 +122,14 @@ public class SecureCredentialPlugin extends Plugin {
     private static final ChatImageCache chatImages = new ChatImageCache();
 
     // Registering the bridge plugin does not require a network client.
-    private static final class Clients {
+    static final class Clients {
         static final MediaType JSON = MediaType.get("application/json; charset=utf-8");
         static final OkHttpClient REQUEST = new OkHttpClient.Builder().retryOnConnectionFailure(false).build();
+        static final OkHttpClient UPLOAD = REQUEST.newBuilder()
+            .socketFactory(new UploadSocketFactory())
+            .readTimeout(2, TimeUnit.MINUTES).writeTimeout(2, TimeUnit.MINUTES).build();
         static final OkHttpClient CATALOG = REQUEST.newBuilder().retryOnConnectionFailure(true).build();
         static final OkHttpClient ASSETS = CATALOG.newBuilder().addInterceptor(chatImages).build();
-        static final OkHttpClient CONTROL = REQUEST.newBuilder().pingInterval(5, TimeUnit.SECONDS).build();
         static final OkHttpClient REPORT = REQUEST.newBuilder().readTimeout(2, TimeUnit.MINUTES).build();
         static final OkHttpClient SCENE = REQUEST.newBuilder().readTimeout(3, TimeUnit.MINUTES).build();
         // An answer waits up to 20 seconds for something to be said.
@@ -148,6 +150,7 @@ public class SecureCredentialPlugin extends Plugin {
     private final ExecutorService reminderIo = Executors.newSingleThreadExecutor();
     // Plugin installs and marketplace refreshes can take up to a minute and must not block voice signaling.
     private final ExecutorService pluginIo = Executors.newSingleThreadExecutor();
+    private final ChatPhoto photo = new ChatPhoto();
     private final ExecutorService previewIo = Executors.newCachedThreadPool();
     private final NativeCallbackState<PluginCall> callbackState = new NativeCallbackState<>();
     private boolean choosingSaveLocation;
@@ -728,7 +731,7 @@ public class SecureCredentialPlugin extends Plugin {
     static String safeCode(Exception error) {
         if (error instanceof ComputerUnreachable) return "COMPUTER_UNREACHABLE";
         String value = error.getMessage();
-        return value != null && value.matches("HTTP_[0-9]{3}|REMINDER_EXPIRED|IN_CALL") ? value : "TRANSPORT_ERROR";
+        return value != null && value.matches("HTTP_[0-9]{3}|REMINDER_EXPIRED|IN_CALL|UPLOAD_TIMEOUT") ? value : "TRANSPORT_ERROR";
     }
 
     private synchronized void requireForegroundSession(String sessionId, Integer epoch) throws IOException {
@@ -737,29 +740,54 @@ public class SecureCredentialPlugin extends Plugin {
     }
 
     @PluginMethod
+    public void prepareChatPhoto(PluginCall call) {
+        previewIo.execute(() -> {
+            try {
+                call.resolve(photo.append(getContext().getCacheDir(), call.getString("base64"),
+                    call.getBoolean("first", false), call.getBoolean("last", false)));
+            } catch (Exception error) {
+                call.reject("Could not read the photo", "PHOTO_UNREADABLE", error);
+            }
+        });
+    }
+
+    private synchronized ControlHeartbeat beginUpload(String sessionId, Integer epoch) throws IOException {
+        requireForegroundSession(sessionId, epoch);
+        if (heartbeat != null) heartbeat.uploading(true);
+        return heartbeat;
+    }
+
+    @PluginMethod
     public void uploadChatAttachment(PluginCall call) {
         String sessionId = call.getString("sessionId");
         String filename = call.getString("filename");
         Integer epoch = call.getInt("connectionEpoch");
         String encoded = call.getString("base64");
-        if (encoded == null || encoded.length() > ((10 * 1024 * 1024 + 2) / 3) * 4 ||
+        if (encoded == null || encoded.length() > ((ChatPhoto.MAX_BYTES + 2) / 3) * 4 ||
                 filename == null || filename.isBlank() || filename.length() > 255 || epoch == null) {
             call.reject("Invalid attachment", "INVALID_ARGUMENT");
             return;
         }
-        runHttp(call, device -> {
-            requireForegroundSession(sessionId, epoch);
+        runHttp(call, previewIo, device -> {
             Request request = new Request.Builder()
                 .url(endpoint(device, "/v1/sessions/" + encodePathComponent(sessionId) + "/attachments"))
                 .header("Authorization", "Bearer " + device.credential())
                 .header("X-Client-Id", "android:" + device.deviceId())
                 .header("X-Connection-Epoch", String.valueOf(epoch))
                 .header("X-Filename-Encoded", encodePathComponent(filename))
+                .header("X-Upload-Heartbeat", "1")
                 .post(RequestBody.create(Base64.decode(encoded, Base64.NO_WRAP), MediaType.get("application/octet-stream")))
                 .build();
-            try (Response response = Clients.REQUEST.newCall(request).execute()) {
+            ControlHeartbeat control = beginUpload(sessionId, epoch);
+            try (Response response = Clients.UPLOAD.newCall(request).execute()) {
                 if (!response.isSuccessful() || response.body() == null) throw new IOException("HTTP_" + response.code());
                 return new JSONObject(response.body().string());
+            } catch (java.net.SocketTimeoutException timeout) {
+                throw new IOException("UPLOAD_TIMEOUT", timeout);
+            } finally {
+                synchronized (SecureCredentialPlugin.this) {
+                    if (control != null) control.uploading(false);
+                }
             }
         });
     }
@@ -2607,10 +2635,9 @@ public class SecureCredentialPlugin extends Plugin {
         final long generation = beginControlConnection(call);
         try {
             JSONObject bootstrap = target.bootstrap(mode, phoneName(), WearPhoneService.binding(getContext()));
-            // Keep the five-second OkHttp ping throughout calls (including wrist) and visits.
+            // Calls (including wrist) and visits check every five seconds, even with an idle composer.
             boolean interactive = bootstrap.has("voiceCallId") || bootstrap.has("visit");
-            OkHttpClient client = interactive ? Clients.CONTROL : Clients.REQUEST;
-            WebSocket opened = client.newWebSocket(controlRequest, new WebSocketListener() {
+            WebSocket opened = Clients.REQUEST.newWebSocket(controlRequest, new WebSocketListener() {
                 private boolean refused;
                 private boolean alerts;
 
@@ -2688,8 +2715,8 @@ public class SecureCredentialPlugin extends Plugin {
                                         value.optBoolean("replay"));
                                     if (target.ready) {
                                         cancelHandshakeDeadline();
-                                        if (!interactive && heartbeat == null) {
-                                            heartbeat = new ControlHeartbeat(alerts, SystemClock::uptimeMillis, (task, delay) -> {
+                                        if (heartbeat == null) {
+                                            heartbeat = new ControlHeartbeat(alerts, interactive, SystemClock::uptimeMillis, (task, delay) -> {
                                                 Runnable guarded = () -> {
                                                     synchronized (SecureCredentialPlugin.this) {
                                                         if (controlSocket == socket) task.run();
