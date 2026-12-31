@@ -736,6 +736,19 @@ button:active:not(:disabled) {
   width: 14rem;
 }
 
+#attachment-menu {
+  width: max-content;
+}
+
+#attachment-menu button {
+  text-align: start;
+  overflow-wrap: anywhere;
+}
+
+#attachment-menu svg {
+  flex-shrink: 0;
+}
+
 .action-menu button {
   display: flex;
   align-items: center;

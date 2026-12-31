@@ -20,6 +20,7 @@ import {
   proveTakeover,
   proveUnsent,
 } from "./halo-desktop-conversation.mjs";
+import { cardTexts } from "../packages/ui/src/card-texts.ts";
 import { createFakeConversation } from "../packages/ui/src/chat/conversation-fixture.ts";
 import { installCalls, proveAnalysisStart } from "./halo-analysis-start.mjs";
 import { proveMedia } from "./halo-media.mjs";
@@ -206,6 +207,40 @@ async function openWith(target, served, history) {
   await target.reload();
 }
 
+async function proveAttachmentMenu(page, { theme: setTheme, picture }) {
+  await page.waitForFunction(() => window.qaCall.connects.length > 0);
+  await page.locator("#pick-attachments").click();
+  const menu = page.locator("#attachment-menu");
+  for (const language of ["en", "es-ES", "it-IT"]) {
+    const { camera, photos, files } = cardTexts(language).composer;
+    for (const size of ["normal", "large", "wrapped"]) {
+      const starts = await menu.evaluate(
+        (node, { labels, scale }) => {
+          node.style.maxWidth = scale === "wrapped" ? "12rem" : "";
+          const buttons = Array.from(node.querySelectorAll("button"));
+          buttons.forEach((button, index) => {
+            button.style.fontSize = scale === "normal" ? "" : "1.3rem";
+            button.querySelector("span").textContent = labels[index];
+          });
+          return buttons.flatMap((button) => {
+            const words = document.createRange();
+            words.selectNodeContents(button.querySelector("span"));
+            return Array.from(words.getClientRects(), ({ x }) => Math.round(x));
+          });
+        },
+        { labels: [camera, photos, files], scale: size },
+      );
+      if (size === "wrapped") assert(starts.length > 3);
+      else assert.equal(starts.length, 3, language + " " + size);
+      assert.equal(new Set(starts).size, 1, language + " " + size);
+      for (const mode of ["light", "dark"]) {
+        await setTheme(mode);
+        await picture(`attachments-${language}-${size}-${mode}`);
+      }
+    }
+  }
+}
+
 async function proveWithRemoval(place, check) {
   await proveOneConversation(place, check);
   await proveRemoval(place, check);
@@ -311,6 +346,7 @@ try {
     ...(engine === chromium ? proveMenus() : []),
     proveOnDesktop(proveObjectives, "desktop", { width: 1280, height: 800 }),
     provePlace(proveObjectives, "ipad", { width: 834, height: 1112 }),
+    provePlace(proveAttachmentMenu, "phone", { width: 393, height: 852 }, installAndroid),
     provePlace(proveObjectives, "phone", { width: 360, height: 780 }, installAndroid),
     proveOnDesktop(proveMedia("Copy image", "Saved to Downloads"), "desktop", {
       width: 1194,
