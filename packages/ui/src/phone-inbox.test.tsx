@@ -145,6 +145,18 @@ const job = (status: "finished" | "failed" | "needs_decision") =>
   makeItem({ kind: "job_result", errandId: undefined, job: { status }, actions: [] });
 
 describe("PhoneInbox rendering", () => {
+  test.each([
+    ["es-ES", "Decisiones pendientes", "Enviar respuesta", "Urgencia alta"],
+    ["it-IT", "Decisioni in sospeso", "Invia risposta", "Urgenza alta"],
+  ] as const)(
+    "the decision and its inbox follow the same language (%s)",
+    (language, heading, send, urgency) => {
+      const html = renderInbox(makeSnapshot(), { language });
+      for (const part of [heading, send, urgency, fixtureCard.question])
+        expect(html).toContain(part);
+      expect(html).not.toContain("Choose a reply");
+    },
+  );
   test("a card that was answered does not ask for it any more", () => {
     const summary = "Open the conversation to answer.";
     const card = { ...job("needs_decision"), dedupeKey: "job:tea:card:lamps", summary };

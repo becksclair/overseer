@@ -1,6 +1,9 @@
+import { cardTexts } from "./card-texts.ts";
+import type { VoiceLocale } from "@overseer/protocol";
 import { reminderListResponseSchema, type ReminderItem } from "@overseer/protocol";
 
 export type ReminderTransport = {
+  language?: () => VoiceLocale | undefined;
   /** Resolves with the body of `GET /v1/reminders`. */
   load(watch?: string): Promise<unknown>;
   /** Resolves once the daemon has cleared the item for every client, including an unknown ID. */
@@ -66,6 +69,9 @@ export class ReminderFeed {
     };
   }
 
+  get language() {
+    return this.#transport.language?.();
+  }
   get state(): ReminderFeedState {
     return this.#state;
   }
@@ -129,7 +135,8 @@ export class ReminderFeed {
         acknowledging: without(this.#state.acknowledging, itemId),
         error: {
           itemId,
-          message: error instanceof Error ? error.message : "Couldn't clear the reminder.",
+          message:
+            error instanceof Error ? error.message : cardTexts(this.language).reminders.clearFailed,
         },
       });
       return;
@@ -150,15 +157,20 @@ function without(ids: ReadonlySet<string>, id: string) {
 }
 
 /** The original due time, in the zone the reminder was created for. */
-export function reminderDueLabel(item: Pick<ReminderItem, "dueAt" | "timezone" | "overdue">) {
+export function reminderDueLabel(
+  item: Pick<ReminderItem, "dueAt" | "timezone" | "overdue">,
+  language?: VoiceLocale,
+) {
+  const copy = cardTexts(language).reminders;
+  const locale = language === "en" ? undefined : language;
   const options: Intl.DateTimeFormatOptions = { dateStyle: "medium", timeStyle: "short" };
   let due: string;
   try {
-    due = new Intl.DateTimeFormat([], { ...options, timeZone: item.timezone }).format(
+    due = new Intl.DateTimeFormat(locale, { ...options, timeZone: item.timezone }).format(
       new Date(item.dueAt),
     );
   } catch {
-    due = new Intl.DateTimeFormat([], options).format(new Date(item.dueAt));
+    due = new Intl.DateTimeFormat(locale, options).format(new Date(item.dueAt));
   }
-  return item.overdue ? `Overdue · due ${due}` : `Due ${due}`;
+  return `${item.overdue ? copy.overdue : copy.due} ${due}`;
 }

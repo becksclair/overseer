@@ -81,10 +81,12 @@ export function clockTime(seconds: number): string {
 }
 
 export function WhatsAppAudioPlayer({
+  language = "en",
   item,
   audio,
   onLoad,
 }: {
+  language?: VoiceLocale | undefined;
   item: PhoneInboxItem;
   audio: WhatsAppAudio;
   onLoad?: LoadWhatsAppClip;
@@ -94,12 +96,13 @@ export function WhatsAppAudioPlayer({
       {onLoad && (
         <AudioPlayer
           key={item.itemId}
-          label={`audio from ${item.title}`}
+          language={language}
+          label={`${cardTexts(language).voiceNote.from} ${item.title}`}
           seconds={audio.seconds}
           onLoad={() => onLoad(item)}
         />
       )}
-      <Transcript transcript={audio.transcript} />
+      <Transcript language={language} transcript={audio.transcript} />
     </div>
   );
 }
@@ -191,7 +194,14 @@ export function AudioPlayer({
   );
 }
 
-function Transcript({ transcript }: { transcript: WhatsAppAudio["transcript"] }) {
+function Transcript({
+  transcript,
+  language,
+}: {
+  transcript: WhatsAppAudio["transcript"];
+  language: VoiceLocale;
+}) {
+  const words = cardTexts(language).voiceNote;
   if (!transcript) return null;
   if (transcript.status === "complete")
     return (
@@ -201,7 +211,9 @@ function Transcript({ transcript }: { transcript: WhatsAppAudio["transcript"] })
     );
   return (
     <p className="whatsapp-audio__note" role="status">
-      {transcript.status === "pending" ? "Transcribing…" : `No transcript. ${transcript.reason}`}
+      {transcript.status === "pending"
+        ? words.transcribing
+        : `${words.missing} ${transcript.reason}`}
     </p>
   );
 }

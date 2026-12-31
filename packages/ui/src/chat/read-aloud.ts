@@ -1,4 +1,5 @@
-import type { ReadAloudChunk, ReadAloudRequest } from "@overseer/protocol";
+import { cardTexts } from "../card-texts.ts";
+import type { VoiceLocale, ReadAloudChunk, ReadAloudRequest } from "@overseer/protocol";
 import { fallSilent, isSounding, takeOver, type Sound } from "../sounding.ts";
 
 /** Asks the daemon. A `ReadAloudProblem` is its answer, and any other error is the connection. */
@@ -30,20 +31,10 @@ export class ReadAloudProblem extends Error {
 }
 
 /** For an app that hears of the status of a refusal but not of its words. */
-export function readAloudProblem(status: number): ReadAloudProblem {
-  return new ReadAloudProblem(
-    {
-      402: "Your OpenAI account is out of credits.",
-      404: "This conversation is gone, so its voice is not known.",
-      409: "The voice misread this message.",
-      410: "The reading was interrupted.",
-      413: "This message is too long to read aloud.",
-      422: "Nothing in this message can be read aloud.",
-      429: "Too much is being read or said at once. Try again shortly.",
-      503: "This Overseer cannot read aloud yet.",
-    }[status] ?? "Could not read this message aloud.",
-    status === 409,
-  );
+export function readAloudProblem(status: number, language?: VoiceLocale): ReadAloudProblem {
+  const messages = cardTexts(language).reading;
+  const problems: Partial<Record<number, string>> = messages;
+  return new ReadAloudProblem(problems[status] ?? messages.fallback, status === 409);
 }
 
 /** The audio comes as fast as it is spoken, so a little has to be there before it starts. */
@@ -125,6 +116,7 @@ export class MessageReader {
   constructor(
     private readonly request: RequestReading,
     private readonly wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms)),
+    readonly language?: () => VoiceLocale | undefined,
   ) {}
 
   readonly read = () => this.#state;
@@ -175,7 +167,7 @@ export class MessageReader {
       sound.stop();
       this.#set({ message, phase: "failed", leftOut, problem: why });
     };
-    const cannotPlay = () => fail("This device could not play the voice.");
+    const cannotPlay = () => fail(cardTexts(this.language?.()).chat.noAudio);
     const startAudio = () =>
       void audio.play().catch((error: unknown) => {
         // Paused meanwhile, which the state says already.
@@ -244,7 +236,9 @@ export class MessageReader {
     })()
       .catch((error: unknown) => {
         problem =
-          error instanceof ReadAloudProblem ? error.message : "Could not reach your computer.";
+          error instanceof ReadAloudProblem
+            ? error.message
+            : cardTexts(this.language?.()).chat.unreachable;
         // What is here already is still played to its end.
         const isHeard = from > 0 && !pause;
         if (!isHeard || (error instanceof ReadAloudProblem && error.endsNow)) fail(problem);

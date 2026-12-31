@@ -1,4 +1,5 @@
-import type { mountPausedReminders } from "@overseer/ui";
+import type { VoiceLocale } from "@overseer/protocol";
+import { cardTexts, type mountPausedReminders } from "@overseer/ui";
 
 type ResumeResult = Awaited<ReturnType<Parameters<typeof mountPausedReminders>[1]["resume"]>>;
 
@@ -15,8 +16,10 @@ export async function resumeThroughBridge(
   connected: boolean,
   reminderId: string,
   revision: number,
+  language?: VoiceLocale,
 ): Promise<ResumeResult> {
-  if (!connected) return { ok: false, status: 503, message: "this phone isn't connected" };
+  const words = cardTexts(language).composer;
+  if (!connected) return { ok: false, status: 503, message: words.disconnected };
   try {
     await resume({ reminderId, revision });
     return { ok: true };
@@ -25,10 +28,9 @@ export async function resumeThroughBridge(
     // The shared panel recognises the daemon's own words for a one-off whose time has passed.
     if (code === "REMINDER_EXPIRED")
       return { ok: false, status: 400, message: "dueAt has passed; create a new reminder instead" };
-    if (code === "INVALID_ARGUMENT")
-      return { ok: false, status: 400, message: "its ID or revision is invalid" };
+    if (code === "INVALID_ARGUMENT") return { ok: false, status: 400, message: words.invalid };
     const status = /^HTTP_(\d{3})$/.exec(code)?.[1];
-    if (status) return { ok: false, status: Number(status), message: "Overseer refused it" };
+    if (status) return { ok: false, status: Number(status), message: words.refused };
     return { ok: false, message: "the request failed" };
   }
 }

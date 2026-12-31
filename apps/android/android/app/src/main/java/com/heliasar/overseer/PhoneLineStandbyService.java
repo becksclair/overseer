@@ -103,14 +103,18 @@ public final class PhoneLineStandbyService extends Service {
 
     private Notification notification() {
         NotificationChannel channel = new NotificationChannel(
-            CHANNEL_ID, "Phone line standby", NotificationManager.IMPORTANCE_LOW
+            CHANNEL_ID, CallPersona.language(this).text(
+                "Phone line standby", "Línea telefónica en espera", "Linea telefonica in attesa"
+            ), NotificationManager.IMPORTANCE_LOW
         );
         channel.setShowBadge(false);
         getSystemService(NotificationManager.class).createNotificationChannel(channel);
         return new Notification.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_voice_call)
-            .setContentTitle("Phone line on")
-            .setContentText("Your assistant can take and place calls on this phone")
+            .setContentTitle(CallPersona.language(this).text("Phone line on", "Línea telefónica activa", "Linea telefonica attiva"))
+            .setContentText(CallPersona.language(this).text(
+                "Your assistant can take and place calls on this phone", "Tu asistente puede hacer y recibir llamadas en este teléfono", "La tua assistente può fare e ricevere chiamate su questo telefono"
+            ))
             .setContentIntent(PendingIntent.getActivity(
                 this,
                 0,

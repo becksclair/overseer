@@ -1,3 +1,4 @@
+import type { VoiceLocale } from "@overseer/protocol";
 import {
   areNamed,
   fromStored,
@@ -55,15 +56,20 @@ export const RESULT_CORRECTED = "The result rests on something that was correcte
 export const MERGED = "Another objective has its work now.";
 
 /** The day as the owner would say it, with the time. */
-export function when(at: string): string {
+export function when(at: string, language: VoiceLocale = "en"): string {
+  const locale = language === "en" ? undefined : language;
   const date = new Date(at);
   const now = new Date();
   const days = calendarDayIndex(date) - calendarDayIndex(now);
-  const near = { "-1": "yesterday", "0": "today", "1": "tomorrow" }[days];
+  const near = {
+    en: ["yesterday", "today", "tomorrow"],
+    "es-ES": ["ayer", "hoy", "mañana"],
+    "it-IT": ["ieri", "oggi", "domani"],
+  }[language][days + 1];
   const day =
     near ??
     date.toLocaleDateString(
-      [],
+      locale,
       Math.abs(days) < 7
         ? { weekday: "long" }
         : {
@@ -72,7 +78,7 @@ export function when(at: string): string {
             ...(date.getFullYear() !== now.getFullYear() && { year: "numeric" }),
           },
     );
-  return `${day}, ${date.toLocaleTimeString([], { timeStyle: "short" })}`;
+  return `${day}, ${date.toLocaleTimeString(locale, { timeStyle: "short" })}`;
 }
 
 export const nextCheckText = (at: string): string =>

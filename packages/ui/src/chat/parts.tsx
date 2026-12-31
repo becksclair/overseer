@@ -1,3 +1,5 @@
+import { cardTexts } from "../card-texts.ts";
+import type { VoiceLocale } from "@overseer/protocol";
 import { memo } from "react";
 import { renderWorkLabel } from "../chat-events.ts";
 import { calendarDayIndex, type TimeDivider, type WorkElsewhere } from "./model.ts";
@@ -32,23 +34,27 @@ export function formatDividerLabel(
 }
 
 /** When a message was said. A screen reader always finds it, also while nobody sees it. */
-export function MessageTime({ at }: { at: number }) {
+export function MessageTime({ at, language }: { at: number; language?: VoiceLocale | undefined }) {
+  const locale = language === "en" ? undefined : language;
   const date = new Date(at);
   return (
-    <time dateTime={date.toISOString()} title={date.toLocaleString()}>
-      {timeOfDay(date)}
+    <time dateTime={date.toISOString()} title={date.toLocaleString(locale)}>
+      {timeOfDay(date, locale)}
     </time>
   );
 }
 
 export const TimeDividerRow = memo(function TimeDividerRow({
+  language,
   divider,
   entering,
 }: {
+  language?: VoiceLocale | undefined;
   divider: TimeDivider;
   entering?: boolean;
 }) {
-  const label = formatDividerLabel(divider);
+  const locale = language === "en" ? undefined : language;
+  const label = formatDividerLabel(divider, undefined, locale);
   const date = new Date(divider.at);
   return (
     <div
@@ -59,7 +65,7 @@ export const TimeDividerRow = memo(function TimeDividerRow({
         : { role: "separator", "aria-label": label })}
       data-entering={entering || undefined}
     >
-      <time dateTime={date.toISOString()} title={date.toLocaleString()}>
+      <time dateTime={date.toISOString()} title={date.toLocaleString(locale)}>
         {label}
       </time>
     </div>
@@ -87,18 +93,18 @@ export function WorkStatus({
   );
 }
 
-const ELSEWHERE: Record<WorkElsewhere["state"], string> = {
-  working: "Working",
-  queued: "Waiting its turn",
-  question: "Waiting for your answer",
-  approval: "Waiting for your approval",
-};
-
 /** The chat shows each request where it was asked, so more of them are only counted here. */
 const QUEUED_SHOWN = 2;
 
 /** What runs or waits on another device. It is only told here, and answered there. */
-export function OpenElsewhere({ work }: { work: readonly WorkElsewhere[] }) {
+export function OpenElsewhere({
+  work,
+  language,
+}: {
+  work: readonly WorkElsewhere[];
+  language?: VoiceLocale | undefined;
+}) {
+  const texts = cardTexts(language).chat;
   /** One card for each request, but one for all that wait their turn in the same place. */
   const cards = new Map<string, WorkElsewhere[]>();
   for (const task of work) {
@@ -108,14 +114,14 @@ export function OpenElsewhere({ work }: { work: readonly WorkElsewhere[] }) {
     else cards.set(key, [task]);
   }
   return (
-    <ul className="chat-elsewhere" aria-label="On your other devices">
+    <ul className="chat-elsewhere" aria-label={texts.elsewhere}>
       {Array.from(cards, ([key, tasks]) => {
         const { state, place } = tasks[0]!;
         const more = tasks.length - QUEUED_SHOWN;
         return (
           <li key={key} data-state={state}>
             <strong>
-              {tasks.length > 1 ? "Waiting their turn" : ELSEWHERE[state]} {place}
+              {tasks.length > 1 ? texts.many : texts[state]} {place}
             </strong>
             {tasks.slice(0, QUEUED_SHOWN).map(
               ({ taskId, text }) =>
@@ -125,7 +131,15 @@ export function OpenElsewhere({ work }: { work: readonly WorkElsewhere[] }) {
                   </span>
                 ),
             )}
-            {more > 0 && <span>and {more} more</span>}
+            {more > 0 && (
+              <span>
+                {language === "es-ES"
+                  ? `y ${more} más`
+                  : language === "it-IT"
+                    ? `e altri ${more}`
+                    : `and ${more} more`}
+              </span>
+            )}
           </li>
         );
       })}
