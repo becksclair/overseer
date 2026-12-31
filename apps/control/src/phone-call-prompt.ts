@@ -97,6 +97,17 @@ function piecesOf({ callDirection, allowOwnerEscalation, goalCall, isWithheld }:
 /** What is known when somebody rings while an errand waits for a call back. */
 export type InboundCallback = Pick<InboundCallbackContext, "matchMode"> & { hint: string };
 
+/** Only the current list, without the owner's chat history or instructions for editing it. */
+export function phoneStandingRules(
+  language: CallLanguage,
+  rules: readonly { text: string }[],
+  mode: "start" | "update" = "start",
+) {
+  if (!rules.length && mode === "start") return "";
+  const change = mode === "update" ? " " + PHONE_VOICE.replaced[language] : "";
+  return `${PHONE_VOICE.standing[language]}${change}\n${JSON.stringify(rules.map(({ text }) => text))}`;
+}
+
 /** What the work behind a call with other people is told: what is true of this call and nothing else. */
 export function buildPhoneWorkInstructions(
   input: CallFacts & {
@@ -132,6 +143,7 @@ export function buildExternalPublicPhoneInstructions(
     phoneLine: Pick<PhoneLineSettingsRecord, "martaSurname" | "kateSurname">;
     outboundBrief?: string | undefined;
     inboundCallbackHint?: string | undefined;
+    standingRules?: string;
     /** Defaults to the present moment. */
     now?: Date;
     validatedLessons?: readonly ValidatedPhoneCallLesson[];
@@ -152,6 +164,7 @@ export function buildExternalPublicPhoneInstructions(
       reported && PHONE_VOICE.reported[locale],
       placed && PHONE_VOICE.placed[locale],
       time && PHONE_VOICE.time[locale],
+      input.standingRules,
       brief && withSpokenCodes(brief, locale),
       input.validatedLessons?.length &&
         buildValidatedPhoneCallLessonsSection(input.validatedLessons, {

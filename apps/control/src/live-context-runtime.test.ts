@@ -277,7 +277,7 @@ describe("GPT-Live owner context integration", () => {
       expect(createdCalls[2]!.instructions).not.toContain("Repairs vintage telescopes");
       expect(createdCalls[2]!.instructions).not.toContain("overseer_owner_briefing");
       expect(createdCalls[2]!.instructions).not.toContain("legacy retry shim");
-      expect(createdCalls[2]!.instructions).not.toContain(rule);
+      expect(createdCalls[2]!.instructions).toContain(rule);
       expect(createdCalls[2]!.instructions).not.toContain("standing instructions. This complete");
       const { id, revision } = ledger.standingInstructions.list()[0]!;
       const beforeDelete = updates.length;

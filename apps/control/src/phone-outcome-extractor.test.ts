@@ -534,6 +534,7 @@ describe("extractSpeakerAttributedOutcome", () => {
     );
     expect(voicemail.classification).toBe("unanswered");
     expect(voicemail.isVoicemail).toBe(true);
+    expect(voicemail.notes).toContain("Reached voicemail");
     expect(voicemail.notes).toContain("The last I heard: “Please leave a message after the tone.”");
 
     const noConnect = extractSpeakerAttributedOutcome([], false, baseContext);

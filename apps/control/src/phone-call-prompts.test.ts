@@ -70,11 +70,16 @@ function briefIn(actual: string, expected: string): string {
   return brief;
 }
 
+const rulesFor = (kind: Call) =>
+  kind === "information"
+    ? []
+    : ["Hang up when you reach voicemail.", "Never book before 10.", "Call me Bex in chat."];
+
 const calls = new Map<Call, ReturnType<typeof openPhoneCall>>();
 /** Each call is opened once, for the test that comes to it first. */
 function callOf(kind: Call) {
   const [, id, , asked] = CASES.find(([each]) => each === kind)!;
-  const call = calls.get(kind) ?? openPhoneCall(kind, id, asked);
+  const call = calls.get(kind) ?? openPhoneCall(kind, id, asked, rulesFor(kind));
   calls.set(kind, call);
   return call;
 }
@@ -87,6 +92,13 @@ test.each(CASES)(
     const call = await callOf(kind);
     const now = callClock(new Date(), TIME_ZONE);
     const about = asked.length ? [BRIEF] : [];
+    const rules = rulesFor(kind);
+    const list = JSON.stringify(rules);
+    expect(call.workRules).toBe(rules.length ? `${PHONE_VOICE.standing.en}\n${list}` : "");
+    const names = call.tools.map(({ name }) => name);
+    expect(names).toContain("end_phone_call");
+    for (const action of ["add", "update", "delete"])
+      expect(names).not.toContain(`${action}_standing_instruction`);
 
     const { role, time, ...fixed } = PHONE_WORK;
     const work = [
@@ -108,6 +120,7 @@ test.each(CASES)(
       PHONE_VOICE.core[language],
       PHONE_CLOCK[language](now),
       ...pieces.flatMap((piece) => (piece === "callback" ? [] : PHONE_VOICE[piece][language])),
+      ...(rules.length ? [`${PHONE_VOICE.standing[language]}\n${list}`] : []),
       ...about,
     ].join("\n\n");
     expect(briefIn(call.voice, voice)).toBe(withSpokenCodes(brief, language));
@@ -159,6 +172,8 @@ test("the wording is what was last read, and one for each language", async () =>
 
   const wording = new Set([
     ...rules.flat(),
+    ...Object.values(PHONE_VOICE.standing),
+    ...Object.values(PHONE_VOICE.replaced),
     PHONE_WORK.time(true),
     JSON.stringify(CALLBACK_HINTS),
     ...[null, { maxBudgetEur: 1 }].flatMap((policy) =>
@@ -171,5 +186,5 @@ test("the wording is what was last read, and one for each language", async () =>
     .toSorted()
     .join("\n")
     .replace(/\d+:\d\d/gu, "<time>");
-  expect(createHash("sha256").update(text).digest("hex").slice(0, 16)).toBe("edfde7995ad58e28");
+  expect(createHash("sha256").update(text).digest("hex").slice(0, 16)).toBe("cb4d7fb09994a697");
 });

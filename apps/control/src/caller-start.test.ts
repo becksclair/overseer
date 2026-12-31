@@ -151,15 +151,6 @@ const kinds: Kind[] = [
       work("TaskCompleted", { summary: "Room 12 is booked" });
     },
   },
-  {
-    kind: "standing instructions",
-    text: "Never book a morning flight.",
-    leave: ({ ledger }) =>
-      ledger.standingInstructions.change(
-        { action: "add", text: "Never book a morning flight." },
-        "owner",
-      ),
-  },
   { kind: "recaps", text: "They compared sleeper trains to Vienna." },
   { kind: "profile", text: "Repairs vintage telescopes" },
   { kind: "memories", text: "sing in a choir" },
@@ -182,6 +173,20 @@ test.each(kinds)("a caller on the owner's session is not told the owner's $kind"
   const caller = await start(phone);
   await timers.pass(10_000);
   expect(caller.told()).not.toContain(row.text);
+});
+
+test("a call with someone else gets current instructions without the owner's earlier list", async () => {
+  await using talk = await owner();
+  const rules = talk.ledger.standingInstructions;
+  const old = "Never book a morning flight.";
+  const text = "Book flights after ten.";
+  const { id, revision } = rules.change({ action: "add", text: old }, "owner").instructions[0]!;
+  expect((await talk.start()).told()).toContain(old);
+  await talk.end();
+  rules.change({ action: "update", id, revision, text }, "owner");
+  const { instructions } = (await talk.start(phone)).opening();
+  expect(instructions).toContain(text);
+  expect(instructions).not.toContain(old);
 });
 
 /** What a caller hears on a session that nobody used before. */
