@@ -36,7 +36,13 @@ import {
   type Standing,
   type Turn,
 } from "./heard-on-call.ts";
-import { type Aside, type JobStatus, saveJobItem, saveJobPages } from "./job-items.ts";
+import {
+  type Aside,
+  type JobStatus,
+  saveJobItem,
+  saveJobPages,
+  shownRequest,
+} from "./job-items.ts";
 import {
   callOf,
   eventSources,
@@ -2316,7 +2322,13 @@ export class JobAlerts {
       .get(row.task_id, row.told_at) !== null;
 
   #subject(row: JobRow) {
-    return { sessionId: row.session_id, key: row.task_id, title: this.#request(row) };
+    const { session_id: sessionId, task_id: key } = row;
+    const { ledger } = this.options;
+    const dispatch = this.#dispatch(sessionId, key);
+    const title =
+      (dispatch && shownRequest(dispatch, cardLanguage(ledger, sessionId))) ||
+      this.#texts(sessionId).request;
+    return { sessionId, key, title };
   }
 
   #save(
@@ -2343,6 +2355,8 @@ export class JobAlerts {
     const dedupeKey = `job:${key}:${part}${isPutAside ? `:${as}` : ""}`;
     const store = this.options.ledger.phoneErrands;
     const priority = isPutAside ? ("normal" as const) : as;
+    // After an event her answer is a message to the owner, as one that she writes by herself is.
+    const isMessage = status !== "failed" && this.options.ledger.commandOfEvent(key) !== undefined;
     const item = {
       sessionId,
       dedupeKey,
@@ -2355,7 +2369,16 @@ export class JobAlerts {
     this.#database.transaction(() => {
       // The conversation shows the rest of an answer that is too long for an item, and of nothing else.
       const items = eventSequence
-        ? [saveJobItem(this.options.ledger, { ...item, eventSequence })]
+        ? [
+            saveJobItem(this.options.ledger, {
+              ...item,
+              eventSequence,
+              ...(isMessage && {
+                title: this.#messageTitle(sessionId),
+                message: { sequence: eventSequence },
+              }),
+            }),
+          ]
         : saveJobPages(this.options.ledger, item);
       for (const saved of items) {
         if (sources) recordSources(this.#database, sessionId, saved.dedupeKey, sources);
@@ -2383,12 +2406,15 @@ export class JobAlerts {
     return this.#instruction(session_id, task_id) || this.#texts(session_id).request;
   }
 
-  #instruction(sessionId: string, taskId: string): string | undefined {
+  #dispatch(sessionId: string, taskId: string) {
     const { ledger } = this.options;
     const job =
       ledger.delegationForTask(sessionId, taskId) ?? ledger.taskOutcome(sessionId, taskId);
-    return job ? ledger.taskDispatchForCommand(job.commandId)?.instruction.trim() : undefined;
+    return job && ledger.taskDispatchForCommand(job.commandId);
   }
+
+  #instruction = (sessionId: string, taskId: string) =>
+    this.#dispatch(sessionId, taskId)?.instruction.trim();
 
   /** What they wrote about it since, oldest first. */
   #messagesTo({ session_id: sessionId, task_id: key }: JobRow): Message[] {

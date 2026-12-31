@@ -11,10 +11,11 @@ import {
   FIREWORKS_GLM_MODEL,
   type OperatorToolBinding,
 } from "@overseer/operator-contract";
-import { eventCardId, withChatChoice } from "@overseer/protocol";
+import { assistantMessageSequence, eventCardId, withChatChoice } from "@overseer/protocol";
 import { stoppedClock } from "@overseer/test-support/clock";
 import { z } from "zod";
 import { enrollPhone, onCleanup, outcomes, useBrainDaemon } from "./brain-driver-daemon.ts";
+import { withAlerts } from "./alert-text.ts";
 import { allCardWaits } from "./card-waits.ts";
 import { DeferredToolRegistry } from "./brain-tool-search.ts";
 import { count, MAC, session, working } from "./chat-lane-fixture.ts";
@@ -686,6 +687,97 @@ test("an event that finds nobody connected goes on with its tools as the app com
   expect(
     work.ledger.replay(MAC, 0).events.some((event) => JSON.stringify(event).includes(reply)),
   ).toBe(true);
+});
+
+for (const [language, title] of [
+  ["en", "Kate wrote to you."],
+  ["es-ES", "Kate te ha escrito."],
+  ["it-IT", "Kate ti ha scritto."],
+] as const)
+  test(`what she writes after an event is a message of hers on every device, in ${language}`, async () => {
+    using clock = stoppedClock();
+    const { work, subscribe, deliver, settle } = await owner(clock);
+    work.ledger.database.run(
+      "UPDATE session_persona_snapshots SET snapshot_json = json_set(snapshot_json, '$.displayName', 'Kate', '$.language', ?)",
+      [language],
+    );
+    const mailbox = subscribe();
+    work.follow([NOTHING, { says: reply }]);
+    await deliver(mailbox, "one", { mailbox: "kate" });
+    await settle(1);
+    await clock.pass(5 * 60_000);
+    expect(work.ledger.phoneErrands.listInboxItems()).toEqual([]);
+
+    await deliver(mailbox, "two", { mailbox: "kate" });
+    await settle(2);
+    await clock.pass(5 * 60_000);
+    const inbox = work.ledger.phoneErrands.getInboxSnapshot();
+    const [item] = inbox.items;
+    expect(inbox.items).toHaveLength(1);
+    expect(item).toMatchObject({
+      title,
+      lockScreenSummary: title,
+      summary: reply,
+      priority: "high",
+      job: { status: "finished" },
+    });
+    // A tap goes to where she says it in the chat.
+    const sequence = assistantMessageSequence(item!)!;
+    const said = work.ledger.replay(MAC, sequence - 1).events[0]!;
+    expect(said).toMatchObject({ sequence, taskId: item!.dedupeKey.split(":")[1] });
+    expect(withAlerts(work.ledger, inbox).items[0]!.alert).toEqual({ title: "Kate", text: reply });
+  });
+
+test("a card and a failure after an event go by the name that the chat has for it", async () => {
+  using clock = stoppedClock();
+  const { work, ends, wakes, subscribe, deliver } = await owner(clock);
+  const mailbox = subscribe();
+  const desk = await clock.through(
+    work.owner(MAC, undefined, { ...CARDS, chatApprovalCards: 1, conversationCards: 1 }),
+  );
+  const { phoneErrands } = work.ledger;
+  const inbox = async () => {
+    await clock.pass(5 * 60_000);
+    const { items } = withAlerts(work.ledger, phoneErrands.getInboxSnapshot());
+    expect(JSON.stringify(items)).not.toContain("began this turn");
+    return items.map(({ title, job }) => [title, job?.status]);
+  };
+  const card = ["Event · browser", "needs_decision"];
+
+  work.follow([write("See you at eight"), waitsAgain]);
+  await deliver(mailbox, "one", { from: "Sarah" });
+  await clock.pass(BURST);
+  await clock.through(desk.card());
+  expect(await inbox()).toEqual([card]);
+  desk.cancel("event", wakes()[0]!.taskId);
+  await clock.until(() => ends().length === 1);
+  expect(await inbox()).toEqual([card]);
+
+  work.follow(["fails", "fails", "fails"]);
+  await deliver(mailbox, "two", { from: "Sarah" });
+  await clock.pass(BURST);
+  await clock.until(() => ends().length === 2);
+  expect(await inbox()).toEqual([["Event · browser", "failed"], card]);
+});
+
+test("the phone's list names a conversation by what the owner asked, and not by an event", async () => {
+  using clock = stoppedClock();
+  const { work, subscribe, deliver } = await owner(clock);
+  enrollPhone(work.ledger, "pocket");
+  const phone = await clock.through(work.owner("phone", "pocket"));
+  const named = () =>
+    work.ledger.sessionCatalogSession("pocket", "phone", true)!.library!.title ?? "";
+  work.follow([{ says: reply }]);
+  await deliver(subscribe(), "one", { from: "Sarah" });
+  await clock.pass(BURST);
+  await clock.until(() =>
+    work.ledger.replay("phone", 0).events.some(({ type }) => type === "TaskCompleted"),
+  );
+  expect(named()).toBe("");
+  await clock.through(
+    phone.say(crypto.randomUUID(), "Water the ferns", [], [{ says: "They are watered." }]),
+  );
+  expect(named()).toBe("Water the ferns");
 });
 
 test("an event is no word of the owner's, so a message to a person still needs their approval", async () => {

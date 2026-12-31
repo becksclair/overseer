@@ -6,7 +6,7 @@ import {
   type VoiceLocale,
 } from "@overseer/protocol";
 import { cardLanguage } from "./card-language.ts";
-import type { Ledger } from "./ledger.ts";
+import type { Ledger, TaskDispatch } from "./ledger.ts";
 
 type Job = NonNullable<PhoneInboxItem["job"]>;
 export type JobStatus = Job["status"];
@@ -32,6 +32,16 @@ export const LOCK_SCREEN: Record<VoiceLocale, Record<JobStatus | "update", strin
     update: "Apri Overseer per vedere la novità.",
   },
 };
+
+const EVENT: Record<VoiceLocale, string> = { en: "Event", "es-ES": "Evento", "it-IT": "Evento" };
+/**
+ * What the owner's inbox and devices call a request. Nobody wrote one for a turn that an event began,
+ * so it goes by the name that the chat has for it.
+ */
+export const shownRequest = (
+  { instruction, wake }: Pick<TaskDispatch, "instruction" | "wake">,
+  locale: VoiceLocale,
+) => (wake ? `${EVENT[locale]} · ${wake.shown.from}` : instruction.trim());
 
 /** Kept only to look it up: found out of date, or of a request that they called off. */
 export type Aside = "aside" | "off";

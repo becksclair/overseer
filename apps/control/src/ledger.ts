@@ -4259,11 +4259,14 @@ export class Ledger {
                         json_extract(e.envelope_json, '$.payload.submission.text')), 1, 120)
          FROM session_events e WHERE e.session_id = b.voice_session_id
            AND e.sequence > b.context_start_sequence AND e.event_type = 'TaskAccepted'
+           -- An event of an app has no words of the owner's to name it by.
+           AND json_extract(e.envelope_json, '$.payload.wake') IS NULL
          ORDER BY e.sequence LIMIT 1),
         (SELECT substr(coalesce(nullif(json_extract(e.envelope_json, '$.payload.title'), ''),
                         json_extract(e.envelope_json, '$.payload.submission.text')), 1, 120)
          FROM session_events e WHERE e.session_id = b.voice_session_id
            AND e.sequence > legacy.context_start_sequence AND e.sequence <= b.context_start_sequence AND e.event_type = 'TaskAccepted'
+           AND json_extract(e.envelope_json, '$.payload.wake') IS NULL
          ORDER BY e.sequence LIMIT 1)) AS title,
         CASE
            WHEN e.event_type = 'TaskCompleted' THEN 'completed'

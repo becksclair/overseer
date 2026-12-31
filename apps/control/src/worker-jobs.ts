@@ -15,7 +15,7 @@ import {
 import { cardLanguage } from "./card-language.ts";
 import { ownerAnswers } from "./coding-answers.ts";
 import { itemAlert } from "./job-alerts.ts";
-import { JOB_TEXT_MAX, LOCK_SCREEN, beginningOf, saveJobItem } from "./job-items.ts";
+import { JOB_TEXT_MAX, LOCK_SCREEN, beginningOf, saveJobItem, shownRequest } from "./job-items.ts";
 import { inOneTransaction } from "./leg-reads.ts";
 import type { Ledger } from "./ledger.ts";
 import { recordChanged } from "./request-changes.ts";
@@ -478,13 +478,14 @@ export function saveCodingEnd(
   if (!ledger.isCurrentGeneration(sessionId, job.thread_generation))
     return forgetCodingEnd(database, job.job_id);
   const request = database
-    .query<{ instruction: string }, [string, string]>(
-      `SELECT task.instruction FROM work_sources link
+    .query<{ command: string }, [string, string]>(
+      `SELECT task.command_id AS command FROM work_sources link
        JOIN task_dispatches task ON task.session_id = link.session_id AND task.task_id = link.source
        WHERE link.session_id = ? AND link.kind = 't3_thread' AND link.ref_id = ?
        ORDER BY task.created_at DESC LIMIT 1`,
     )
     .get(sessionId, threadId);
+  const dispatch = request && ledger.taskDispatchForCommand(request.command);
   const dedupeKey = endedKey(job.job_id, runId ?? status);
   const locale = cardLanguage(ledger, sessionId);
   const said = ({ end, other }: (typeof CODING)[VoiceLocale]) =>
@@ -500,7 +501,7 @@ export function saveCodingEnd(
     saveJobItem(ledger, {
       sessionId,
       dedupeKey,
-      title: request?.instruction.trim() || CODING[locale].job,
+      title: (dispatch && shownRequest(dispatch, locale)) || CODING[locale].job,
       text: said(CODING[locale]),
       ...(status !== STOPPED_WITH_REQUEST &&
         status !== STOPPED_WITH_GOAL && {
