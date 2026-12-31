@@ -1,4 +1,5 @@
-<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
     <uses-feature android:name="android.hardware.type.watch" android:required="true" />
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
@@ -7,6 +8,12 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <!-- The phone sends updates and the app installs them itself. -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+    <uses-permission android:name="android.permission.UPDATE_PACKAGES_WITHOUT_USER_ACTION" />
+    <!-- Granted by the phone over wireless debugging, to turn that on again when it is needed. -->
+    <uses-permission android:name="android.permission.WRITE_SECURE_SETTINGS" tools:ignore="ProtectedPermissions" />
 
     <application android:allowBackup="false"
         android:icon="@drawable/overseer_icon"
@@ -59,5 +66,20 @@
                 <data android:scheme="wear" android:host="*" android:path="/overseer/wear/v1/analysis_mode" />
             </intent-filter>
         </service>
+        <service android:name=".WatchUpdateListener" android:exported="true">
+            <intent-filter>
+                <action android:name="com.google.android.gms.wearable.REQUEST_RECEIVED" />
+                <data android:scheme="wear" android:host="*" android:path="/overseer/wear/v1/watch" />
+                <data android:scheme="wear" android:host="*" android:path="/overseer/wear/v1/debugging" />
+                <data android:scheme="wear" android:host="*" android:path="/overseer/wear/v1/stop_update" />
+            </intent-filter>
+        </service>
+        <service android:name=".WatchUpdateReceiver" android:exported="true">
+            <intent-filter>
+                <action android:name="com.google.android.gms.wearable.CHANNEL_EVENT" />
+                <data android:scheme="wear" android:host="*" android:pathPrefix="/overseer/wear/v1/update/" />
+            </intent-filter>
+        </service>
+        <receiver android:name=".WatchInstaller" android:exported="false" />
     </application>
 </manifest>

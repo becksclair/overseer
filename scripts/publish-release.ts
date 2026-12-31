@@ -298,6 +298,25 @@ export function requireApkPushConfig(resources: string, projectId: string): void
     throw new Error("The release APK belongs to a different Firebase project");
 }
 
+/**
+ * The phone app installs the watch app that it carries. A watch takes it only from the same signer,
+ * and older ones run 32-bit code.
+ */
+export function requireWatchApk(
+  watch: { badging: string; signer: string },
+  phone: { identity: string; signer: string },
+): void {
+  if (!watch.badging.startsWith(phone.identity))
+    throw new Error("The watch app in the APK has another package or version than the phone app");
+  if (watch.signer !== phone.signer)
+    throw new Error("The watch app in the APK is signed with another key than the phone app");
+  const architectures = /^native-code: (.*)$/m.exec(watch.badging)?.[1] ?? "";
+  for (const architecture of ["arm64-v8a", "armeabi-v7a"]) {
+    if (!architectures.includes(`'${architecture}'`))
+      throw new Error(`The watch app in the APK has no code for ${architecture}`);
+  }
+}
+
 /** The client file Firebase issues for this app, checked before a release spends time building. */
 export async function readFirebaseClient(
   configuredPath: string,
@@ -556,17 +575,26 @@ async function build(config: PublishConfig, identity: AndroidReleaseIdentity) {
       join(root, "apps/android/android/app/build/outputs/apk/release/app-release.apk"),
       apk,
     );
-    const certificates = (
-      await $`mise exec -- ${tool("apksigner")} verify --print-certs ${apk}`.cwd(root).quiet()
-    ).text();
-    const androidSigner = readApkSigner(certificates);
-    const badging = (await $`${tool("aapt")} dump badging ${apk}`.quiet()).text();
-    if (
-      !badging.startsWith(
-        `package: name='com.heliasar.overseer' versionCode='${versionCode}' versionName='${versionName}'`,
-      )
-    )
+    const readSigner = async (path: string) =>
+      readApkSigner(
+        (
+          await $`mise exec -- ${tool("apksigner")} verify --print-certs ${path}`.cwd(root).quiet()
+        ).text(),
+      );
+    const readBadging = async (path: string) =>
+      (await $`${tool("aapt")} dump badging ${path}`.quiet()).text();
+    const androidSigner = await readSigner(apk);
+    const packageLine = `package: name='com.heliasar.overseer' versionCode='${versionCode}' versionName='${versionName}'`;
+    if (!(await readBadging(apk)).startsWith(packageLine))
       throw new Error("APK package or version differs from the tagged release");
+
+    const watchApk = join(output, "watch.apk");
+    await $`unzip -p ${apk} assets/watch.apk > ${watchApk}`;
+    requireWatchApk(
+      { badging: await readBadging(watchApk), signer: await readSigner(watchApk) },
+      { identity: packageLine, signer: androidSigner },
+    );
+
     // A shell error would print the captured output, which holds the app's API keys.
     const resources = await $`${tool("aapt2")} dump resources ${apk}`.quiet().nothrow();
     if (resources.exitCode !== 0) throw new Error("Cannot read the resources of the release APK");

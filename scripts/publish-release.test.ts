@@ -19,6 +19,7 @@ import {
   readFirebaseClient,
   requestIpadBuild,
   requireApkPushConfig,
+  requireWatchApk,
   runWithBackgroundTask,
   triggerIpadUpdateAfterPublish,
   verifyPublishedReleaseOverHttps,
@@ -152,6 +153,22 @@ test("refuses an APK that cannot register for notifications", () => {
   expect(() => requireApkPushConfig(dumpStrings(names), "another-project")).toThrow(
     "a different Firebase project",
   );
+});
+
+test("refuses an APK whose watch app does not belong to it", () => {
+  const identity = "package: name='com.heliasar.overseer' versionCode='7' versionName='0.0.6'";
+  const badging = `${identity} platformBuildVersionName='16'\nnative-code: 'arm64-v8a' 'armeabi-v7a'\n`;
+  const phone = { identity, signer: "phone-key" };
+  const watch = { badging, signer: "phone-key" };
+
+  requireWatchApk(watch, phone);
+  for (const [wrong, complaint] of [
+    [{ ...watch, badging: badging.replace("versionCode='7'", "versionCode='6'") }, "version"],
+    [{ ...watch, badging: badging.replace("overseer'", "overseer.dev'") }, "package"],
+    [{ ...watch, signer: "debug-key" }, "another key"],
+    [{ ...watch, badging: badging.replace(" 'armeabi-v7a'", "") }, "armeabi-v7a"],
+  ] as const)
+    expect(() => requireWatchApk(wrong, phone)).toThrow(complaint);
 });
 
 test("accepts only a Firebase file for the released app", async () => {

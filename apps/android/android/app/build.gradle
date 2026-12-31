@@ -37,6 +37,8 @@ android {
             ignoreAssetsPattern = '!.svn:!.git:!.ds_store:!*.scc:.*:!CVS:!thumbs.db:!picasa.ini:!*~'
         }
     }
+    // The watch app is compressed already. Stored, its size can be read without unpacking it.
+    androidResources.noCompress 'apk'
     // Let ART map DEX directly from the APK on cold launches.
     packaging.dex.useLegacyPackaging = false
     buildTypes {
@@ -70,6 +72,45 @@ android {
     sourceSets.main.java.srcDir '../shared/src/main/java'
     sourceSets.main.res.srcDir layout.buildDirectory.dir("generated/persona/res").get().asFile
     sourceSets.arm64Debug.manifest.srcFile 'src/debug/AndroidManifest.xml'
+}
+
+// A release always carries the watch app of the same version. For a debug build it takes
+// -PwithWatchApp=true, as most of them never meet a watch.
+configurations {
+    watchApk {
+        canBeConsumed = false
+        canBeResolved = true
+    }
+    watchDebugApk {
+        canBeConsumed = false
+        canBeResolved = true
+    }
+}
+dependencies {
+    watchApk project(path: ':wear', configuration: 'watchApk')
+    watchDebugApk project(path: ':wear', configuration: 'watchDebugApk')
+}
+abstract class BundleWatchApk extends DefaultTask {
+    @InputFiles abstract ConfigurableFileCollection getBuilt()
+    @OutputDirectory abstract DirectoryProperty getOutput()
+
+    @TaskAction void bundle() {
+        def apks = built.asFileTree.matching { include "**/*.apk" }.files
+        if (apks.size() != 1) throw new GradleException("Expected one watch APK, found ${apks.size()}")
+        def target = output.file("watch.apk").get().asFile
+        java.nio.file.Files.copy(apks.first().toPath(), target.toPath(),
+            java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+    }
+}
+androidComponents {
+    onVariants(selector().all()) { variant ->
+        def isRelease = variant.buildType == "release"
+        if (!isRelease && project.findProperty("withWatchApp") != "true") return
+        def bundle = tasks.register("bundle${variant.name.capitalize()}WatchApk", BundleWatchApk) {
+            built.from(configurations.named(isRelease ? "watchApk" : "watchDebugApk"))
+        }
+        variant.sources.assets.addGeneratedSourceDirectory(bundle, { it.output })
+    }
 }
 
 androidComponents {

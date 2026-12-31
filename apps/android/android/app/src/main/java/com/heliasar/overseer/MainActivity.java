@@ -110,6 +110,7 @@ public class MainActivity extends BridgeActivity {
         registerPlugin(LiveCameraPlugin.class);
         registerPlugin(NativeOpenAiMediaPlugin.class);
         registerPlugin(PhoneLineControlPlugin.class);
+        registerPlugin(WatchUpdatePlugin.class);
         // BridgeActivity.load() dispatches getIntent() through onNewIntent() during super.onCreate().
         creatingFromSavedState = savedInstanceState != null;
         try {

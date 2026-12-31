@@ -20,6 +20,7 @@ import {
   Server,
   Settings2,
   Smartphone,
+  Watch,
   X,
   type LucideIcon,
 } from "lucide-react";
@@ -118,6 +119,7 @@ const icons: Record<string, LucideIcon> = {
   history: History,
   chat: MessagesSquare,
   pairing: Smartphone,
+  watch: Watch,
   camera: Camera,
   access: Radio,
   devices: MonitorSmartphone,
@@ -318,7 +320,7 @@ export function mountSettingsWorkspace(panel: HTMLElement, isCalling: () => bool
       scope.textContent =
         selected.id === "voice"
           ? "Next time you talk"
-          : ["chat", "pairing", "access", "camera"].includes(selected.id)
+          : ["chat", "watch", "pairing", "access", "camera"].includes(selected.id)
             ? "This device"
             : "Service";
       panel.scrollTop = 0;
