@@ -209,7 +209,6 @@ public final class CallAudioPlugin extends Plugin {
                 call.reject("Microphone access is required for call audio");
                 return;
             }
-            ((MainActivity) getActivity()).phoneActions.discardPlayback();
             AssistantHangup.callStarted();
             callId = id;
             pendingStart = call;
@@ -267,8 +266,7 @@ public final class CallAudioPlugin extends Plugin {
             String id = call.getString("id");
             boolean rendererAcknowledged = id != null && id.equals(awaitingRendererStop);
             if (rendererAcknowledged) awaitingRendererStop = null;
-            var actions = ((MainActivity) getActivity()).phoneActions;
-            boolean play = actions.hasPlayback(id) && (rendererAcknowledged ||
+            boolean play = PhoneApps.of(getContext()).hasPlayback(id) && (rendererAcknowledged ||
                 (id.equals(callId) && Boolean.TRUE.equals(call.getBoolean("playAfterCall"))));
             if (id != null && id.equals(callId)) release("Call ended while starting audio", play);
             else if (id != null && AssistantVoice.isCall(id)) AssistantVoice.end();
@@ -282,9 +280,10 @@ public final class CallAudioPlugin extends Plugin {
                 call.reject("A new call is active");
                 return;
             }
-            var result = ((MainActivity) getActivity()).phoneActions.playAfterCall(call.getString("id"));
-            if ("unavailable".equals(result.getString("status"))) call.reject(result.getString("message"));
-            else call.resolve();
+            PhoneApps.of(getContext()).playAfterCall(call.getString("id"), result -> {
+                if ("unavailable".equals(result.getString("status"))) call.reject(result.getString("message"));
+                else call.resolve();
+            });
         });
     }
 
@@ -339,18 +338,18 @@ public final class CallAudioPlugin extends Plugin {
     }
 
     static void endFromAssistant(String id) {
-        if (ownsCall(id)) current.endExternally(false);
+        if (ownsCall(id)) current.endExternally(true);
     }
 
     static void serviceLost(VoiceCallService service) {
         if (owns(service)) current.endExternally(false);
     }
 
-    private void endExternally(boolean fromEndButton) {
+    private void endExternally(boolean endedByOwner) {
         String endedId = callId;
         if (endedId == null) return;
         awaitingRendererStop = endedId;
-        release("Call ended by Android", fromEndButton);
+        release("Call ended by Android", endedByOwner);
         SecureCredentialPlugin.endVoiceFromSystem();
         JSObject result = new JSObject();
         result.put("id", endedId);
@@ -366,8 +365,8 @@ public final class CallAudioPlugin extends Plugin {
 
     private void release(String reason, boolean keepPlayback) {
         LiveCameraPlugin.stopFromSystem("call_ended");
-        if (!keepPlayback && getActivity() instanceof MainActivity activity) activity.phoneActions.discardPlayback();
         String endedId = callId;
+        if (!keepPlayback) PhoneApps.of(getContext()).discardPlayback(endedId);
         outputMenuBack.setEnabled(false);
         NativeOpenAiMediaPlugin.endFromAudio(endedId);
         callId = null;

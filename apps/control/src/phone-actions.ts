@@ -72,7 +72,8 @@ export function parseCallMotion(value: unknown, now = Date.now()): CallMotion | 
   };
 }
 
-function phoneResult(value: unknown, kind: PhoneAction["kind"]): PhoneResult {
+/** What a phone answered, as far as it can be true for this kind of action. */
+export function phoneResult(value: unknown, kind: PhoneAction["kind"]): PhoneResult {
   if (value && typeof value === "object" && "status" in value) {
     const result = value as PhoneResult;
     if (

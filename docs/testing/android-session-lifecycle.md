@@ -40,7 +40,7 @@ The 2026-07-30 physical run passed all semantic assertions with four observed co
 
 Starting voice in the visible app opens provider media and an Android microphone foreground service. Locking the screen or switching apps keeps that call active. The microphone icon mutes the current provider's input track. Tap the speaker icon beside it to choose **Speaker** or an available headset. **Speaker** uses the loudspeaker away from your face and the earpiece when the proximity sensor detects your ear.
 
-The enrolled app offers notification permission when opened. Allow it to receive walking directions and the ongoing call notification with **Hang Up**. If notifications are disabled, reopen Overseer to hang up. A transient audio-focus interruption holds input and output. When focus returns, Overseer reopens microphone capture on the same call and restores the user's mute choice. Permanent focus loss, ending from the notification, and dismissing the task stop the call. A call from the assistant button goes on when the task is dismissed. Activity destruction releases its WebView media and the native provider connection.
+The enrolled app offers notification permission when opened. Allow it to receive walking directions and the ongoing call notification with **Hang Up**. If notifications are disabled, reopen Overseer to hang up. A transient audio-focus interruption holds input and output. When focus returns, Overseer reopens microphone capture on the same call and restores the user's mute choice. If another app takes the focus for good, such as a video, the call goes on and that app plays more quietly beside it. Ending from the notification and dismissing the task stop the call. A call from the assistant button goes on when the task is dismissed. Activity destruction releases its WebView media and the native provider connection.
 
 To reproduce a phone-call interruption on the QA emulator, start the [voice self-test](android-openai-voice.md) with `--hold`. Start voice in the app, verify a spoken turn, and mute. Use the bound Device panel driver to simulate the interruption.
 
@@ -65,7 +65,7 @@ apps/android/android/gradlew -p apps/android/android :app:installDebug :app:inst
 ANDROID_SERIAL=emulator-5554 bun test ./scripts/android-assistant-call-lab.ts
 ```
 
-It serves until it is stopped. Press the assistant key with `adb shell input keyevent KEYCODE_ASSIST`, or hold the power button. `curl localhost:8931/state` gives the state of each call, the microphone frames that arrived and the epoch of each session. `/say` adds a turn to the transcript and `/hangup` ends the call as she would.
+It serves until it is stopped. Press the assistant key with `adb shell input keyevent KEYCODE_ASSIST`, or hold the power button. `curl localhost:8931/state` gives the state of each call, the microphone frames that arrived and the epoch of each session. `/say` adds a turn to the transcript and `/hangup` ends the call as she would. `/ask` starts a request in the call, and `/act` uses one of her tools in the latest request, such as `open_link`. The head of the script lists them all.
 
 Go through these after a change to the window, the notification or who runs the call:
 
@@ -74,3 +74,5 @@ Go through these after a change to the window, the notification or who runs the 
 3. Open Overseer while the call connects and while it runs. The call view shows the same call with its whole time, and the window is gone. Leave, return, and swipe the app away. The microphone frames go on throughout, unless the call is muted.
 4. Lock and unlock the phone. The window comes back after the PIN and is never over the lock screen.
 5. End one call each from the window, the small window, the app, the notification and `/hangup`. The window, the notification, the call view and the service all go.
+6. Open a link with `/act` in a call from the button, in a call from the app and in typed chat, each time with another app in front. It opens at once and the small window stays. With a screen lock on and the phone locked, a notification waits instead. For typed chat the script says how to stand in for the push that wakes the app.
+7. Open something that plays sound. The microphone frames and their level go on, the sound is quieter until the call ends, and `adb emu gsm call 5551234` still interrupts both.

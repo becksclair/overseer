@@ -3447,7 +3447,11 @@ export function createControlService(options: ControlServiceOptions = {}) {
     message: "Their phone is not connected. Overseer has to be open on it.",
   };
   /** The app that offered an action or has music waiting. Another phone knows nothing of it. */
-  type PhoneApp = Pick<SocketData, "clientId" | "sessionId">;
+  type PhoneApp = { deviceId: string | undefined; sessionId: string | undefined };
+  const phoneAppOf = (data: SocketData): PhoneApp => ({
+    deviceId: data.principal.kind === "device" ? data.principal.deviceId : undefined,
+    sessionId: data.sessionId,
+  });
   const intentPhones = new Map<string, PhoneApp>();
   const playbackPhones = new Map<string, PhoneApp>();
   const MAX_INTENT_PHONES = 1024;
@@ -3459,6 +3463,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
     reachesPhone: boolean;
     /** Whether they still want it. A stop can come while a device is asked. */
     isActive: () => boolean;
+    signal?: AbortSignal;
     /** Leaves a link in their chat, if the reply is spoken. */
     leaveLink?: (link: string) => boolean;
   };
@@ -3513,19 +3518,38 @@ export function createControlService(options: ControlServiceOptions = {}) {
           : kind === "cancel_after_call_playback"
             ? playbackPhones.get(asker.sessionId)
             : undefined;
-      const isKnown = ({ clientId, sessionId }: SocketData) =>
-        !known || (clientId === known.clientId && sessionId === known.sessionId);
-      async function sendTo(socket: ServerWebSocket<SocketData>) {
-        const result = await sendAction(socket, action);
-        const { clientId, sessionId } = socket.data;
-        for (const { id } of result.candidates ?? []) intentPhones.set(id, { clientId, sessionId });
+      const isKnown = (data: SocketData) => {
+        const { deviceId, sessionId } = phoneAppOf(data);
+        return !known || (deviceId === known.deviceId && sessionId === known.sessionId);
+      };
+      function answered(by: PhoneApp, result: PhoneResult) {
+        for (const { id } of result.candidates ?? []) intentPhones.set(id, by);
         for (const id of intentPhones.keys()) {
           if (intentPhones.size <= MAX_INTENT_PHONES) break;
           intentPhones.delete(id);
         }
         if (kind === "run_intent" && (result.status === "after_call" || result.uncertain))
-          playbackPhones.set(asker.sessionId, { clientId, sessionId });
+          playbackPhones.set(asker.sessionId, by);
         return result;
+      }
+      const sendTo = async (socket: ServerWebSocket<SocketData>) =>
+        answered(phoneAppOf(socket.data), await sendAction(socket, action));
+      /** While another app covers it, the app has no connection outside a call. */
+      async function wake() {
+        if (!options.phoneFiles || kind === "cancel_after_call_playback") return;
+        const asking = ledger.actionSession(asker.sessionId);
+        const sessionId = known?.sessionId ?? asking?.sessionId ?? asker.sessionId;
+        const result = await options.phoneFiles.act(forHandset(action), {
+          sessionId,
+          ...(known?.deviceId && { device: known.deviceId }),
+          ...(asker.signal && { signal: asker.signal }),
+        });
+        if (!result) return;
+        const { deviceId, ...told } = result;
+        return {
+          ...answered({ deviceId, sessionId }, told),
+          ...(deviceId !== asking?.deviceId && { device: "paired_phone" as const }),
+        };
       }
 
       let failed: PhoneResult | undefined;
@@ -3544,6 +3568,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
       if (!asker.reachesPhone || !asker.isActive()) return failed ?? NO_PHONE;
       const phone = connectedPhone(needsIntents, (data, socket) => socket !== own && isKnown(data));
       if (phone) return { ...(await sendTo(phone)), device: "paired_phone" };
+      // Their phone has just said itself that it cannot.
+      const woken = failed && own?.data.owner === "android" ? undefined : await wake();
+      if (woken && (woken.status !== "unavailable" || woken.uncertain || kind !== "walk_to"))
+        return woken;
       if (kind !== "walk_to" || own?.data.owner === "android") return failed ?? NO_PHONE;
       // The route also reaches a phone that has to be woken.
       const sent = await handoffs.send(action, isOwnerPhone);
@@ -9390,6 +9418,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
         onLine: unlocked,
         reachesPhone: isPrivate,
         isActive: () => askedNow() && !signal?.aborted,
+        ...(signal && { signal }),
         ...(isSpoken &&
           isPrivate && {
             leaveLink: (link) => options.writeInChat?.(sessionId, link, drawnOn()) === true,
