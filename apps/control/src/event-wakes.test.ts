@@ -5,7 +5,7 @@
 import { expect, test } from "bun:test";
 import type { OperatorToolBinding } from "@overseer/operator-contract";
 import { stoppedClock } from "@overseer/test-support/clock";
-import { onCleanup, useBrainDaemon } from "./brain-driver-daemon.ts";
+import { onCleanup, outcomes, useBrainDaemon } from "./brain-driver-daemon.ts";
 import { count, MAC, session } from "./chat-lane-fixture.ts";
 import { ConnectorEventDispatcher } from "./connector-event-dispatcher.ts";
 import { dm, friendWrites, now } from "./event-wakes-fixture.ts";
@@ -22,7 +22,7 @@ async function owner(
   clock: ReturnType<typeof stoppedClock>,
   options: Parameters<typeof session>[0] = {},
 ) {
-  const { work, begin, typed, owner: connect } = await session(options);
+  const { work, begin, typed, realtime, owner: connect } = await session(options);
   const { socket } = await clock.through(connect());
   await clock.through(work.installBrowser());
   const wakes = () =>
@@ -91,7 +91,7 @@ async function owner(
     await clock.pass(1_000);
     expect(ends()).toHaveLength(turns);
   };
-  return { work, begin, typed, socket, wakes, ends, subscribe, deliver, settle };
+  return { work, begin, typed, realtime, socket, wakes, ends, subscribe, deliver, settle };
 }
 
 const run = (tools: OperatorToolBinding, code: string) =>
@@ -175,6 +175,86 @@ test("a restart loses no event and repeats none, whether its turn had begun or n
   await deliver(mailbox, "one", { mailbox: "kate" });
   await clock.pass(BURST * 2);
   expect([wakes(), ends()].map(({ length }) => length)).toEqual([1, 1]);
+});
+
+test("a daemon killed as a turn is on its way to the model gives it the event again", async () => {
+  using clock = stoppedClock();
+  const { work, wakes, subscribe, deliver, settle } = await owner(clock);
+  const mailbox = subscribe();
+  work.follow([NOTHING, NOTHING]);
+  // Whether or not its thread has been used before.
+  for (const turns of [1, 2]) {
+    const held = work.holdNextDispatch();
+    await deliver(mailbox, `event ${turns}`, { n: `event ${turns}` });
+    await clock.pass(BURST);
+    const release = await clock.through(held);
+    const copy = work.ledger.database.serialize();
+    release();
+    let asked = 0;
+    await clock.through(
+      work.kill(copy, () => {
+        asked = work.requests.length;
+        work.follow([NOTHING]);
+      }),
+    );
+    await settle(turns);
+    expect(wakes()).toHaveLength(turns);
+    const again = work.requests.slice(asked).filter(({ text }) => text.includes(`event ${turns}`));
+    expect(again.at(-1)!.tools).toContain("spawn_agent");
+  }
+});
+
+test("a turn that a restart cut off goes on with its tools", async () => {
+  using clock = stoppedClock();
+  const { work, wakes, ends, subscribe, deliver, settle } = await owner(clock);
+  work.holdWorkers();
+  work.follow([
+    ["spawn_agent", { task_name: "Mail", message: "Post hello", plugins: ["browser"] }],
+    { says: reply },
+  ]);
+  await deliver(subscribe(), "one", { mailbox: "kate" });
+  await clock.pass(BURST);
+  await clock.until(() => work.workers.length === 1);
+
+  const asked = work.requests.length;
+  await clock.through(work.kill(undefined, () => work.follow([{ says: reply }])));
+  await settle(1);
+  const [resumed] = work.requests.slice(asked);
+  expect(resumed!.tools).toContain("spawn_agent");
+  expect(resumed!.text).toContain("Your last attempt at this ended before it finished");
+  expect(resumed!.text).not.toContain("A card that this request waited for");
+  expect(wakes()).toHaveLength(1);
+  expect(ends()[0]!.type).toBe("TaskCompleted");
+});
+
+test("what the owner asks on a call while she is at an event comes right after it", async () => {
+  using clock = stoppedClock();
+  const { work, begin, realtime, subscribe, deliver, ends } = await owner(clock);
+  const release = work.holdWorkers();
+  work.follow([
+    ["spawn_agent", { task_name: "Mail", message: "Note ferns", plugins: ["messenger"] }],
+    { says: reply },
+  ]);
+  await deliver(subscribe(), "one", { mailbox: "kate" });
+  await clock.pass(BURST);
+  await clock.until(() => work.workers.length === 1);
+
+  await clock.through(begin());
+  await clock.through(
+    work.runtime.handleOpenAiFunctionCall({
+      voiceSessionId: MAC,
+      providerSessionId: `rtc_${MAC}`,
+      providerCallId: "asked",
+      name: "delegate_to_operator",
+      instruction: "Find the opening hours",
+    }),
+  );
+  expect(realtime.outputs.at(-1)!.output).toMatchObject({ status: "queued_after_work" });
+  work.follow([{ says: "Open until six." }]);
+  release();
+  await clock.until(() => outcomes(work.ledger, MAC).length === 2);
+  expect(ends()).toHaveLength(1);
+  expect(work.requests.at(-1)!.text).toContain("Find the opening hours");
 });
 
 test("events wait for the end of a call, and then come with all that arrived meanwhile", async () => {

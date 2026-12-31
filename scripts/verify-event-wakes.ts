@@ -233,18 +233,26 @@ cleanup.defer(codex.stop);
 /** What each of her turns that an event began was given. */
 const woken: string[] = [];
 const results: string[] = [];
+/** Runs once, as a worker of hers next begins with its mail. */
+let asWorkerBegins: (() => void) | undefined;
 const call = (name: string, args: Json) => [{ name, args: JSON.stringify(args) }];
 codex.script(() => {
   const { tools, userTexts, userBlocks, toolOutputs } = codex.requests.at(-1)!;
   const isWorker = tools.includes("report_result");
   if (isWorker) {
-    if (toolOutputs.length === 0) return call("codemode", { code: values.code ?? READ_AND_ANSWER });
+    if (toolOutputs.length === 0) {
+      asWorkerBegins?.();
+      asWorkerBegins = undefined;
+      return call("codemode", { code: values.code ?? READ_AND_ANSWER });
+    }
     results.push(toolOutputs.at(-1)!);
     return "Done.";
   }
   const isWake = userTexts.at(-1)?.startsWith("Something happened in an app");
-  if (!isWake) return "Fine.";
-  const given = userBlocks.join("\n");
+  // A restart cut her off at the last event, and she goes on with that.
+  const isResumed = userTexts.at(-1)?.startsWith("Your last attempt at this ended");
+  if (!isWake && !isResumed) return "Fine.";
+  const given = isResumed ? woken.at(-1)! : userBlocks.join("\n");
   if (!woken.includes(given)) woken.push(given);
   const isMail = given.includes(`"event": "${values.event}"`);
   // The thread keeps what earlier turns called, so this one's calls are those since the last wake.
@@ -423,14 +431,28 @@ async function withStandIns() {
   await ended(4, "the turn after the restart");
   check("the mail is answered once more", apps.answered.length === 2, apps.answered);
 
+  asWorkerBegins = () => daemon!.kill("SIGKILL");
+  await apps.send("inbox", "mail-3", { mailbox: "kate", from: "kit", n: 3 });
+  await until(() => !asWorkerBegins, "the worker at the next mail");
+  await daemon!.exited;
+  check("the daemon is killed in the middle of a turn", apps.answered.length === 2, apps.answered);
+  await start();
+  await connect();
+  await ended(5, "the rest of that turn");
+  check(
+    "it goes on with its tools and answers the mail",
+    apps.answered.length === 3 && turns().at(-1)!.said === REPLY,
+    [apps.answered, turns()],
+  );
+
   daemon!.kill("SIGKILL");
   await daemon!.exited;
   await start();
-  await apps.send("inbox", "mail-2", { mailbox: "kate", n: 2 });
+  await apps.send("inbox", "mail-3", { mailbox: "kate", n: 3 });
   await apps.send("whatsapp.chat_activity", "chat-2", chat);
   // Longer than a burst, in which something that came twice would have begun its turn.
   await Bun.sleep(7_000);
-  check("nothing comes twice", turns().length === 4 && apps.answered.length === 2, turns());
+  check("nothing comes twice", turns().length === 5 && apps.answered.length === 3, turns());
 }
 
 let isGood = false;

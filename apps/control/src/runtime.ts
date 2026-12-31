@@ -15115,12 +15115,17 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   function parkOnCard(task: ActiveTask, base: OperatorEventBase) {
     clearTimeout(task.partialTimer);
     tellPart(task);
+    const isCutOff = task.wake && isSettled(cardWaitOf(ledger.database, task.commandId)!.agentIds);
     ledger.parkTaskDispatch(
       task.commandId,
       {
         ...base,
         type: "TaskProgress",
-        payload: { message: controlPrompts(sessionLocale(task.sessionId)).waitsForCard },
+        payload: {
+          message: isCutOff
+            ? SEND_BACK.retry.progress
+            : controlPrompts(sessionLocale(task.sessionId)).waitsForCard,
+        },
       },
       service.publish,
       true,
@@ -15200,10 +15205,13 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const open = agentIds.filter(isUnsettled);
     if (open.length) waitOnCards(task, open);
     else endCardWait(ledger.database, task.commandId);
-    if (open.length && !cards.approved.length && !cards.closed.length && !hasAdded)
+    const hasNews = cards.approved.length > 0 || cards.closed.length > 0 || hasAdded;
+    if (open.length && !hasNews)
       return {
         text: "The card of this request is still open. You are called back once it is answered.",
       };
+    // No card was up. A restart cut it off while she was at an event.
+    if (task.wake && !hasNews) return { text: SEND_BACK.retry.prompt(task) };
     // A requeue or restart before acceptance needs the same answers on the next prompt.
     return {
       cards,
@@ -16249,8 +16257,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       source: "operator" as const,
       ingestionPolicy: "eligible" as const,
     };
-    // A restart cut it off before a call that the owner has approved. A second attempt would have no
-    // tools, so it goes back to the queue instead and comes from there with all that it needs.
+    // A restart cut it off before a call that the owner has approved, or while she was at an event,
+    // which nobody can send again. A second attempt would have no tools, so it goes back to the queue
+    // instead and comes from there with all that it needs.
     if (
       !task.start &&
       !task.cancelledBy &&
@@ -16258,7 +16267,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         (event.kind === "cancelled" &&
           !event.reason &&
           !ledger.taskCancelRequested(task.sessionId, task.taskId))) &&
-      service.tellOwnAgain(ownWorker(task.commandId))
+      (service.tellOwnAgain(ownWorker(task.commandId)) || task.wake)
     )
       ownRequestOf(task)?.begins();
     // It asked, so what the run ended with is neither a result nor a failure. The same goes for one
@@ -16719,6 +16728,12 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       const prompt = await receipt(task.commandId);
       // More is sent only to a task whose prompt was accepted.
       if (prompt === "missing" && !followups.length && !reports.length && isActive(task)) {
+        // Nobody can send an event again as the owner can their words.
+        if (task.wake) {
+          ledger.requeueAnsweredTask(task.commandId);
+          slot.endTask(task);
+          return drainSoon();
+        }
         append(task, endedBeforeSend(task.commandId), "failed");
         return slot.endTask(task);
       }
@@ -21213,13 +21228,18 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       !comesAfter &&
       !isEndingStopped &&
       service.isActingOnCard(line.slot.task!.sessionId, line.slot.task!.taskId);
+    // Nobody asked for her turn at an event, so what they ask for meanwhile is not refused for it.
+    const isAtEvent =
+      !externalPhoneSession && !holder && !isEndingStopped && !!line.slot.task?.wake;
     // What waits its turn behind the work of an earlier call would begin in the thread of that. What
     // is asked for along with an answer takes its turn after the work that gets the answer.
     const isHeld =
       answers !== undefined ||
+      isAtEvent ||
       (closing && !externalPhoneSession) ||
       (!line.slot.free && !isBehindEarlierCall && (comesAfter || isEndingStopped || isAfterCard));
-    const runningNow = comesAfter && !holder && !isEndingStopped ? line.slot.task : undefined;
+    const runningNow =
+      isAtEvent || (comesAfter && !holder && !isEndingStopped) ? line.slot.task : undefined;
     const isCardElsewhere =
       holder !== undefined &&
       holder.sessionId !== call.voiceSessionId &&

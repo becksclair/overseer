@@ -6080,7 +6080,7 @@ export class Ledger {
     publish(event);
   }
 
-  /** What it was to go on with never reached the thread, so the task waits to be given it again. */
+  /** What it was to begin or go on with never reached the thread, so it waits to be given that again. */
   requeueAnsweredTask(commandId: string): void {
     this.transaction(() => {
       this.queueAgainInside(commandId, "indeterminate");

@@ -9,8 +9,8 @@ An event begins an ordinary turn in the owner's conversation, with the tools, ap
 - **What she gets:** the app, the event's name and catalog description, its data, the subscription's arguments and the owner's instructions for it. New WhatsApp messages come with their words. An event often only points at something, such as a new mail, so she reads the rest with the app's own tools and answers there if it calls for that.
 - **What she may do:** what she may do in any turn. An event is no word of the owner's, so it approves nothing. A tool of a plugin with `full_access` needs no card, and a message to a person follows the usual rules for messages.
 - **Which events:** all of them, also from a group or a subscription with `silent` or `badge` delivery. These settings decide about the notice on the owner's devices. A paused subscription brings no events. A message that an objective was waiting for goes to that objective instead, and what the inbox already has wakes her no second time.
-- **When:** five seconds after the last event of a burst, and at most a minute after the first. A WhatsApp chat is a burst of its own, and so is everything from another app. A call or work that is under way comes first, and then the turn has all that arrived meanwhile. The turn runs beside the chat, so what the owner types meanwhile is answered at once.
-- **Once:** the event waits in `pending_event_wakes` from the transaction that settles its receipt until the one that begins its turn. A repeated delivery, a retry or a restart brings no second turn.
+- **When:** five seconds after the last event of a burst, and at most a minute after the first. A WhatsApp chat is a burst of its own, and so is everything from another app. A call or work that is under way comes first, and then the turn has all that arrived meanwhile. The turn runs beside the chat, so what the owner types meanwhile is answered at once. What they ask for on a call meanwhile comes right after it.
+- **Once:** the event waits in `pending_event_wakes` from the transaction that settles its receipt until the one that begins its turn. A repeated delivery, a retry or a restart brings no second turn. If the daemon stops before the model has the turn, the event is given to it again. If it stops in the middle, the same turn goes on in its thread with its tools, and is told to check first what is already done.
 - **What the owner sees:** a row in the chat names the app and the event. Her message follows if she has something for them, with an alert like that of any other work. If not, she ends without a message. With the switch in Settings → Chat off, she writes only if she needs something from them.
 
 ### Adding a subscription
@@ -146,7 +146,7 @@ The connector daemon used for development must also be a dev-profile replay fixt
 
 ### An event wakes her, on the real daemon
 
-`bun run scripts/verify-event-wakes.ts` starts the daemon in an empty home of its own with a scripted model and stand-in apps. It takes about 30 seconds and costs nothing. It checks a burst, a repeated delivery, a mail of 98 KB behind a small event, an answer without a card, both WhatsApp events, and a daemon that is killed before and after the turn. `--daemon` runs a built `overseerd`. `--mcp` connects another app that may send webhooks to loopback, as the head of the script explains.
+`bun run scripts/verify-event-wakes.ts` starts the daemon in an empty home of its own with a scripted model and stand-in apps. It takes about 30 seconds and costs nothing. It checks a burst, a repeated delivery, a mail of 98 KB behind a small event, an answer without a card, both WhatsApp events, and a daemon that is killed before, during and after a turn. `--daemon` runs a built `overseerd`. `--mcp` connects another app that may send webhooks to loopback, as the head of the script explains.
 
 ### Real `waconnectd` end-to-end verification
 
