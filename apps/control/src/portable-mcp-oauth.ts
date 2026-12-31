@@ -92,6 +92,25 @@ export function downBehindGateway(status: number): string | undefined {
     return `Its address answers, but the server behind it is down (error ${status}).`;
 }
 
+/** What a failed request says when there was no connection to the server at all. */
+export function withoutConnection(error: unknown): string | undefined {
+  // Bun and Node name the reason in a code.
+  if (error instanceof Error && "code" in error && typeof error.code === "string")
+    return "There is no connection to its server.";
+}
+
+export const SIGN_IN_SERVICE_DOWN = "Its sign-in service could not be reached.";
+
+/** A sign-in got nowhere because a server was down, which says nothing about the sign-in itself. */
+export class PortableMcpOutageError extends PortableMcpError {
+  constructor(
+    message: string,
+    readonly because: string,
+  ) {
+    super(`${message} ${because}`);
+  }
+}
+
 export type PortableMcpOAuthStatus = "none" | "connected" | "expired" | "disconnected";
 
 const storedStateSchema = z.object({
@@ -1148,7 +1167,22 @@ export async function startPortableMcpOAuthConnect(options: {
   });
 
   let isRegistrationRefused = false;
+  /** The last request that was made, and what a proxy or tunnel answered in place of its server. */
+  let asked: string | undefined;
   let down: string | undefined;
+  const request = async (input: RequestInfo | URL, init?: RequestInit) => {
+    asked = new URL(input instanceof Request ? input.url : input).origin;
+    down = undefined;
+    const response = await baseFetch(input, init);
+    down = downBehindGateway(response.status);
+    return response;
+  };
+  const outage = (error: unknown): string | undefined => {
+    const isLate = error instanceof Error && error.name === "TimeoutError";
+    const cause =
+      down ?? (isLate ? "Its server did not answer in time." : withoutConnection(error));
+    return cause && asked !== new URL(options.serverUrl).origin ? SIGN_IN_SERVICE_DOWN : cause;
+  };
   let closed = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let stopTimer: ReturnType<typeof setTimeout> | undefined;
@@ -1184,11 +1218,10 @@ export async function startPortableMcpOAuthConnect(options: {
       const signals = init?.signal
         ? [init.signal, cancelAbort.signal, discoveryTimeout]
         : [cancelAbort.signal, discoveryTimeout];
-      const response = await baseFetch(input, { ...init, signal: AbortSignal.any(signals) });
+      const response = await request(input, { ...init, signal: AbortSignal.any(signals) });
       // A registration is the only request here with a JSON body.
       if (typeof init?.body === "string" && [400, 403, 422].includes(response.status))
         isRegistrationRefused = true;
-      down = downBehindGateway(response.status);
       return response;
     }) as typeof fetch;
     const initial = await auth(provider, {
@@ -1214,10 +1247,12 @@ export async function startPortableMcpOAuthConnect(options: {
   } catch (error) {
     cleanup(true);
     if (error instanceof PortableMcpError) throw error;
+    const because = outage(error);
+    if (because) throw new PortableMcpOutageError("Could not start the sign-in.", because);
     const reason = error instanceof Error ? error.message : String(error);
     throw isRegistrationRefused
       ? new PortableMcpCallbackRefusedError(redirectUrl, reason)
-      : new PortableMcpError(`Could not start the sign-in. ${down ?? reason}`);
+      : new PortableMcpError(`Could not start the sign-in. ${reason}`);
   }
 
   // The sign-in could not be renewed. Its client may be registered at another address, which only
@@ -1289,7 +1324,7 @@ export async function startPortableMcpOAuthConnect(options: {
         const signals = init?.signal
           ? [init.signal, cancelAbort.signal, exchangeTimeout]
           : [cancelAbort.signal, exchangeTimeout];
-        return baseFetch(input, { ...init, signal: AbortSignal.any(signals) });
+        return request(input, { ...init, signal: AbortSignal.any(signals) });
       }) as typeof fetch;
       const finalResult = await auth(provider, {
         serverUrl: options.serverUrl,
@@ -1307,6 +1342,8 @@ export async function startPortableMcpOAuthConnect(options: {
     } catch (error) {
       exchangeOutcome.resolve(false);
       if (error instanceof PortableMcpError) throw error;
+      const because = outage(error);
+      if (because) throw new PortableMcpOutageError("The sign-in did not complete.", because);
       const reason = error instanceof OAuthError ? error.message || error.errorCode : String(error);
       throw new PortableMcpError(
         `You approved the sign-in, but the sign-in service did not complete it (${reason}). Try again.`,

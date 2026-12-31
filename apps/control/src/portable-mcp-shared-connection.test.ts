@@ -173,11 +173,16 @@ for await (const line of createInterface({ input: process.stdin }))
 
 type Transport = "http" | "stdio";
 
+const NOTES = { plugin: "notes", server: "notes" };
+
 const event = (message: object) => `data: ${JSON.stringify({ jsonrpc: "2.0", ...message })}\n\n`;
 
 /** An answer that ends too early, and asks for another request for the rest. */
 const brokenOff = () =>
   new Response("id: 1\nretry: 50\ndata:\n\n", { headers: { "content-type": "text/event-stream" } });
+
+/** What a tunnel answers for a server that is not there. */
+const down = () => new Response("<html>origin is unregistered</html>", { status: 530 });
 
 const declaredSignIn = { "com.openai": { auth: { type: "oauth", client: { mode: "dcr" } } } };
 
@@ -195,6 +200,8 @@ async function connectedPlugin(transport: Transport, { signIn = false, idleTtlMs
     refusing: () => {},
     /** Answers a request in place of the plugin. */
     instead: (_message: Message): Response | Promise<Response> | undefined => undefined,
+    /** Which paths a tunnel answers for, because nothing is behind it. */
+    down: (_path: string) => false,
     /** Holds up the closing of a connection. */
     closing: async () => {},
     /** Requests to go on with an answer that broke off. */
@@ -205,6 +212,7 @@ async function connectedPlugin(transport: Transport, { signIn = false, idleTtlMs
     port: 0,
     async fetch(req) {
       const { origin, pathname } = new URL(req.url);
+      if (web.down(pathname)) return down();
       if (pathname.startsWith("/.well-known/oauth-protected-resource"))
         return Response.json({ resource: `${origin}/mcp`, authorization_servers: [origin] });
       if (pathname.startsWith("/.well-known/"))
@@ -1534,9 +1542,6 @@ test("settings shows the server's request only to the owner and explains a secon
   }
 });
 
-/** What a tunnel answers for a server that is not there. */
-const down = () => new Response("<html>origin is unregistered</html>", { status: 530 });
-
 test("settings says why a signed-in plugin cannot be reached, until it answers again", async () => {
   await using plugin = await connectedPlugin("http", { signIn: true });
   const manager = plugin.manager();
@@ -1571,6 +1576,56 @@ test("settings says why a signed-in plugin cannot be reached, until it answers a
     plugin.stop();
     await expect(plugin.call("state")).rejects.toThrow();
     expect(await shown()).toBe("There is no connection to its server.");
+  } finally {
+    manager.close();
+  }
+});
+
+test("settings shows a plugin as reachable again once its sign-in could be renewed", async () => {
+  await using plugin = await connectedPlugin("http", { signIn: true });
+  await plugin.state();
+  // The access token runs out while the sign-in service is down for a moment.
+  plugin.web.accepted = "expired";
+  plugin.web.down = (path) => path === "/token";
+  await expect(plugin.state()).rejects.toThrow("sign-in service");
+  expect(plugin.pool.unreachable(NOTES)).toBe("Its sign-in service could not be reached.");
+
+  plugin.web.down = () => false;
+  expect((await plugin.state()).connections).toBe(1);
+  expect(plugin.pool.unreachable(NOTES)).toBeUndefined();
+});
+
+test.each([
+  ["before the sign-in page", undefined],
+  ["after the owner approved", "/token"],
+])("an outage %s of a reconnect is over once the plugin works again", async (_when, late) => {
+  await using plugin = await connectedPlugin("http", { signIn: true });
+  const manager = plugin.manager();
+  const shown = async () => {
+    const { oauthStatus, unreachable, lastError } = (await manager.snapshot()).plugins[0]!
+      .mcpServers[0]!;
+    return { oauthStatus, unreachable, lastError };
+  };
+  const connected = { oauthStatus: "connected" as const };
+  try {
+    await plugin.state();
+    plugin.web.down = (path) => path === (late ?? path);
+    const started = manager.startOAuth({ ...NOTES, force: true });
+    if (late) {
+      const page = new URL((await started).authorizationUrl!).searchParams;
+      const back = new URL(page.get("redirect_uri")!);
+      back.search = String(new URLSearchParams({ code: "new", state: page.get("state")! }));
+      expect((await fetch(back)).status).toBe(400);
+    } else await expect(started).rejects.toThrow("530");
+    expect(await shown()).toEqual({
+      ...connected,
+      unreachable: "Its address answers, but the server behind it is down (error 530).",
+      lastError: undefined,
+    });
+
+    plugin.web.down = () => false;
+    await plugin.state();
+    expect(await shown()).toEqual({ ...connected, unreachable: undefined, lastError: undefined });
   } finally {
     manager.close();
   }

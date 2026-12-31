@@ -88,6 +88,8 @@ import {
   PortableMcpSignInChangedError,
   renewExpiredSignIn,
   shareTokenRefreshes,
+  SIGN_IN_SERVICE_DOWN,
+  withoutConnection,
 } from "./portable-mcp-oauth.ts";
 import {
   fingerprint,
@@ -395,8 +397,9 @@ function ranOutOfTime(error: unknown): boolean {
  * answer counts. Later it can be about one call, unless a proxy or tunnel in front gave it.
  */
 function unreachableBecause(error: unknown, isConnecting = false): string | undefined {
-  if (error instanceof PortableMcpSignInUnreachableError)
-    return "Its sign-in service could not be reached.";
+  if (error instanceof PortableMcpSignInUnreachableError) return SIGN_IN_SERVICE_DOWN;
+  // A secret of its own that could not be read has a code as well.
+  if (error instanceof OnePasswordError) return undefined;
   if (error instanceof StreamableHTTPError) {
     const { code = 0 } = error;
     const refusal =
@@ -404,9 +407,7 @@ function unreachableBecause(error: unknown, isConnecting = false): string | unde
     return downBehindGateway(code) ?? refusal;
   }
   if (isConnecting && ranOutOfTime(error)) return "Its server did not answer in time.";
-  // Bun and Node name the reason of a failed connection in a code.
-  if (error instanceof Error && "code" in error && typeof error.code === "string")
-    return "There is no connection to its server.";
+  return withoutConnection(error);
 }
 
 /** The server refused this one call, or Overseer could not use the answer. */
@@ -977,7 +978,9 @@ export class PortableMcpPool {
     return this.#unreachable.get(serverKey(id));
   }
 
-  #noteReach(key: string, cause?: string): void {
+  /** Notes that a server was reached, or why it was not. */
+  noteReach(id: PortableMcpServerId, cause?: string): void {
+    const key = serverKey(id);
     if (this.#unreachable.get(key) === cause) return;
     if (cause) this.#unreachable.set(key, cause);
     else this.#unreachable.delete(key);
@@ -2242,7 +2245,7 @@ export class PortableMcpPool {
         const broken =
           !isOpen(conn) || !(signal?.aborted || ranOutOfTime(error) || leavesConnection(error));
         const cause = signal?.aborted || conn.closed ? undefined : unreachableBecause(error);
-        if (cause) this.#noteReach(conn.key, cause);
+        if (cause) this.noteReach(conn.id, cause);
         if (broken && !conn.closed) await this.#closeConnection(conn);
         throw error;
       }
@@ -2269,6 +2272,7 @@ export class PortableMcpPool {
 
   /** The server answers, so its connection is as good as any other. */
   #trust(conn: PooledConnection): void {
+    this.noteReach(conn.id);
     conn.doubt?.resolve();
     conn.doubt = undefined;
     // Another connection may have taken its place, and then it still ends with its last call.
@@ -2353,6 +2357,7 @@ export class PortableMcpPool {
   async evictAll(): Promise<void> {
     this.#evictAllEpoch += 1;
     this.#connecting.clear();
+    this.#unreachable.clear();
     await Promise.all([...this.#unended].map((conn) => this.#closeConnection(conn)));
   }
 
@@ -2655,7 +2660,7 @@ export class PortableMcpPool {
         );
       }
       this.#connections.set(conn.key, conn);
-      this.#noteReach(conn.key);
+      this.#trust(conn);
       this.#signIns.set(conn.key, signInOf(conn));
       this.#touchIdleTimer(conn);
       return conn;
@@ -2668,7 +2673,7 @@ export class PortableMcpPool {
       const unauthorized = signInNeeded(id, error);
       const cause = target.type === "stdio" ? undefined : unreachableBecause(error, true);
       if ((cause || unauthorized) && !this.#closed && this.#currentEpoch(id) === connectEpoch)
-        this.#noteReach(serverKey(id), cause);
+        this.noteReach(id, cause);
       if (unauthorized) throw unauthorized;
       if (error instanceof PortableMcpError) throw error;
       if (error instanceof OnePasswordError) {

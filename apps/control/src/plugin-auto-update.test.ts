@@ -553,6 +553,16 @@ test("a plugin that was signed in to but never listed its tools gets them once i
   expect((await w.summary("mail")).mcpServers[0]!.unreachable).toBeUndefined();
 });
 
+test("a plugin without a sign-in whose first listing failed gets its tools once its server is back", async () => {
+  let tools: string[] | undefined;
+  const w = workspace();
+  await w.install("mail", { version: "1.0.0", servers: http(toolServer(() => tools)) });
+  await expect(w.pool.listTools({ plugin: "mail", server: "api" })).rejects.toThrow("503");
+  tools = ["send"];
+  await w.run();
+  expect(savedTools(w, "mail")).toEqual(["send"]);
+});
+
 test("knows which plugins ask before they send, also from an older saved list or after an update", async () => {
   const snapshots: PluginsSnapshot[] = [];
   const w = workspace({ onChange: (snapshot) => void snapshots.push(snapshot) });

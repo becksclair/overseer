@@ -51,6 +51,7 @@ import {
   portableMcpGrants,
   PluginOAuthCallbackRegistry,
   PortableMcpCallbackRefusedError,
+  PortableMcpOutageError,
   startPortableMcpOAuthConnect,
   type OAuthConnectSession,
 } from "./portable-mcp-oauth.ts";
@@ -949,8 +950,8 @@ export class PluginManager {
 
   /**
    * Refetch the saved tools of remote servers, which can change without a new plugin version, and
-   * the first list of those the owner has signed in to. Other servers without a saved list load it
-   * on first use. Returns the plugins that were busy.
+   * the first list of those the owner has signed in to or that could not be reached for it. Other
+   * servers without a saved list load it on first use. Returns the plugins that were busy.
    */
   async refreshTools(
     options: { only?: ReadonlySet<string>; signal?: AbortSignal } = {},
@@ -966,7 +967,7 @@ export class PluginManager {
         for (const { name: server, declaration } of components.mcpServers) {
           const id = { plugin, server };
           if (declaration.type !== "streamable-http") continue;
-          if (!pool.getCachedTools(id)) {
+          if (!pool.getCachedTools(id) && !pool.unreachable(id)) {
             const url = new URL(declaration.url).href;
             const signIn = await readPortableMcpSignIn(stateDirectory, id, url, false);
             if (signIn.status !== "connected") continue;
@@ -1240,7 +1241,7 @@ export class PluginManager {
       }
       const wrapped = this.#wrapError(error, 502);
       if (isCurrent()) {
-        this.#lastErrors.set(key, wrapped.message.slice(0, 300));
+        this.#noteFailedSignIn(request, error, wrapped.message.slice(0, 300));
         void this.#emitChange().catch(() => undefined);
       }
       throw wrapped;
@@ -1267,6 +1268,8 @@ export class PluginManager {
       };
     }
 
+    // There is a sign-in page, so what was down before has answered.
+    this.options.pool.noteReach(request);
     const connectId = randomUUID();
     const entry: PendingOAuthEntry = {
       connectId,
@@ -1291,7 +1294,7 @@ export class PluginManager {
         if (!isCurrent() || this.#pendingOAuth.get(key)?.connectId !== connectId) return;
         this.#pendingOAuth.delete(key);
         const msg = error instanceof Error ? error.message : "OAuth sign-in did not complete.";
-        this.#lastErrors.set(key, sanitizeBriefText(msg, 300));
+        this.#noteFailedSignIn(request, error, sanitizeBriefText(msg, 300));
         await this.#emitChange().catch(() => undefined);
       },
     );
@@ -1304,6 +1307,12 @@ export class PluginManager {
       connectId,
       callbackHost: session.callbackHost ?? "127.0.0.1",
     };
+  }
+
+  /** An outage is shown until the server is reached again, any other failure until the next sign-in. */
+  #noteFailedSignIn(id: { plugin: string; server: string }, error: unknown, message: string): void {
+    if (error instanceof PortableMcpOutageError) this.options.pool.noteReach(id, error.because);
+    else this.#lastErrors.set(serverKey(id.plugin, id.server), message);
   }
 
   handleOAuthCallback(url: URL): Promise<Response> {
