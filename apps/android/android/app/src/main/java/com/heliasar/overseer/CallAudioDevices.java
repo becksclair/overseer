@@ -53,16 +53,8 @@ final class CallAudioDevices implements SensorEventListener {
     }
 
     void start() {
-        focusRequest = new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
-            .setAudioAttributes(new AudioAttributes.Builder()
-                .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
-                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build())
-            .setWillPauseWhenDucked(true)
-            .setOnAudioFocusChangeListener(change -> focusListener.onAudioFocusChange(change), main).build();
-        int focus = audio.requestAudioFocus(focusRequest);
-        if (focus != AudioManager.AUDIOFOCUS_REQUEST_GRANTED)
+        if (!takeFocus(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT))
             throw new IllegalStateException("Another app is using call audio");
-        ownsFocus = true;
         audio.setMode(AudioManager.MODE_IN_COMMUNICATION);
         configured = true;
         audio.registerAudioDeviceCallback(devices, main);
@@ -71,6 +63,25 @@ final class CallAudioDevices implements SensorEventListener {
         Sensor proximity = sensors == null ? null : sensors.getDefaultSensor(Sensor.TYPE_PROXIMITY);
         if (proximity != null) sensors.registerListener(this, proximity, SensorManager.SENSOR_DELAY_NORMAL, main);
         setFocused(true);
+    }
+
+    private boolean takeFocus(int gain) {
+        focusRequest = new AudioFocusRequest.Builder(gain)
+            .setAudioAttributes(new AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build())
+            .setWillPauseWhenDucked(true)
+            .setOnAudioFocusChangeListener(this::focusChanged, main).build();
+        ownsFocus = audio.requestAudioFocus(focusRequest) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED;
+        return ownsFocus;
+    }
+
+    /** A video or music that starts during the call plays on, more quietly, beside it. */
+    private void focusChanged(int change) {
+        if (!configured) return;
+        boolean shares = change == AudioManager.AUDIOFOCUS_LOSS
+            && takeFocus(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK);
+        focusListener.onAudioFocusChange(shares ? AudioManager.AUDIOFOCUS_GAIN : change);
     }
 
     void setFocused(boolean focused) {

@@ -194,7 +194,8 @@ function pretended({ phone: { url, credential }, fromPhone }: Lab, files: Invent
       done.add(one.id);
       if (one.kind === "find") await answer(find(one));
       else if (one.kind === "open") await open(one);
-      else await save(one);
+      else if (one.kind === "save") await save(one);
+      else await answer({ id: one.id, kind: "failed", why: "failed" });
     }
   };
   return report;

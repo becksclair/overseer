@@ -133,6 +133,10 @@ final class OverseerVoiceInteractionSession extends VoiceInteractionSession {
         if (showing) AssistantVoice.watch(getContext(), status());
     }
 
+    void makeSmall() {
+        if (showing && !closing && content != null) content.setSmall(true);
+    }
+
     /** Nothing runs any more. Whoever ended it may not know of this window. */
     void callEnded() {
         if (showing && !closing) status().accept(AssistantVoice.ENDED);

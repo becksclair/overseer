@@ -21,6 +21,7 @@ import android.os.ParcelFileDescriptor;
 import android.provider.MediaStore;
 import android.provider.MediaStore.Files.FileColumns;
 import android.util.Size;
+import com.getcapacitor.JSObject;
 import java.io.ByteArrayOutputStream;
 import java.io.FilterInputStream;
 import java.io.IOException;
@@ -33,6 +34,9 @@ import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.function.BooleanSupplier;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -82,6 +86,7 @@ final class PhoneMedia {
     private static final String DOWNLOADS = "Download";
     private static final String SCREENSHOTS = "Screenshots";
     private static final int KEPT_ANSWERS = 32;
+    private static final int ACT_SECONDS = 15;
 
     /** With the request, the file that was saved for it. The app can end before the computer hears of it. */
     private static final String SAVED = "saved:";
@@ -200,6 +205,7 @@ final class PhoneMedia {
                     case "find" -> find(app, ask);
                     case "open" -> open(app, ask, computer);
                     case "save" -> save(app, ask, computer);
+                    case "act" -> act(app, ask);
                     default -> throw new Failed("failed");
                 };
             } catch (Failed failed) {
@@ -214,6 +220,21 @@ final class PhoneMedia {
         }
         computer.send("/files/answer", "POST", answer);
         return isNew;
+    }
+
+    /** What the app does at once while it is connected. Outside a call it loses that behind another app. */
+    private static JSONObject act(Context app, JSONObject ask) throws Exception {
+        PhoneAction action = PhoneAction.parse(ask.getString("id"), ask.getJSONObject("action"));
+        if (!PhoneApps.handles(action)) throw new Failed("failed");
+        String session = ask.getString("sessionId");
+        var done = new CompletableFuture<JSObject>();
+        app.getMainExecutor().execute(() -> PhoneApps.of(app).run(
+            session, AssistantVoice.runningCall(), action, () -> true, done::complete));
+        try {
+            return new JSONObject().put("kind", "acted").put("result", done.get(ACT_SECONDS, TimeUnit.SECONDS));
+        } catch (TimeoutException silent) {
+            throw new Failed("failed");
+        }
     }
 
     /** What the owner's switches and Android leave to be seen. Pictures in Downloads are both. */

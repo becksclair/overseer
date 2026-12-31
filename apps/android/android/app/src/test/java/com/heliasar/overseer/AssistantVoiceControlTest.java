@@ -44,8 +44,8 @@ public final class AssistantVoiceControlTest {
         assertEquals("phone", start.getJSONObject("callDevice").getString("kind"));
         assertEquals("Pixel", start.getJSONObject("callDevice").getString("name"));
         assertEquals(1, start.getInt("callLocality"));
-        assertFalse(start.has("phoneActions"));
-        assertFalse(start.has("intentActions"));
+        assertEquals(1, start.getInt("phoneActions"));
+        assertEquals(1, start.getInt("intentActions"));
     }
 
     @Test public void aCallGivenBackByThePageResumesWhereThePageStopped() throws Exception {

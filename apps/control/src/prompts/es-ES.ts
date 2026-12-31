@@ -147,7 +147,7 @@ export const ES_ES_CONTROL_PROMPTS: ControlPrompts = {
   hoursOnTheLine:
     "Si hablas por teléfono con el propio sitio, vale lo que diga de su horario, y no hace falta mirar nada.",
   androidIntents:
-    " Para otra app de Android, pide al operador que descubra sus acciones con find_android_intents y use run_android_intent con una candidata que encaje.",
+    " Para un videoclip, una playlist, la página de una tienda o cualquier otra cosa con enlace, pide al operador que la abra con open_link. En Android se abre al momento en la app a la que pertenece, también encima de otra, y la llamada sigue. Para lo que no tiene enlace, pide al operador que descubra las acciones de la app con find_android_intents y use run_android_intent con una candidata que encaje.",
   desktopOpenConfirm: " Informa de una apertura solo cuando el dispositivo la confirme.",
   locationBrief: (localityJson, observedAt) =>
     `Localidad aproximada del dispositivo en esta llamada: ${localityJson} (observada ${observedAt}).`,

@@ -5,9 +5,12 @@
 import { afterEach, describe, expect, setSystemTime, test } from "bun:test";
 import { HeldByApproval } from "@overseer/provider-openai";
 import { until } from "@overseer/test-support";
+import { AndroidHandoffs } from "./android-handoffs.ts";
 import { enrollPhone, outcomes, useBrainDaemon } from "./brain-driver-daemon.ts";
 import { command, task } from "./brain-driver-fixture.ts";
 import { startSession } from "./main-conversation-fixture.ts";
+import type { Ledger } from "./ledger.ts";
+import { PhoneFiles } from "./phone-files.ts";
 import { openCall } from "./phone-runtime-fixture.ts";
 import { type Card, send, startTypedWork, type Step, waitsAgain } from "./typed-work-fixture.ts";
 
@@ -16,12 +19,20 @@ afterEach(() => void setSystemTime());
 
 const PHONE = "phone";
 const FILE = Buffer.from("Menu").toString("base64");
+const CANDIDATE = "00000000-0000-4000-8000-000000000001";
 const HOUR = 60 * 60_000;
 
-async function phoneWork(sessionId = "trip") {
-  const work = await startTypedWork({
-    judgeJob: async () => ({ told: false, stands: "done" }),
-    jobAlertTiming: { seenWaitMs: 60, startDelayMs: 0 },
+async function phoneWork(
+  sessionId = "trip",
+  phoneFiles: (ledger: Ledger) => PhoneFiles | undefined = () => undefined,
+) {
+  const work = await startTypedWork((ledger) => {
+    const files = phoneFiles(ledger);
+    return {
+      judgeJob: async () => ({ told: false, stands: "done" }),
+      jobAlertTiming: { seenWaitMs: 60, startDelayMs: 0 },
+      ...(files && { phoneFiles: files }),
+    };
   });
   enrollPhone(work.ledger, PHONE);
   const { ledger } = work;
@@ -191,6 +202,63 @@ describe("typed work while the owner is away", () => {
       expect(away.requests.filter(({ text }) => text.includes("And book a table"))).toEqual(asked);
     },
   );
+});
+
+test("an app opens for the owner while another one covers Overseer", async () => {
+  const asked: object[] = [];
+  let files!: PhoneFiles;
+  const share = (device: string) =>
+    files.accept(device, { revision: Date.now(), photos: "on", files: "on" }) ?? [];
+  const away = await phoneWork("trip", (ledger) => {
+    files = new PhoneFiles(ledger.database, undefined, async (device) => {
+      for (const query of share(device)) {
+        if (query.kind !== "act") throw new Error(`The phone was asked to ${query.kind}`);
+        asked.push(query.action);
+        const { id, action } = query;
+        const candidates = [
+          { id: CANDIDATE, app: "Clock", label: "Clock", action: "launch", description: "Open it" },
+        ];
+        files.answer(device, {
+          id,
+          kind: "acted",
+          result:
+            action.kind === "find_intents"
+              ? { status: "intents", candidates }
+              : { status: action.kind === "open_link" ? "awaiting_tap" : "opened" },
+        });
+      }
+    });
+    return files;
+  });
+  new AndroidHandoffs(away.ledger.database).register(PHONE, PHONE);
+  share(PHONE);
+  const actions = { phoneActions: 1, intentActions: 1 };
+  const owner = await away.work.owner(away.sessionId, PHONE, actions);
+  const finish = away.keepBusy();
+  const url = "https://example.org/clip";
+  owner.socket.send({
+    ...task(away.sessionId, owner.socket.epoch, "first", "Plan the week"),
+    source: "android",
+  });
+  await until(() => away.requests.length === 1);
+  await owner.leave("clip", `Open my clock app and then ${url}`, []);
+  await away.gone(owner);
+  away.follow([
+    ["find_android_intents", { app: "Clock" }],
+    ["run_android_intent", { candidateId: CANDIDATE }],
+    ["open_link", { url }],
+  ]);
+  finish();
+  await until(() => away.state("clip") === "completed");
+  expect(asked).toEqual([
+    { kind: "find_intents", app: "Clock" },
+    { kind: "run_intent", candidateId: CANDIDATE },
+    { kind: "open_link", url },
+  ]);
+  const told = away.lastRequest();
+  expect(told).toContain("opened");
+  expect(told).toContain("awaiting_tap");
+  expect(told).not.toContain("paired_phone");
 });
 
 test("a phone action needed while the phone is away says so, and is not taken for a finished request", async () => {

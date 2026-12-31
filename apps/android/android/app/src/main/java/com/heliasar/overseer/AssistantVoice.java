@@ -599,7 +599,7 @@ final class AssistantVoice {
         if ("voice_call_ended".equals(type)) {
             finish(AssistantVoiceControl.controlEndReason(frame));
         } else if ("phone.action".equals(type)) {
-            localContext(frame);
+            phoneAction(frame);
         } else if (offered && frame.optString("captureId").equals(captureId)) {
             if ("android.screen.consumed".equals(type)) {
                 offered = false;
@@ -658,7 +658,7 @@ final class AssistantVoice {
         return sample::cancel;
     }
 
-    private void localContext(JSONObject frame) throws JSONException {
+    private void phoneAction(JSONObject frame) throws JSONException {
         String id = frame.getString("requestId");
         if (!PhoneAction.validId(id)) return;
         String kind = frame.getJSONObject("action").optString("kind");
@@ -676,9 +676,29 @@ final class AssistantVoice {
             placeFix.start(app.getSystemService(android.location.LocationManager.class), 15_000);
             return;
         }
-        if (!"local_context".equals(kind)) return;
-        if (allowsLocation(app)) locality.get(result -> replyLocalContext(id, result));
-        else replyLocalContext(id, null);
+        if ("local_context".equals(kind)) {
+            if (allowsLocation(app)) locality.get(result -> replyLocalContext(id, result));
+            else replyLocalContext(id, null);
+            return;
+        }
+        PhoneAction action;
+        try {
+            action = PhoneAction.parse(frame);
+        } catch (IllegalArgumentException | JSONException invalid) {
+            reply(id, PhoneActions.unavailable("Invalid phone action."));
+            return;
+        }
+        PhoneApps.of(app).run(controlBinding.sessionId(), callId, action, () -> current == this,
+            result -> reply(id, result));
+    }
+
+    private void reply(String id, JSONObject result) {
+        if (current != this) return;
+        try {
+            control.send(new JSONObject().put("type", "phone.result").put("requestId", id)
+                .put("sessionId", controlBinding.sessionId()).put("connectionEpoch", controlBinding.epoch())
+                .put("result", result));
+        } catch (JSONException ignored) {}
     }
 
     private void replyLocation(String id, android.location.Location fix) {
@@ -688,9 +708,7 @@ final class AssistantVoice {
                 ? new JSONObject().put("status","location").put("latitude",fix.getLatitude())
                     .put("longitude",fix.getLongitude())
                 : PhoneActions.unavailable("Phone location unavailable.");
-            control.send(new JSONObject().put("type","phone.result").put("requestId",id)
-                .put("sessionId",controlBinding.sessionId()).put("connectionEpoch",controlBinding.epoch())
-                .put("result",result));
+            reply(id, result);
         } catch (JSONException ignored) {}
     }
 
@@ -705,9 +723,7 @@ final class AssistantVoice {
             else if (motion != null) result = new JSONObject().put("status", "local_context");
             else result = PhoneActions.unavailable("Assistant call location is unavailable.");
             if (motion != null) result.put("motion", motion);
-            control.send(new JSONObject().put("type", "phone.result").put("requestId", id)
-                .put("sessionId", controlBinding.sessionId()).put("connectionEpoch", controlBinding.epoch())
-                .put("result", result));
+            reply(id, result);
         } catch (JSONException ignored) {}
     }
 
@@ -732,6 +748,8 @@ final class AssistantVoice {
         service = null;
         if (ending != null) ending.end();
         control.close();
+        if (ENDED.equals(reason)) PhoneApps.of(app).playAfterCall(callId, played -> {});
+        else PhoneApps.of(app).discardPlayback(callId);
         if (controlBinding != null) {
             Binding target = controlBinding;
             AssistantHangup endingCall = new AssistantHangup(target, () -> control.hangup(target),

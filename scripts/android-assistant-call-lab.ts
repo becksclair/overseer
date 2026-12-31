@@ -4,18 +4,29 @@
  *
  *   ANDROID_SERIAL=emulator-5554 bun test ./scripts/android-assistant-call-lab.ts
  *
+ * Without a call, an app behind another one is woken. To see that, turn Wi-Fi and mobile data off
+ * before you open the app: `adb shell svc wifi disable`, `adb shell svc data disable`.
+ *
  * It enrolls the debug app of `ANDROID_SERIAL` and then serves until it is stopped. While it runs:
  *
  *   curl localhost:8931/state                                         the calls, their audio and connections
  *   curl localhost:8931/say -d '{"role":"assistant","text":"Hello"}'  one turn of the transcript
  *   curl localhost:8931/hangup                                        she ends the call by voice
+ *   curl localhost:8931/ask                                           she starts a request in the call
+ *   curl localhost:8931/finish                                        and ends it
+ *   curl localhost:8931/act -d '{"tool":"open_link","args":{"url":"https://example.org/"}}'
+ *                                                                     a tool in the latest request, also a typed one
  */
 import { test } from "bun:test";
+import type { OperatorDispatchContext } from "../packages/operator-contract/src/index.ts";
 import { OpenAiLiveGateway } from "../packages/provider-openai/src/index.ts";
 import { FakeSocket } from "../packages/provider-openai/src/gateway-fixture.ts";
-import { FakeOperator, managerFor } from "../apps/control/src/runtime-fixture.ts";
+import { FakeOperator, managerFor, operatorFinish } from "../apps/control/src/runtime-fixture.ts";
+import { BRAIN_PROJECT_ID } from "../apps/control/src/operator-drivers.ts";
 import { createOperatorRuntime } from "../apps/control/src/runtime.ts";
+import { AndroidHandoffs } from "../apps/control/src/android-handoffs.ts";
 import { Ledger } from "../apps/control/src/ledger.ts";
+import { PhoneFiles } from "../apps/control/src/phone-files.ts";
 import {
   ANDROID_DEBUG_APPLICATION_ID,
   ANDROID_DEBUG_TEST_APPLICATION_ID,
@@ -77,11 +88,42 @@ test("assistant call lab", async () => {
       return sideband;
     },
   });
+  let tools: OperatorDispatchContext["tools"];
+  /** The one that got the latest request. */
+  let asked: FakeOperator | undefined;
+  const operators = new Map<string, FakeOperator>();
+  const operatorOf = (threadId: string) => {
+    const known = operators.get(threadId);
+    if (known) return known;
+    const operator = new FakeOperator(threadId);
+    operators.set(threadId, operator);
+    operator.target.projectId = BRAIN_PROJECT_ID;
+    const dispatch = operator.dispatch.bind(operator);
+    operator.dispatch = async (action, context) => {
+      tools = context?.tools ?? tools;
+      asked = operator;
+      const result = await dispatch(action, context);
+      if (action.kind === "abort")
+        setImmediate(() => operatorFinish(operator, crypto.randomUUID()));
+      return result;
+    };
+    return operator;
+  };
   const runtime: Awaited<ReturnType<typeof createOperatorRuntime>> = await createOperatorRuntime({
     port: DAEMON,
     ledger,
-    operators: managerFor(new FakeOperator()),
+    operators: Object.assign(managerFor(new FakeOperator()), {
+      projectId: BRAIN_PROJECT_ID,
+      create: async (session: string, generation: number) => operatorOf(`${session}-${generation}`),
+      bind: async ({ threadId }: { threadId: string }) => operatorOf(threadId),
+    }),
     openAiRealtime: gateway,
+    // There is no push here. Work that Android holds for a network runs as soon as it has one.
+    phoneFiles: new PhoneFiles(
+      ledger.database,
+      () => false,
+      async () => void (await adb("shell", "svc", "wifi", "enable")),
+    ),
     authenticate(request) {
       const authorization = request.headers.get("authorization");
       const enrolled = authorization?.startsWith("Bearer ")
@@ -100,6 +142,7 @@ test("assistant call lab", async () => {
   const lab = Bun.serve({
     hostname: "127.0.0.1",
     port: LAB,
+    error: (failure) => new Response(failure.message, { status: 500 }),
     async fetch(request) {
       const { pathname } = new URL(request.url);
       const call = calls.at(-1);
@@ -108,6 +151,26 @@ test("assistant call lab", async () => {
           media: await ask("/state"),
           connections: connections(),
         });
+      if (pathname === "/act") {
+        if (!tools) return new Response("There was no request yet", { status: 409 });
+        const { tool, args } = (await request.json()) as { tool: string; args: unknown };
+        return Response.json(await tools.invoke(tool, args, { toolCallId: crypto.randomUUID() }));
+      }
+      if (pathname === "/finish") {
+        if (!asked) return new Response("There was no request yet", { status: 409 });
+        const { threadId } = asked.target;
+        const id = crypto.randomUUID();
+        asked.emit({
+          kind: "assistant-text",
+          eventId: id,
+          threadId,
+          messageID: id,
+          text: "Done",
+          finalized: true,
+        });
+        operatorFinish(asked, crypto.randomUUID());
+        return Response.json({});
+      }
       if (!call?.sideband) return new Response("There was no call yet", { status: 409 });
       if (pathname === "/say") {
         // The gateway keeps a turn until a judge has read it, and the lab has none.
@@ -118,6 +181,16 @@ test("assistant call lab", async () => {
         const said = { startMs: (call.saidMs += 1_000), sources: [], role, text };
         const voiceSessionId = connections().at(-1)!.session;
         runtime.recordVoiceTurn({ ...said, voiceSessionId, providerSessionId: call.id });
+        return Response.json({});
+      }
+      if (pathname === "/ask") {
+        await runtime.handleOpenAiFunctionCall({
+          voiceSessionId: connections().at(-1)!.session,
+          providerSessionId: call.id,
+          providerCallId: crypto.randomUUID(),
+          name: "delegate_to_operator",
+          instruction: "Lab request",
+        });
         return Response.json({});
       }
       if (pathname === "/hangup") {
@@ -143,6 +216,7 @@ test("assistant call lab", async () => {
     });
     const { ticket } = JSON.parse(payload) as { ticket: string };
     ledger.enrollAndroidDevice({ ticket, deviceId, displayName, credential });
+    new AndroidHandoffs(ledger.database).register(deviceId, deviceId);
     const seeded = await adb(
       "shell",
       "am",
@@ -176,6 +250,10 @@ test("assistant call lab", async () => {
       "ACCESS_COARSE_LOCATION",
       "ACTIVITY_RECOGNITION",
       "ACCESS_BACKGROUND_LOCATION",
+      "READ_SMS",
+      "READ_CONTACTS",
+      "READ_MEDIA_IMAGES",
+      "READ_MEDIA_VIDEO",
     ])
       await adb(
         "shell",
@@ -184,14 +262,16 @@ test("assistant call lab", async () => {
         ANDROID_DEBUG_APPLICATION_ID,
         `android.permission.${permission}`,
       );
-    await adb(
-      "shell",
-      "cmd",
-      "role",
-      "add-role-holder",
-      "android.app.role.ASSISTANT",
-      ANDROID_DEBUG_APPLICATION_ID,
-    );
+    // Clearing the app ends Android's connection to its assistant service. A new choice brings it back.
+    for (const change of ["remove-role-holder", "add-role-holder"])
+      await adb(
+        "shell",
+        "cmd",
+        "role",
+        change,
+        "android.app.role.ASSISTANT",
+        ANDROID_DEBUG_APPLICATION_ID,
+      );
     console.log("The lab is ready.");
     await new Promise<void>((resolve) => {
       process.once("SIGINT", () => resolve());

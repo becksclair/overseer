@@ -453,6 +453,54 @@ test("one wake-up is enough for several files, and one that failed ends nothing 
   expect(pushes).toBe(1);
 });
 
+const clip = { kind: "open_link", url: "https://example.org/clip" } as const;
+
+test("a woken phone does what it would do at once if its app were open", async () => {
+  const f = phones(({ id }) => ({ id, kind: "acted", result: { status: "opened" } }));
+  f.reader.ownersPhones = () => [f.red, f.blue];
+  expect(await f.reader.act(clip, { sessionId: "chat" })).toEqual({
+    status: "opened",
+    deviceId: f.red,
+  });
+  // The phone that offered an app's action is the only one that can run it.
+  await f.reader.act(clip, { sessionId: "chat", device: f.blue });
+  const query = { id: expect.any(String), kind: "act", sessionId: "chat", action: clip } as never;
+  expect(f.asked).toEqual([
+    { phone: "red", query },
+    { phone: "blue", query },
+  ]);
+});
+
+test("a phone that did not open it is never said to have", async () => {
+  const act = (f: ReturnType<typeof phones>) => {
+    f.reader.ownersPhones = () => [f.blue];
+    return f.reader.act(clip, { sessionId: "chat" });
+  };
+  // An app from before this does not know what it is asked.
+  expect(await act(phones(({ id }) => ({ id, kind: "failed", why: "failed" })))).toBeUndefined();
+  expect(await act(phones(({ id }) => ({ id, kind: "acted", result: "yes" })))).toMatchObject({
+    status: "unavailable",
+    uncertain: true,
+  });
+  const asleep = new AbortController();
+  const f = phones(undefined, { push: async () => asleep.abort(), wakes: () => asleep.signal });
+  const unreached = await act(f);
+  expect(unreached).toMatchObject({ status: "unavailable" });
+  expect(unreached).not.toHaveProperty("uncertain");
+  // It wakes up too late, and nothing opens any more.
+  expect(f.reader.accept(f.blue, shares())).toEqual([]);
+
+  const slow = new AbortController();
+  const g = phones(
+    () => {
+      setImmediate(() => slow.abort());
+      return undefined;
+    },
+    { finishes: () => slow.signal },
+  );
+  expect(await act(g)).toMatchObject({ status: "unavailable", uncertain: true });
+});
+
 test("what cannot be saved is said without waking the phone", async () => {
   const f = phones();
   const bytes = Buffer.from("x");

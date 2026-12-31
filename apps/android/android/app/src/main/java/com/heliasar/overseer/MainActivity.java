@@ -350,6 +350,7 @@ public class MainActivity extends BridgeActivity {
     public void onResume() {
         super.onResume();
         phoneActions.resumed = true;
+        PhoneApps.appInFront(true);
         deferredBackground = false;
         AssistantLaunchState.Outcome outcome = assistantLaunch.validateForResume(
             () -> assistantPreconditions(false), SystemClock.elapsedRealtime());
@@ -369,6 +370,7 @@ public class MainActivity extends BridgeActivity {
     public void onPause() {
         if (!BuildConfig.DEBUG) ReleaseUpdates.pause(this);
         phoneActions.resumed = false;
+        PhoneApps.appInFront(false);
         assistantLaunch.clear();
         // Transient pauses (permission dialogs, warm assistant re-delivery) stay visible and never reach onStop.
         // Drop foreground immediately only when the screen turns off or locks; real backgrounding reaches onStop.

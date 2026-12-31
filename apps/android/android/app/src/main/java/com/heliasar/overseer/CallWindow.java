@@ -56,10 +56,17 @@ final class CallWindow {
         return appShown && CallAudioPlugin.protectsVoice() && !NativeOpenAiMediaPlugin.isPreparing();
     }
 
-    /** Whether the owner made the window small. It stays that way until they open it or the call ends. */
+    /** Whether the window was made small. It stays that way until they open it or the call ends. */
     static boolean isSmall() { return small; }
 
     static void setSmall(boolean next) { small = next; }
+
+    /** Another app opened for the owner. The call stays in view without covering it. */
+    static void makeRoom() {
+        if (!isCallRunning()) return;
+        small = true;
+        if (window != null) window.makeSmall();
+    }
 
     static void shown(OverseerVoiceInteractionSession session) {
         window = latest = session;
