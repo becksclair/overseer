@@ -1028,20 +1028,40 @@ const reviewLikely = (
   outcome: "menu" | "voicemail",
   commitment: { choice: string; confidence: number },
   turns: Turns,
+  confidence = 0.6,
+  assistantHangupReason?: string,
 ) =>
   createErrandJudge({
     apiKey: "fixture",
     fetch: (async (_, opts) => {
       const { questions } = JSON.parse(String(opts?.body)) as { questions: { name: string }[] };
       const answers: Record<string, { choice: string; confidence: number }> = {
-        outcome: { choice: outcome, confidence: 0.6 },
+        outcome: { choice: outcome, confidence },
         commitment,
       };
       return Response.json({
         answers: questions.map(({ name }) => answers[name] ?? { choice: "none", confidence: 1 }),
       });
     }) as typeof fetch,
-  })({ goal: "Ask when they close", turns });
+  })({ goal: "Ask when they close", turns, assistantHangupReason });
+
+test("her account of hanging up can support a cut-off voicemail greeting when she said nothing", async () => {
+  const greeting = {
+    speaker: "venue" as const,
+    text: "Ciao, sono Marta del Bar Alba, in questo momento non posso",
+  };
+  const none = { choice: "none", confidence: 0.51 };
+  const reason = "Reached voicemail. The owner asked me to hang up.";
+  const review = (confidence: number, turns: Turns = [greeting]) =>
+    reviewLikely("voicemail", none, turns, confidence, reason);
+
+  for (const confidence of [0.61, 0.65, 0.5])
+    expect(await review(confidence)).toMatchObject({ verdict: "voicemail", evidence: 0 });
+  expect((await review(0.49))?.verdict).toBe("unverified");
+  expect((await review(0.65, [greeting, { speaker: "assistant", text: "Pronto?" }]))?.verdict).toBe(
+    "unverified",
+  );
+});
 
 test("where she never spoke, a likely reading is enough if surely nothing was agreed", async () => {
   const recording = { speaker: "venue" as const, text: "We are closed. Please call again." };

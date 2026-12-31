@@ -1399,6 +1399,7 @@ export type OperatorRuntimeOptions = Omit<
       isIncoming?: boolean;
       evenIfWaiting?: boolean | undefined;
     }): Promise<string[] | undefined>;
+    finishPhoneTranscript?(of: { voiceSessionId: string; providerSessionId: string }): void;
     hangUpFailed?(of: { voiceSessionId: string; providerSessionId: string }): void;
     phoneRequest?(input: {
       voiceSessionId: string;
@@ -4541,7 +4542,15 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       // Ending the phone call immediately retires phone-call mode for this session. The existing
       // per-connection binding still answers a repeated end_phone_call idempotently.
       const over = openAiConnections.get(event.sessionId);
-      if (over) keepCallContext(event.sessionId, over);
+      const errand = outboundErrands?.activeCallForSession(event.sessionId);
+      if (over) {
+        if (errand)
+          options.openAiRealtime?.finishPhoneTranscript?.({
+            voiceSessionId: event.sessionId,
+            providerSessionId: over.providerSessionId,
+          });
+        keepCallContext(event.sessionId, over);
+      }
       if (over?.incomingCallId) incomingCalls.hungUp(over.incomingCallId);
       phoneCallSessions.delete(event.sessionId);
       activePhoneCalls.delete(event.sessionId);
@@ -4550,7 +4559,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       const connection = openAiConnections.get(event.sessionId);
       if (connection?.sessionChannel === "phone_call") connection.sessionChannel = "standard";
       service.broadcastPhoneCallEnded(event.sessionId, event.reason ?? "Call ended");
-      if (outboundErrands?.activeCallForSession(event.sessionId)) {
+      if (errand && outboundErrands) {
         outboundErrands.markCallEnding(event.sessionId);
         const pendingTurns = phoneTurnQueues.get(event.sessionId);
         void Promise.resolve(pendingTurns)
