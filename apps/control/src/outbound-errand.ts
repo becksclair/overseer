@@ -499,6 +499,8 @@ export type CallAppointment = Readonly<{
   calendars?: readonly string[] | undefined;
   /** The calendar that it is in, if that said its name. */
   calendarName?: string | undefined;
+  /** The ID that changes it, once it is `saved` or `kept`. */
+  event?: string | undefined;
   /** What she asked for, as long as it waits. */
   args?: unknown;
   /** Nobody could read whether the call settled it, so it was sent as she gave it. */
@@ -1951,9 +1953,9 @@ export function earlierEntryNews(
   if (now && old?.state === "kept" && now.state === "kept")
     return text.moving(old.title, told(old.from), told(now));
   const of = (one: NonNullable<typeof old>) => {
-    if (one.state === "unclear")
-      return text.unclear(
-        one.maybe.map(({ title, from }) => text.entry(title, told(from))).join("; "),
+    if ("entries" in one)
+      return text[one.state](
+        one.entries.map(({ title, from }) => text.entry(title, told(from))).join("; "),
       );
     return "title" in one ? text[one.state](one.title, told(one.from)) : text[one.state];
   };
@@ -3013,18 +3015,22 @@ type FinishedCall = {
   /** The daemon itself saves nothing after a call back or a status check. */
   maySave: boolean;
   /** Set for a call back. */
-  ringsBack?: { saved: readonly string[]; session: InboundCallbackSessionState | undefined };
+  ringsBack?: {
+    saved: readonly CallAppointment[];
+    session: InboundCallbackSessionState | undefined;
+  };
 };
 
 type KnownEntry = { title: string; from: Slot };
 /** What became of the calendar after a call moved or cancelled what stood in it. */
 export type EarlierEntry = {
-  /** The one entry at the time agreed last, if this saw to it. */
+  /** What became of the time agreed last, if this saw to it. */
   now?: Slot & { state: "saved" | "kept" | "failed"; calendarName?: string | undefined };
   /** The one that stood before. `kept`: the phone takes it from there once it can. */
   old?:
     | { state: "missing" | "unread" | "unsure" }
-    | { state: "unclear"; maybe: KnownEntry[] }
+    /** "unclear": which of them it is. "left": nothing goes before the new time is in the calendar. */
+    | { state: "unclear" | "left"; entries: KnownEntry[] }
     | (KnownEntry & { state: "gone" | "kept" | "failed" });
   /** The starts of what was saved for this appointment and does not stand any more. */
   replaced?: string[];
@@ -3043,8 +3049,8 @@ type EntryUpdate = {
   /** The time agreed last. Without one it was cancelled. */
   settled: { title: string; start: string; end: string } | undefined;
   isCertain: boolean;
-  /** The starts of what was saved for a call that came in. Nothing else saves its new time. */
-  saved?: readonly string[];
+  /** What was saved on a call that came in. Nothing else saves its new time. */
+  saved?: readonly CallAppointment[];
   mayStill: () => boolean;
   errand: { errandId: string; session: CalendarSaves | undefined } | undefined;
 };
@@ -3052,8 +3058,8 @@ type EntryUpdate = {
 const EARLIER_ENTRY_DAYS = 183;
 const DAY_MS = 24 * 60 * 60_000;
 /** Those that are in the calendar, or will be once the phone can. */
-export const savedStarts = (appointments: readonly CallAppointment[] = []): string[] =>
-  appointments.flatMap(({ state, start }) => (state === "saved" || state === "kept" ? start : []));
+export const savedOf = (appointments: readonly CallAppointment[] = []) =>
+  appointments.filter(({ state }) => state === "saved" || state === "kept");
 
 /** An appointment that she asked to save while somebody who rang was on the line. */
 type AppointmentAsk = {
@@ -3911,7 +3917,7 @@ export class OutboundErrandOrchestrator {
     const isEndEstimated = settled?.isEndEstimated;
     let loose: LooseSave | undefined;
     const isNow = (
-      now: Pick<CallAppointment, "state" | "calendars" | "calendarName">,
+      now: Pick<CallAppointment, "state" | "calendars" | "calendarName" | "event">,
       end = slot.end,
     ) =>
       record?.note(slot, {
@@ -3944,11 +3950,11 @@ export class OutboundErrandOrchestrator {
     }
 
     const result = await sent;
-    const { end, calendarName } = savedAs(result) ?? {};
+    const { end, calendarName, eventId: event } = savedAs(result) ?? {};
     if (!isSent && isOther) record?.note(slot, { ...slot, state: "failed" });
     // The errand had its event already, or its goal sees to the calendar.
     else if (!isSent) record?.note(slot, ask.before);
-    else if (end) isNow({ state: "saved", calendarName }, end);
+    else if (end) isNow({ state: "saved", calendarName, event }, end);
     else isNow(isUnconfirmed(result) ? { state: "unconfirmed" } : notSavedIn(result));
     return result;
   }
@@ -4526,8 +4532,7 @@ export class OutboundErrandOrchestrator {
     phoneSessionId: string;
     startedAt: string;
     turns: AnsweredCall["turns"];
-    /** The starts of the appointments that were saved for this call. */
-    saved: readonly string[];
+    saved: readonly CallAppointment[];
     /** The one that they rang back about. */
     errand?: PhoneErrandRecord | undefined;
     session?: InboundCallbackSessionState | undefined;
@@ -4580,48 +4585,65 @@ export class OutboundErrandOrchestrator {
     };
 
     const mine = errand && this.#savedForErrand(errand);
-    if (mine && settled && slot && !isAt(mine.start, slot.start) && mayStill()) {
+    const saved = [...(input.saved ?? []), ...(mine ? [mine] : [])];
+    const atSlot = saved.find((one) => isAt(one.start, slot?.start));
+    let now: EarlierEntry["now"];
+    if (mine && slot && !atSlot && mayStill()) {
       const { became, calendarName } = await calendar.change(mine.event, slot);
-      if (became !== "done") {
-        const from = { start: mine.start, end: mine.end ?? mine.start };
-        return {
-          now: { ...slot, state: NOW[became], calendarName },
-          old: { state: OLD[became], title: settled.title, from },
-        };
+      now = { ...slot, state: NOW[became], calendarName };
+      if (became === "done") {
+        const { session } = errand;
+        if (session?.savedEvent)
+          session.savedEvent = {
+            ...session.savedEvent,
+            ...this.#toldStart(slot.start),
+            end: slot.end,
+          };
       }
-      const { session } = errand;
-      if (session?.savedEvent)
-        session.savedEvent = {
-          ...session.savedEvent,
-          ...this.#toldStart(slot.start),
-          end: slot.end,
-        };
+      if (!earlier) {
+        // It was not in the calendar before.
+        if (mine.state === "kept") return { now };
+        if (became === "done") return;
+        const from = { start: mine.start, end: mine.end };
+        return { now, old: { state: OLD[became], title: settled!.title, from } };
+      }
     }
     if (!earlier) return;
 
-    const entry = await this.#replaceEntry({ ...input, earlier, slot, calendar }).catch(
-      (error: unknown): EarlierEntry => {
-        this.#options.onError?.(error);
-        return { old: { state: "unread" } };
-      },
-    );
-    const isThere = entry.now || mine || input.saved?.some((start) => isAt(start, slot?.start));
-    if (!slot || isThere || !input.saved || !mayStill()) return entry;
+    const state = now?.state ?? atSlot?.state;
+    const found = await this.#replaceEntry({
+      ...input,
+      earlier,
+      slot,
+      saved,
+      state,
+      calendar,
+    }).catch((error: unknown): EarlierEntry => {
+      this.#options.onError?.(error);
+      return { old: { state: "unread" } };
+    });
+    const entry = { ...(now && { now }), ...found };
+    if (!slot || entry.now || atSlot || !input.saved || !mayStill()) return entry;
     const { became, calendarName } = await calendar.add({ title: settled!.title, ...slot });
     return { ...entry, now: { ...slot, state: NOW[became], calendarName } };
   }
 
   /** What was saved as the event of this errand, by the ID that changes it. */
   #savedForErrand({ errandId, session }: { errandId: string; session: CalendarSaves | undefined }) {
-    const effect = this.#store.getEffect(`calendar_upsert:${errandId}`);
     const { savedEvent, notSaved: failures } = session ?? {};
-    if (savedEvent?.start && effect?.externalRef)
-      return { event: effect.externalRef, start: savedEvent.start, end: savedEvent.end };
+    const { externalRef } = this.#store.getEffect(`calendar_upsert:${errandId}`) ?? {};
+    if (savedEvent?.start && externalRef) {
+      const { start, end = start, calendarName } = savedEvent;
+      return { event: externalRef, start, end, calendarName, state: "saved" as const };
+    }
     const { state, event, start } = failures?.get(errandId) ?? {};
-    return state === "kept" && event && start ? { event, start, end: undefined } : undefined;
+    return state === "kept" && event && start ? { event, start, end: start, state } : undefined;
   }
 
-  /** Finds all entries of the appointment, and leaves the one that is to stand. */
+  /**
+   * Finds all entries of the appointment, and leaves the one that is to stand. Nothing is taken out
+   * before that one is in the calendar.
+   */
   async #replaceEntry({
     call,
     phoneSessionId,
@@ -4629,44 +4651,52 @@ export class OutboundErrandOrchestrator {
     earlier,
     settled,
     slot,
-    saved = [],
+    saved,
+    state,
     mayStill,
     errand,
     calendar,
-  }: Omit<EntryUpdate, "earlier"> & {
+  }: Omit<EntryUpdate, "earlier" | "saved"> & {
     earlier: string;
     slot: Slot | undefined;
+    saved: readonly CallAppointment[];
+    /** Of the new time, if something was saved for it already. */
+    state: CallAppointment["state"] | undefined;
     calendar: OwnerCalendar;
   }): Promise<EarlierEntry> {
     const began = Date.parse(connectedAt);
     const day = (inDays: number) =>
       zonedIso(new Date(began + inDays * DAY_MS).toISOString(), this.#timeZone()).slice(0, 10);
-    const { entries, isWhole } = await calendar.entries(day(0), day(EARLIER_ENTRY_DAYS));
-    // The right one can be among those that nobody could read.
-    if (!isWhole) return { old: { state: "unread" } };
-    const ofErrand = errand && this.#savedForErrand(errand)?.start;
-    const known = entries.map((one) => {
-      const { start, endExclusive } = one;
-      return Object.assign(one, {
-        from: { start: this.#onLineClock(start), end: this.#onLineClock(endExclusive) },
-        isFromCall: [...saved, ofErrand].some((at) => isAt(at, start)),
-      });
-    });
-    const found = await this.#options.readEarlierEntry?.(
-      {
-        call,
-        earlier,
-        settled,
-        entries: known.map(({ title, location, from, isFromCall }, index) => ({
-          entry: index + 1,
-          title,
-          ...from,
-          location,
-          ...(isFromCall && { isFromCall }),
-        })),
-      },
-      phoneSessionId,
+    const entries = await calendar.entries(
+      day(0),
+      day(EARLIER_ENTRY_DAYS),
+      saved.flatMap(({ event }) => event ?? []),
     );
+    const known = entries?.map(({ event, title, location, calendar: calendarName, ...one }) => ({
+      event,
+      title,
+      location,
+      calendarName,
+      from: { start: this.#onLineClock(one.start), end: this.#onLineClock(one.endExclusive) },
+      isFromCall: saved.some(({ start }) => isAt(start, one.start)),
+    }));
+    const found =
+      known &&
+      (await this.#options.readEarlierEntry?.(
+        {
+          call,
+          earlier,
+          settled,
+          entries: known.map(({ title, location, from, isFromCall }, index) => ({
+            entry: index + 1,
+            title,
+            ...from,
+            location,
+            ...(isFromCall && { isFromCall }),
+          })),
+        },
+        phoneSessionId,
+      ));
     if (!found) return { old: { state: "unread" } };
     if (!mayStill()) return { old: { state: "unsure" } };
 
@@ -4678,25 +4708,20 @@ export class OutboundErrandOrchestrator {
     );
     const old = found.isClear && before.length === 1 ? before[0] : undefined;
     const news: EarlierEntry = {};
-    if (old) news.old = { state: "failed", title: old.title, from: old.from };
-    else if (before.length)
-      news.old = { state: "unclear", maybe: before.map(({ title, from }) => ({ title, from })) };
+    if (before.length && !old) news.old = { state: "unclear", entries: before };
     else if (!named(found.old).length) news.old = { state: "missing" };
 
-    const stays = slot && (again.find(isNew) ?? again[0]);
-    const change = async ({ event, from }: (typeof again)[number], to?: Slot) => {
-      const changed = await calendar.change(event, to);
-      if (changed.became !== "failed") (news.replaced ??= []).push(from.start);
-      return changed;
-    };
-    if (slot && stays) {
-      const { became, calendarName = stays.calendar } = isNew(stays)
-        ? { became: stays.isWaiting ? ("kept" as const) : ("done" as const) }
-        : await change(stays, slot);
-      news.now = { ...slot, state: NOW[became], calendarName };
-      // The old one is all that the owner has of it then.
-      if (became === "failed") return news;
-    } else if (slot && old) {
+    let stays = slot && again.find(isNew);
+    if (stays) {
+      state = "saved";
+      news.now = { ...stays.from, state, calendarName: stays.calendarName };
+    } else if (slot && !state && again[0]) {
+      stays = again[0];
+      const { became, calendarName, end = slot.end } = await calendar.change(stays.event, slot);
+      state = NOW[became];
+      news.now = { start: slot.start, end: this.#onLineClock(end), state, calendarName };
+      if (became !== "failed") news.replaced = [stays.from.start];
+    } else if (slot && !state && old) {
       const moved = await this.#moveEntry(calendar, old.event, slot, errand);
       news.old = { title: old.title, from: old.from, state: OLD[moved.became] };
       if (moved.became !== "failed") {
@@ -4706,7 +4731,18 @@ export class OutboundErrandOrchestrator {
       }
       return news;
     }
-    for (const one of again) if (one !== stays) await change(one);
+    if (slot && state !== "saved") {
+      // The phone still changes the one that it kept.
+      const left = again.filter((one) => one !== stays || state === "failed");
+      if (old) left.unshift(old);
+      if (state && left.length) news.old = { state: "left", entries: left };
+      return news;
+    }
+
+    for (const { event, from } of again.filter((one) => one !== stays)) {
+      const { became } = await calendar.change(event);
+      if (became !== "failed") (news.replaced ??= []).push(from.start);
+    }
     if (old) {
       const { became } = await calendar.change(old.event);
       news.old = { title: old.title, from: old.from, state: OLD[became] };
@@ -9501,13 +9537,7 @@ export class OutboundErrandOrchestrator {
             reading,
             turns,
             maySave: false,
-            ringsBack: {
-              saved: [
-                ...savedStarts(record?.appointments()),
-                ...(inboundState?.savedEvent?.start ? [inboundState.savedEvent.start] : []),
-              ],
-              session: inboundState,
-            },
+            ringsBack: { saved: savedOf(record?.appointments()), session: inboundState },
           });
       if (hasEnded()) return undefined;
       const reached: OutboundCallOutcome = savedOutcome ?? {

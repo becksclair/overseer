@@ -663,17 +663,19 @@ function sharesCalendar(entry: object) {
     changed.push({ what, ...asked });
     return { kind: "untrusted", data: { [what]: true } };
   };
-  const data = { readings: [{ events: [entry] }] };
   return {
     changed,
     options: {
       phoneAppointments: {
         isThere: () => true,
-        waiting: () => [],
+        phoneOf: () => "phone",
         save: change("saved"),
         remove: change("removed"),
       },
-      phoneReadings: { bind: () => ({ tools: [], invoke: async () => ({ data }) }) },
+      phoneReadings: {
+        bind: () => ({ tools: [] }),
+        onPhone: async () => ({ events: [entry] }),
+      },
     } as unknown as Partial<OperatorRuntimeOptions>,
   };
 }

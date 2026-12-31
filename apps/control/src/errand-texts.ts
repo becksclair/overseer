@@ -168,6 +168,8 @@ const EN = {
       "The call changed an earlier appointment, but I found no entry for that in your calendar.",
     unclear: (maybe: string) =>
       `The old entry of the appointment that the call changed is still in your calendar, because it is not certain which one it is: ${maybe}. Please take it out yourself.`,
+    left: (entries: string) =>
+      `As long as the new time is not in your calendar, what was there before stays: ${entries}. Please take it out yourself once the new time is in.`,
     unread:
       "I could not read all of your calendar. If it has an old entry for the appointment that the call changed, that is still there, so please check.",
     unsure:
@@ -613,6 +615,8 @@ const ES: ErrandTexts = {
       "La llamada ha cambiado una cita anterior, pero no he encontrado nada de ella en tu calendario.",
     unclear: (maybe) =>
       `Lo que tenías apuntado de la cita que ha cambiado la llamada sigue en tu calendario, porque no es seguro cuál es: ${maybe}. Quítalo tú, por favor.`,
+    left: (entries) =>
+      `Mientras la nueva hora no esté en tu calendario, sigue ahí lo de antes: ${entries}. Quítalo tú, por favor, cuando la nueva ya esté.`,
     unread:
       "No he podido leer todo tu calendario. Si tenías apuntada la cita que ha cambiado la llamada, sigue ahí a la hora de antes, así que compruébalo, por favor.",
     unsure:
@@ -1045,6 +1049,8 @@ const IT: ErrandTexts = {
       "La telefonata ha cambiato un appuntamento che avevi, ma nel tuo calendario non l’ho trovato.",
     unclear: (maybe) =>
       `Quello che avevi segnato per l’appuntamento cambiato dalla telefonata è ancora nel tuo calendario, perché non è certo quale sia: ${maybe}. Toglilo tu, per favore.`,
+    left: (entries) =>
+      `Finché il nuovo orario non è nel tuo calendario, resta quello che c’era prima: ${entries}. Toglilo tu, per favore, quando il nuovo ci sarà.`,
     unread:
       "Non ho potuto leggere tutto il tuo calendario. Se avevi segnato l’appuntamento cambiato dalla telefonata, è ancora lì all’orario di prima, quindi controlla, per favore.",
     unsure:

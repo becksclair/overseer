@@ -264,19 +264,11 @@ export class PhoneAppointments {
     return this.phones().length > 0;
   }
 
-  /** The events that a phone still has to add, by the ID that changes them. */
-  waiting() {
-    return this.database
-      .query<{ id: string; change: string }, []>(
-        "SELECT id, change FROM phone_appointments WHERE change IS NOT NULL AND state != 'withdrawn'",
-      )
-      .all()
-      .flatMap(({ id, change }) => {
-        const { appointment: wanted, event: known } = JSON.parse(change) as Change;
-        const { title, start, end, location, calendar } = wanted ?? {};
-        if (known || !title || !start) return [];
-        return { event: id, title, start, endExclusive: end ?? start, location, calendar };
-      });
+  /** The phone that one of these was saved on, or else the one that a new event goes to. */
+  phoneOf(events: readonly string[]) {
+    const devices = new Set(events.map((id) => this.#row(id)?.device));
+    const phones = this.phones();
+    return (phones.find(({ id }) => devices.has(id)) ?? phones[0])?.id;
   }
 
   /** What the phone still has to do, now that it asks. */

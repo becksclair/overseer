@@ -1,6 +1,6 @@
 import { z } from "zod";
 import type { PhoneAppointments } from "./phone-appointments.ts";
-import { type PhoneReadings, phoneTools } from "./phone-readings.ts";
+import type { PhoneReadings } from "./phone-readings.ts";
 
 const entry = z.object({
   event: z.string(),
@@ -10,24 +10,7 @@ const entry = z.object({
   location: z.string().optional(),
   calendar: z.string().optional(),
 });
-export type CalendarEntry = z.infer<typeof entry> & {
-  /** The phone still has to add it. */
-  isWaiting?: boolean;
-};
-
-/** What reading some days gives. Only an event with a reference can be changed. */
-const answer = z.object({
-  data: z.object({
-    readings: z.array(
-      z.object({
-        events: z.array(z.unknown()).default([]),
-        unknown: z.string().optional(),
-        cannotChange: z.string().optional(),
-        leftOutFrom: z.string().optional(),
-      }),
-    ),
-  }),
-});
+type CalendarEntry = z.infer<typeof entry>;
 
 /** `kept`: the phone does it once it can, and the owner hears of it then. */
 export type EntryChange = "done" | "kept" | "failed";
@@ -37,8 +20,11 @@ type Changed = {
   calendarName?: string | undefined;
 };
 export type OwnerCalendar = {
-  /** `isWhole` if there is nothing on these days that is not in it. */
-  entries(from: string, to: string): Promise<{ entries: CalendarEntry[]; isWhole: boolean }>;
+  /**
+   * All that is on these days, on the phone that has one of the `saved` events, or else the one that
+   * a new event goes to. Nothing if some of it is unknown or cannot be changed.
+   */
+  entries(from: string, to: string, saved: readonly string[]): Promise<CalendarEntry[] | undefined>;
   add(event: { title: string; start: string; end: string }): Promise<Changed>;
   /**
    * Without a time it is taken out. Without an end it keeps its length. Of a series only that day
@@ -47,51 +33,31 @@ export type OwnerCalendar = {
   change(event: string, to?: { start: string; end?: string }): Promise<Changed>;
 };
 
-/** The same event, whichever ID it goes by. */
-const keyOf = ({ title, start }: Pick<CalendarEntry, "title" | "start">) =>
-  `${Date.parse(start)} ${title.trim()}`;
-
-/** The calendar on the owner's phones, for a call that moved or cancelled what is already in it. */
+/**
+ * The owner's calendar, for a call that moved or cancelled what is already in it. That is the one of
+ * a single phone: two phones can show the same synced event, each under an ID of its own, and what
+ * is changed on one reaches the other through the account.
+ */
 export function ownerCalendar(
   readings: PhoneReadings,
   appointments: PhoneAppointments,
 ): OwnerCalendar | undefined {
   if (!appointments.isThere()) return;
-  /** Nothing if some of it is not known, or cannot be changed. */
-  const read = async (from: string, to: string) => {
-    const phones = answer.safeParse(
-      await readings
-        .bind(true)
-        .invoke(phoneTools.calendar.name, { from, to }, { toolCallId: crypto.randomUUID() }),
-    ).data?.data.readings;
-    if (!phones || phones.some((phone) => phone.unknown || phone.cannotChange)) return;
-    const entries = z.array(entry).safeParse(phones.flatMap(({ events }) => events)).data;
-    const [leftOutFrom] = phones.flatMap((phone) => phone.leftOutFrom ?? []).toSorted();
-    return entries && { entries, leftOutFrom };
-  };
   return {
-    async entries(from, to) {
-      // The phone can add these at any time from now on.
-      const waiting = appointments.waiting();
-      const found = new Map<string, CalendarEntry>();
+    async entries(from, to, saved) {
+      const phone = appointments.phoneOf(saved);
+      if (!phone) return;
+      const found: CalendarEntry[] = [];
       let day: string | undefined = from;
       while (day) {
-        const page = await read(day, to);
-        for (const one of page?.entries ?? []) found.set(one.event, one);
-        if (!page) break;
+        const page = await readings.onPhone(phone, { from: day, to });
+        if (!page || "unknown" in page || "cannotChange" in page) return;
+        found.push(...z.array(entry).parse(page.events));
         // Each answer holds as many days as fit.
-        day = page.leftOutFrom;
+        day = "leftOutFrom" in page ? page.leftOutFrom : undefined;
       }
-      const known = new Set([...found.values()].map(keyOf));
-      return {
-        entries: [
-          ...found.values(),
-          ...waiting
-            .filter((one) => !known.has(keyOf(one)))
-            .map((one) => Object.assign(one, { isWaiting: true })),
-        ],
-        isWhole: !day,
-      };
+      // An event over several days can be on two pages.
+      return [...new Map(found.map((one) => [one.event, one])).values()];
     },
     add: async (event) => became(await appointments.save(event)),
     async change(event, to) {

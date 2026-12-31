@@ -41,7 +41,7 @@ import {
   type EarlierEntry,
   earlierEntryNews,
   type IncomingCallRecord,
-  savedStarts,
+  savedOf,
   slotKey,
 } from "./outbound-errand.ts";
 import { callOf, recordSources } from "./source-labels.ts";
@@ -273,7 +273,7 @@ export class IncomingCallReports {
         phoneSessionId: string;
         startedAt: string;
         turns: AnsweredCall["turns"];
-        saved: readonly string[];
+        saved: readonly CallAppointment[];
       }) => Promise<EarlierEntry | undefined> | undefined;
       onError?: ((error: unknown) => void) | undefined;
       /** The daemon is closing. The next one goes on with what was not told. */
@@ -449,7 +449,7 @@ export class IncomingCallReports {
       phoneSessionId: sessionId,
       startedAt,
       turns,
-      saved: savedStarts(appointments),
+      saved: savedOf(appointments),
     });
     if (entry)
       this.#database
