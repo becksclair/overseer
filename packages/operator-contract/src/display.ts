@@ -332,8 +332,8 @@ export function plainText(text: string): string {
         return node.children
           .map((row) =>
             row.children
-              .map((cell) => inline(cell.children).replace(/\s+/gu, " ").trim())
-              .filter(Boolean)
+              // An empty cell stays, or what follows it would seem to be in its column.
+              .map((cell) => inline(cell.children).replace(/\s+/gu, " ").trim() || "–")
               .join(" · "),
           )
           .join("\n");

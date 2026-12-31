@@ -12,6 +12,7 @@ import {
   type PhoneInboxItem,
   phoneInboxSnapshotSchema,
 } from "@overseer/protocol";
+import { recordWhatsApp, whatsappFailure } from "./whatsapp-awareness.ts";
 import { withAlerts } from "./alert-text.ts";
 import { GoogleAuth } from "google-auth-library";
 import { fcmPhoneInboxPush, fcmPhoneRefresh, fcmPhoneTexts } from "./handoff-push.ts";
@@ -1030,6 +1031,13 @@ describe("what a notification says", () => {
       title: "Óptica Sur — Confirmado",
       summary: "Las gafas están listas.",
     });
+    // Nobody wrote it in Markdown.
+    save("whatsapp", {
+      kind: "whatsapp",
+      sessionId: undefined,
+      title: "WhatsApp · Mira",
+      summary: "Llego a las *ocho*",
+    });
     ledger.phoneErrands.createDecisionCard({
       errandId: "errand-1",
       sessionId: "owner-1",
@@ -1045,27 +1053,18 @@ describe("what a notification says", () => {
       job: { title: "Marta", text: "Sitio · Precio\nLa Pepa · 3 €" },
       failed: { title: "Marta", text: "Limones\nPuede que no haya llegado." },
       errand: { title: "Marta", text: "Óptica Sur — Confirmado\nLas gafas están listas." },
+      whatsapp: { title: "WhatsApp · Mira", text: "Llego a las *ocho*" },
       question: { title: "Marta", text: "¿Te va bien a las nueve?" },
     };
     expect(said(due())).toEqual(all);
-    const { errand: outcome, question } = all;
-    expect(said(await closed())).toEqual({ errand: outcome, question });
-    expect(said(await desktop())).toEqual({ errand: outcome, question });
+    // Those of jobs go to one device at a time.
+    const { errand: outcome, whatsapp, question } = all;
+    expect(said(await closed())).toEqual({ errand: outcome, whatsapp, question });
+    expect(said(await desktop())).toEqual({ errand: outcome, whatsapp, question });
 
-    // Only an open app announces these. Nobody wrote them in Markdown.
-    save("whatsapp", {
-      kind: "whatsapp",
-      sessionId: undefined,
-      title: "WhatsApp · Mira",
-      summary: "Llego a las *ocho*",
-    });
     save("quiet", { priority: "normal" });
     const snapshot = await open();
-    expect(said(snapshot)).toEqual({
-      ...all,
-      whatsapp: { title: "WhatsApp · Mira", text: "Llego a las *ocho*" },
-      quiet: undefined,
-    });
+    expect(said(snapshot)).toEqual({ ...all, quiet: undefined });
     expect(phoneInboxSnapshotSchema.parse(snapshot).items).toHaveLength(6);
     // One that does not ask for it would reject the whole inbox.
     expect(JSON.stringify(await openOlder())).not.toContain('"alert"');
@@ -1093,6 +1092,35 @@ describe("what a notification says", () => {
 describe("phone inbox notification requests", () => {
   const NOTIFICATIONS = "/v1/android/devices/self/inbox-notifications";
   const TOKEN = "/v1/android/devices/self/handoff-token";
+
+  test("a WhatsApp message that was not sent reaches the closed phone, and an incoming one does not", async () => {
+    const { ledger, device, pushes, call, setCompanion } = start();
+    await call(device, TOKEN, "PUT", { token: "token-1" });
+    await setCompanion(device);
+    const asked = async () => (await call(device, NOTIFICATIONS)).json();
+
+    const time = new Date().toISOString();
+    recordWhatsApp(ledger, { key: "incoming", time, title: "Mira", summary: "Hello" }, false);
+    await Bun.sleep(0);
+    expect(pushes).toEqual([]);
+    expect(await asked()).toMatchObject({ current: [], items: [] });
+
+    const failure = whatsappFailure("draft", time);
+    recordWhatsApp(ledger, failure, true);
+    await Bun.sleep(0);
+    expect(pushes).toEqual(["token-1"]);
+    const { title, summary: text } = failure;
+    const key = `item:${failure.key}`;
+    expect(await asked()).toMatchObject({
+      current: [key],
+      items: [{ itemId: failure.key, kind: "whatsapp", alert: { title, text } }],
+    });
+
+    await call(device, `${NOTIFICATIONS}/ack`, "POST", { keys: [key] });
+    expect(await asked()).toMatchObject({ current: [key], items: [] });
+    ledger.phoneErrands.markInboxItemReviewed(failure.key, "read");
+    expect(await asked()).toMatchObject({ current: [], items: [] });
+  });
 
   test("a saved result wakes the companion phone, which fetches and reports it", async () => {
     const { ledger, service, device, other, pushes, call, setCompanion } = start();

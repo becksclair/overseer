@@ -514,6 +514,8 @@ Phone errands keep their own notifications.
 ### Get alerts on every device
 
 A due reminder and a phone errand's result each alert the companion phone, the iPad and the Mac once.
+So do a WhatsApp message that could not be sent and a reply you were waiting for on a call. WhatsApp
+itself alerts you to the other messages you receive.
 A finished job and a question for you go to the device you are at: a Mac that you used in the last
 minute and have not locked, or the device with a running call. If you do not look at it there within
 20 seconds, or are at none, a question goes to your phones and a finished job to the companion phone.

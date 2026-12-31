@@ -224,6 +224,7 @@ test.each([
     "| Place | Price |\n|---|---:|\n| **Sol**<br>bar | 9 \\| 12 € |",
     "Place · Price\nSol bar · 9 | 12 €",
   ],
+  ["| Who | Mon | Tue |\n|---|---|---|\n| Ana | | 9:00 |", "Who · Mon · Tue\nAna · – · 9:00"],
   ["> Quoted\n\n---\n\n```sh\nls *\n```", "Quoted\n\nls *"],
   ["Between $5 and $10, 4 \\* 5, one  \ntwo", "Between $5 and $10, 4 * 5, one\ntwo"],
   ["```mermaid\ngraph TD\n```\n\n![A lemon](lemon.png)", "A lemon"],

@@ -570,6 +570,7 @@ public final class PhoneInboxNotifications {
     /** The open app has the whole job, and the worker only how it stands. */
     private static Kind itemKind(JSONObject item) {
         if ("assistant_message".equals(item.optString("kind"))) return Kind.MESSAGE;
+        if ("whatsapp".equals(item.optString("kind"))) return Kind.WHATSAPP;
         JSONObject job = item.optJSONObject("job");
         String status = job == null ? item.optString("job") : job.optString("status");
         return switch (status) {
@@ -661,11 +662,11 @@ public final class PhoneInboxNotifications {
 
     /** What a notification announces, with the words for one that brings no text of its own. */
     enum Kind {
-        UPDATE, ERRAND, DECISION, MESSAGE, JOB_FINISHED, JOB_FAILED, JOB_DECISION, REMINDER;
+        UPDATE, WHATSAPP, ERRAND, DECISION, MESSAGE, JOB_FINISHED, JOB_FAILED, JOB_DECISION, REMINDER;
 
         String body(CallPersona.Language language) {
             return switch (this) {
-                case UPDATE -> language.text(
+                case UPDATE, WHATSAPP -> language.text(
                     NOTIFICATION_BODY, "Abre Overseer para ver la novedad.", "Apri Overseer per vedere la novità."
                 );
                 case ERRAND -> language.text(

@@ -451,6 +451,7 @@ public class PhoneInboxNotificationsTest {
         List<PhoneInboxNotifications.Candidate> selected = PhoneInboxNotifications.select(snapshot(
             new JSONArray()
                 .put(item("read", "high", "unread", FUTURE, kinds()).put("errandId", "errand-1"))
+                .put(item("not-sent", "high", "unread", FUTURE, kinds()).put("kind", "whatsapp"))
                 .put(item("message", "high", "unread", FUTURE, kinds())),
             new JSONArray().put(card("card-1", 1, "pending", "high", FUTURE, kinds("yes")))
         ), NOW);
@@ -459,7 +460,7 @@ public class PhoneInboxNotificationsTest {
 
         // A daemon that does not list them says nothing about them.
         assertTrue(tracker.retireSettled(null).isEmpty());
-        assertEquals(List.of("item:read"),
+        assertEquals(List.of("item:read", "item:not-sent"),
             tracker.retireSettled(new JSONArray().put("card:card-1:1").put("card:card-2:1"))
                 .stream().map(entry -> entry.key).toList());
         assertEquals(List.of("card:card-1:1"),

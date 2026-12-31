@@ -87,7 +87,10 @@ export class PhoneInboxDelivery {
         (item.errandId ||
           item.callSessionId ||
           item.kind === "job_result" ||
-          item.kind === "device_health") &&
+          item.kind === "device_health" ||
+          // One of high priority could not be sent, or answers what they wrote on a call. WhatsApp
+          // itself alerts them to the others.
+          item.kind === "whatsapp") &&
         // The decision card itself is announced.
         !item.decisionCardId &&
         item.state === "unread" &&
@@ -109,7 +112,7 @@ export class PhoneInboxDelivery {
           const { itemId, errandId, job, state, priority, expiresAt, actions } = item;
           const message = assistantMessageSequence(item);
           return {
-            kind: message ? "assistant_message" : undefined,
+            kind: message ? "assistant_message" : item.kind === "whatsapp" ? item.kind : undefined,
             lockScreenSummary: message ? item.lockScreenSummary : undefined,
             itemId,
             errandId,
