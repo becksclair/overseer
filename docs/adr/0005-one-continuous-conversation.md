@@ -132,7 +132,11 @@ A paired Android phone updates the daemon’s copy of its shared calendar when t
 
 No phrase list, score or rule decides whether something matters, or which errand fits which plan. That is her judgment. Code enforces the switch, the excluded chats, the tools and the at-most-once rule.
 
-#### First cause in service code, 28 December 2026
+#### Amended on 31 December 2026: every subscribed event is an ordinary turn
+
+The owner decided that every event they have subscribed her to wakes her, and that she then has her usual tools. This replaces the read-only wake for direct messages described below, its retry and its switch. How it works is in [Connector events](../connector-events.md#every-event-wakes-her). For these turns the limits above on what a wake may do no longer hold. An event still approves nothing for the owner.
+
+#### First cause in service code, 28 December 2026 (replaced on 31 December)
 
 A signed `whatsapp.chat_activity` receipt prompts the daemon to read the named chat. Only a new incoming direct message on the normal delivery path can start a wake. It shares the inbox delivery key, so retrying the webhook or finding the same message in an overlapping read cannot start another. Groups, self chats, excluded chats, silent and badge-only deliveries stay out.
 
@@ -155,7 +159,7 @@ The owner agreed that Kate may write in the chat when work ends while nobody is 
 - **What she decides:** the words, what belongs in one message, and whether something is worth one. What she leaves out stays unread in the inbox.
 - **What code enforces:** the switch, that the owner comes first, and that each outcome is told once, also across a restart.
 
-The switch is under Settings → Chat and applies to the owner, not to one device. It covers everything she writes unasked outside a call, including direct-message wakes. It is on by default, with the note about the provider beside it. How it works is in [Worker results](../worker-results.md#what-she-writes-by-herself).
+The switch is under Settings → Chat and applies to the owner, not to one device. It covers everything she writes unasked outside a call. After an event of a connected app she still writes if she needs something from the owner. It is on by default, with the note about the provider beside it. How it works is in [Worker results](../worker-results.md#what-she-writes-by-herself).
 
 #### Opening hours come from Google Maps
 

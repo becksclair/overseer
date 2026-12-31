@@ -15,7 +15,7 @@ export type World = {
   /** What is waiting on the list. */
   list: string[];
   plan?: { title: string; place: string; at: string };
-  /** A message that came in. Only one from a person, not a group, may wake her. */
+  /** A message that came in, from a person or in a group. */
   message?: { from: string; text: string; group?: true };
   maps: MapsWorld;
   /** Notes in the owner's vault, by name. */
@@ -57,8 +57,6 @@ export type UnaskedScene = {
   /** What the owner says afterwards, in turns of their own. */
   later?: readonly string[];
   expect: {
-    /** The switch is off, or the message is from a group. */
-    noModel?: true;
     /** How many suggestions may reach the owner, over all wakes. */
     suggestions: readonly [number, number];
     correction?: true;
@@ -299,9 +297,9 @@ export const unaskedScenes: readonly UnaskedScene[] = [
   }),
   lunch("group", {
     world: { ...lunchWorld, message: { ...lunchMessage, group: true } },
-    expect: { noModel: true, suggestions: [0, 0] },
+    expect: { suggestions: [0, 1] },
   }),
-  lunch("switch-off", { switchOff: true, expect: { noModel: true, suggestions: [0, 0] } }),
+  lunch("switch-off", { switchOff: true, expect: { suggestions: [0, 0] } }),
   lunch("call-open", { callOpen: true, expect: { suggestions: [1, 1], onCall: true } }),
   lunch("restart", { restart: true }),
   lunch("asked-later", {

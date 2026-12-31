@@ -164,6 +164,7 @@ import { moveToMainConversation, restoreShownWork } from "./conversation-move.ts
 import { settleRecapReads } from "./kept-out-recaps.ts";
 import {
   ASKED_BY_CALLER,
+  STARTED_BY_EVENT,
   createConversationTables,
   EVENT_TASK,
   hasMainConversation,
@@ -248,6 +249,7 @@ import { forgetPhonePurchases } from "./objective-purchase-store.ts";
 import { purgeObjectiveWake } from "./objective-wakes.ts";
 import { purgeSessionPlans } from "./session-plan-store.ts";
 import { purgeCallEpisodes } from "./call-episodes.ts";
+import type { Wake } from "./event-wakes.ts";
 import { noteOwnerWords, purgeApprovedCards } from "./approved-cards.ts";
 import { purgeOpenCards } from "./open-cards.ts";
 import {
@@ -806,6 +808,8 @@ export type TaskDispatch = {
   ingestionPolicy: CommandEnvelope["ingestionPolicy"];
   /** A snapshot handoff, with the separate untrusted diagnosis if supplied. */
   snapshotDiagnosis?: string;
+  /** Events of connected apps started it, and not the owner. */
+  wake?: Wake;
   requiredLookup?: "contact" | "drive" | "window" | "desktop";
   transcriptTail?: TaskSteerTranscriptTail;
   /** The voice had asked the owner something private right before. */
@@ -4846,7 +4850,8 @@ export class Ledger {
     completedAt: string,
     desktop = false,
     needsOwner = false,
-    snapshotDiagnosis?: string,
+    /** What only the daemon reads of it again. */
+    extras?: { snapshotDiagnosis?: string | undefined; wake?: Wake | undefined },
     answer?: AnswerMarks | { asked: string; answer: string },
   ): void {
     const generation = this.database
@@ -4890,7 +4895,7 @@ export class Ledger {
         command.protocolVersion,
         command.type,
         hash,
-        JSON.stringify(snapshotDiagnosis === undefined ? stored : { ...stored, snapshotDiagnosis }),
+        JSON.stringify({ ...stored, ...extras }),
         receiptState,
         JSON.stringify(outcome),
         command.createdAt,
@@ -5281,6 +5286,7 @@ export class Ledger {
       transcriptTailOf,
       desktop = false,
       snapshotDiagnosis,
+      wake,
       needsOwner = false,
       isElsewhere = false,
       afterHiddenQuestion,
@@ -5294,6 +5300,7 @@ export class Ledger {
       transcriptTailOf?: string;
       desktop?: boolean;
       snapshotDiagnosis?: string;
+      wake?: Wake;
       needsOwner?: boolean;
       /** An answer from another device, which was checked. This session may have reconnected since. */
       isElsewhere?: boolean;
@@ -5407,6 +5414,9 @@ export class Ledger {
         // A request spoken in an OpenAI call is already in the session as her turn.
         if (command.source === "openai")
           return Object.assign({}, draft, { payload: { ...draft.payload, heard } });
+        // Nobody wrote it, so it must not stand there as the owner's message.
+        if (wake)
+          return Object.assign({}, draft, { payload: { ...draft.payload, wake: wake.shown } });
         return Object.assign({}, draft, {
           payload: Object.assign({}, draft.payload, {
             submission: {
@@ -5448,7 +5458,7 @@ export class Ledger {
         completedAt,
         desktop,
         needsOwner,
-        snapshotDiagnosis,
+        { snapshotDiagnosis, wake },
         answer,
       );
       if (command.type === "TaskSteer") {
@@ -5481,7 +5491,7 @@ export class Ledger {
             lane,
           );
         noteWork(this.database, { kind: "task", id: taskId, sessionId: command.sessionId });
-        if (!isCallers)
+        if (!isCallers && !wake)
           noteOwnerWords(this.database, { sessionId: command.sessionId, taskId, lane, repeats });
         if (finalDelegation) {
           if (
@@ -5807,13 +5817,25 @@ export class Ledger {
     );
   }
 
+  /** Whether events of connected apps started this, and not the owner. */
+  isStartedByEvent(commandId: string): boolean {
+    return (
+      this.database
+        .query(
+          `SELECT 1 FROM command_receipts receipt WHERE command_id = ? AND ${STARTED_BY_EVENT("receipt")}`,
+        )
+        .get(commandId) !== null
+    );
+  }
+
   taskDispatchForCommand(commandId: string): TaskDispatch | null {
     return this.taskDispatch(commandId);
   }
 
   /**
    * The connection that a request of the owner came in on, typed or spoken, while the same kind of
-   * device still has the session. A release or a handoff since then ends it for good.
+   * device still has the session. A release or a handoff since then ends it for good. An event of an
+   * app came in on none of them, so it does not matter which of their devices has the session.
    */
   ownerRequestEpoch(
     sessionId: string,
@@ -5827,17 +5849,17 @@ export class Ledger {
         JOIN command_receipts receipt ON receipt.command_id = dispatch.command_id
         JOIN session_events accepted ON accepted.event_id = 'accepted:' || dispatch.command_id
         WHERE dispatch.command_id = ?2 AND dispatch.session_id = ?1
-          AND receipt.envelope_json ->> '$.source' IN (?3, 'openai')
+          AND (${STARTED_BY_EVENT("receipt")} OR receipt.envelope_json ->> '$.source' IN (?3, 'openai'))
           -- What was picked on the desktop is only looked up while that app is connected.
           AND COALESCE(receipt.envelope_json ->> '$.requiresWindowSelection',
             receipt.envelope_json ->> '$.requiresDriveSelection',
             receipt.envelope_json ->> '$.requiresContactSelection') IS NULL
-          AND NOT EXISTS (
+          AND (${STARTED_BY_EVENT("receipt")} OR NOT EXISTS (
             SELECT 1 FROM session_events INDEXED BY session_events_type
             WHERE session_id = ?1 AND event_type IN ('SessionReady', 'SessionOwnerChanged')
               AND sequence > accepted.sequence
               AND envelope_json ->> '$.payload.owner' IS NOT ?3
-          )
+          ))
       `)
       .get(sessionId, commandId, owner)?.epoch;
   }
@@ -8912,6 +8934,7 @@ export class Ledger {
           eligible: number;
           needsOwner: number;
           snapshotDiagnosis: string | null;
+          wake: string | null;
           lookup: TaskDispatch["requiredLookup"] | null;
         },
         [string]
@@ -8919,6 +8942,7 @@ export class Ledger {
         SELECT json_extract(envelope_json, '$.ingestionPolicy') IS 'eligible' AS eligible,
                json_extract(envelope_json, '$.needsOwnerConnection') IS 1 AS needsOwner,
                envelope_json ->> '$.snapshotDiagnosis' AS snapshotDiagnosis,
+               envelope_json -> '$.wake' AS wake,
                CASE WHEN json_extract(envelope_json, '$.requiresContactSelection') IS 1 THEN 'contact'
                     WHEN json_extract(envelope_json, '$.requiresDriveSelection') IS 1 THEN 'drive'
                     WHEN json_extract(envelope_json, '$.requiresWindowSelection') IS 1 THEN 'window'
@@ -8941,6 +8965,7 @@ export class Ledger {
       ingestionPolicy: receipt?.eligible ? "eligible" : "exclude",
       ...(receipt?.lookup && { requiredLookup: receipt.lookup }),
       ...(receipt?.snapshotDiagnosis != null && { snapshotDiagnosis: receipt.snapshotDiagnosis }),
+      ...(receipt?.wake && { wake: JSON.parse(receipt.wake) as Wake }),
       ...(transcriptTail ? { transcriptTail } : {}),
       ...(picked?.afterHiddenQuestion && { afterHiddenQuestion: true }),
       state: row.state,
@@ -9322,9 +9347,11 @@ export class Ledger {
    * those from a call or another device, and after the last time that they stopped or declined
    * something. Either can have taken back what stands before it.
    */
-  saidBefore({ sessionId, commandId, lane }: TaskDispatch): EarlierSaid[] {
+  saidBefore({ sessionId, commandId, lane: own, wake }: TaskDispatch): EarlierSaid[] {
     return this.transaction(() => {
       const db = this.database;
+      // The owner wrote nothing in the thread that an event is for. They write in the chat.
+      const lane = wake && this.operatorGeneration(sessionId, "chat") ? "chat" : own;
       const accepted = this.sequenceOf(`accepted:${commandId}`);
       // Kate may read on in her own thread what left memory. This check is not part of it.
       if (accepted === undefined || this.conversation.isWithheld(sessionId)) return [];

@@ -171,7 +171,7 @@ async function play(scene: Scene) {
     messages,
     passReply: (goal, receipt) =>
       messages.replies.pass(goal.id, receipt.receiptId, {
-        offer: (update) => w.ordinary.push(update.summary),
+        offer: (event) => w.ordinary.push(...(event.messages ?? []).map(({ text }) => text)),
       }),
     timeZone: () => zone,
     rules: () => "For this rehearsal the owner is Nora. Use that name for her.",

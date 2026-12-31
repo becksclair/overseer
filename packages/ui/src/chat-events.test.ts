@@ -103,6 +103,19 @@ test("only a message about a call is labelled as one, and not what the assistant
   expect(row!.verbatim).toBeUndefined();
 });
 
+test("a turn that an event of an app began says so, and shows nothing as the owner's message", () => {
+  const wake = { from: "WhatsApp", text: "Ilo" };
+  const feed = createChatProjection();
+  const rows = [
+    event("TaskAccepted", { title: "An event from WhatsApp began this turn.", queued: true, wake }),
+    event("AssistantTurnFinal", { turnId: "turn", text: "Ilo asks about lunch." }),
+  ].flatMap(feed.rows);
+  expect(rows.map(({ role, speaker, text }) => ({ role, speaker, text }))).toEqual([
+    { role: "assistant", speaker: "Event · WhatsApp", text: "Ilo" },
+    { role: "assistant", speaker: undefined, text: "Ilo asks about lunch." },
+  ]);
+});
+
 const showQuestion = (text: string) => {
   const question = event(
     "AssistantTurnFinal",

@@ -42,6 +42,10 @@ export const ASKED_BY_CALLER = (receipt: string) =>
   `(${receipt}.envelope_json ->> '$.source' = 'openai'
     AND ${receipt}.envelope_json ->> '$.payload.includeTranscriptTail' = 0)`;
 
+/** Whether events of connected apps started this command, and not the owner. */
+export const STARTED_BY_EVENT = (receipt: string) =>
+  `${receipt}.envelope_json -> '$.wake' IS NOT NULL`;
+
 /** Whether an event is a request that the owner typed. */
 export const IS_TYPED = (event: string) => `(${event}.event_type = 'TaskAccepted'
   AND ${event}.envelope_json ->> '$.payload.submission' IS NOT NULL)`;

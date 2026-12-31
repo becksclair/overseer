@@ -2656,10 +2656,15 @@ export function createControlService(options: ControlServiceOptions = {}) {
   /**
    * Whether the app that asked was also the last to have the conversation. What a request may read
    * and do by itself needs this: a reconnect of that app keeps it, and a takeover by another one
-   * suspends it.
+   * suspends it. No app asked for what an event began, so any of the owner's can come and go.
    */
-  const heldByAsker = (expected: DaemonToolScope) =>
-    currentDispatchScope(expected)?.ownerId === expected.ownerId;
+  const heldByAsker = (expected: DaemonToolScope) => {
+    const now = currentDispatchScope(expected);
+    return (
+      now !== undefined &&
+      (now.ownerId === expected.ownerId || ledger.isStartedByEvent(expected.dispatchId))
+    );
+  };
   /**
    * Whether the owner's desktop app has the session, on the Brain. What acts on the screen or the
    * windows of the computer that the daemon runs on asks for the app that is `here`.

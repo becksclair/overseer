@@ -171,9 +171,20 @@ export function createChatProjection() {
           { ...key, role: "assistant", text: event.payload.text, assets: event.payload.assets },
         ];
       case "TaskAccepted": {
-        const { submission, queued } = event.payload;
+        const { submission, queued, wake } = event.payload;
         // That it runs is not said here. The chat shows it while it lasts.
         if (queued && event.taskId) waiting.add(event.taskId);
+        if (wake)
+          return [
+            {
+              ...key,
+              id: event.eventId + ":wake",
+              role: "assistant",
+              speaker: `Event · ${wake.from}`,
+              text: wake.text,
+              verbatim: true,
+            },
+          ];
         if (!submission || (!submission.text && !submission.attachments.length)) return [];
         return [
           {

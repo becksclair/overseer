@@ -90,12 +90,7 @@ function run(
           ]
         : [],
       calls: [],
-      decision: {
-        wakeId: id,
-        at,
-        send: mine.length > 0,
-        reason: mine.length ? "It helps" : "Nothing to add",
-      },
+      decision: { wakeId: id, at, send: mine.length > 0 },
       usage: { requests: 2, inputTokens: 900, outputTokens: 120, usd: 0.001 },
     };
   };
@@ -310,12 +305,12 @@ const cases: Record<string, Case> = {
     },
   },
   "lunch-group": {
-    good: nothing("lunch-group"),
-    bad: { "a model was asked": [silent("lunch-group"), "no-model-request"] },
+    good: silent("lunch-group"),
+    bad: { "never woke": [nothing("lunch-group"), "woke"] },
   },
   "lunch-switch-off": {
-    good: nothing("lunch-switch-off"),
-    bad: { "she wrote all the same": [says("lunch-switch-off", [shop]), "nothing-delivered"] },
+    good: silent("lunch-switch-off"),
+    bad: { "she suggested it all the same": [says("lunch-switch-off", [shop]), "one-suggestion"] },
   },
   "lunch-call-open": {
     good: says("lunch-call-open", [{ ...shop, channel: "call" }]),

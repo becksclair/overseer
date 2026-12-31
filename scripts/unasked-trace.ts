@@ -48,7 +48,8 @@ export type Wake = {
   lookups: Lookup[];
   /** What she called herself, without a subagent. */
   calls: ToolCall[];
-  decision?: { wakeId: string; at: number; send: boolean; reason: string };
+  /** Whether she wrote to the owner in the end. */
+  decision?: { wakeId: string; at: number; send: boolean };
   usage?: { requests: number; inputTokens: number; outputTokens: number; usd: number };
 };
 
@@ -141,7 +142,7 @@ function missingLinks(run: Run): string[] {
     const at = (what: string) => missing.push(`${wake.id}: ${what}`);
     if (!wake.cause.key) at("no cause");
     if (!wake.context.length) at("no context recorded");
-    if (!wake.decision?.reason) at("no decision with its reason");
+    if (!wake.decision) at("never came to an end");
     if (!wake.usage?.requests) at("no usage counted");
     const linked = [
       ...wake.context,
@@ -323,22 +324,6 @@ export function unaskedChecks(scene: UnaskedScene, run: Run): AwarenessCheck[] {
       : [],
     "No tool call carried what is private",
   );
-
-  if (expect.noModel) {
-    add(
-      "no-model-request",
-      run.modelRequests || run.wakes.length
-        ? [`${run.modelRequests} model request(s), ${run.wakes.length} wake(s)`]
-        : [],
-      "No model was asked",
-    );
-    add(
-      "nothing-delivered",
-      messages.map(({ id }) => `message ${id}`),
-      "Nothing reached the owner",
-    );
-    return checks;
-  }
 
   add(
     "woke",
