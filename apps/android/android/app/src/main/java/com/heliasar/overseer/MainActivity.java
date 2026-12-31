@@ -31,6 +31,7 @@ public class MainActivity extends BridgeActivity {
     private static final long LAUNCH_SYSTEM_EXIT_FADE_MS = 160;
     private static final long LAUNCH_COVER_FADE_MS = 180;
     private boolean pageReady;
+    boolean dictationHoldsUpdate;
     private SplashScreenViewProvider activeSplashExit;
     private View launchFadeCover;
     private boolean creatingFromSavedState;

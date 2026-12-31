@@ -22,7 +22,7 @@
 	<key>NSMotionUsageDescription</key>
 	<string>Measure device orientation and stability while you explicitly share the live camera during a voice call.</string>
 	<key>NSMicrophoneUsageDescription</key>
-	<string>Speak to Kate during a voice call you start.</string>
+	<string>Dictate chat messages and speak to Kate during a voice call you start.</string>
 	<key>UIBackgroundModes</key>
 	<array>
 		<string>audio</string>

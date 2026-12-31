@@ -131,6 +131,7 @@ import {
 import { resumeThroughBridge } from "./reminder-resume.ts";
 import { healthThrough, watchServiceHealth } from "./service-health.ts";
 import { AndroidThreadConnection, ThreadRefused, type AndroidThread } from "./thread-connection.ts";
+import { mountDictation } from "@overseer/ui/dictation";
 import { createDraft } from "@overseer/ui/draft";
 import { createLegConnection, type Route } from "@overseer/ui/leg-connection";
 import {
@@ -323,6 +324,8 @@ type NativeBridge = {
     settings: VoiceSettings;
   }): Promise<DefaultSettingsRecord>;
   previewVoice(options: VoicePreviewRequest): Promise<unknown>;
+  dictationActive(options: { active: boolean; holdsUpdate: boolean }): Promise<void>;
+  transcribeDictation(options: { base64: string; type: string; seconds: number }): Promise<unknown>;
   /** Android only. */
   readAloud(options: ReadAloudRequest): Promise<unknown>;
   getOwnWriting(): Promise<unknown>;
@@ -1298,6 +1301,26 @@ function setResult(message: string) {
   $("#feedback").hidden = !message;
 }
 $("#dismiss-result").addEventListener("click", () => setResult(""));
+const dictation = mountDictation({
+  input: taskInput,
+  send: sendTaskButton,
+  language: () => lastIdentity?.cardLanguage,
+  update: updateComposer,
+  mobile: true,
+  activity: (active, holdsUpdate) =>
+    void Native.dictationActive({ active, holdsUpdate }).catch(showError),
+  open: () => chatDrawerController.open(),
+  microphone: async () => {
+    await requestMicrophone();
+    return navigator.mediaDevices.getUserMedia({ audio: true });
+  },
+  upload: async (audio, seconds) =>
+    Native.transcribeDictation({
+      base64: await readBase64(audio, "dictation"),
+      type: audio.type.split(";")[0]!,
+      seconds,
+    }),
+});
 function updateComposer() {
   syncControlWork();
   const instruction = taskInput.value.trim();
@@ -1305,8 +1328,9 @@ function updateComposer() {
   const { running } = ownWork;
   const stop = ownWork.stopTarget();
   // A message sent while she works waits its turn.
-  sendTaskButton.hidden = !!running && !instruction;
-  sendTaskButton.disabled = !enrolled || !instruction || preparingPhotos;
+  const { recording, busy } = dictation.update(!enrolled || voiceCall.phase !== "idle");
+  sendTaskButton.hidden = !!running && !instruction && !recording;
+  sendTaskButton.disabled = !enrolled || busy || (!instruction && !recording) || preparingPhotos;
   const held = ownWork.waiting();
   renderWaitingMessages([
     ...held,
@@ -1620,6 +1644,7 @@ function forgetChat() {
 }
 /** Nor does what the owner wrote and it did not send. */
 function forgetUnsent() {
+  dictation.forget();
   taskInput.value = "";
   selectedFiles.clear();
   uploadStatus.textContent = "";
@@ -4170,6 +4195,7 @@ async function uploadFile(file: File, session: OwningClientSession, route: Route
 
 taskForm.addEventListener("submit", (event) => {
   event.preventDefault();
+  if (dictation.submit()) return;
   chatDrawerController.open();
   ownerCards.settle();
   void submitTypedTask().catch(showError);
@@ -4191,6 +4217,7 @@ async function restoreUnsent(enrolment: string) {
   unsentOf = enrolment;
   void chat.restore(enrolment);
   const kept = draft.open(enrolment);
+  void dictation.restore(enrolment);
   if (kept.text) taskInput.value = kept.text;
   lostFiles.push(...kept.lostFiles);
   renderSelectedFiles();

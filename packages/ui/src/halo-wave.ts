@@ -4,7 +4,7 @@ import {
 } from "./chat/preference-store.ts";
 
 const TAG = "halo-wave";
-const FRAME_MS = 1000 / 30;
+export const FRAME_MS = 1000 / 30;
 const AFTERGLOW_SECONDS = 0.22;
 const STILL_SECONDS = 0.72;
 const TAU = Math.PI * 2;
@@ -18,6 +18,7 @@ export interface HaloWaveFrame {
   height: number;
   tint: string;
   core: string;
+  voice?: { levels: readonly number[]; phase: number };
 }
 
 export interface HaloWaveTrail {
@@ -48,11 +49,12 @@ function swell(x: number, t: number, k: number, scale: number) {
 export function paintHaloWave(
   context: CanvasRenderingContext2D,
   trail: HaloWaveTrail,
-  { width, height, tint, core }: HaloWaveFrame,
-  t: number,
+  { width, height, tint, core, voice }: HaloWaveFrame,
+  seconds: number,
 ) {
   const rows = width < 40 ? 7 : 9;
-  const columns = rows === 7 ? 18 : 24;
+  const columns = voice ? Math.round((width * rows) / height) : rows === 7 ? 18 : 24;
+  const t = voice?.phase ?? seconds;
   const scale = rows === 7 ? 0.75 : 1;
   const dx = width / columns;
   const dy = height / rows;
@@ -63,8 +65,8 @@ export function paintHaloWave(
   const decay =
     trail.paintedAt === undefined
       ? 0
-      : Math.exp(-Math.max(0, t - trail.paintedAt) / AFTERGLOW_SECONDS);
-  trail.paintedAt = t;
+      : Math.exp(-Math.max(0, seconds - trail.paintedAt) / AFTERGLOW_SECONDS);
+  trail.paintedAt = seconds;
 
   context.clearRect(0, 0, width, height);
   for (let i = 0; i < columns; i++) {
@@ -73,9 +75,9 @@ export function paintHaloWave(
     const taper = middle ** 1.22;
     const edge = 0.14 + 0.86 * middle ** 1.18;
     const spread = 0.49 + 0.52 * (1 - middle) ** 1.4;
-    const a = swell(x, t, 0, scale) * taper;
-    const b = swell(x, t, 1, scale) * taper;
-    const d = swell(x, t, 2, scale) * taper;
+    const a = swell(x, t, 0, scale) * taper * (voice?.levels[0] ?? 1);
+    const b = swell(x, t, 1, scale) * taper * (voice?.levels[1] ?? 1);
+    const d = swell(x, t, 2, scale) * taper * (voice?.levels[2] ?? 1);
     const focus = 0.5 + 0.5 * Math.sin(7 * x - 2.38 * t + 0.49 * Math.sin(0.83 * t));
     const front = 0.5 + 0.5 * Math.sin(10.5 * x - 1.95 * t + 1);
     const third =

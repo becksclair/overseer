@@ -79,6 +79,7 @@ export function showDesktopWindow(window: DesktopWindow): void {
 export function installCloseToTray(
   application: ApplicationLifecycle,
   window: DesktopWindow,
+  onCloseToTray: () => void,
 ): () => void {
   let quitting = false;
   const allowClose = () => {
@@ -88,6 +89,7 @@ export function installCloseToTray(
   window.on("close", (event) => {
     if (quitting) return;
     event.preventDefault();
+    onCloseToTray();
     window.hide();
   });
   return allowClose;

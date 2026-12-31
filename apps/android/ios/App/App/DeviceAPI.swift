@@ -153,6 +153,16 @@ enum DeviceAPI {
     case "getDefaultSettings", "patchDefaultSettings":
       path = "/v1/settings/defaults?chatChoices=1"
       if call.methodName == "patchDefaultSettings" { method = "PATCH" }
+    case "transcribeDictation":
+      guard let seconds = call.getDouble("seconds"),
+        let audio = Data(base64Encoded: try call.required("base64"))
+      else { throw DeviceError("Invalid dictation") }
+      var request = try device.request("/v1/dictation?seconds=\(seconds)")
+      request.setValue(try call.required("type"), forHTTPHeaderField: "Content-Type")
+      request.httpMethod = "POST"
+      request.httpBody = audio
+      request.timeoutInterval = 120
+      return request
     case "previewVoice":
       path = "/v1/settings/voice-preview"
       method = "POST"

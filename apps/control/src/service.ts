@@ -1133,6 +1133,7 @@ export type ControlServiceOptions = {
   /** What Settings offers for the chat, and which model each lane has now. */
   modelUses?: () => Pick<SettingsCapabilities, "brain_use" | "chat">;
   generateVoicePreview?: GenerateVoicePreview;
+  transcribeDictation?: (audio: Blob, seconds: number, signal: AbortSignal) => Promise<string>;
   generateReadAloud?: GenerateReadAloud;
   prepareSession?: (session: SessionBootstrap) => Promise<PreparedSession>;
   /** Ends work that would block this Reset although its outcome can no longer be known. */
@@ -6038,6 +6039,61 @@ export function createControlService(options: ControlServiceOptions = {}) {
             );
           return errorResponse("unavailable", "Could not generate voice preview", 502);
         }
+      }
+      if (url.pathname === "/v1/dictation" && request.method === "POST") {
+        const transcribe = options.transcribeDictation;
+        if (!transcribe) return errorResponse("unavailable", "Dictation is unavailable", 503);
+        const seconds = Number(url.searchParams.get("seconds"));
+        const type = request.headers.get("content-type")?.split(";")[0];
+        if (
+          (type !== "audio/webm" && type !== "audio/mp4") ||
+          !Number.isFinite(seconds) ||
+          seconds <= 0
+        )
+          return errorResponse("invalid_request", "Invalid recording", 400);
+        bunServer.timeout(request, 120);
+        let audio;
+        try {
+          audio = new Blob([await readBoundedRequestBytes(request, 25_000_000)], { type });
+        } catch (error) {
+          if (error instanceof RequestBodyTooLarge)
+            return errorResponse("too_long", "Recording exceeds 25 MB", 413);
+          return errorResponse("invalid_request", "Incomplete recording", 400);
+        }
+        if (!audio.size) return errorResponse("invalid_request", "Empty recording", 400);
+        // The tunnel buffers the upload. Once it arrives, keep the response flowing while
+        // OpenAI works. Leading whitespace is valid JSON on all three native transports.
+        const body = new ReadableStream({
+          async start(controller) {
+            const encoder = new TextEncoder();
+            const pulse = () => {
+              if (!request.signal.aborted) controller.enqueue(encoder.encode(" "));
+            };
+            pulse();
+            const timer = setInterval(pulse, 15_000);
+            try {
+              const text = await transcribe(audio, seconds, request.signal);
+              if (!request.signal.aborted)
+                controller.enqueue(encoder.encode(JSON.stringify({ text })));
+            } catch (error) {
+              if (!request.signal.aborted) {
+                options.onError?.(error);
+                controller.enqueue(
+                  encoder.encode(JSON.stringify({ error: "transcription_failed" })),
+                );
+              }
+            } finally {
+              clearInterval(timer);
+              if (!request.signal.aborted) controller.close();
+            }
+          },
+        });
+        return new Response(body, {
+          headers: {
+            "content-type": "application/json",
+            "cache-control": "private, no-store, no-transform",
+          },
+        });
       }
       if (url.pathname === "/v1/read-aloud" && request.method === "POST") {
         if (!readings) return errorResponse("unavailable", "Reading aloud is unavailable", 503);

@@ -558,7 +558,7 @@ function Feed({
       onLaidOut?.();
     });
     if (composer) observer.observe(composer, { box: "border-box" });
-    observer.observe(list.current);
+    observer.observe(list.current, { box: "border-box" });
     observer.observe(viewport);
     return () => {
       observer.disconnect();

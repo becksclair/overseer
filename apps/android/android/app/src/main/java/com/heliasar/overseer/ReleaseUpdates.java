@@ -121,6 +121,7 @@ public final class ReleaseUpdates extends BroadcastReceiver {
 
     private static boolean voiceOrAssistantBusy(MainActivity activity) {
         return SystemClock.elapsedRealtime() < deferredUntil
+            || activity.dictationHoldsUpdate
             || CallAudioPlugin.callInProgress()
             || WearPhoneService.binding(activity) != null
             || PhoneLineCallController.getInstance(activity).busyForUpdates()

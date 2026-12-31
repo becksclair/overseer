@@ -24,7 +24,7 @@ export async function inTime<T>(work: Promise<T>): Promise<T> {
  * failed can stay open in WebKit without a word, and would keep everybody else waiting.
  */
 export async function transact<T>(
-  name: "unsent" | "history",
+  name: "unsent" | "history" | "dictation",
   mode: IDBTransactionMode,
   work: (store: IDBObjectStore) => IDBRequest<T>,
 ) {

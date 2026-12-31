@@ -1338,7 +1338,9 @@ button[aria-expanded="true"] .chat-call-asked {
   overflow: auto;
   overscroll-behavior: contain;
   scrollbar-gutter: stable;
-  scroll-padding-bottom: calc(var(--chat-composer-height, 0px) + 0.8rem);
+  scroll-padding-bottom: calc(
+    var(--chat-composer-height, 0px) + var(--dictation-height, 0px) + 0.8rem
+  );
 }
 .chat-call-scroll:focus-visible {
   outline: 2px solid var(--t3-focus);
@@ -1409,7 +1411,8 @@ button[aria-expanded="true"] .chat-call-asked {
   box-sizing: border-box;
   width: min(100%, 52rem);
   margin: 0 auto;
-  padding: 0.5rem clamp(0.5rem, 3vw, 1.25rem) calc(var(--chat-composer-height, 0px) + 0.8rem);
+  padding: 0.5rem clamp(0.5rem, 3vw, 1.25rem)
+    calc(var(--chat-composer-height, 0px) + var(--dictation-height, 0px) + 0.8rem);
 }
 .chat-search-results > p {
   margin: 0.35rem 0.6rem;
@@ -1979,10 +1982,12 @@ summary.chat-agent-heading::-webkit-details-marker {
 
 /* Keep the last row and keyboard-focused controls above the floating composer. */
 .chat-timeline {
-  scroll-padding-bottom: calc(var(--chat-composer-height, 0px) + 0.8rem);
+  scroll-padding-bottom: calc(
+    var(--chat-composer-height, 0px) + var(--dictation-height, 0px) + 0.8rem
+  );
 }
 .chat-timeline .chat-feed {
-  padding-bottom: calc(var(--chat-composer-height, 0px) + 0.8rem);
+  padding-bottom: calc(var(--chat-composer-height, 0px) + var(--dictation-height, 0px) + 0.8rem);
 }
 
 .chat-drawer .task-form,
@@ -2168,4 +2173,90 @@ summary.chat-agent-heading::-webkit-details-marker {
 }
 .chat-scene [role="status"]:empty {
   display: none;
+}
+
+.chat-drawer .task-form {
+  position: relative;
+  --composer-row-height: max(44px, 2.5rem);
+}
+.task-form :is(.dictate, .dictation button) {
+  display: grid;
+  place-items: center;
+  flex: none;
+  min-width: 44px;
+  min-height: 44px;
+  border: none;
+  border-radius: 100px;
+  padding: 0;
+  background: transparent;
+  color: var(--halo-ink);
+  font: inherit;
+  cursor: pointer;
+}
+.task-form :is(.dictate, .dictation button):focus-visible {
+  outline: 2px solid var(--halo-accent);
+  outline-offset: -2px;
+}
+.task-form :is(.dictate, .dictation) svg {
+  width: 22px;
+  height: 22px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.9;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.task-form .dictate[data-recording] {
+  background: var(--halo-mist);
+  color: var(--halo-red);
+}
+.dictate[data-recording] g,
+.dictate:not([data-recording]) svg > rect {
+  display: none;
+}
+.task-form .dictation {
+  position: absolute;
+  bottom: calc(100% + 8px);
+  left: 50%;
+  transform: translateX(-50%);
+  display: flex;
+  align-items: center;
+  width: max-content;
+  max-width: 100%;
+  box-sizing: border-box;
+  padding-inline: 1rem 2px;
+  background: var(--halo-lift);
+  border: 1px solid var(--halo-line);
+  border-radius: 24px;
+  color: var(--halo-soft);
+  font-size: 0.875rem;
+  line-height: 1.3;
+  overflow-wrap: anywhere;
+}
+.task-form .dictation canvas {
+  width: min(200px, 60vw);
+  height: 36px;
+  flex-shrink: 1;
+  min-width: 0;
+  color: var(--halo-accent);
+}
+.task-form .dictation .retry {
+  flex-shrink: 1;
+  padding-inline: 0.65rem;
+  color: var(--halo-accent);
+  font-weight: 650;
+}
+.task-form .dictation .discard {
+  color: var(--halo-muted);
+}
+.task-form :is(.dictate, .dictation, .dictation button)[hidden] {
+  display: none;
+}
+
+.dictation-recording {
+  position: absolute;
+  clip-path: inset(50%);
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
 }
