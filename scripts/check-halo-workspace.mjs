@@ -12,6 +12,8 @@ import {
 import {
   installDesktop,
   proveCallElsewhere,
+  proveDictationClose,
+  proveDictationUpdate,
   proveFollowing,
   proveJobOpensInChat,
   proveLegs,
@@ -343,7 +345,13 @@ try {
     }),
   ];
   await Promise.all([
-    ...(engine === chromium ? proveMenus() : []),
+    ...(engine === chromium
+      ? [
+          ...proveMenus(),
+          proveOnDesktop(proveDictationUpdate, "updates", { width: 1080, height: 760 }),
+          proveOnDesktop(proveDictationClose, "close", { width: 1080, height: 760 }),
+        ]
+      : []),
     proveOnDesktop(proveObjectives, "desktop", { width: 1280, height: 800 }),
     provePlace(proveObjectives, "ipad", { width: 834, height: 1112 }),
     provePlace(proveAttachmentMenu, "phone", { width: 393, height: 852 }, installAndroid),

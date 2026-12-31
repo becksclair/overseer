@@ -293,6 +293,7 @@ interface Window {
       page(options: { limit: number; before?: string }): Promise<SettingsResponse>;
       updates(after: string): Promise<SettingsResponse>;
       dictationActive(active: boolean): void;
+      onCloseToTray(listener: () => void): void;
       transcribeDictation(
         audio: ArrayBuffer,
         type: string,

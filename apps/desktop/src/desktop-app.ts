@@ -761,6 +761,8 @@ function currentDesktopIdleSnapshot(): DesktopIdleSnapshot {
     busyReason = "voice-call";
   } else if (phoneCallHoldsUpdate) {
     busyReason = "phone-call";
+  } else if (dictation.holdsUpdate()) {
+    busyReason = "dictation";
   } else if (
     // An answer that may never come does not keep an update waiting.
     (stopTarget() !== undefined &&
@@ -2827,7 +2829,7 @@ const dictation = mountDictation({
   update: updateComposerAvailability,
   open: () => setChatDrawer(true),
   mobile: false,
-  recording: (active) => window.overseer.conversation.dictationActive(active),
+  activity: (active) => window.overseer.conversation.dictationActive(active),
   microphone: () => openMicrophone(),
   async upload(audio, seconds) {
     const result = await window.overseer.conversation.transcribeDictation(
@@ -2839,6 +2841,8 @@ const dictation = mountDictation({
     return result.body;
   },
 });
+window.overseer.conversation.onCloseToTray(dictation.interrupt);
+
 function updateComposerAvailability() {
   const uploading = [...composerAttachments.values()].some((item) => item.state === "uploading");
   const readyCount = [...composerAttachments.values()].filter(

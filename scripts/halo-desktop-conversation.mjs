@@ -59,6 +59,7 @@ export function installDesktop(data) {
       qa.offline = false;
       window.dispatchEvent(new Event("focus"));
     },
+    closeToTray: () => listeners["conversation.onCloseToTray"](),
     openAlert: (target) => listeners["alerts.onOpen"](target),
     /** The owner locks the computer, or unlocks it. The window keeps the focus. */
     lock: (isLocked) => listeners["screen.onLockChange"](isLocked),
@@ -128,7 +129,8 @@ export function installDesktop(data) {
       await qa.slowUpload;
       return upload(filename);
     },
-    "voice.microphoneAccess": () => ({ granted: true, synthetic: true }),
+    "voice.microphoneAccess": () => qa.micAccess?.promise ?? { granted: true, synthetic: true },
+    "conversation.transcribeDictation": () => qa.transcript.promise,
     async createCall(sdp) {
       const provider = (qa.provider = new RTCPeerConnection());
       await provider.setRemoteDescription({ type: "offer", sdp });
@@ -235,6 +237,72 @@ export function installDesktop(data) {
       },
     });
   window.overseer = bridge([]);
+}
+
+async function startDictation(page) {
+  await page.evaluate(() => {
+    const qa = window.qaCall;
+    qa.micAccess = Promise.withResolvers();
+    qa.transcript = Promise.withResolvers();
+    // Closing before the first sample would test an empty take.
+    qa.hasAudio = false;
+    window.MediaRecorder = class extends MediaRecorder {
+      start(interval) {
+        this.addEventListener("dataavailable", ({ data }) => {
+          if (data.size) qa.hasAudio = true;
+        });
+        super.start(interval);
+      }
+    };
+  });
+  await page.getByRole("button", { name: "Dictate", exact: true }).click();
+}
+
+async function grantMicrophone(page) {
+  await page.evaluate(() => window.qaCall.micAccess.resolve({ granted: true, synthetic: true }));
+  await page.locator(".dictate[data-recording]").waitFor();
+  await page.waitForFunction(() => window.qaCall.hasAudio);
+}
+
+export async function proveDictationUpdate(page) {
+  await page.waitForFunction(() => window.qaCall.idle?.idle);
+  const busy = async () =>
+    assert.deepEqual(await page.evaluate(() => window.qaCall.idle), {
+      idle: false,
+      panelOpen: false,
+      busyReason: "dictation",
+    });
+  await startDictation(page);
+  await busy();
+  await grantMicrophone(page);
+  await busy();
+  await page.getByRole("button", { name: "Stop dictation" }).click();
+  await page.locator(".dictation").getByText("Transcribing…").waitFor();
+  await busy();
+  await page.evaluate(() => window.qaCall.transcript.resolve({ available: false }));
+  await page.locator(".dictation .retry").waitFor();
+  assert.equal(await page.evaluate(() => window.qaCall.idle.idle), true);
+}
+
+export async function proveDictationClose(page) {
+  await startDictation(page);
+  await grantMicrophone(page);
+  await page.evaluate(() => {
+    Object.defineProperty(document, "hidden", { value: true });
+    document.dispatchEvent(new Event("visibilitychange"));
+  });
+  assert.equal(await page.evaluate(() => window.overseerSyntheticMic.stream.active), true);
+  await page.evaluate(() => {
+    window.qaCall.closeToTray();
+    window.qaCall.transcript.resolve({ available: true, body: { text: "Ciao" } });
+  });
+  await page.getByText("Recording stopped", { exact: true }).waitFor();
+  assert.equal(await page.evaluate(() => window.overseerSyntheticMic.stream.active), false);
+  assert.equal(await page.locator("#task-form textarea").inputValue(), "Ciao");
+  assert.deepEqual(
+    await page.evaluate(() => window.qaCall.sent.filter((m) => m.type === "TaskSteer")),
+    [],
+  );
 }
 
 /** Another computer takes the conversation over, and this one goes on when it is used again. */

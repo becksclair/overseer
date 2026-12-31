@@ -14,9 +14,13 @@ test("dictation inserts at the caret without swallowing typed text or punctuatio
 function fixture(transcribe: (audio: Blob) => Promise<string>) {
   const saved: Piece[] = [];
   const active: boolean[] = [];
+  const busy: boolean[] = [];
   const delivered: { text: string; send: boolean }[] = [];
   const control = createDictation({
-    recording: (value) => active.push(value),
+    activity: (value, holdsUpdate) => {
+      active.push(value);
+      busy.push(holdsUpdate);
+    },
     record: async (append) => {
       append({ file: 0, data: new Blob(["first"]), seconds: 1 });
       return async () => {
@@ -33,7 +37,7 @@ function fixture(transcribe: (audio: Blob) => Promise<string>) {
     deliver: (text, send) => delivered.push({ text, send }),
     changed: () => {},
   });
-  return { control, saved, delivered, active };
+  return { control, saved, delivered, active, busy };
 }
 test("Send waits for the last audio and submits the completed message once", async () => {
   const { control, delivered, saved } = fixture(async (audio) => audio.text());
@@ -86,7 +90,7 @@ test("silence is a successful empty transcript, with no retry or queued send", a
 
 test("a failed recording stays available while a separate typed message is sent", async () => {
   let offline = true;
-  const { control, delivered, saved } = fixture(async () => {
+  const { control, delivered, saved, busy } = fixture(async () => {
     if (offline) throw new Error("offline");
     return "Ciao";
   });
@@ -94,17 +98,19 @@ test("a failed recording stays available while a separate typed message is sent"
   await control.finish(true);
   expect(control.handlesSubmit()).toBe(false);
   expect(saved).toHaveLength(2);
+  expect(busy).toEqual([true, true, true, false]);
   offline = false;
   await control.retry();
   expect(delivered).toEqual([{ text: "Ciao", send: false }]);
+  expect(busy.slice(-2)).toEqual([true, false]);
 });
 
 test("a mobile interruption releases the screen and explains why capture ended", async () => {
   const { control, delivered, active } = fixture(async () => "Before the interruption");
   await control.start();
-  expect(active).toEqual([true]);
+  expect(active).toEqual([false, true]);
   await control.interrupt();
-  expect(active).toEqual([true, false]);
+  expect(active).toEqual([false, true, false, false]);
   expect(control.state).toBe("stopped");
   expect(delivered).toEqual([{ text: "Before the interruption", send: false }]);
 });

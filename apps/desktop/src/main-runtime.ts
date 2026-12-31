@@ -939,7 +939,9 @@ function createWindow() {
   nativeTheme.on("updated", updateCanvasColor);
   window.once("closed", () => nativeTheme.off("updated", updateCanvasColor));
   if (packagedDesktop) app.on("second-instance", () => showDesktopWindow(window));
-  const allowClose = installCloseToTray(app, window);
+  const allowClose = installCloseToTray(app, window, () => {
+    window.webContents.send("close-to-tray");
+  });
   // A development build or a scripted run would ask for permission and alert next to the real app.
   if (packagedDesktop || process.env.OVERSEER_DESKTOP_ALERTS === "1") installAlerts(window);
   window.webContents.ipc.handle("app-version", (event) =>

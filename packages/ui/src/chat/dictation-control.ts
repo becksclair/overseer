@@ -12,7 +12,7 @@ export function mountDictation(options: {
   language(): VoiceLocale | undefined;
   microphone(): Promise<MediaStream>;
   mobile: boolean;
-  recording(active: boolean): void;
+  activity(recording: boolean, holdsUpdate: boolean): void;
   upload(audio: Blob, seconds: number): Promise<unknown>;
   update(): void;
   open(): void;
@@ -52,7 +52,7 @@ export function mountDictation(options: {
   let blocked = true;
   let loading = false;
   const control = createDictation({
-    recording: options.recording,
+    activity: options.activity,
     record: async (append, interrupted, signal) =>
       recordDictation(
         await options.microphone(),
@@ -124,6 +124,8 @@ export function mountDictation(options: {
     }
   });
   return {
+    interrupt: control.interrupt,
+    holdsUpdate: control.handlesSubmit,
     async restore(id: string) {
       if (owner === id) return;
       owner = id;

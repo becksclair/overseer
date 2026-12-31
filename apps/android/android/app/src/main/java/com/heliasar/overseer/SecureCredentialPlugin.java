@@ -2100,7 +2100,9 @@ public class SecureCredentialPlugin extends Plugin {
 
     @PluginMethod
     public void dictationActive(PluginCall call) {
-        getActivity().runOnUiThread(() -> {
+        MainActivity activity = (MainActivity) getActivity();
+        activity.runOnUiThread(() -> {
+            activity.dictationHoldsUpdate = Boolean.TRUE.equals(call.getBoolean("holdsUpdate"));
             getBridge().getWebView().setKeepScreenOn(Boolean.TRUE.equals(call.getBoolean("active")));
             call.resolve();
         });

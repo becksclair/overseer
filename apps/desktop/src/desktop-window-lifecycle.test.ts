@@ -75,10 +75,12 @@ describe("desktop close-to-tray lifecycle", () => {
 
   test("hides instead of closing until the application explicitly quits", () => {
     const state = harness();
-    installCloseToTray(state.application, state.window);
+    installCloseToTray(state.application, state.window, () =>
+      state.calls.push("interrupt-dictation"),
+    );
 
     state.close();
-    expect(state.calls).toEqual(["prevent-default", "hide"]);
+    expect(state.calls).toEqual(["prevent-default", "interrupt-dictation", "hide"]);
 
     state.calls.length = 0;
     state.quit();

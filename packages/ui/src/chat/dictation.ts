@@ -20,7 +20,7 @@ type Options = {
   transcribe(audio: Blob, seconds: number): Promise<string>;
   deliver(text: string, send: boolean): void;
   changed(): void;
-  recording(active: boolean): void;
+  activity(recording: boolean, holdsUpdate: boolean): void;
 };
 
 export function insertDictation(draft: string, at: number, words: string) {
@@ -40,8 +40,8 @@ export function createDictation(options: Options) {
   let send = false;
   let interrupted = false;
   const change = (next: State) => {
-    if ((state === "recording") !== (next === "recording")) options.recording(next === "recording");
     state = next;
+    options.activity(state === "recording", handlesSubmit());
     options.changed();
   };
   function reset(next: State = "idle") {
