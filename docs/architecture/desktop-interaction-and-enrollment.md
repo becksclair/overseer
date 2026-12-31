@@ -67,6 +67,8 @@ Every answer carries `X-Overseer: 1`. An answer to an enrolled device also carri
 - An error answer without `X-Overseer` comes from a proxy, so the address counts as unreachable, also when it is the only one. An error from the daemon itself is the answer. Until a daemon has signed one answer the app takes every error as its own, because earlier versions do not sign.
 - A request that only reads is repeated at the next address. Any other is repeated only if it cannot have arrived. If it may have, it fails, and the next request starts at the other address.
 
+A plugin sign-in started on any device returns the browser to the public address, so it finishes with Tailscale off. If the provider refuses to register that address, or the plugin declares its own client, the sign-in returns to the Tailscale address as before, and the phone needs Tailscale to finish it. Accounts that are already connected keep their client and renew with it. Their next sign-in registers a new client at the current address and replaces the old one once it succeeds.
+
 The control connection of a call on the assistant's line is opened again when it is lost, and the phone says with `callUnderway: 1` that its call goes on. The daemon refuses that if it no longer has the call, and the assistant's part of it then ends on the phone as well.
 
 ## Shared presentation controls

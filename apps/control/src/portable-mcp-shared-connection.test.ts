@@ -299,12 +299,14 @@ async function connectedPlugin(transport: Transport, { signIn = false, idleTtlMs
     enabled: true,
     permissionTier: "allow_low_risk",
   });
+  let changes = 0;
   const pool = new PortableMcpPool({
     grants,
     stateStore: ledger.plugins,
     stateDirectory,
     roots: [pluginsRoot],
     idleTtlMs,
+    onReachabilityChange: () => (changes += 1),
   });
 
   const call = async (
@@ -357,6 +359,10 @@ async function connectedPlugin(transport: Transport, { signIn = false, idleTtlMs
       await call("state").catch(() => {});
       web.instead = instead;
     },
+    /** The server is gone. */
+    stop: () => http.stop(true),
+    /** How often the plugin has become unreachable or reachable. */
+    changes: () => changes,
     signInAs,
     stored: () =>
       new OverseerMcpOAuthProvider({
@@ -1523,6 +1529,48 @@ test("settings shows the server's request only to the owner and explains a secon
     expect((await manager.snapshot()).plugins[0]?.mcpServers[0]?.lastError).toBeUndefined();
     const signedOut = await manager.disconnectOAuth(id);
     expect(signedOut.plugins[0]?.mcpServers[0]?.lastError).toBeUndefined();
+  } finally {
+    manager.close();
+  }
+});
+
+/** What a tunnel answers for a server that is not there. */
+const down = () => new Response("<html>origin is unregistered</html>", { status: 530 });
+
+test("settings says why a signed-in plugin cannot be reached, until it answers again", async () => {
+  await using plugin = await connectedPlugin("http", { signIn: true });
+  const manager = plugin.manager();
+  const shown = async () => {
+    const snapshot = pluginsSnapshotSchema.parse(await manager.snapshot());
+    const { oauthStatus, unreachable, lastError } = snapshot.plugins[0]!.mcpServers[0]!;
+    // The owner is still signed in, and nothing asks for it again.
+    expect({ oauthStatus, lastError }).toEqual({ oauthStatus: "connected", lastError: undefined });
+    return unreachable;
+  };
+  try {
+    plugin.web.instead = down;
+    await expect(plugin.call("state")).rejects.toThrow("530");
+    expect(await shown()).toBe(
+      "Its address answers, but the server behind it is down (error 530).",
+    );
+    plugin.web.instead = () => undefined;
+    await plugin.call("state");
+    expect(await shown()).toBeUndefined();
+    expect(plugin.changes()).toBe(2);
+
+    // It goes down during use.
+    plugin.web.instead = down;
+    await expect(plugin.call("state")).rejects.toThrow();
+    expect(await shown()).toContain("530");
+    // One call that it answers with an error says nothing about the server.
+    plugin.web.instead = () => undefined;
+    await expect(plugin.call("refuse")).rejects.toThrow("Not now");
+    expect(await shown()).toBeUndefined();
+
+    await plugin.evict();
+    plugin.stop();
+    await expect(plugin.call("state")).rejects.toThrow();
+    expect(await shown()).toBe("There is no connection to its server.");
   } finally {
     manager.close();
   }

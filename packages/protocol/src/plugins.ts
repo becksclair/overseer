@@ -27,6 +27,8 @@ export const pluginServerSummarySchema = z.strictObject({
   secretReferences: z.array(z.string().min(5).max(512)).max(32).optional(),
   allowedSecretReferences: z.array(z.string().min(5).max(512)).max(32).optional(),
   lastError: z.string().min(1).max(400).optional(),
+  /** Why the last attempt to reach the server failed. Gone once it has answered again. */
+  unreachable: z.string().min(1).max(200).optional(),
 });
 export type PluginServerSummary = z.infer<typeof pluginServerSummarySchema>;
 

@@ -6,7 +6,10 @@ import {
   type OAuthDiscoveryState,
 } from "@modelcontextprotocol/sdk/client/auth.js";
 import { StreamableHTTPError } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
-import { TemporarilyUnavailableError } from "@modelcontextprotocol/sdk/server/auth/errors.js";
+import {
+  OAuthError,
+  TemporarilyUnavailableError,
+} from "@modelcontextprotocol/sdk/server/auth/errors.js";
 import type {
   OAuthClientInformationMixed,
   OAuthClientMetadata,
@@ -72,6 +75,21 @@ export class PortableMcpScopeReviewRequired extends PortableMcpError {
   constructor(readonly review: NonNullable<PluginOAuthStartResponse["scopeReview"]>) {
     super("Review the additional permissions before signing in.");
   }
+}
+
+/** The sign-in service does not let Overseer register the address its sign-ins return to. */
+export class PortableMcpCallbackRefusedError extends PortableMcpError {
+  constructor(redirectUrl: string, reason: string) {
+    super(
+      `The sign-in service refused to register Overseer at ${new URL(redirectUrl).host}${reason && `: ${reason}`}`,
+    );
+  }
+}
+
+/** What an answer says that came from a proxy or tunnel because the server behind it is down. */
+export function downBehindGateway(status: number): string | undefined {
+  if ([502, 503, 504].includes(status) || (status >= 520 && status <= 530))
+    return `Its address answers, but the server behind it is down (error ${status}).`;
 }
 
 export type PortableMcpOAuthStatus = "none" | "connected" | "expired" | "disconnected";
@@ -522,8 +540,9 @@ export class OverseerMcpOAuthProvider implements OAuthClientProvider {
       const existing = await readStoredState(this.#path);
       this.#assertNotCancelled();
       if (this.#overtaken(existing)) {
-        if (this.#replacement) throw new PortableMcpSignInChangedError(this.#options.id);
-        return;
+        if (!this.#replacement) return;
+        // The old sign-in may only have stopped working while the owner made this one.
+        if (existing?.tokens) throw new PortableMcpSignInChangedError(this.#options.id);
       }
       // A refresh response can omit an unchanged grant, even when the owner
       // selected fewer permissions than the authorization URL requested.
@@ -991,6 +1010,9 @@ export async function startPortableMcpOAuthConnect(options: {
   } else if (options.scopeApproval || options.scopeDecline) {
     throw new PortableMcpSignInChangedError(options.id);
   }
+  // The sign-in that is there stays until the new one has worked.
+  const isNewSignIn =
+    options.force || (options.readOnly && previous !== base) || !!stored?.additionalScopes;
   const timeoutMs = options.timeoutMs ?? 5 * 60_000;
   let capturedAuthUrl: URL | undefined;
   let provider!: OverseerMcpOAuthProvider;
@@ -1053,7 +1075,9 @@ export async function startPortableMcpOAuthConnect(options: {
     if (error || !code) {
       callbackPromise.reject(
         new PortableMcpError(
-          error ? `OAuth authorization denied (${error}).` : "Invalid OAuth callback parameters.",
+          error
+            ? `The sign-in was not approved (${error}). Try again.`
+            : "Invalid OAuth callback parameters.",
         ),
       );
       exchangeOutcome.resolve(false);
@@ -1102,7 +1126,7 @@ export async function startPortableMcpOAuthConnect(options: {
     scope,
     approvedExtras,
     readOnly,
-    ...(stored?.additionalScopes && { replacingSignIn: signInOf(stored) }),
+    ...(isNewSignIn && { replacingSignIn: signInOf(stored) }),
     redirectUrl,
     interactive: true,
     isCancelled: () => cancelAbort.signal.aborted,
@@ -1123,6 +1147,8 @@ export async function startPortableMcpOAuthConnect(options: {
     },
   });
 
+  let isRegistrationRefused = false;
+  let down: string | undefined;
   let closed = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let stopTimer: ReturnType<typeof setTimeout> | undefined;
@@ -1150,19 +1176,20 @@ export async function startPortableMcpOAuthConnect(options: {
     if (cancelAbort.signal.aborted) {
       throw new PortableMcpError("OAuth connection was cancelled.");
     }
-    if ((options.force || (options.readOnly && previous !== base)) && !stored?.additionalScopes) {
-      await provider.invalidateCredentials("all");
-      if (cancelAbort.signal.aborted) throw new PortableMcpError("OAuth connection was cancelled.");
-    }
     const discoveryTimeout = AbortSignal.timeout(Math.min(timeoutMs, 30_000));
-    const discoveryFetch = ((input: RequestInfo | URL, init?: RequestInit) => {
+    const discoveryFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
       if (cancelAbort.signal.aborted) {
-        return Promise.reject(new PortableMcpError("OAuth connection was cancelled."));
+        throw new PortableMcpError("OAuth connection was cancelled.");
       }
       const signals = init?.signal
         ? [init.signal, cancelAbort.signal, discoveryTimeout]
         : [cancelAbort.signal, discoveryTimeout];
-      return baseFetch(input, { ...init, signal: AbortSignal.any(signals) });
+      const response = await baseFetch(input, { ...init, signal: AbortSignal.any(signals) });
+      // A registration is the only request here with a JSON body.
+      if (typeof init?.body === "string" && [400, 403, 422].includes(response.status))
+        isRegistrationRefused = true;
+      down = downBehindGateway(response.status);
+      return response;
     }) as typeof fetch;
     const initial = await auth(provider, {
       serverUrl: options.serverUrl,
@@ -1186,11 +1213,23 @@ export async function startPortableMcpOAuthConnect(options: {
     }
   } catch (error) {
     cleanup(true);
-    throw error instanceof PortableMcpError
-      ? error
-      : new PortableMcpError(
-          `Could not start OAuth connection: ${error instanceof Error ? error.message : String(error)}`,
-        );
+    if (error instanceof PortableMcpError) throw error;
+    const reason = error instanceof Error ? error.message : String(error);
+    throw isRegistrationRefused
+      ? new PortableMcpCallbackRefusedError(redirectUrl, reason)
+      : new PortableMcpError(`Could not start the sign-in. ${down ?? reason}`);
+  }
+
+  // The sign-in could not be renewed. Its client may be registered at another address, which only
+  // a new registration changes.
+  const client = capturedAuthUrl.searchParams.get("client_id");
+  if (
+    !isNewSignIn &&
+    stored?.tokens?.refresh_token &&
+    client === stored.clientInformation?.["client_id"]
+  ) {
+    cleanup(true);
+    return startPortableMcpOAuthConnect({ ...options, force: true });
   }
 
   if (options.externalCallback) {
@@ -1267,7 +1306,11 @@ export async function startPortableMcpOAuthConnect(options: {
       exchangeOutcome.resolve(true);
     } catch (error) {
       exchangeOutcome.resolve(false);
-      throw error;
+      if (error instanceof PortableMcpError) throw error;
+      const reason = error instanceof OAuthError ? error.message || error.errorCode : String(error);
+      throw new PortableMcpError(
+        `You approved the sign-in, but the sign-in service did not complete it (${reason}). Try again.`,
+      );
     } finally {
       clearTimeout(timer);
       if (server && callbackSettled && !timedOut) {

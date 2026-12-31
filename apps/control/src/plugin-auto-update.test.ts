@@ -19,6 +19,7 @@ import { PLUGIN_UPDATE_CHECK_MS, PluginAutoUpdater } from "./plugin-auto-update.
 import { PluginManager, type PluginManagerOptions } from "./plugin-manager.ts";
 import { recoverInterruptedReplacements } from "./plugin-marketplace.ts";
 import { PortableMcpGrants } from "./portable-mcp-grants.ts";
+import { OverseerMcpOAuthProvider } from "./portable-mcp-oauth.ts";
 import { PortableMcpPool } from "./portable-mcp-pool.ts";
 
 const MINUTE = 60_000;
@@ -140,6 +141,7 @@ function workspace(options: Partial<PluginManagerOptions> = {}) {
     dir,
     marketplace,
     pluginsRoot,
+    stateDirectory,
     ledger,
     grants,
     pool,
@@ -522,6 +524,33 @@ test("notices changed tools without a new version and keeps the last list of a s
   tools.notes = ["erase"];
   await w.run();
   expect(savedTools(w, "notes")).toEqual(["erase"]);
+});
+
+test("a plugin that was signed in to but never listed its tools gets them once its server is back", async () => {
+  let tools: string[] | undefined;
+  const w = workspace();
+  const url = toolServer(() => tools);
+  await w.install("mail", { version: "1.0.0", servers: http(url) });
+  const id = { plugin: "mail", server: "api" };
+  const signIn = new OverseerMcpOAuthProvider({
+    stateDirectory: w.stateDirectory,
+    id,
+    serverUrl: url,
+    interactive: true,
+  });
+  await signIn.saveTokens({ access_token: "access", token_type: "Bearer" });
+
+  await w.run();
+  expect((await w.summary("mail")).mcpServers[0]).toMatchObject({
+    oauthStatus: "connected",
+    cachedToolCount: 0,
+    unreachable: expect.stringContaining("503"),
+  });
+
+  tools = ["send"];
+  await w.run();
+  expect(savedTools(w, "mail")).toEqual(["send"]);
+  expect((await w.summary("mail")).mcpServers[0]!.unreachable).toBeUndefined();
 });
 
 test("knows which plugins ask before they send, also from an older saved list or after an update", async () => {
