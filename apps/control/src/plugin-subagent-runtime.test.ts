@@ -10,6 +10,7 @@ import { Ledger } from "./ledger.ts";
 import { bindCameraCommand, createPluginSubagentRuntime } from "./plugin-subagent-runtime.ts";
 import { onePasswordToolNames } from "./onepassword-secrets.ts";
 import { PortableMcpGrants } from "./portable-mcp-grants.ts";
+import { textPdf } from "./pdf-fixture.ts";
 import { PortableMcpPool } from "./portable-mcp-pool.ts";
 import { resolvePortableMcpTarget } from "./portable-mcp-target.ts";
 import { discoverPortablePluginPackages } from "./portable-plugins.ts";
@@ -38,6 +39,22 @@ function buildMockConnectorServer() {
       content: [
         { type: "text", text: "Dune" },
         { type: "image", data: PNG, mimeType: "image/png" },
+      ],
+    }),
+  );
+  server.registerTool(
+    "booklet",
+    { description: "Get the booklet of what plays.", annotations: { readOnlyHint: true } },
+    async () => ({
+      content: [
+        {
+          type: "resource",
+          resource: {
+            uri: "file:///booklet",
+            mimeType: "application/pdf",
+            blob: Buffer.from(textPdf("Side A, track 3")).toString("base64"),
+          },
+        },
       ],
     }),
   );
@@ -916,12 +933,22 @@ test("a job that only reads calls what reads and is refused the rest, also with 
         data: { value: "Dune", images: [{ from: "tidal__cover", width: 1, height: 1 }] },
       });
 
+      if (Bun.which("/usr/bin/pdftotext") || process.platform === "darwin")
+        expect(
+          await runtime.binding.invoke(
+            "codemode",
+            { code: "return (await tools.tidal.booklet({})).documents[0].text;" },
+            { toolCallId: "tc-booklet" },
+          ),
+        ).toMatchObject({ data: { value: "Side A, track 3" } });
+      approvalsSeen.splice(1);
+
       expect(runtime.binding.tools.map((tool) => tool.name)).toContain("ask_to_buy");
       const code = `return await tools.tidal.delete_playlist({ id: "pl-1" });`;
       expect(
         await runtime.binding.invoke("codemode", { code }, { toolCallId: "tc-more" }),
       ).toMatchObject({ kind: "untrusted" });
-      expect(approvalsSeen).toEqual(["now_playing", "cover", "delete_playlist"]);
+      expect(approvalsSeen).toEqual(["now_playing", "delete_playlist"]);
     } finally {
       await runtime.close();
     }

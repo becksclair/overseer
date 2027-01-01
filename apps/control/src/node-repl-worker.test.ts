@@ -347,14 +347,15 @@ describe("pictures", () => {
   test("a written copy has the reason in place of the picture, and other results stay", () => {
     const image = { mimeType: "image/png", data: "AAAA", width: 1, height: 1 };
     const data = { text: "42", isError: false, images: [image] };
-    expect(withoutPictures({ kind: "untrusted", source: "node-repl", data }, "Later")).toEqual({
-      kind: "untrusted",
-      source: "node-repl",
-      data: {
-        ...data,
-        images: [{ mimeType: "image/png", width: 1, height: 1, notShown: "Later" }],
-      },
-    });
+    for (const source of ["node-repl", "phone_files", "portable-mcp"])
+      expect(withoutPictures({ kind: "untrusted", source, data }, "Later")).toEqual({
+        kind: "untrusted",
+        source,
+        data: {
+          ...data,
+          images: [{ mimeType: "image/png", width: 1, height: 1, notShown: "Later" }],
+        },
+      });
     const other = { kind: "untrusted", source: "fastmail", data };
     expect(withoutPictures(other, "Later")).toBe(other);
   });

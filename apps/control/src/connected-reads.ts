@@ -227,7 +227,8 @@ export function connectedReads(
         return result({
           // Only what was opened here can be shown as a picture, and an answer can name a field so itself.
           ...(isPlain && !("images" in shown) ? shown : { result: shown }),
-          ...(images && { images }),
+          // They came with the first part.
+          ...(images && !request.offset && { images }),
           answerVersion: versionOf(answer.data),
         });
       } catch (error) {

@@ -161,6 +161,8 @@ test("she gets the picture beside the answer, whatever the app calls its own fie
     images,
   });
   expect((await fixture(() => own)()).data).toMatchObject({ result: own });
+  const next = await fixture(() => ["a", "b"], false, undefined, images)({ ...request, offset: 1 });
+  expect(next.data).not.toHaveProperty("images");
 });
 
 test("a failed read reports sign-in, an outage or the app's own outside words", async () => {

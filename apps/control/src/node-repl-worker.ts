@@ -317,14 +317,16 @@ function shownText(text: string, secrets: readonly string[]): string {
 /** What someone needs who gives a run a session and frees it again. */
 export type NodeReplSessions = Pick<NodeReplWorkerPool, "bind" | "endTurn" | "closeSession">;
 
-/** A tool result as it can be written down. If it is of a session, `reason` replaces its pictures. */
+const WITH_PICTURES: ReadonlySet<unknown> = new Set(["node-repl", "phone_files", "portable-mcp"]);
+
+/** A tool result as it can be written down. `reason` replaces the pictures that were opened in it. */
 export function withoutPictures(result: unknown, reason: string): unknown {
-  if (!isPlainRecord(result) || result.source !== "node-repl" || !isPlainRecord(result.data))
+  if (!isPlainRecord(result) || !WITH_PICTURES.has(result.source) || !isPlainRecord(result.data))
     return result;
-  const { images } = result.data as Partial<NodeReplCallData>;
-  if (!images) return result;
-  const described = images.map((image) => {
-    if (!("data" in image)) return image;
+  const { images } = result.data;
+  if (!Array.isArray(images)) return result;
+  const described = images.map((image: unknown) => {
+    if (!isPlainRecord(image) || !("data" in image)) return image;
     const { data: _, ...about } = image;
     return Object.assign(about, { notShown: reason });
   });

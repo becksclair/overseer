@@ -102,6 +102,7 @@ import {
 import type { Reopening } from "./purchase-look.ts";
 import type { PurchaseOrder } from "./purchase-order.ts";
 import { pictureForResult, type ResultPicture } from "./image-fit.ts";
+import { isPlainRecord } from "./node-repl-worker.ts";
 import { readPublicPdf } from "./public-web-pdf.ts";
 import {
   Refused,
@@ -759,6 +760,7 @@ function extractToolFile(content: unknown): Uint8Array | undefined {
  */
 export async function openFiles(content: unknown, signal?: AbortSignal) {
   const images: ResultPicture[] = [];
+  const documents: { uri: unknown; mimeType: string; text: string }[] = [];
   const rest: unknown[] = [];
   for (const block of Array.isArray(content) ? content : []) {
     const { mimeType, blob } =
@@ -778,11 +780,15 @@ export async function openFiles(content: unknown, signal?: AbortSignal) {
             signal ?? AbortSignal.timeout(DEFAULT_CALL_TIMEOUT_MS),
           ).catch(() => "")
         : "";
-    rest.push(
-      text ? { type: "resource", resource: { uri: block.resource.uri, mimeType, text } } : block,
-    );
+    if (!text) {
+      rest.push(block);
+      continue;
+    }
+    const document = { uri: block.resource.uri, mimeType, text };
+    documents.push(document);
+    rest.push({ type: "resource", resource: document });
   }
-  return { images, rest };
+  return { images, documents, rest };
 }
 
 /** Direct readers also get the links and embedded text. Never copy binary blocks into a prompt. */
@@ -1552,7 +1558,7 @@ export class PortableMcpPool {
       /** Return an embedded file. Off by default so its bytes never reach a model. */
       includeFile?: boolean;
       includeResources?: boolean;
-      /** Return the pictures for a model to see. They are never part of the text. */
+      /** Return the pictures for a model to see, never as part of the text, and the text of a PDF. */
       includeImages?: boolean;
       /**
        * A connector identified a pending draft, or something became of one. `isToldOf`: a call from
@@ -2144,11 +2150,12 @@ export class PortableMcpPool {
         options.includeImages && !result.isError
           ? await openFiles(result.content, signal)
           : undefined;
+      const plain = result.structuredContent ?? text;
       const data = options.includeResources
         ? readContent(opened?.rest ?? result.content, result.structuredContent, text)
-        : result.structuredContent !== undefined
-          ? result.structuredContent
-          : text;
+        : opened?.documents.length
+          ? { ...(isPlainRecord(plain) ? plain : { result: plain }), documents: opened.documents }
+          : plain;
       const file = options.includeFile ? extractToolFile(result.content) : undefined;
       return {
         trust: "untrusted",
