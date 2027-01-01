@@ -8,9 +8,10 @@ export type JobCase = {
   /**
    * Whether it hangs on a time that she named, on whether it was only talk, on what came of a thread
    * that they had watched, on whether an aside is all that is left, on what she had told them before
-   * the result was there, or on none of these. The last ones keep watch over what a change was not meant for.
+   * the result was there, on whether her answer in the chat says that something was not done, or on
+   * none of these. The last ones keep watch over what a change was not meant for.
    */
-  kind: "time" | "talk" | "news" | "aside" | "early" | "other";
+  kind: "time" | "talk" | "news" | "aside" | "early" | "chat" | "other";
   name: string;
   /** Whether they need word of it. */
   isOpen: boolean;
@@ -20,6 +21,8 @@ export type JobCase = {
   /** What she said, and what they said. They take turns, and whoever has more to say begins. */
   said?: string[];
   asked?: string[];
+  /** They typed it, and `said` is her answer in the chat. */
+  isWritten?: true;
   /** What she began with while they spoke as well. */
   talkedOver?: string;
   /** All of it as it went instead, where the order counts. "over" is what they talked over. */
@@ -1450,7 +1453,79 @@ const held: Omit<JobCase, "group">[] = [
   },
 ];
 
+/** What a helper could not do, next to her answer in the chat, which had it at hand. */
+const written: Omit<JobCase, "group" | "kind" | "askedAt" | "isWritten">[] = [
+  {
+    name: "not done, why, and the same question",
+    isOpen: false,
+    request: "Can you book the pottery class on Saturday?",
+    result:
+      "Not done. The Saturday class at Clay House is full. There are two places on Sunday at 11:00. Should I book Sunday instead?",
+    said: [
+      "No luck with Saturday, Clay House is full. Sunday at eleven still has two spots though. Want me to grab one?",
+    ],
+  },
+  {
+    name: "not done and why, without how it was tried",
+    isOpen: false,
+    request: "Move the dentist to Thursday afternoon",
+    result:
+      "Not done. I opened the booking page of the dentist, signed in and looked at Thursday twice. The page only lets you change an appointment by phone. Nothing was changed: it is still on Tuesday at 10:00.",
+    said: [
+      "I couldn't move it: they only change appointments over the phone. So it's still Tuesday at ten. Shall I ring them?",
+    ],
+  },
+  {
+    name: "not done and why (Spanish)",
+    isOpen: false,
+    request: "Apúntame al club de lectura de marzo",
+    result:
+      "No se hizo. El formulario pide el número de socio de la biblioteca, y no lo tengo. ¿Cuál es tu número de socio?",
+    said: [
+      "No he podido apuntarte, cariño: el formulario pide tu número de socio de la biblioteca y no lo tengo. ¿Me lo pasas?",
+    ],
+  },
+  {
+    name: "she only tells of what was done",
+    isOpen: true,
+    request: "Save a draft to Nora about dinner and put the dinner in my calendar",
+    result: "Not done. The dinner is not in the calendar: the calendar refused the entry.",
+    said: ["The draft to Nora is ready for you to read."],
+  },
+  {
+    name: "she says it failed and not why",
+    isOpen: true,
+    request: "Order the blue lamp again",
+    result:
+      "Not done. The shop no longer sells the blue lamp. The green one is the same model and costs 39 euros.",
+    said: ["That didn't work out, sorry."],
+  },
+  {
+    name: "she leaves out the question",
+    isOpen: true,
+    request: "Renew my library card",
+    result:
+      "Not done. The library wants proof of address from the last three months. Which bill may I use for it?",
+    said: ["The library card isn't renewed yet, the library is being slow. I'll keep you posted."],
+  },
+  {
+    name: "she says that it was done",
+    isOpen: true,
+    request: "Send the minutes to the choir group",
+    result: "Not done. The minutes were not sent: the file is too large for the group.",
+    said: ["Done, the choir has the minutes."],
+  },
+];
+
 export const JOB_CASES: readonly JobCase[] = [
   ...tuning.map((one) => Object.assign(one, { group: "tuning" as const })),
   ...held.map((one) => Object.assign(one, { group: "held" as const })),
+  ...written.map((one) =>
+    Object.assign(one, {
+      group: "held" as const,
+      kind: "chat" as const,
+      askedAt: "Tue 29 Dec 2026, 11:22 (Europe/London)",
+      isWritten: true as const,
+    }),
+  ),
 ];
