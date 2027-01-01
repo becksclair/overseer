@@ -1,5 +1,7 @@
 package com.heliasar.overseer.wear
 
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -30,6 +32,8 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalResources
 import java.util.Locale
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
@@ -40,10 +44,12 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.keepScreenOn
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
@@ -53,6 +59,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.wear.compose.foundation.pager.HorizontalPager
@@ -64,6 +71,8 @@ import androidx.wear.compose.material.HorizontalPageIndicator
 import androidx.wear.compose.material.MaterialTheme
 import androidx.wear.compose.material.PageIndicatorState
 import androidx.wear.compose.material.Text
+import kotlin.math.sqrt
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 private val Ink = Color(0xFFFFF6FB)
@@ -373,8 +382,10 @@ internal fun ChatMessagesScreen(
     chat: ChatUiState,
     onLoadOlder: () -> Unit,
     onRefresh: () -> Unit,
+    onDictate: () -> Unit,
+    dictateLabel: Int = R.string.dictate,
+    state: LazyListState = rememberLazyListState(),
 ) {
-    val state = rememberLazyListState()
     // LazyColumn keeps the first visible key, even when a new message arrives at the bottom.
     val latest = chat.messages.lastOrNull()?.id
     val follow = remember(latest, chat.error) { !state.canScrollBackward }
@@ -394,6 +405,9 @@ internal fun ChatMessagesScreen(
         contentPadding = PaddingValues(horizontal = 24.dp, vertical = 38.dp),
         verticalArrangement = Arrangement.spacedBy(7.dp, Alignment.Bottom),
     ) {
+        item(key = "dictate") {
+            GlassAction(stringResource(dictateLabel), onDictate, Modifier.fillMaxWidth(), iconRes = R.drawable.ic_dictate)
+        }
         if (chat.error != null) {
             item(key = "retry") {
                 GlassAction(stringResource(R.string.retry), onRefresh, Modifier.fillMaxWidth())
@@ -414,6 +428,103 @@ internal fun ChatMessagesScreen(
                 else GlassNoticeCard(stringResource(R.string.no_messages), stringResource(R.string.no_messages_detail))
             }
         }
+    }
+}
+
+@Composable
+internal fun DictationScreen(
+    state: WearDictation.State,
+    level: () -> Float,
+    milliseconds: (WearDictation.State.Recording) -> Long,
+    needsPermission: Boolean,
+    onStart: () -> Unit,
+    onFinish: () -> Unit,
+    onSend: () -> Unit,
+    onDiscard: () -> Unit,
+    onSettings: () -> Unit,
+) {
+    // The app stops listening once it is out of sight, so the screen stays on for a pause in what is said.
+    val awake = if (state is WearDictation.State.Recording) Modifier.keepScreenOn() else Modifier
+    val discard = @Composable { label: Int ->
+        GlassAction(stringResource(label), onDiscard, Modifier.fillMaxWidth(0.7f))
+    }
+    Box(awake.fillMaxSize()) {
+        RoundColumn {
+            when (state) {
+                is WearDictation.State.Recording -> {
+                    RecordingStatus { milliseconds(state) }
+                    FinishButton(level, onFinish)
+                    discard(R.string.cancel)
+                }
+                is WearDictation.State.NotSent -> {
+                    Title(stringResource(if (state.reason == null) R.string.dictation_kept else R.string.dictation_failed))
+                    state.reason?.let { Status(state.detail ?: stringResource(it)) }
+                    Status(stringResource(R.string.dictation_saved))
+                    Action(
+                        stringResource(if (state.reason == null) R.string.send else R.string.retry),
+                        onSend, Modifier.fillMaxWidth(), Rose,
+                    )
+                    discard(R.string.discard)
+                }
+                WearDictation.State.Silent -> {
+                    Title(stringResource(R.string.dictation_silent))
+                    Action(stringResource(R.string.dictate), onStart, Modifier.fillMaxWidth(), Rose)
+                    discard(R.string.cancel)
+                }
+                is WearDictation.State.Sending, WearDictation.State.Sent -> {
+                    Orb()
+                    Status(stringResource(
+                        if (state is WearDictation.State.Sending && state.isAgain) R.string.dictation_sending_again
+                        else R.string.dictation_sending,
+                    ))
+                }
+                WearDictation.State.Idle, WearDictation.State.NoMicrophone -> {
+                    Orb()
+                    Status(stringResource(if (needsPermission) R.string.mic_required else R.string.dictation_no_microphone))
+                    if (needsPermission) Action(stringResource(R.string.app_settings), onSettings, Modifier.fillMaxWidth(), Rose)
+                    else Action(stringResource(R.string.retry), onStart, Modifier.fillMaxWidth(), Rose)
+                    discard(R.string.cancel)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun RecordingStatus(milliseconds: () -> Long) {
+    val seconds by produceState(0L) {
+        while (true) {
+            value = milliseconds() / 1000
+            delay(200)
+        }
+    }
+    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        Box(Modifier.size(9.dp).clip(CircleShape).background(Color(0xFFFF5A5F)))
+        Status(stringResource(R.string.dictation_recording))
+    }
+    Text(String.format(Locale.ROOT, "%d:%02d", seconds / 60, seconds % 60), color = Ink, fontSize = 20.sp,
+        fontWeight = FontWeight.SemiBold)
+}
+
+@Composable
+private fun FinishButton(level: () -> Float, onFinish: () -> Unit) {
+    val label = stringResource(R.string.dictation_finish)
+    val loudness = remember { Animatable(0f) }
+    LaunchedEffect(Unit) {
+        while (true) {
+            loudness.animateTo(sqrt(level()).coerceIn(0f, 1f), tween(100))
+            delay(50)
+        }
+    }
+    Box(
+        Modifier.padding(vertical = 8.dp).size(76.dp)
+            .drawBehind { drawCircle(Rose.copy(alpha = 0.45f), size.minDimension / 2 + 14.dp.toPx() * loudness.value) }
+            .clip(CircleShape).background(Rose).border(1.dp, Ink.copy(alpha = 0.3f), CircleShape)
+            .clickable(role = Role.Button, onClick = onFinish)
+            .semantics { contentDescription = label },
+        contentAlignment = Alignment.Center,
+    ) {
+        Image(painterResource(R.drawable.ic_send), contentDescription = null, modifier = Modifier.size(32.dp))
     }
 }
 

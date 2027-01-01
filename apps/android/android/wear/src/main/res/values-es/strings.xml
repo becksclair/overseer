@@ -16,6 +16,7 @@
     <string name="mic_required">Permite el acceso al micrófono para hablar desde el reloj.</string>
     <string name="app_settings">Abrir ajustes</string>
     <string name="messages">Mensajes</string>
+    <string name="messages_short">Chat</string>
     <string name="loading_messages">Cargando mensajes…</string>
     <string name="no_messages">Sin mensajes</string>
     <string name="no_messages_detail">Los mensajes de esta conversación aparecerán aquí.</string>
@@ -26,4 +27,20 @@
     <string name="update_channel">Actualizaciones</string>
     <string name="update_ready">Actualización lista</string>
     <string name="update_confirm">Toca para instalar la nueva versión.</string>
+    <string name="dictate">Dictar</string>
+    <string name="dictation_recording">Grabando</string>
+    <string name="dictation_finish">Terminar y enviar</string>
+    <string name="cancel">Cancelar</string>
+    <string name="dictation_sending">Enviando…</string>
+    <string name="dictation_sending_again">Sigo intentando enviarlo…</string>
+    <string name="dictation_kept">Aún sin enviar</string>
+    <string name="dictation_failed">No se ha enviado</string>
+    <string name="send">Enviar</string>
+    <string name="discard">Descartar</string>
+    <string name="dictation_saved">La grabación está guardada.</string>
+    <string name="dictation_silent">No se ha oído nada</string>
+    <string name="dictation_no_microphone">El micrófono no está disponible.</string>
+    <string name="dictation_offline">Tu teléfono no puede conectar con Overseer.</string>
+    <string name="dictation_busy">Termina antes la llamada en el teléfono.</string>
+    <string name="dictation_no_text">No se ha podido pasar la grabación a texto.</string>
 </resources>

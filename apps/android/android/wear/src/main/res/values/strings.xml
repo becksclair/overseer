@@ -16,6 +16,7 @@
     <string name="mic_required">Allow microphone access to speak on your watch.</string>
     <string name="app_settings">Open settings</string>
     <string name="messages">Messages</string>
+    <string name="messages_short">Chat</string>
     <string name="loading_messages">Loading messages…</string>
     <string name="no_messages">No messages yet</string>
     <string name="no_messages_detail">Messages from this conversation will appear here.</string>
@@ -26,4 +27,20 @@
     <string name="update_channel">Updates</string>
     <string name="update_ready">Update ready</string>
     <string name="update_confirm">Tap to install the new version.</string>
+    <string name="dictate">Dictate</string>
+    <string name="dictation_recording">Recording</string>
+    <string name="dictation_finish">Finish and send</string>
+    <string name="cancel">Cancel</string>
+    <string name="dictation_sending">Sending…</string>
+    <string name="dictation_sending_again">Still trying to send…</string>
+    <string name="dictation_kept">Not sent yet</string>
+    <string name="dictation_failed">Not sent</string>
+    <string name="send">Send</string>
+    <string name="discard">Discard</string>
+    <string name="dictation_saved">Your recording is saved.</string>
+    <string name="dictation_silent">Nothing heard</string>
+    <string name="dictation_no_microphone">The microphone is not available.</string>
+    <string name="dictation_offline">Your phone cannot reach Overseer.</string>
+    <string name="dictation_busy">Finish the call on your phone first.</string>
+    <string name="dictation_no_text">The recording could not be turned into text.</string>
 </resources>

@@ -156,6 +156,13 @@
             </intent-filter>
         </service>
 
+        <service android:name=".WearDictationService" android:exported="true">
+            <intent-filter>
+                <action android:name="com.google.android.gms.wearable.CHANNEL_EVENT" />
+                <data android:scheme="wear" android:host="*" android:pathPrefix="/overseer/wear/v1/dictation/" />
+            </intent-filter>
+        </service>
+
         <receiver
             android:name=".PhoneTexts$Arrival"
             android:exported="true"

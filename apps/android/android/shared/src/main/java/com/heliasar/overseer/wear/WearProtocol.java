@@ -13,6 +13,8 @@ public final class WearProtocol {
     public static final String ANALYSIS_MODE = BASE + "analysis_mode";
     public static final String PERSONA = BASE + "persona";
     public static final String CONVERSATION = BASE + "conversation";
+    /** Watch to phone: a channel with a recording. Its name, length in ms and size follow in the path. */
+    public static final String DICTATION = BASE + "dictation/";
     /** Phone to watch: which app version it has and how an update is going. */
     public static final String WATCH = BASE + "watch";
     /** Phone to watch: turn wireless debugging "on" or "off", for an update that Bluetooth cannot install. */

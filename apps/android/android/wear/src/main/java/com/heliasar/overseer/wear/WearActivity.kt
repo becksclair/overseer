@@ -15,9 +15,9 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
@@ -29,6 +29,10 @@ import org.json.JSONObject
 
 class WearActivity : ComponentActivity() {
     private val preferences by lazy { getSharedPreferences("wear-permissions", MODE_PRIVATE) }
+    /** Of the assistant, kept for a start without the phone. */
+    private var language: String?
+        get() = preferences.getString("language", null)
+        set(value) = preferences.edit().putString("language", value).apply()
     private var persona by mutableStateOf<WearPhone.Persona?>(null)
     private var call by mutableStateOf<WearCallService.State?>(null)
     private var connectionError by mutableStateOf<String?>(null)
@@ -47,9 +51,18 @@ class WearActivity : ComponentActivity() {
     private val checkUpdates = Runnable { loadMessages() }
 
     private val assistantLaunch = WearAssistantLaunchState()
-    private var returnToPrimaryPageToken by mutableIntStateOf(0)
-    private var returningToPrimaryPage = false
+    /** The page that a launch or a sent message asks for, until it shows. */
+    private class PageRequest(val page: Int)
+    private var pageRequest by mutableStateOf<PageRequest?>(null)
     private var resumed = false
+
+    private lateinit var dictation: WearDictation
+    /** Until the activity is in front, which the microphone needs. */
+    private var shortcut: WearShortcut? = null
+    private var dictating by mutableStateOf(false)
+    /** Asked for on the watch face, so that is where cancelling leads back to. */
+    private var dictatingFromFace = false
+    private val microphone = registerForActivityResult(ActivityResultContracts.RequestPermission()) {}
 
     private var permissionTarget: WearPhone.Persona? = null
     private val permissions = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
@@ -70,6 +83,7 @@ class WearActivity : ComponentActivity() {
             if (!update.error.isNullOrBlank()) notice = update.error
             if (wasCalling) refresh()
         } else {
+            stopDictating()
             assistantLaunch.clear()
             notice = null
             persona = update.persona
@@ -78,38 +92,59 @@ class WearActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        dictation = dictations(this)
+        dictating = dictation.state != WearDictation.State.Idle
         handleLaunchIntent(intent, recreatedFromSavedState = savedInstanceState != null)
         setContent {
             val state = call
             val active = state != null && state.phase != WearCallService.Phase.IDLE
             val assistant = persona
-            val pagerState = rememberPagerState(pageCount = { 2 })
+            val pagerState = rememberPagerState(initialPage = pageRequest?.page ?: 0, pageCount = { 2 })
+            val messagesState = rememberLazyListState()
             val scope = rememberCoroutineScope()
 
-            val resetToken = returnToPrimaryPageToken
-            LaunchedEffect(resetToken) {
-                if (resetToken > 0) {
-                    try {
-                        if (pagerState.currentPage != 0) {
-                            pagerState.scrollToPage(0)
-                        }
-                    } finally {
-                        if (returnToPrimaryPageToken == resetToken) {
-                            returningToPrimaryPage = false
-                        }
+            val request = pageRequest
+            LaunchedEffect(request) {
+                if (request == null) return@LaunchedEffect
+                if (request.page == 1) messagesState.requestScrollToItem(0)
+                pagerState.scrollToPage(request.page)
+                if (pageRequest === request) pageRequest = null
+            }
+            LaunchedEffect(dictation.state) {
+                when (dictation.state) {
+                    WearDictation.State.Sent -> {
+                        dictation.discard()
+                        if (dictating) pageRequest = PageRequest(1)
+                        dictating = false
+                        // The phone was out of reach when the app opened, and no longer is.
+                        if (persona == null) refresh()
                     }
+                    is WearDictation.State.NotSent -> dictating = true
+                    else -> Unit
                 }
             }
 
             BackHandler(enabled = pagerState.currentPage > 0) {
                 scope.launch { pagerState.animateScrollToPage(0) }
             }
-            WatchSurface(analysisMode = active && state.analysisMode, language = assistant?.language) {
+            BackHandler(enabled = dictating, onBack = ::leaveDictation)
+            WatchSurface(analysisMode = active && state.analysisMode, language = assistant?.language ?: language) {
                 when {
+                    dictating -> DictationScreen(
+                        dictation.state,
+                        level = dictation::level,
+                        milliseconds = dictation::milliseconds,
+                        needsPermission = !hasPermission(Manifest.permission.RECORD_AUDIO),
+                        onStart = dictation::start,
+                        onFinish = dictation::finish,
+                        onSend = dictation::send,
+                        onDiscard = { dictation.discard(); leaveDictation() },
+                        onSettings = ::openSettings,
+                    )
                     assistant != null -> WatchPager(
                         pagerState = pagerState,
                         onPageChanged = { page ->
-                            if (returningToPrimaryPage && page != 0) return@WatchPager
+                            if (pageRequest.let { it != null && it.page != page }) return@WatchPager
                             viewingMessages = page == 1
                             if (viewingMessages) {
                                 assistantLaunch.clear()
@@ -127,10 +162,7 @@ class WearActivity : ComponentActivity() {
                                 ReadyScreen(
                                     assistant.name, notice, showPermissionSettings,
                                     onStart = ::requestCall,
-                                    onSettings = {
-                                        startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
-                                            Uri.fromParts("package", packageName, null)))
-                                    },
+                                    onSettings = ::openSettings,
                                     onOpenMessages = openMessages,
                                 )
                             }
@@ -140,6 +172,10 @@ class WearActivity : ComponentActivity() {
                                 assistant.name, chatState,
                                 onLoadOlder = { loadMessages(older = true) },
                                 onRefresh = { loadMessages() },
+                                onDictate = { dictate(fromFace = false) },
+                                dictateLabel = if (dictation.state is WearDictation.State.NotSent)
+                                    R.string.dictation_kept else R.string.dictate,
+                                state = messagesState,
                             )
                         },
                     )
@@ -159,6 +195,9 @@ class WearActivity : ComponentActivity() {
 
     override fun onStart() {
         super.onStart()
+        WearDictation.isShown = true
+        WearDictationService.clearNotice(this)
+        if (dictation.state is WearDictation.State.NotSent) dictating = true
         WearCallService.observe(callListener)
         if (call?.phase == WearCallService.Phase.IDLE && !loading) refresh()
         else if (viewingMessages) main.post(checkUpdates)
@@ -176,6 +215,15 @@ class WearActivity : ComponentActivity() {
             refresh()
         }
         maybeStartAssistantCall(requireLifecycleResumed = false)
+        val asked = shortcut
+        shortcut = null
+        if (asked == WearShortcut.DICTATE) dictate(fromFace = true)
+        else if (asked == WearShortcut.MESSAGES) {
+            stopDictating()
+            pageRequest = PageRequest(1)
+        // The owner just allowed the microphone.
+        } else if (dictating && dictation.state == WearDictation.State.Idle &&
+            hasPermission(Manifest.permission.RECORD_AUDIO)) dictation.start()
     }
 
     override fun onPause() {
@@ -186,13 +234,45 @@ class WearActivity : ComponentActivity() {
 
     override fun onStop() {
         assistantLaunch.clear()
-        returningToPrimaryPage = false
+        pageRequest = null
+        // Nobody sees any more that it listens. What was said stays.
+        dictation.interrupt()
+        WearDictation.isShown = false
         WearCallService.removeListener(callListener)
         loading = false
         requestGeneration++
         stopReading()
         super.onStop()
     }
+
+    private fun dictate(fromFace: Boolean) {
+        if (call?.phase != WearCallService.Phase.IDLE) {
+            pageRequest = PageRequest(0)
+            return
+        }
+        dictatingFromFace = fromFace
+        dictating = true
+        viewingMessages = false
+        main.removeCallbacks(checkUpdates)
+        if (hasPermission(Manifest.permission.RECORD_AUDIO)) dictation.start()
+        else microphone.launch(Manifest.permission.RECORD_AUDIO)
+    }
+
+    /** Something else takes the screen. */
+    private fun stopDictating() {
+        dictation.interrupt()
+        dictating = false
+    }
+
+    /** Going back from a running recording asks first what to do with it. */
+    private fun leaveDictation() {
+        if (dictation.state is WearDictation.State.Recording) return dictation.interrupt()
+        if (dictatingFromFace) finish()
+        dictating = false
+    }
+
+    private fun openSettings() = startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+        Uri.fromParts("package", packageName, null)))
 
     private fun refresh() {
         if (loading) return
@@ -206,6 +286,7 @@ class WearActivity : ComponentActivity() {
             if (task.isSuccessful) {
                 if (persona?.nodeId != task.result.nodeId) resetChat()
                 persona = task.result
+                language = task.result.language
                 if (viewingMessages) loadMessages()
             } else {
                 persona = null
@@ -305,10 +386,11 @@ class WearActivity : ComponentActivity() {
         )
         if (accepted && (verifiedHandoff || WearAssistantHandoff.isDirectActivityAssistAuthorized(this))) {
             viewingMessages = false
-            returningToPrimaryPage = true
-            returnToPrimaryPageToken++
+            stopDictating()
+            pageRequest = PageRequest(0)
         }
-        if (isHandoff || WearAssistantLaunchState.isAssistantAction(action)) {
+        shortcut = WearShortcut.from(action, fromHistory, recreatedFromSavedState)
+        if (isHandoff || shortcut != null || WearAssistantLaunchState.isAssistantAction(action)) {
             setIntent(Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER))
         } else if (intent != null) {
             setIntent(intent)
@@ -349,7 +431,10 @@ class WearActivity : ComponentActivity() {
         internal var conversation: (Context, String, JSONObject) -> Task<JSONObject> = WearPhone::conversation
         internal var callStarter: (Context, WearPhone.Persona) -> Unit = WearCallService::start
 
+        internal var dictations: (Context) -> WearDictation = WearDictation::get
+
         internal fun resetTestHooks() {
+            dictations = WearDictation::get
             connect = WearPhone::connect
             conversation = WearPhone::conversation
             callStarter = WearCallService::start

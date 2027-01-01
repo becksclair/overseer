@@ -16,6 +16,7 @@
     <string name="mic_required">Consenti l’accesso al microfono per parlare dall’orologio.</string>
     <string name="app_settings">Apri impostazioni</string>
     <string name="messages">Messaggi</string>
+    <string name="messages_short">Chat</string>
     <string name="loading_messages">Caricamento…</string>
     <string name="no_messages">Nessun messaggio</string>
     <string name="no_messages_detail">I messaggi di questa conversazione appariranno qui.</string>
@@ -26,4 +27,20 @@
     <string name="update_channel">Aggiornamenti</string>
     <string name="update_ready">Aggiornamento pronto</string>
     <string name="update_confirm">Tocca per installare la nuova versione.</string>
+    <string name="dictate">Detta</string>
+    <string name="dictation_recording">Registrazione</string>
+    <string name="dictation_finish">Termina e invia</string>
+    <string name="cancel">Annulla</string>
+    <string name="dictation_sending">Invio…</string>
+    <string name="dictation_sending_again">Sto ancora provando a inviare…</string>
+    <string name="dictation_kept">Non ancora inviato</string>
+    <string name="dictation_failed">Non inviato</string>
+    <string name="send">Invia</string>
+    <string name="discard">Elimina</string>
+    <string name="dictation_saved">La registrazione è salvata.</string>
+    <string name="dictation_silent">Non si è sentito nulla</string>
+    <string name="dictation_no_microphone">Il microfono non è disponibile.</string>
+    <string name="dictation_offline">Il telefono non riesce a raggiungere Overseer.</string>
+    <string name="dictation_busy">Termina prima la chiamata sul telefono.</string>
+    <string name="dictation_no_text">Impossibile trascrivere la registrazione.</string>
 </resources>
