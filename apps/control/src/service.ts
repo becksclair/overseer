@@ -91,6 +91,7 @@ import {
   SessionAuthorizationError,
   type CommandOutcome,
   type EventDraft,
+  type TaskDispatch,
   requestTitle,
 } from "./ledger.ts";
 import { CallCalendarInbox } from "./call-calendar-inbox.ts";
@@ -2660,13 +2661,13 @@ export function createControlService(options: ControlServiceOptions = {}) {
   /**
    * Whether the app that asked was also the last to have the conversation. What a request may read
    * and do by itself needs this: a reconnect of that app keeps it, and a takeover by another one
-   * suspends it. No app asked for what an event began, so any of the owner's can come and go.
+   * suspends it. What no app sent leaves that open, so any of the owner's can come and go.
    */
   const heldByAsker = (expected: DaemonToolScope) => {
     const now = currentDispatchScope(expected);
     return (
       now !== undefined &&
-      (now.ownerId === expected.ownerId || ledger.isStartedByEvent(expected.dispatchId))
+      (now.ownerId === expected.ownerId || ledger.cameFromNoApp(expected.dispatchId))
     );
   };
   /**
@@ -3678,6 +3679,15 @@ export function createControlService(options: ControlServiceOptions = {}) {
     const addresses = new WebAddresses();
     webAddressesBySession.set(sessionId, { generation, addresses, onPhone });
     return addresses;
+  }
+  /** She may open the addresses that the owner wrote in a request. */
+  function ownerTyped({
+    sessionId,
+    lane,
+    instruction,
+  }: Pick<TaskDispatch, "sessionId" | "lane" | "instruction">): void {
+    const { threadGeneration = 1 } = ledger.operatorGeneration(sessionId, lane) ?? {};
+    webAddressesOf(sessionId, threadGeneration).typed(instruction);
   }
   /** Refuses a connection that would take a session from an app that is still using it. */
   function assertMayTake(socket: ServerWebSocket<SocketData>, sessionId: string): void {
@@ -8701,12 +8711,12 @@ export function createControlService(options: ControlServiceOptions = {}) {
               ...(copies && { copies }),
             },
           );
-          if (command.type === "TaskSteer") {
-            const lane = ledger.laneOf(command.commandId);
-            const { threadGeneration = 1 } =
-              ledger.operatorGeneration(command.sessionId, lane) ?? {};
-            webAddressesOf(command.sessionId, threadGeneration).typed(command.payload.instruction);
-          }
+          if (command.type === "TaskSteer")
+            ownerTyped({
+              sessionId: command.sessionId,
+              lane: ledger.laneOf(command.commandId),
+              instruction: command.payload.instruction,
+            });
           socket.send(
             JSON.stringify({
               type: "command",
@@ -8932,6 +8942,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
     server,
     ledger,
     followSettings,
+    ownerTyped,
     conversationDeviceContext,
     connectedCallDevice,
     messageApprovalScreen,

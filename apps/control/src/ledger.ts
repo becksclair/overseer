@@ -164,6 +164,7 @@ import { moveToMainConversation, restoreShownWork } from "./conversation-move.ts
 import { settleRecapReads } from "./kept-out-recaps.ts";
 import {
   ASKED_BY_CALLER,
+  CAME_FROM_NO_APP,
   STARTED_BY_EVENT,
   createConversationTables,
   EVENT_TASK,
@@ -5820,12 +5821,12 @@ export class Ledger {
     );
   }
 
-  /** Whether events of connected apps started this, and not the owner. */
-  isStartedByEvent(commandId: string): boolean {
+  /** Whether no app sent this request, as with an event or a message of the owner on WhatsApp. */
+  cameFromNoApp(commandId: string): boolean {
     return (
       this.database
         .query(
-          `SELECT 1 FROM command_receipts receipt WHERE command_id = ? AND ${STARTED_BY_EVENT("receipt")}`,
+          `SELECT 1 FROM command_receipts receipt WHERE command_id = ? AND ${CAME_FROM_NO_APP("receipt")}`,
         )
         .get(commandId) !== null
     );
@@ -5848,8 +5849,8 @@ export class Ledger {
 
   /**
    * The connection that a request of the owner came in on, typed or spoken, while the same kind of
-   * device still has the session. A release or a handoff since then ends it for good. An event of an
-   * app came in on none of them, so it does not matter which of their devices has the session.
+   * device still has the session. A release or a handoff since then ends it for good. What no app
+   * sent came in on none of them, so it does not matter which of their devices has the session.
    */
   ownerRequestEpoch(
     sessionId: string,
@@ -5863,12 +5864,12 @@ export class Ledger {
         JOIN command_receipts receipt ON receipt.command_id = dispatch.command_id
         JOIN session_events accepted ON accepted.event_id = 'accepted:' || dispatch.command_id
         WHERE dispatch.command_id = ?2 AND dispatch.session_id = ?1
-          AND (${STARTED_BY_EVENT("receipt")} OR receipt.envelope_json ->> '$.source' IN (?3, 'openai'))
+          AND (${CAME_FROM_NO_APP("receipt")} OR receipt.envelope_json ->> '$.source' IN (?3, 'openai'))
           -- What was picked on the desktop is only looked up while that app is connected.
           AND COALESCE(receipt.envelope_json ->> '$.requiresWindowSelection',
             receipt.envelope_json ->> '$.requiresDriveSelection',
             receipt.envelope_json ->> '$.requiresContactSelection') IS NULL
-          AND (${STARTED_BY_EVENT("receipt")} OR NOT EXISTS (
+          AND (${CAME_FROM_NO_APP("receipt")} OR NOT EXISTS (
             SELECT 1 FROM session_events INDEXED BY session_events_type
             WHERE session_id = ?1 AND event_type IN ('SessionReady', 'SessionOwnerChanged')
               AND sequence > accepted.sequence

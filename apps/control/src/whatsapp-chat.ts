@@ -1,0 +1,376 @@
+/**
+ * The owner can write to her own WhatsApp number. That is a request like one that they type in an
+ * app, and what she says to it goes back to that chat as well. Each answer waits here from its event
+ * until WhatsApp has it, so a restart neither loses it nor sends it twice.
+ */
+import { MAX_ATTACHMENT_FILES } from "@overseer/protocol";
+import { z } from "zod";
+import type { Ledger } from "./ledger.ts";
+import { projectSessionChatMessages } from "./ledger-projections.ts";
+import type { PortableMcpPool } from "./portable-mcp-pool.ts";
+import { TEMPORARY, type WhatsAppAudioReader } from "./whatsapp-audio.ts";
+import { messageLabel, type WhatsAppMessage, whatsappServer } from "./whatsapp-awareness.ts";
+
+const KEPT_MS = 30 * 86_400_000;
+const RETRY_DELAYS_MS = [1_000, 5_000, 30_000, 2 * 60_000, 10 * 60_000];
+/** What the connector takes in one message. */
+const LONGEST = 4_000;
+
+const draft = z.object({
+  proposal_id: z.string().min(1),
+  proof: z.string().min(1).optional(),
+  state: z.string(),
+});
+type Draft = { proposal_id: string; proof: string };
+const failure = z.object({ error: z.string() });
+
+export type WhatsAppTurn = {
+  taskId: string;
+  sessionId: string;
+  account: string;
+  chatId: string;
+  /** The message that the owner sent last. */
+  messageId: string;
+  /** What she is told of it beside the words of the owner. */
+  note: string;
+};
+type Answer = {
+  eventId: string;
+  sessionId: string;
+  sequence: number;
+  begun: number;
+  account: string;
+  chatId: string;
+  messageId: string;
+  part: number;
+  draft: string | null;
+};
+
+/** WhatsApp refuses characters that nobody sees, and messages that are too long for it. */
+export function whatsappParts(text: string): string[] {
+  let left = text.replace(/(?![\n\t])[\p{Cc}\p{Cf}\u034F\u115F\u1160\u3164\uFFA0]/gu, "").trim();
+  const parts: string[] = [];
+  while (left) {
+    const most = [...left].slice(0, LONGEST).join("");
+    const end =
+      most === left
+        ? left.length
+        : (["\n\n", "\n", " "].map((gap) => most.lastIndexOf(gap)).find((at) => at > 0) ??
+          most.length);
+    parts.push(left.slice(0, end).trimEnd());
+    left = left.slice(end).trimStart();
+  }
+  return parts;
+}
+
+/** How long a request waits for its files. What takes longer she can still read by herself. */
+const FILES_MS = 20_000;
+
+/** What a message without words is called. */
+const label = (message: WhatsAppMessage) =>
+  messageLabel(message).replace(/^./u, (first) => first.toUpperCase());
+
+/** The words and files of what the owner sent there, and what she has to know of it beside them. */
+export async function readOwnersMessages(
+  messages: readonly WhatsAppMessage[],
+  {
+    account,
+    before,
+    files,
+    upload,
+  }: {
+    account: string;
+    /** What she wrote there since their last message that the conversation does not have. */
+    before: readonly string[];
+    files: Pick<WhatsAppAudioReader, "file" | "transcript"> | undefined;
+    upload: (bytes: Uint8Array<ArrayBuffer>, filename: string) => Promise<{ id: string }>;
+  },
+) {
+  const late = Promise.withResolvers<undefined>();
+  const timer = setTimeout(late.resolve, FILES_MS);
+  let room = MAX_ATTACHMENT_FILES;
+  const read = await Promise.all(
+    messages.map(async (message) => {
+      const { attachment, kind } = message;
+      const words = message.text || message.transcript?.text;
+      const isVoice = attachment?.voice_note === true;
+      if (!attachment?.id || (isVoice && words)) return { message, words };
+      const ref = { attachmentId: attachment.id, account };
+      const name = attachment.filename ?? kind;
+      const load = async () => {
+        if (!files || (!isVoice && room-- <= 0)) return;
+        return isVoice
+          ? { transcript: await files.transcript(ref) }
+          : { file: (await upload(new Uint8Array(await files.file(ref)), name)).id };
+      };
+      const found = await Promise.race([load(), late.promise]).catch(() => undefined);
+      return {
+        message,
+        words: words || found?.transcript,
+        file: found?.file,
+        missing: found ? undefined : { kind: name, attachment_id: attachment.id },
+      };
+    }),
+  ).finally(() => clearTimeout(timer));
+
+  const quoted = messages.flatMap(({ quote, text }) =>
+    quote ? [{ theirs: text, answers: quote.text, isYours: quote.from_me === true }] : [],
+  );
+  const missing = read.flatMap(({ missing: file }) => file ?? []);
+  const isSpoken = messages.some(({ attachment }) => attachment?.voice_note);
+  const note = [
+    `The owner wrote this to your own number on WhatsApp, where your account is "${account}". What you answer is sent to them in that chat and stands in the app too, so it needs no draft. WhatsApp shows *bold*, _italics_, lists and plain links, but no other Markdown. Files and cards that you show are only in the app.`,
+    isSpoken && "They spoke it in a voice note, which was written down by a model.",
+    before.length > 0 &&
+      `You had written this there since their last message: ${JSON.stringify(before)}`,
+    quoted.length > 0 && `They answered these messages: ${JSON.stringify(quoted)}`,
+    missing.length > 0 &&
+      `These files of theirs could not be given to you here. Read them with get_attachment: ${JSON.stringify(missing)}`,
+  ]
+    .filter(Boolean)
+    .join("\n\n");
+  return {
+    instruction:
+      read.flatMap(({ words }) => words ?? []).join("\n\n") ||
+      read.map(({ message }) => label(message)).join("\n\n"),
+    attachmentIds: read.flatMap(({ file }) => file ?? []),
+    note,
+  };
+}
+
+export class WhatsAppChat {
+  readonly #closing = new AbortController();
+  #timer: ReturnType<typeof setTimeout> | undefined;
+  #failures = 0;
+  #isSending = false;
+  #hasMore = false;
+
+  constructor(
+    private readonly ledger: Ledger,
+    private readonly options: {
+      call: PortableMcpPool["callTool"];
+      enabled: () => boolean;
+      /** The owner has an answer of hers in WhatsApp now. */
+      onSent: () => void;
+      onError: (error: unknown) => void;
+    },
+  ) {
+    ledger.database.exec(`
+      CREATE TABLE IF NOT EXISTS whatsapp_turns (
+        task_id TEXT PRIMARY KEY, session_id TEXT NOT NULL, begun INTEGER NOT NULL,
+        account TEXT NOT NULL, chat_id TEXT NOT NULL, message_id TEXT NOT NULL,
+        note TEXT NOT NULL, created_ms INTEGER NOT NULL
+      ) STRICT;
+      CREATE TABLE IF NOT EXISTS whatsapp_answers (
+        event_id TEXT PRIMARY KEY, session_id TEXT NOT NULL, sequence INTEGER NOT NULL,
+        begun INTEGER NOT NULL, account TEXT NOT NULL, chat_id TEXT NOT NULL,
+        message_id TEXT NOT NULL, part INTEGER NOT NULL DEFAULT 0, draft TEXT,
+        state TEXT NOT NULL DEFAULT 'waiting', created_ms INTEGER NOT NULL
+      ) STRICT;
+      CREATE INDEX IF NOT EXISTS whatsapp_answers_event ON whatsapp_answers(session_id, sequence);
+      DELETE FROM whatsapp_turns WHERE created_ms < ${Date.now() - KEPT_MS};
+      DELETE FROM whatsapp_answers WHERE created_ms < ${Date.now() - KEPT_MS};
+    `);
+  }
+
+  /** What a restart or an outage left. */
+  start() {
+    this.#collect();
+    this.send();
+  }
+
+  close() {
+    this.#closing.abort();
+    clearTimeout(this.#timer);
+  }
+
+  /** Belongs in the transaction that takes the message and accepts its request at `begun`. */
+  begin({ taskId, sessionId, account, chatId, messageId, note }: WhatsAppTurn, begun: number) {
+    this.ledger.database
+      .query("INSERT INTO whatsapp_turns VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
+      .run(taskId, sessionId, begun, account, chatId, messageId, note, Date.now());
+  }
+
+  /** What she is told with a request that came in this way, and undefined for any other. */
+  noteFor(taskId: string): string | undefined {
+    return this.ledger.database
+      .query<{ note: string }, [string]>("SELECT note FROM whatsapp_turns WHERE task_id = ?")
+      .get(taskId)?.note;
+  }
+
+  /** Something was added to this request, which can be for the owner. */
+  answered(taskId: string) {
+    if (this.#collect(taskId)) this.send();
+  }
+
+  /** She writes of her own about work that the owner asked for there, in the transaction of that. */
+  follow(event: { eventId: string; sessionId: string; sequence: number }, taskIds: string[]) {
+    const { eventId, sessionId, sequence } = event;
+    return (
+      this.ledger.database
+        .query(`
+          INSERT OR IGNORE INTO whatsapp_answers
+            (event_id, session_id, sequence, begun, account, chat_id, message_id, created_ms)
+          SELECT ?1, ?2, ?3, ?3, account, chat_id, message_id, ?4 FROM whatsapp_turns
+          WHERE task_id IN (SELECT value FROM json_each(?5)) ORDER BY created_ms DESC LIMIT 1
+        `)
+        .run(eventId, sessionId, sequence, Date.now(), JSON.stringify(taskIds)).changes > 0
+    );
+  }
+
+  /** Whether the owner has the words of this event in WhatsApp. */
+  isSent(sessionId: string, sequence: number): boolean {
+    return (
+      this.ledger.database
+        .query(
+          "SELECT 1 FROM whatsapp_answers WHERE session_id = ? AND sequence = ? AND state = 'sent'",
+        )
+        .get(sessionId, sequence) !== null
+    );
+  }
+
+  /** What she wrote in the chat otherwise, as the conversation has only what went there from it. */
+  notAnswers(account: string, chatId: string, texts: readonly string[]): string[] {
+    if (!texts.length) return [];
+    const sent = this.ledger.database
+      .query<Answer, [string, string]>(
+        `${ANSWERS} WHERE account = ? AND chat_id = ? AND state <> 'empty'
+         ORDER BY rowid DESC LIMIT 50`,
+      )
+      .all(account, chatId);
+    const known = new Set(sent.flatMap((answer) => this.#partsOf(answer)));
+    return texts.filter((text) => !known.has(text));
+  }
+
+  /** Finds what the chat of the app shows as hers for the requests that came in this way. */
+  #collect(taskId?: string): boolean {
+    return (
+      this.ledger.database
+        .query(`
+          INSERT OR IGNORE INTO whatsapp_answers
+            (event_id, session_id, sequence, begun, account, chat_id, message_id, created_ms)
+          SELECT e.event_id, t.session_id, e.sequence, t.begun, t.account, t.chat_id, t.message_id, ?1
+          FROM whatsapp_turns t
+          CROSS JOIN session_events e INDEXED BY session_events_task_projection
+          WHERE (?2 IS NULL OR t.task_id = ?2) AND e.session_id = t.session_id
+            AND e.event_type IN ('AssistantTurnFinal', 'TaskDisplay', 'TaskQuestion', 'TaskCompleted')
+            AND json_extract(e.envelope_json, '$.taskId') = t.task_id
+          ORDER BY e.session_id, e.sequence
+        `)
+        .run(Date.now(), taskId ?? null).changes > 0
+    );
+  }
+
+  #partsOf({ sessionId, sequence, begun }: Answer): string[] {
+    const shown = projectSessionChatMessages(
+      this.ledger.database,
+      sessionId,
+      sequence + 1,
+      begun,
+    ).find((message) => message.sequence === sequence);
+    return whatsappParts(shown?.text ?? "");
+  }
+
+  send() {
+    this.#hasMore = this.#isSending;
+    if (this.#isSending || this.#closing.signal.aborted) return;
+    clearTimeout(this.#timer);
+    this.#isSending = true;
+    void this.#sendAll()
+      .then(
+        () => (this.#failures = 0),
+        (error: unknown) => {
+          if (this.#closing.signal.aborted) return;
+          this.options.onError(error);
+          const delay = RETRY_DELAYS_MS[Math.min(this.#failures++, RETRY_DELAYS_MS.length - 1)]!;
+          this.#timer = setTimeout(() => this.send(), delay);
+          this.#timer.unref?.();
+        },
+      )
+      .finally(() => {
+        this.#isSending = false;
+        if (this.#hasMore) this.send();
+      });
+  }
+
+  async #sendAll() {
+    for (;;) {
+      this.#closing.signal.throwIfAborted();
+      const answer = this.ledger.database
+        .query<Answer, []>(`${ANSWERS} WHERE state = 'waiting' ORDER BY rowid LIMIT 1`)
+        .get();
+      if (!answer) return;
+      if (!this.options.enabled()) throw new Error("WhatsApp is turned off in Overseer.");
+      const parts = this.#partsOf(answer);
+      const text = parts[answer.part];
+      if (text === undefined) {
+        this.#save(answer, { state: answer.part ? "sent" : "empty" });
+        this.options.onSent();
+      } else if (await this.#sendPart(answer, text))
+        this.#save(answer, { part: answer.part + 1, draft: null });
+      else {
+        // It may be there or not, so it is never sent again. The app still tells of it.
+        this.#save(answer, { state: "failed" });
+        this.options.onError(new Error("WhatsApp did not take an answer to the owner"));
+      }
+    }
+  }
+
+  /** Whether WhatsApp has taken it. Throws if that is to be asked again. */
+  async #sendPart(answer: Answer, text: string): Promise<boolean> {
+    const { account, chatId, messageId } = answer;
+    let prepared = answer.draft ? (JSON.parse(answer.draft) as Draft) : undefined;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      if (!prepared) {
+        const words = { account, chat_id: chatId, text };
+        let found = await this.#call("prepare_draft", words);
+        // The same words can have gone there a moment ago, and then the connector only points to
+        // them. As a reply to the message that they answer, they are a message of their own.
+        if (found && found.state !== "pending")
+          found = await this.#call("prepare_draft", { ...words, reply_to_message_id: messageId });
+        if (found?.state !== "pending" || !found.proof) return false;
+        prepared = { proposal_id: found.proposal_id, proof: found.proof };
+        this.#save(answer, { draft: JSON.stringify(prepared) });
+      }
+      const { proposal_id, proof } = prepared;
+      // Asked again, this only tells what came of the one send.
+      const sent = await this.#call("confirm_draft", {
+        account,
+        proposal_id,
+        proof,
+        decision: "send",
+      });
+      if (sent?.state === "accepted") return true;
+      if (sent?.state === "sending") throw new Error("WhatsApp is still sending an answer");
+      if (sent?.state !== "expired") return false;
+      // It waited too long and was not sent.
+      prepared = undefined;
+    }
+    return false;
+  }
+
+  async #call(tool: string, args: Record<string, unknown>) {
+    const signal = AbortSignal.any([this.#closing.signal, AbortSignal.timeout(30_000)]);
+    // The owner wrote first, and nobody else gets this.
+    const { isError, data } = await this.options.call(whatsappServer, tool, args, {
+      signal,
+      authorize: () => true,
+    });
+    const answer: unknown = typeof data === "string" && !isError ? JSON.parse(data) : data;
+    if (!isError) return draft.parse(answer);
+    const { error } = failure.safeParse(answer).data ?? {};
+    if (error === undefined || TEMPORARY.has(error))
+      throw new Error(`WhatsApp could not take an answer: ${error ?? "no reason"}`);
+    return undefined;
+  }
+
+  #save({ eventId }: Answer, values: { part?: number; draft?: string | null; state?: string }) {
+    const columns = Object.keys(values);
+    this.ledger.database
+      .query(`UPDATE whatsapp_answers SET ${columns.map((of) => `${of} = ?`)} WHERE event_id = ?`)
+      .run(...Object.values(values), eventId);
+  }
+}
+
+const ANSWERS = `SELECT event_id AS eventId, session_id AS sessionId, sequence, begun, account,
+  chat_id AS chatId, message_id AS messageId, part, draft FROM whatsapp_answers`;

@@ -19,9 +19,8 @@ import { withAlerts } from "./alert-text.ts";
 import { command } from "./brain-driver-fixture.ts";
 import { allCardWaits } from "./card-waits.ts";
 import { DeferredToolRegistry } from "./brain-tool-search.ts";
-import { count, MAC, session, working } from "./chat-lane-fixture.ts";
-import { ConnectorEventDispatcher } from "./connector-event-dispatcher.ts";
-import { dm, friendWrites, now } from "./event-wakes-fixture.ts";
+import { count, MAC, working } from "./chat-lane-fixture.ts";
+import { BURST, dm, friendWrites, now, owner } from "./event-wakes-fixture.ts";
 import { googleCalendarRead } from "./google-calendar-read.ts";
 import { configureObsidianRead } from "./obsidian-read.ts";
 import { everyTool } from "./every-tool-fixture.ts";
@@ -30,98 +29,7 @@ import { NOTHING_TO_ADD } from "./voice-note.ts";
 
 useBrainDaemon();
 
-const BURST = 5_000;
 const NOTHING: Step = { says: NOTHING_TO_ADD };
-
-/** The owner's daemon with an app that she may use without asking, and what comes in from it. */
-async function owner(
-  clock: ReturnType<typeof stoppedClock>,
-  options: Parameters<typeof session>[0] = {},
-) {
-  const { work, begin, typed, onCall, realtime, owner: connect } = await session(options);
-  const { socket } = await clock.through(connect());
-  await clock.through(work.installBrowser());
-  const wakes = () =>
-    work.ledger
-      .replay(MAC, 0)
-      .events.flatMap((event) =>
-        event.type === "TaskAccepted" && event.payload.wake
-          ? [{ ...event.payload.wake, taskId: event.taskId! }]
-          : [],
-      );
-  const ends = () =>
-    work.ledger
-      .replay(MAC, 0)
-      .events.filter(
-        ({ type, taskId }) =>
-          /^Task(Completed|Failed|Cancelled)$/.test(type) &&
-          wakes().some((wake) => wake.taskId === taskId),
-      );
-  const subscribe = (of: { plugin?: string; eventName?: string; arguments?: object } = {}) => {
-    const { plugin = "browser", eventName = "mailbox" } = of;
-    const store = work.ledger.connectorEvents;
-    const { id } = store.prepareSubscription({
-      plugin,
-      server: plugin === "whatsapp-mcp" ? "whatsapp" : plugin,
-      eventName,
-      arguments: { ...of.arguments },
-      callbackToken: crypto.randomUUID(),
-      callbackUrl: "https://overseer.example.test/",
-      secret: "whsec_synthetic",
-      ttlMs: 86_400_000,
-    });
-    store.activateSubscription(id, { remoteSubscriptionId: id, refreshBeforeMs: Date.now() * 2 });
-    return id;
-  };
-  /** The app calls, once more for each try that it thinks has failed. */
-  const deliver = async (subscriptionId: string, id: string, data: object) => {
-    const store = work.ledger.connectorEvents;
-    const { runtime } = work;
-    const dispatcher = new ConnectorEventDispatcher({
-      store,
-      // Whatever there is to read, she reads herself.
-      pool: undefined as never,
-      watchRules: runtime.watchRules,
-      whatsappActivity: runtime.whatsappActivity,
-      wakes: runtime.eventWakes,
-      transientRetryBaseMs: 10,
-    });
-    onCleanup(() => dispatcher.close());
-    const { eventName } = store.getSubscription(subscriptionId)!;
-    const { duplicate, receipt } = store.recordReceipt({
-      subscriptionId,
-      webhookId: id,
-      eventId: id,
-      payload: { eventId: id, name: eventName, timestamp: now(), data },
-    });
-    if (duplicate) return;
-    await clock.through(
-      dispatcher.dispatchReceipt(receipt, store.getSubscription(subscriptionId)!),
-    );
-    await clock.until(() => store.listPendingReceipts().length === 0);
-  };
-  /** Lets the burst end and waits for the turns that have begun by then. */
-  const settle = async (turns: number) => {
-    await clock.pass(BURST);
-    await clock.until(() => ends().length >= turns);
-    await clock.pass(1_000);
-    expect(ends()).toHaveLength(turns);
-  };
-  return {
-    work,
-    begin,
-    typed,
-    onCall,
-    realtime,
-    connect,
-    socket,
-    wakes,
-    ends,
-    subscribe,
-    deliver,
-    settle,
-  };
-}
 
 const run = (tools: OperatorToolBinding, code: string) =>
   tools.invoke("codemode", { code }, { toolCallId: crypto.randomUUID() });

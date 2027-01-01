@@ -34,7 +34,8 @@ export class ObjectiveReplies {
 
   take(update: WhatsAppUpdate, priority: boolean, expires: number) {
     const { whatsappMessage: incoming, chatKey, key, time } = update;
-    if (!incoming || !chatKey || !this.enabled()) return false;
+    // Goals write from the owner's own account.
+    if (!incoming || incoming.account || !chatKey || !this.enabled()) return false;
     const { database, objectives } = this.ledger;
     if (database.query("SELECT 1 FROM objective_receipts WHERE receipt_id=?").get(key)) return true;
     const candidates = database
