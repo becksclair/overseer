@@ -17,6 +17,28 @@ An event begins an ordinary turn in the owner's conversation, with the tools and
 
 Only the two WhatsApp subscriptions are created by themselves. For any other plugin, ask Kate to subscribe once it is installed and connected. She has `list_connector_events` and `subscribe_connector_event`. The daemon renews the subscription from then on.
 
+## Two WhatsApp accounts
+
+The connector can serve two accounts for the owner: `own`, which is the default, and `kate` with a number for Kate herself. Without the second one no call, card or title names an account.
+
+With both, Kate reads either. She writes to the owner from `kate` and to other people from `own`, unless the owner asks otherwise. A card for a message names the account that it goes from, and its confirmation goes through the same one.
+
+What the owner writes from their own number to hers is a request like one typed in the app. It joins the same conversation and has the same authority, and the app shows it. Her answer goes out in that chat. The connector says who is on the other side with `peer_account` in the row of a chat. It is read anew for each message, and names or phone numbers decide nothing. What the two write to each other also arrives in `own`, where it wakes nobody.
+
+### Setting up the second account
+
+1. Update the daemon and the apps. An older app refuses a card or an inbox entry that names an account.
+2. Link the number in the connector as the account `kate` of the same person, and restart the connector.
+3. Refresh the plugin in Overseer, so that its tools and events offer `account`.
+4. Ask Kate to subscribe to `whatsapp.chat_activity` of `whatsapp-mcp/whatsapp` with the arguments `{"account":"kate","include_groups":true}`, and to `whatsapp.send_failed` with `{"account":"kate"}`. Give neither any instructions. Leave the two subscriptions that exist as they are. They are those of `own`.
+
+### What the chat with her number can carry
+
+- **From the owner:** text, replies, photos, files and voice notes. A voice note comes as its transcript. Up to five files of at most 10 MiB each come with a message, and Kate is told of any other, which she can read with the connector's tools.
+- **From Kate:** text. Pictures, pages, cards and questions with choices show in the app. A failed request notifies there too.
+- **Not covered:** groups that have both numbers, and edits, reactions and deletions. [Persistent objectives](adr/0006-persistent-objectives.md) write from `own`.
+- If the connector cannot say who is on the other side, the message is handled as an ordinary event. The next one is looked at anew.
+
 ## WhatsApp during a call
 
 With a working events origin and the enabled `whatsapp-mcp/whatsapp` plugin, Overseer registers `whatsapp.chat_activity` and `whatsapp.send_failed` once. It retries initial failures and respects existing filters, pauses and subsequent removals. Changing the server identity requires a new subscription. A custom instruction or pointer-only subscription retains the generic connector path.
