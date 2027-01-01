@@ -330,7 +330,7 @@ test("a message is read in the voice that its own conversation has on calls", as
       ["marta", "senda", ""],
       ["halo", "halo", "British"],
       ["stale", KATE_VOICE, "American"],
-      ["accent", "marin", "Stored accent"],
+      ["accent", "marin", "American"],
     ] as const
   ).entries()) {
     const response = read({

@@ -1035,6 +1035,7 @@ describe("Wave 1 phone end-to-end integration", () => {
         expect(created.persona.effectiveLiveInstructions).toContain(PHONE_VOICE.placed.en);
         expect(created.persona.effectiveLiveInstructions).not.toContain(PHONE_VOICE.incoming.en);
         expect(created.persona.effectiveLiveInstructions).not.toContain(PASSPHRASE);
+        expect(created.persona.effectiveLiveInstructions).toContain("General American");
 
         const work = fixture.runtime.externalPhoneOperatorContext(sessionId);
         expect(work).toContain(PHONE_WORK.placed);
