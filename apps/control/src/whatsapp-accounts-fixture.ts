@@ -106,7 +106,7 @@ export function whatsappConnector(accounts: readonly string[] = ["own", "kate"])
     return { proposal_id: id, proof: `proof of ${id}`, state, sent: state === "accepted" };
   }
 
-  function confirm(args: Record<string, unknown>) {
+  function confirm(args: Record<string, unknown>, broken?: string) {
     const account = accountFor(args);
     const id = args.proposal_id as string;
     const draft = drafts.get(id);
@@ -114,7 +114,7 @@ export function whatsappConnector(accounts: readonly string[] = ["own", "kate"])
       return { error: "not_found", message: "This call sent nothing." };
     // Before an approval the owner's rules show the message, and a draft that is settled has none.
     if (draft.state !== "pending") throw new Error("The plugin has no message to show the owner");
-    if (fault?.("confirm_draft", args) === "offline") {
+    if (broken === "offline") {
       draft.state = "cancelled";
       return { error: "send_unavailable", message: "This call sent nothing." };
     }
@@ -181,7 +181,10 @@ export function whatsappConnector(accounts: readonly string[] = ["own", "kate"])
         if (broken === "unreachable") throw new Error("WhatsApp cannot be reached");
         const data = {
           ...labelled(accountFor(args)),
-          ...{ prepare_draft: prepare, confirm_draft: confirm, get_proposal: look }[tool]!(args),
+          ...{ prepare_draft: prepare, confirm_draft: confirm, get_proposal: look }[tool]!(
+            args,
+            broken,
+          ),
         };
         if (broken === "lost") throw new Error("The connection broke before the answer");
         return {
