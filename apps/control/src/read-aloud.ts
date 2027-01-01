@@ -205,7 +205,8 @@ class Clip {
     })
       .then(
         () => {
-          add(encoder.flush());
+          // A translation can have nothing that is said, like a table.
+          if (this.audio.length) add(encoder.flush());
           this.done = true;
         },
         (error: unknown) => {
@@ -269,8 +270,11 @@ class Clip {
   }
 }
 
-/** One time that somebody listens to a message. It has no clip once it was stopped. */
-type Reading = { clip?: Clip; usedAt: number };
+/**
+ * One time that somebody listens to a message. It has no clip once it was stopped, and the app can
+ * still get the rest of the translation.
+ */
+type Reading = { clip?: Clip; translation?: Translation | undefined; usedAt: number };
 
 /**
  * Reads messages aloud, and keeps each reading to play it again. They hold private words, so they
@@ -341,17 +345,18 @@ export function createReadings(generate: GenerateReadAloud, translate?: Translat
   }
 
   function end(id: string) {
-    const clip = readings.get(id)?.clip;
+    const { clip, translation = clip?.translation } = readings.get(id) ?? {};
     // Also one that is not known yet: its first request may still be on the way.
-    readings.set(id, { usedAt: Date.now() });
+    readings.set(id, { translation, usedAt: Date.now() });
     // Others may still listen to the same words.
     if (clip?.listeners.delete(id) && !clip.listeners.size) clip.stop(new ReadingGone());
-    return clip?.translation;
+    return translation;
   }
 
-  /** The voice has ended, and what the app shows of the translation still gets its end. */
+  /** The voice has ended, and what the app shows of the translation goes on growing. */
   async function restOf(translation: Translation, from: number) {
-    await until(() => translation.isOver, translation.changes);
+    const isMore = () => translation.text.length - from >= LEAST_CHARACTERS;
+    await until(() => translation.isOver || isMore(), translation.changes);
     if (translation.error !== undefined) throw translation.error;
     return translation.after(from);
   }
@@ -361,7 +366,9 @@ export function createReadings(generate: GenerateReadAloud, translate?: Translat
       const { reading: id, text, verbatim, from: place, translated, stop } = request;
       const from = place === "start" ? 0 : place;
       const spoken = readAloudText(text, { verbatim });
-      if (!spoken.text) throw new NothingToRead();
+      // A translation is also there to be looked at, for example a table.
+      const isEmpty = voice.language ? !withoutApparition(text) : !spoken.text;
+      if (isEmpty) throw new NothingToRead();
       if (stop) {
         const shown = end(id);
         const translation = shown && translated ? await restOf(shown, translated) : undefined;

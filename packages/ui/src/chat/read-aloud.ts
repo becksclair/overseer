@@ -149,6 +149,8 @@ const bytesOf = (base64: string) => Uint8Array.from(atob(base64), (char) => char
 export class MessageReader {
   #state: ReadingState | undefined;
   #translation: Translation | undefined;
+  /** How often a translation was put away. One that is still on its way then is not shown either. */
+  #hidden = 0;
   #sound: Sound | undefined;
   #resume: (() => void) | undefined;
   readonly #listeners = new Set<() => void>();
@@ -182,6 +184,7 @@ export class MessageReader {
 
   /** It stays after the reading, until the owner puts it away. */
   hideTranslation() {
+    this.#hidden += 1;
     if (this.#translation) this.#show(undefined);
   }
 
@@ -199,17 +202,31 @@ export class MessageReader {
     };
     let translated = "";
     let isTranslated = !message.translator;
-    /** What this reading shows. Once the owner puts it away, no more of it is shown. */
-    let shown: Translation | undefined;
+    if (message.translator) {
+      const { rowId, translator, isWhole: isKept } = this.#translation ?? {};
+      // The same one again only brings its voice.
+      if (!isKept || rowId !== message.rowId || translator?.id !== message.translator.id)
+        this.hideTranslation();
+    }
+    const hidden = this.#hidden;
     const show = ({ translation }: ReadAloudChunk) => {
       const { translator, rowId } = message;
       if (!translation || !translator || isTranslated) return;
       translated += translation.text;
       isTranslated = translation.done;
-      if (!translated || this.#translation !== shown) return;
-      const key = shown?.id ?? crypto.randomUUID();
-      shown = { id: key, rowId, translator, text: translated, isWhole: isTranslated };
-      this.#show(shown);
+      if (!translated || this.#hidden !== hidden) return;
+      const key = this.#translation?.id ?? crypto.randomUUID();
+      this.#show({ id: key, rowId, translator, text: translated, isWhole: isTranslated });
+    };
+    /** Ends the voice, so that nobody pays for what nobody hears. What is shown still gets its end. */
+    const end = async (): Promise<void> => {
+      const isCut = Boolean(translated) && !isTranslated;
+      const place = { from, translated: translated.length, stop: true };
+      const rest = await this.#ask(id, message, place);
+      if (!isCut) return;
+      if (!rest.translation) throw new Error("The rest of the translation is gone");
+      show(rest);
+      if (!isTranslated && this.#hidden === hidden) return end();
     };
     const sound: Sound = {
       stop: () => {
@@ -218,24 +235,12 @@ export class MessageReader {
         goOn();
         this.#set(undefined);
         if (isWhole) return;
-        // Nobody has to pay for what nobody hears. But what is shown is shown to its end.
-        const isCut = Boolean(translated) && !isTranslated;
-        this.#ask(id, message, { from, translated: translated.length, stop: true })
-          .then((rest) => isCut && show(rest))
-          .catch(() => {})
-          .then(() => {
-            if (isCut && !isTranslated && this.#translation === shown) this.hideTranslation();
-          });
+        end().catch(() => {
+          if (translated && !isTranslated && this.#hidden === hidden) this.hideTranslation();
+        });
       },
     };
     takeOver(sound);
-    if (message.translator) {
-      const { rowId, translator, isWhole: isKept } = this.#translation ?? {};
-      // The same one again only brings its voice.
-      if (isKept && rowId === message.rowId && translator?.id === message.translator.id)
-        shown = this.#translation;
-      else this.hideTranslation();
-    }
     const stream = new Stream();
     const { audio } = stream;
     this.#sound = sound;
@@ -317,6 +322,8 @@ export class MessageReader {
           .then(() => stream.seconds >= START_SECONDS && play())
           .catch(cannotPlay);
       }
+      // All of a translation can be there to look at, like a table.
+      if (isWhole && !from && isCurrent()) sound.stop();
     })()
       .catch((error: unknown) => {
         problem =

@@ -499,20 +499,43 @@ test("stopping the voice keeps the translation, and gets what is missing of it",
   const stop = await next(3);
   expect(stop).toMatchObject({ stop: true, translated: 11 });
   expect(reader.translation()!.isWhole).toBe(false);
-  stop.answer(words("alle otto.", true));
+  // A long one takes more than one answer.
+  stop.answer(words("alle "));
+  const more = await next(4);
+  expect(more).toMatchObject({ stop: true, translated: 16 });
+  more.answer(words("otto.", true));
   await until(() => reader.translation()!.isWhole, "the rest");
   expect(reader.translation()!.text).toBe("Ci vediamo alle otto.");
 
   // One that the owner put away does not come back.
   reader.hideTranslation();
   reader.start(inItalian);
-  asked[3]!.answer(words("Ci vediamo "));
-  await next(5);
-  reader.hideTranslation();
-  asked[4]!.answer(words("alle otto.", true, part(0, 60)));
+  asked[4]!.answer(words("Ci vediamo "));
   await next(6);
+  reader.hideTranslation();
+  asked[5]!.answer(words("alle otto.", true, part(0, 60)));
+  await next(7);
   expect(reader.translation()).toBeUndefined();
   expect(phase(reader)).toBe("playing");
+});
+
+test("a translation that is still on its way when the chat is left does not appear", async () => {
+  const { reader, asked, next } = daemon();
+  reader.start(inItalian);
+  reader.hideTranslation();
+  asked[0]!.answer(words("Ci vediamo alle otto.", true, part(0, 60)));
+  await next(2);
+  expect(reader.translation()).toBeUndefined();
+  expect(phase(reader)).not.toBe("failed");
+});
+
+test("a translation with nothing to say ends by itself and stays on the screen", async () => {
+  const { reader, asked } = daemon();
+  reader.start(inItalian);
+  asked[0]!.answer(words("| Lunedì | 9:20 |\n| --- | --- |", true, part(0, 0, true)));
+  await until(() => !reader.read(), "the end");
+  expect(reader.translation()!.isWhole).toBe(true);
+  expect(asked).toHaveLength(1);
 });
 
 test("a voice that fails leaves the whole translation, and is tried again under the same one", async () => {

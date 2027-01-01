@@ -354,12 +354,18 @@ test("a stop while it is being translated ends the voice, and what is shown gets
   const stop = { ...more, reading: "two", translated: opening.length, stop: true };
   const stopped = reader.read(stop, RENATA);
   expect(readings[1]!.signal.aborted).toBe(true);
-  asked[0]!.say("porta le chiavi.");
+  // It goes on growing, for as long as it takes.
+  const middle = "e porta le chiavi della casa al mare, ";
+  asked[0]!.say(`${middle}mi `);
+  expect((await stopped).translation).toEqual({ text: `${middle}mi `, done: false });
+  const text = `${opening}${middle}mi `;
+  const rest = reader.read({ ...stop, translated: text.length }, RENATA);
+  asked[0]!.say("servono.");
   asked[0]!.end();
-  expect((await stopped).translation).toEqual({ text: "porta le chiavi.", done: true });
+  expect((await rest).translation).toEqual({ text: "servono.", done: true });
 
   const third = reader.read({ ...ask, reading: "three" }, RENATA);
-  expect((await third).translation).toEqual({ text: `${opening}porta le chiavi.`, done: true });
+  expect((await third).translation).toEqual({ text: `${text}servono.`, done: true });
   expect(translate).toHaveBeenCalledTimes(1);
   await reader.close();
 });
@@ -383,6 +389,31 @@ test("a voice that fails still hands out the whole translation, and trying again
   await reader.read({ ...ask, reading: "two" }, RENATA);
   expect(generate).toHaveBeenCalledTimes(2);
   expect(translate).toHaveBeenCalledTimes(1);
+  await reader.close();
+});
+
+test("a table is translated to be looked at, and has nothing to say", async () => {
+  const { translate, asked } = translator();
+  const said: string[] = [];
+  const reader = createReadings(async ({ text }) => {
+    for await (const part of text) said.push(part);
+  }, translate);
+  const text = "| Monday | 9:20 |\n| --- | --- |";
+  const italian = "| Lunedì | 9:20 |\n| --- | --- |";
+  expect(await failure(reader.read({ ...ask, text }, VOICE))).toBeInstanceOf(NothingToRead);
+
+  const request = { ...ask, reading: "two", text };
+  const first = reader.read(request, RENATA);
+  asked[0]!.say(italian);
+  asked[0]!.end();
+  const translated = (await first).translation!.text.length;
+  expect(translated).toBe(italian.length);
+  expect(await reader.read({ ...request, from: 0, translated }, RENATA)).toMatchObject({
+    audio: "",
+    done: true,
+    leftOut: true,
+  });
+  expect(said).toEqual([]);
   await reader.close();
 });
 

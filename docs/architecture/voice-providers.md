@@ -94,9 +94,10 @@ compared with the translation, not with the original.
 
 A translation that fails or breaks off is an error (`424`). The app removes the part that it shows, and
 the original is never read in its place. A voice that fails hands out the rest of the translation first.
-A stop ends only the voice: if the app shows some of the translation already, the answer to the stop
-brings the rest. Translations have the same lifetime as the clips, a day in memory, and apart from them.
-So trying the voice again, or playing it once more, translates nothing.
+A stop ends only the voice: if the app shows some of the translation already, it goes on asking, with
+`stop`, until it has the rest. What has nothing to say, such as a table alone, is only shown.
+Translations have the same lifetime as the clips, a day in memory, and apart from them. So trying the
+voice again, or playing it once more, translates nothing.
 
 The daemon offers this as `translated_reading` in the settings capabilities, to apps that ask with
 `translatedReading=1`. Without it an app shows only **Read aloud**.

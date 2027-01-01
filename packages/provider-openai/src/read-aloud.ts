@@ -397,14 +397,20 @@ function inAdvance(make: (emit: Emit) => Promise<void>) {
 
 /** The pieces of a text, each as soon as all of it is there. */
 async function* piecesOf(text: string | AsyncIterable<string>) {
-  let most = typeof text === "string" ? PIECE_BYTES : FIRST_PIECE_BYTES;
+  let isFirst = typeof text !== "string";
   let rest = "";
   for await (const part of typeof text === "string" ? [text] : text) {
-    const pieces = splitText(rest + part, most);
+    rest += part;
+    if (isFirst) {
+      const [first, more] = splitText(rest, FIRST_PIECE_BYTES);
+      if (more === undefined) continue;
+      yield first!;
+      rest = rest.slice(first!.length);
+      isFirst = false;
+    }
+    const pieces = splitText(rest, PIECE_BYTES);
     rest = pieces.pop()!;
-    if (!pieces.length) continue;
     yield* pieces;
-    most = PIECE_BYTES;
   }
   yield rest;
 }

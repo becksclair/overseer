@@ -575,6 +575,27 @@ test("a text that is still being written is read from its first sentences on", a
   expect(pieces.join(" ")).toBe(text.trim());
 });
 
+test("only the first piece of a text that comes at once is short", async () => {
+  const live = provider((session) => say(session, session.text));
+  const text = "A wall runs past the house. ".repeat(60);
+  async function* write() {
+    yield text;
+  }
+  await read(live.url, { text: write() }).done;
+  const pieces = live.texts();
+  expect(pieces.join(" ")).toBe(text.trim());
+  expect(pieces[0]!.length).toBeLessThanOrEqual(300);
+  expect(pieces[1]!.length).toBeGreaterThan(600);
+  expect(pieces).toHaveLength(3);
+});
+
+test("a text without any words opens no session", async () => {
+  const live = provider((session) => say(session, session.text));
+  const nothing = new Blob([]).stream().pipeThrough(new TextDecoderStream());
+  await read(live.url, { text: nothing }).done;
+  expect(live.received).toHaveLength(0);
+});
+
 test("where the writing of a text fails, what came before is read and the failure is told", async () => {
   const live = provider((session) => say(session, session.text));
   const broken = new Error("broken off");
