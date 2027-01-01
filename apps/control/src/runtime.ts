@@ -13898,10 +13898,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                   ) {
                     const lockedName = effectivePersona.displayName;
                     return {
-                      effectiveLiveInstructions: buildOwnerLockedVerificationPrompt({
-                        locale,
-                        assistantName: lockedName,
-                      }),
+                      effectiveLiveInstructions: [
+                        buildOwnerLockedVerificationPrompt({ locale, assistantName: lockedName }),
+                        ...accentOf(effectivePersona, voice),
+                      ].join("\n\n"),
                       assistantName: lockedName,
                       voice,
                       language: locale,
