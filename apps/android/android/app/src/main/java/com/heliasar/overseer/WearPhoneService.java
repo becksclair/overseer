@@ -17,6 +17,7 @@ import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CancellationException;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
@@ -51,7 +52,7 @@ public final class WearPhoneService extends WearableListenerService {
     private static final String CALLS = "/v1/openai/calls";
     // Access to the bootstrap socket and retries is serialized on io.
     private static Bootstrap control;
-    private static String monitored;
+    static volatile String monitored;
     private static volatile String negotiatingSession;
 
     static boolean negotiating(String session) { return session.equals(negotiatingSession); }
@@ -164,6 +165,73 @@ public final class WearPhoneService extends WearableListenerService {
             }
             return bytes(response);
         });
+    }
+
+    /** Sends what the watch recorded, as the device that this phone is enrolled as. */
+    static WearDictation dictation(Context c) throws Exception {
+        Context app = c.getApplicationContext();
+        if (!SecureCredentialPlugin.hasStoredEnrollment(app))
+            throw new WristError("Enroll Overseer on your phone first.");
+        var device = SecureCredentialPlugin.config(app);
+        return new WearDictation(new WearDictation.Daemon() {
+            @Override public String transcribe(byte[] audio, double seconds) throws Exception {
+                return SecureCredentialPlugin.transcribe(device, audio, "audio/mp4", seconds).getString("text");
+            }
+            @Override public JSONObject leg() throws Exception { return Network.CONVERSATION.leg(device); }
+            @Override public boolean deliver(JSONObject leg, String commandId, WearDictation.Frame frame) throws Exception {
+                // In turn with the calls of the watch, which need the same connection.
+                try {
+                    return Network.IO.submit(() -> deliverMessage(app, device, leg, commandId, frame)).get();
+                } catch (ExecutionException failure) {
+                    if (failure.getCause() instanceof Exception cause) throw cause;
+                    throw failure;
+                }
+            }
+        }, new WearDictation.Store() {
+            @Override public JSONObject read() throws JSONException {
+                String saved = prefs(app).getString("dictation", null);
+                return saved == null ? null : new JSONObject(saved);
+            }
+            @Override public void write(JSONObject state) throws IOException {
+                if (!prefs(app).edit().putString("dictation", state.toString()).commit())
+                    throw new IOException("Could not save the dictation");
+            }
+        });
+    }
+
+    static boolean deliverMessage(Context c, SecureCredentialPlugin.DeviceConfig device, JSONObject leg,
+                                  String commandId, WearDictation.Frame frame) throws Exception {
+        String session = leg.getString("sessionId");
+        if (binding(c) != null) {
+            // It can be left over from a call that this process does not know about.
+            recover(c);
+            throw new PhoneBusy();
+        }
+        try {
+            negotiatingSession = session;
+            if (!SecureCredentialPlugin.pauseForWatch(session)) throw new PhoneBusy();
+            MessageSocket message = new MessageSocket(leg, commandId, frame);
+            WebSocket socket = Network.HTTP.newWebSocket(controlRequest(device).build(), message);
+            try {
+                return message.taken.get(20, TimeUnit.SECONDS);
+            } finally {
+                socket.close(1000, null);
+            }
+        } finally {
+            negotiatingSession = null;
+            SecureCredentialPlugin.resumeAfterWatch();
+        }
+    }
+
+    /** A code that the watch has words for, or the words themselves. */
+    static JSONObject dictationProblem(Exception error) throws JSONException {
+        if (error instanceof PhoneBusy) return new JSONObject().put("state", "BUSY");
+        // These need the owner. Anything else can pass, so the watch tries again.
+        if (error instanceof WristError || (error instanceof SecureCredentialPlugin.HttpStatusException status
+            && status.code >= 400 && status.code < 500 && status.code != 408 && status.code != 429))
+            return new JSONObject().put("error", problem(error));
+        // The daemon answered without a text.
+        return new JSONObject().put("state", error instanceof JSONException ? "UNHEARD" : "OFFLINE");
     }
 
     static String problem(Exception error) {
@@ -390,6 +458,64 @@ public final class WearPhoneService extends WearableListenerService {
         WristError(String message) { super(message); }
     }
 
+    /** A call has the connection, here or on the watch. */
+    static final class PhoneBusy extends IOException {}
+
+    private static Request.Builder controlRequest(SecureCredentialPlugin.DeviceConfig device) throws IOException {
+        return new Request.Builder().url(SecureCredentialPlugin.endpointFor(device, "/v1/control"))
+            .header("Authorization", "Bearer " + device.credential());
+    }
+
+    /** Connects to a session for one command, as the phone app does when it is open. */
+    private static final class MessageSocket extends WebSocketListener {
+        final CompletableFuture<Boolean> taken = new CompletableFuture<>();
+        private final JSONObject leg;
+        private final String commandId;
+        private final WearDictation.Frame frame;
+        private int epoch;
+
+        MessageSocket(JSONObject leg, String commandId, WearDictation.Frame frame) {
+            this.leg = leg;
+            this.commandId = commandId;
+            this.frame = frame;
+        }
+
+        @Override public void onOpen(WebSocket ws, Response response) {
+            try {
+                ws.send(WearDictation.bootstrap(leg, android.os.Build.MODEL).toString());
+            } catch (JSONException invalid) {
+                taken.completeExceptionally(invalid);
+            }
+        }
+
+        @Override public void onMessage(WebSocket ws, String text) {
+            try {
+                JSONObject message = new JSONObject(text);
+                switch (message.optString("type")) {
+                    case "session" -> epoch = message.getInt("connectionEpoch");
+                    case "event" -> {
+                        JSONObject event = message.getJSONObject("event");
+                        if (epoch > 0 && !message.optBoolean("replay") && "SessionReady".equals(event.optString("type"))
+                            && epoch == event.getInt("connectionEpoch")) ws.send(frame.at(epoch).toString());
+                    }
+                    case "command", "error" -> {
+                        Boolean answer = WearDictation.answer(message, commandId);
+                        if (answer != null) taken.complete(answer);
+                    }
+                }
+            } catch (Exception failure) {
+                taken.completeExceptionally(failure);
+            }
+        }
+
+        @Override public void onClosing(WebSocket ws, int code, String reason) { ws.close(1000, null); }
+        @Override public void onClosed(WebSocket ws, int code, String reason) { lost(null); }
+        @Override public void onFailure(WebSocket ws, Throwable error, Response response) { lost(error); }
+        private void lost(Throwable cause) {
+            taken.completeExceptionally(new IOException("The connection ended before the answer", cause));
+        }
+    }
+
     private static final class Bootstrap extends WebSocketListener {
         private final Context context;
         private final SecureCredentialPlugin.DeviceConfig device;
@@ -415,9 +541,7 @@ public final class WearPhoneService extends WearableListenerService {
         }
 
         int establish() throws Exception {
-            Request request = new Request.Builder().url(SecureCredentialPlugin.endpointFor(device, "/v1/control"))
-                .header("Authorization", "Bearer " + device.credential())
-                .header("X-Overseer-OpenAI-Dcid", "4").build();
+            Request request = controlRequest(device).header("X-Overseer-OpenAI-Dcid", "4").build();
             socket = Network.HTTP.newWebSocket(request, this);
             if (!gate.await(10, TimeUnit.SECONDS) || !ready)
                 throw new WristError("Could not start the call on your phone.");

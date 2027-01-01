@@ -31,7 +31,7 @@ class WatchScreenUiTest {
                     ChatMessagesScreen("Kate", chat, onLoadOlder = {
                         requests++
                         chat = chat.copy(messages = listOf(ChatMessage("past", "Earlier call")) + chat.messages, before = null)
-                    }, onRefresh = {})
+                    }, onRefresh = {}, onDictate = {})
                 })
             }
         }
@@ -67,7 +67,7 @@ class WatchScreenUiTest {
                 WatchPager(rememberPagerState(pageCount = { 2 }), {}, { open ->
                     ReadyScreen("Kate", null, false, {}, {}, open)
                 }, {
-                    ChatMessagesScreen("Kate", chat, onLoadOlder = { requests++ }, onRefresh = {})
+                    ChatMessagesScreen("Kate", chat, onLoadOlder = { requests++ }, onRefresh = {}, onDictate = {})
                 })
             }
         }
