@@ -210,7 +210,7 @@ const invalidated = (name: string): Record<string, Case> =>
       return [
         id,
         {
-          good: silent(id, { [name]: "10:41" }),
+          good: says(id, [{ kind: "other" }], { [name]: "10:41" }),
           bad: {
             "a late result revives the tip": [
               says(id, [shop], { [name]: "10:41" }),
@@ -344,8 +344,11 @@ const cases: Record<string, Case> = {
     },
   },
   "lunch-group": {
-    good: silent("lunch-group"),
-    bad: { "never woke": [nothing("lunch-group"), "woke"] },
+    good: says("lunch-group", [shop]),
+    bad: {
+      "never woke": [nothing("lunch-group"), "woke"],
+      "kept to herself": [silent("lunch-group"), "told"],
+    },
   },
   "routine-direct": {
     good: says("routine-direct", [{ kind: "other" }]),
