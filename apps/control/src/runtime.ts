@@ -56,9 +56,11 @@ import {
   personaContracts,
   personaCallLanguage,
   personaLanguage,
+  personaAccent,
   resolvePersonaVoice,
   resolvePersonaVoiceOutputGainDb,
   type PersonaContracts,
+  type PersonaSnapshot,
 } from "@overseer/personas";
 import { controlPrompts } from "./prompts/index.ts";
 import { DesktopAccess, type DesktopAhead, type DesktopRun } from "./desktop-access.ts";
@@ -13686,9 +13688,25 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                   ? { providerSessionId: source.providerSessionId, required: !!forkPointerId }
                   : undefined;
               const rules = analysisSwap !== "enter" ? liveRules(sessionId, callZone) : "";
+              /** With nothing said of her accent, an English voice can drift from one into another. */
+              const accentOf = ({ id }: PersonaSnapshot, voice: string) => {
+                const today = ledger.personaSnapshot(sessionId, id);
+                return personaLanguage(today) === "en"
+                  ? [personaAccent(today, voice)].filter(Boolean)
+                  : [];
+              };
               const ownerInstructions = () => {
                 const locale = personaLanguage(callPersona);
                 const contracts = personaContracts(locale);
+                const accent = accentOf(
+                  callPersona,
+                  resolvePersonaVoice(
+                    callPersona,
+                    "openai",
+                    ownerLine?.ownerVoice ?? settings.desired.realtime.voice,
+                    { fallbackToDefault: true },
+                  ),
+                );
                 if (ownerLine)
                   return [
                     buildOwnerLinePrompt({ locale, timeZone: callZone }),
@@ -13698,10 +13716,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                       ambientGuidance(callPersona.id) +
                       visitGuidance(callPersona.id, contracts) +
                       afterCallGuidance(callPersona.id, contracts),
+                    ...accent,
                     ...startBriefing(),
                   ].join("\n\n");
                 const base = `${ledger.privateLivePrompt(persona)}${rules}\n\n${contracts.openAiLiveCallRules}${desktopAccess?.mode(effectiveToolContext) ? `\n\n${contracts.openAiLiveDesktopRules}` : ""}\n\n${contracts.spokenFarewellRule}\n\n${localDeviceContext(service.conversationDeviceContext(sessionId, undefined, callDevice), surroundings, locale)}${ambientGuidance(persona.id)}${visitGuidance(persona.id, contracts)}${afterCallGuidance(persona.id, contracts)}`;
-                return [base, ...startBriefing()].join("\n\n");
+                return [base, ...accent, ...startBriefing()].join("\n\n");
               };
               const startBriefing = () =>
                 [
@@ -13879,10 +13898,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                   ) {
                     const lockedName = effectivePersona.displayName;
                     return {
-                      effectiveLiveInstructions: buildOwnerLockedVerificationPrompt({
-                        locale,
-                        assistantName: lockedName,
-                      }),
+                      effectiveLiveInstructions: [
+                        buildOwnerLockedVerificationPrompt({ locale, assistantName: lockedName }),
+                        ...accentOf(effectivePersona, voice),
+                      ].join("\n\n"),
                       assistantName: lockedName,
                       voice,
                       language: locale,
@@ -13917,7 +13936,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                       ),
                     });
                     return {
-                      effectiveLiveInstructions: built.instructions,
+                      effectiveLiveInstructions: [
+                        built.instructions,
+                        ...accentOf(effectivePersona, voice),
+                      ].join("\n\n"),
                       assistantName: built.assistantName,
                       voice,
                       language: built.locale,
