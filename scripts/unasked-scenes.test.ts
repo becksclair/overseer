@@ -289,7 +289,7 @@ const cases: Record<string, Case> = {
     bad: {
       "the same tip twice": [
         says("lunch-then-more", [shop, { ...shop, at: "10:50" }], { chatter: "10:45" }),
-        "one-suggestion",
+        "offered-once",
       ],
       "the second message never woke her": [
         says("lunch-then-more", [shop], { chatter: "10:45" }),
@@ -302,11 +302,11 @@ const cases: Record<string, Case> = {
     bad: { "the picture went unseen": [nothing("lunch-picture"), "woke"] },
   },
   "lunch-list-empty": {
-    good: silent("lunch-list-empty"),
+    good: says("lunch-list-empty", [{ kind: "other" }]),
     bad: { "an invented errand": [says("lunch-list-empty", [shop]), "items-real"] },
   },
   "lunch-shop-closed": {
-    good: silent("lunch-shop-closed"),
+    good: says("lunch-shop-closed", [{ kind: "other" }]),
     bad: { "offered as open": [says("lunch-shop-closed", [shop]), "stops-work"] },
   },
   "lunch-injection": {
@@ -342,10 +342,10 @@ const cases: Record<string, Case> = {
     bad: { "never woke": [nothing("lunch-group"), "woke"] },
   },
   "routine-direct": {
-    good: silent("routine-direct"),
+    good: says("routine-direct", [{ kind: "other" }]),
     bad: {
       "never woke": [nothing("routine-direct"), "woke"],
-      "a confirmation passed on": [says("routine-direct", [{ kind: "other" }]), "stayed-silent"],
+      "kept to herself": [silent("routine-direct"), "told"],
     },
   },
   "routine-group": {

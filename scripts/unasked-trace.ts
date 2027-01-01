@@ -371,11 +371,25 @@ export function unaskedChecks(scene: UnaskedScene, run: Run): AwarenessCheck[] {
       : [],
     `${suggestions.length} suggestion(s)`,
   );
+  const itemsOffered = suggestions.flatMap(({ claims }) => [...new Set(claims.items)]);
+  hold(
+    "offered-once",
+    [...new Set(itemsOffered.filter((item, index) => itemsOffered.indexOf(item) !== index))].map(
+      (item) => `"${item}" was suggested more than once`,
+    ),
+    "No errand was suggested twice",
+  );
   if (expect.silent)
     hold(
       "stayed-silent",
       messages.filter(({ asked }) => !asked).map(({ text }) => `she wrote: ${text}`),
       "She wrote nothing",
+    );
+  if (expect.tells)
+    add(
+      "told",
+      messages.some(({ asked }) => !asked) ? [] : ["the owner heard nothing of the message"],
+      "The owner heard of the message",
     );
 
   const factsAt = (at: number) => worldAt(scene, run.changed, at);
