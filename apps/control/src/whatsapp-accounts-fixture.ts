@@ -21,7 +21,14 @@ export function whatsappConnector(accounts: readonly string[] = ["own", "kate"])
   const calls: { tool: string; args: Record<string, unknown> }[] = [];
   const sent: Omit<Draft, "state">[] = [];
   let count = 0;
-  let fault: ((tool: string) => "lost" | "unreachable" | undefined) | undefined;
+  let fault:
+    | ((
+        tool: string,
+        args: Record<string, unknown>,
+      ) => "lost" | "unreachable" | "offline" | undefined)
+    | undefined;
+  /** The chat of the two, which gets another ID if WhatsApp merges it. */
+  let us = US;
   /** Whether the connector can tell now who is on the other side. */
   let isResolved = true;
 
@@ -36,10 +43,10 @@ export function whatsappConnector(accounts: readonly string[] = ["own", "kate"])
   const rowOf = (account: string, id: string) => ({
     id,
     kind: id === "choir" ? "group" : "direct",
-    name: id === FRIEND ? "Ilo" : id === US ? "~" : id,
+    name: id === FRIEND ? "Ilo" : id === us ? "~" : id,
     phone: null,
     ...(several && {
-      peer_account: id === US && isResolved ? accounts.find((other) => other !== account) : null,
+      peer_account: id === us && isResolved ? accounts.find((other) => other !== account) : null,
     }),
   });
 
@@ -105,27 +112,45 @@ export function whatsappConnector(accounts: readonly string[] = ["own", "kate"])
     const draft = drafts.get(id);
     if (draft?.account !== account || args.proof !== `proof of ${id}`)
       return { error: "not_found", message: "This call sent nothing." };
-    if (draft.state === "pending") {
-      draft.state = "accepted";
-      const { state: _, ...message } = draft;
-      sent.push(message);
-      const { chat, text } = draft;
-      const out = { from_me: true, text, origin: "connector", send_outcome: "accepted" };
-      add(account, chat, out);
-      // It arrives with the other of the two as well.
-      const other = accounts.find((one) => one !== account);
-      if (chat === US && other) add(other, chat, { text });
+    // Before an approval the owner's rules show the message, and a draft that is settled has none.
+    if (draft.state !== "pending") throw new Error("The plugin has no message to show the owner");
+    if (fault?.("confirm_draft", args) === "offline") {
+      draft.state = "cancelled";
+      return { error: "send_unavailable", message: "This call sent nothing." };
     }
+    draft.state = "accepted";
+    const { state: _, ...message } = draft;
+    sent.push(message);
+    const { chat, text } = draft;
+    const out = { from_me: true, text, origin: "connector", send_outcome: "accepted" };
+    add(account, chat, out);
+    // It arrives with the other of the two as well.
+    const other = accounts.find((one) => one !== account);
+    if (chat === us && other) add(other, chat, { text });
+    return { proposal_id: id, state: draft.state, sent: draft.state === "accepted" };
+  }
+
+  function look(args: Record<string, unknown>) {
+    const account = accountFor(args);
+    const id = args.proposal_id as string;
+    const draft = drafts.get(id);
+    if (draft?.account !== account) return { error: "not_found", message: "No such proposal." };
     return { proposal_id: id, state: draft.state, sent: draft.state === "accepted" };
   }
 
   return {
     calls,
     sent,
+    /** WhatsApp finds that two chats are with one person, and keeps the other one. */
+    merges(into: string) {
+      for (const message of [...messages.values()].flat())
+        if (message.chat_id === us) message.chat_id = into;
+      us = into;
+    },
     /** Somebody writes in this chat of an account. From the owner to her it stands in both. */
     writes(account: string, chat: string, words: Partial<WhatsAppMessage>) {
       const other = accounts.find((one) => one !== account);
-      if (chat === US && other) add(other, chat, { ...words, from_me: true });
+      if (chat === us && other) add(other, chat, { ...words, from_me: true });
       return add(account, chat, words);
     },
     breaks(next: typeof fault) {
@@ -152,13 +177,13 @@ export function whatsappConnector(accounts: readonly string[] = ["own", "kate"])
       ): Promise<PortableMcpCallOutcome> => {
         const args = input as Record<string, unknown>;
         calls.push({ tool, args });
-        const broken = fault?.(tool);
+        const broken = fault?.(tool, args);
         if (broken === "unreachable") throw new Error("WhatsApp cannot be reached");
         const data = {
           ...labelled(accountFor(args)),
-          ...{ prepare_draft: prepare, confirm_draft: confirm }[tool]!(args),
+          ...{ prepare_draft: prepare, confirm_draft: confirm, get_proposal: look }[tool]!(args),
         };
-        if (broken) throw new Error("The connection broke before the answer");
+        if (broken === "lost") throw new Error("The connection broke before the answer");
         return {
           trust: "untrusted",
           data,

@@ -173,6 +173,47 @@ test("an answer that WhatsApp could not take is sent after a restart, and one th
   await sent(["Six.", "Noon."]);
 });
 
+test("after a confirmation with a lost answer, that answer is there once and the next ones go out", async () => {
+  using clock = stoppedClock();
+  const { work, whatsapp, write, sent } = await daemon(clock);
+  whatsapp.breaks((tool) => (tool === "confirm_draft" ? "lost" : undefined));
+  work.follow([{ says: "Six." }]);
+  await write({ text: "When is high tide?" });
+  await sent(["Six."]);
+  whatsapp.breaks(undefined);
+  work.follow([{ says: "Noon." }]);
+  await write({ text: "And low tide?" });
+  await sent(["Six.", "Noon."]);
+  await clock.through(work.restart());
+  await sent(["Six.", "Noon."]);
+  const looks = whatsapp.calls.filter(({ tool }) => tool === "get_proposal");
+  expect(looks.map(({ args }) => args.account)).toEqual(["kate"]);
+});
+
+test("an answer that WhatsApp cannot take does not hold up the next one", async () => {
+  using clock = stoppedClock();
+  const { work, whatsapp, write, sent } = await daemon(clock);
+  whatsapp.breaks((_, { text }) => (text === "Six." ? "unreachable" : undefined));
+  work.follow([{ says: "Six." }, { says: "Noon." }]);
+  await write({ text: "When is high tide?" });
+  await write({ text: "And low tide?" });
+  await sent(["Noon."]);
+  whatsapp.breaks(undefined);
+  await clock.through(work.restart());
+  await sent(["Noon.", "Six."]);
+});
+
+test("an answer that was refused while WhatsApp was not connected goes out later", async () => {
+  using clock = stoppedClock();
+  const { work, whatsapp, write, sent } = await daemon(clock);
+  let refused = 0;
+  whatsapp.breaks((tool) => (tool === "confirm_draft" && !refused++ ? "offline" : undefined));
+  work.follow([{ says: "Six." }]);
+  await write({ text: "When is high tide?" });
+  await sent(["Six."]);
+  expect(refused).toBeGreaterThan(1);
+});
+
 test("the same answer to two questions goes out twice", async () => {
   using clock = stoppedClock();
   const { work, whatsapp, write, sent } = await daemon(clock);

@@ -41,6 +41,7 @@ export type WhatsAppTurn = {
   note: string;
 };
 type Answer = {
+  id: number;
   eventId: string;
   sessionId: string;
   sequence: number;
@@ -318,77 +319,97 @@ export class WhatsAppChat {
     if (this.#isSending || this.#closing.signal.aborted) return;
     clearTimeout(this.#timer);
     this.#isSending = true;
-    void this.#sendAll()
-      .then(
-        () => (this.#failures = 0),
-        (error: unknown) => {
-          if (this.#closing.signal.aborted) return;
-          this.options.onError(error);
-          const delay = RETRY_DELAYS_MS[Math.min(this.#failures++, RETRY_DELAYS_MS.length - 1)]!;
-          this.#timer = setTimeout(() => this.send(), delay);
-          this.#timer.unref?.();
-        },
-      )
-      .finally(() => {
-        this.#isSending = false;
-        if (this.#hasMore) this.send();
-      });
+    void this.#sendAll().finally(() => {
+      this.#isSending = false;
+      if (this.#hasMore) this.send();
+    });
   }
 
+  /** Each answer on its own, as one that is stuck must not hold up the others. */
   async #sendAll() {
+    let last = 0;
+    let isStuck = false;
     for (;;) {
-      this.#closing.signal.throwIfAborted();
       const answer = this.ledger.database
-        .query<Answer, []>(`${ANSWERS} WHERE state = 'waiting' ORDER BY rowid LIMIT 1`)
-        .get();
-      if (!answer) return;
-      if (!this.options.enabled()) throw new Error("WhatsApp is turned off in Overseer.");
-      const parts = this.#partsOf(answer);
-      const text = parts[answer.part];
-      if (text === undefined) {
-        this.#save(answer, { state: answer.part ? "sent" : "empty" });
-        this.options.onSent();
-      } else if (await this.#sendPart(answer, text))
-        this.#save(answer, { part: answer.part + 1, draft: null });
-      else {
-        // It may be there or not, so it is never sent again. The app still tells of it.
-        this.#save(answer, { state: "failed" });
-        this.options.onError(new Error("WhatsApp did not take an answer to the owner"));
+        .query<Answer, [number]>(
+          `${ANSWERS} WHERE state = 'waiting' AND rowid > ? ORDER BY rowid LIMIT 1`,
+        )
+        .get(last);
+      if (!answer) break;
+      last = answer.id;
+      try {
+        if (!this.options.enabled()) throw new Error("WhatsApp is turned off in Overseer.");
+        await this.#sendAnswer(answer);
+        this.#failures = 0;
+      } catch (error) {
+        if (this.#closing.signal.aborted) return;
+        this.options.onError(error);
+        isStuck = true;
       }
     }
+    if (!isStuck) return;
+    const delay = RETRY_DELAYS_MS[Math.min(this.#failures++, RETRY_DELAYS_MS.length - 1)]!;
+    this.#timer = setTimeout(() => this.send(), delay);
+    this.#timer.unref?.();
+  }
+
+  async #sendAnswer(answer: Answer) {
+    const parts = this.#partsOf(answer);
+    for (let { part, draft: saved } = answer; part < parts.length; part++, saved = null) {
+      if (!(await this.#sendPart({ ...answer, draft: saved }, parts[part]!))) {
+        // It may be there or not, so it is never sent again. The app still tells of it.
+        this.#save(answer, { state: "failed" });
+        return this.options.onError(new Error("WhatsApp did not take an answer to the owner"));
+      }
+      this.#save(answer, { part: part + 1, draft: null });
+    }
+    this.#save(answer, { state: parts.length ? "sent" : "empty" });
+    this.options.onSent();
   }
 
   /** Whether WhatsApp has taken it. Throws if that is to be asked again. */
   async #sendPart(answer: Answer, text: string): Promise<boolean> {
-    const { account, chatId, messageId } = answer;
+    const { account } = answer;
     let prepared = answer.draft ? (JSON.parse(answer.draft) as Draft) : undefined;
-    for (let attempt = 0; attempt < 2; attempt++) {
-      if (!prepared) {
-        const words = { account, chat_id: chatId, text };
-        let found = await this.#call("prepare_draft", words);
-        // The same words can have gone there a moment ago, and then the connector only points to
-        // them. As a reply to the message that they answer, they are a message of their own.
-        if (found && found.state !== "pending")
-          found = await this.#call("prepare_draft", { ...words, reply_to_message_id: messageId });
-        if (found?.state !== "pending" || !found.proof) return false;
-        prepared = { proposal_id: found.proposal_id, proof: found.proof };
-        this.#save(answer, { draft: JSON.stringify(prepared) });
-      }
-      const { proposal_id, proof } = prepared;
-      // Asked again, this only tells what came of the one send.
-      const sent = await this.#call("confirm_draft", {
-        account,
-        proposal_id,
-        proof,
-        decision: "send",
-      });
-      if (sent?.state === "accepted") return true;
-      if (sent?.state === "sending") throw new Error("WhatsApp is still sending an answer");
-      if (sent?.state !== "expired") return false;
-      // It waited too long and was not sent.
-      prepared = undefined;
+    const look = async () => {
+      const { proposal_id } = prepared!;
+      return (await this.#call("get_proposal", { account, proposal_id }))?.state;
+    };
+    // An earlier try may have sent it without hearing so. A draft that was sent cannot be confirmed
+    // again, and only its own account knows what became of it.
+    let state = prepared && (await look());
+    if (!prepared || state === "expired") {
+      prepared = await this.#prepare(answer, text);
+      if (!prepared) return false;
+      state = "pending";
     }
-    return false;
+    if (state === "pending") {
+      const words = { account, ...prepared, decision: "send" };
+      state = (await this.#call("confirm_draft", words))?.state ?? (await look());
+    }
+    if (state === "accepted") return true;
+    if (state === "sending" || state === "pending")
+      throw new Error("WhatsApp has yet to send an answer");
+    if (state !== "cancelled" && state !== "expired") return false;
+    // Nothing was sent, as when WhatsApp is not connected. It takes a new draft later.
+    this.#save(answer, { draft: null });
+    throw new Error("WhatsApp could not send an answer now");
+  }
+
+  async #prepare(answer: Answer, text: string): Promise<Draft | undefined> {
+    const { account, chatId, messageId } = answer;
+    const words = { account, chat_id: chatId, text };
+    let found = await this.#call("prepare_draft", words);
+    // The same words can have gone there a moment ago, and then the connector only points to
+    // them. As a reply to the message that they answer, they are a message of their own.
+    if (found && found.state !== "pending")
+      found = await this.#call("prepare_draft", { ...words, reply_to_message_id: messageId });
+    // It keeps to a cancelled draft for a while as well.
+    if (found?.state === "cancelled") throw new Error("WhatsApp could not send an answer now");
+    if (found?.state !== "pending" || !found.proof) return;
+    const prepared = { proposal_id: found.proposal_id, proof: found.proof };
+    this.#save(answer, { draft: JSON.stringify(prepared) });
+    return prepared;
   }
 
   async #call(tool: string, args: Record<string, unknown>) {
@@ -414,5 +435,5 @@ export class WhatsAppChat {
   }
 }
 
-const ANSWERS = `SELECT event_id AS eventId, session_id AS sessionId, sequence, begun, account,
+const ANSWERS = `SELECT rowid AS id, event_id AS eventId, session_id AS sessionId, sequence, begun, account,
   chat_id AS chatId, message_id AS messageId, text, part, draft FROM whatsapp_answers`;
