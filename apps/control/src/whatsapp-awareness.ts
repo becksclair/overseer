@@ -33,12 +33,14 @@ export const whatsappMessageSchema = z.object({
       from_me: z.boolean().optional(),
       time: time.optional(),
       text: z.string().optional(),
+      text_truncated: z.boolean().optional(),
     })
     .optional(),
   origin: z.string().optional(),
   send_outcome: z.string().optional(),
   deleted: z.boolean().optional(),
   text: z.string().nullish(),
+  text_truncated: z.boolean().optional(),
   kind: z.string(),
   attachment: z
     .object({
@@ -101,6 +103,14 @@ function key(...parts: string[]) {
 const keyIn = (account: string | undefined, ...parts: string[]) =>
   key(...(account ? [account] : []), ...parts);
 
+/**
+ * WhatsApp can merge two chats with one person, by their number and by their hidden ID, and then the
+ * messages have the ID of the other chat. So her account does without it. The owner's keeps the keys
+ * that earlier releases wrote.
+ */
+const messageKey = (account: string | undefined, chatId: string, messageId: string) =>
+  account ? key(account, "message", messageId) : key(chatId, "message", messageId);
+
 function oneLine(text: string) {
   return text.replace(/[\p{Cc}\p{Cf}]+/gu, " ").trim();
 }
@@ -148,7 +158,7 @@ function describe(
   return {
     ...labels(locale),
     ...(!name || !(m.text || m.transcript?.text)?.trim() ? { labels } : {}),
-    key: keyIn(account?.id, c.id, "message", m.id),
+    key: messageKey(account?.id, c.id, m.id),
     whatsappMessage: {
       chatId: c.id,
       messageId: m.id,
@@ -369,7 +379,7 @@ export async function whatsappUpdates(
           !m.deleted &&
           !ledger.database
             .query("SELECT 1 FROM whatsapp_deliveries WHERE item_id=?")
-            .get(keyIn(accountId, m.chat_id, "message", m.id)),
+            .get(messageKey(accountId, m.chat_id, m.id)),
       );
       if (!hasNew) await collect({ since: new Date(start).toISOString(), until: since });
       else {

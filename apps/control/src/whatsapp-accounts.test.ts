@@ -214,6 +214,76 @@ test("an answer that was refused while WhatsApp was not connected goes out later
   expect(refused).toBeGreaterThan(1);
 });
 
+test("a message that arrives while a voice note is written down for another subscription is asked once", async () => {
+  using clock = stoppedClock();
+  let reads = 0;
+  const note = Promise.withResolvers<string>();
+  const whatsappFiles = {
+    file: () => Promise.reject(new Error("Not there")),
+    transcript: () => (reads++, note.promise),
+  };
+  const app = await daemon(clock, undefined, { whatsappFiles });
+  const { work, whatsapp, hers, subscribe, deliver, asked, sent } = app;
+  const other = subscribe({ ...CHATS, arguments: { account: "kate", kinds: ["message"] } });
+  work.follow([{ says: "The ferns are done." }, { says: "So are the roses." }]);
+  whatsapp.writes("kate", US, { kind: "audio", attachment: { id: "voice", voice_note: true } });
+  const first = deliver(hers, "one", whatsapp.event("kate", US));
+  await clock.until(() => reads === 1);
+  whatsapp.writes("kate", US, { text: "And the roses." });
+  const second = deliver(other, "two", whatsapp.event("kate", US));
+  await clock.until(() => reads === 2);
+  note.resolve("Water the ferns.");
+  await Promise.all([first, second]);
+  await sent(["The ferns are done.", "So are the roses."]);
+  expect(asked().map(({ text }) => text)).toEqual(["Water the ferns.", "And the roses."]);
+});
+
+test("what was asked is not asked again once WhatsApp has merged the chat with another one", async () => {
+  using clock = stoppedClock();
+  const { work, whatsapp, asked, tell, write, sent } = await daemon(clock);
+  work.follow([{ says: "Six." }]);
+  await write({ text: "When is high tide?" });
+  await sent(["Six."]);
+  whatsapp.merges("chat-8");
+  await tell("kate", "chat-8");
+  await clock.pass(2 * BURST);
+  work.follow([{ says: "Noon." }]);
+  whatsapp.writes("kate", "chat-8", { text: "And low tide?" });
+  await tell("kate", "chat-8");
+  await sent(["Six.", "Noon."]);
+  expect(asked().map(({ text }) => text)).toEqual(["When is high tide?", "And low tide?"]);
+  expect(work.requests.at(-1)!.text).not.toContain("since their last message");
+});
+
+test("what waits from one account is known after the update that brings the second", async () => {
+  using clock = stoppedClock();
+  const { work, whatsapp, tell } = await daemon(clock);
+  const { id } = whatsapp.writes("own", FRIEND, { text: "Lunch?" });
+  // The key that earlier releases gave a message.
+  const key = new Bun.CryptoHasher("sha256").update(JSON.stringify([FRIEND, "message", id]));
+  work.ledger.database
+    .query("INSERT INTO whatsapp_deliveries VALUES (?, NULL, ?, ?)")
+    .run(`wa-${key.digest("hex")}`, Date.now(), Date.now() + 86_400_000);
+  await tell("own", FRIEND);
+  await clock.pass(2 * BURST);
+  expect(work.ledger.phoneErrands.listInboxItems()).toEqual([]);
+});
+
+test("she knows that a message goes on where the connector cuts it", async () => {
+  using clock = stoppedClock();
+  const { work, write, sent } = await daemon(clock);
+  work.follow([{ says: "How does it end?" }]);
+  await write({
+    text: "Buy flour, eggs and",
+    text_truncated: true,
+    quote: { id: "m0", from_me: true, text: "For the cake you need", text_truncated: true },
+  });
+  await sent(["How does it end?"]);
+  const { text } = work.requests[0]!;
+  expect(text).toMatch(/goes on after[^\n]*flour, eggs and/u);
+  expect(text).toMatch(/message_id\W+m0[^]*around_message_id/u);
+});
+
 test("the same answer to two questions goes out twice", async () => {
   using clock = stoppedClock();
   const { work, whatsapp, write, sent } = await daemon(clock);

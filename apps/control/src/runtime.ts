@@ -28,7 +28,7 @@ import {
   type WhatsAppUpdate,
 } from "./whatsapp-awareness.ts";
 import { accountOf } from "./whatsapp-accounts.ts";
-import { readOwnersMessages, WhatsAppChat } from "./whatsapp-chat.ts";
+import { ownersRequest, readOwnersMessages, WhatsAppChat } from "./whatsapp-chat.ts";
 import type { MessageOnCard } from "./message-on-card.ts";
 import { keptForOwner, savedOnCall } from "./kept-for-owner.ts";
 import { clockIn, localClock, writtenTime } from "./owner-clock.ts";
@@ -20309,29 +20309,23 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     current: () => boolean,
     settle?: SettleWhatsApp,
   ) {
-    const written = updates.flatMap(({ fromOwner, whatsappMessage }) =>
-      fromOwner && whatsappMessage?.account
-        ? [{ ...fromOwner, ...whatsappMessage, account: whatsappMessage.account }]
-        : [],
-    );
-    const last = written.at(-1);
-    if (!last) return settle?.(undefined);
+    const written = updates.flatMap((update) => {
+      const { fromOwner, whatsappMessage: of } = update;
+      return fromOwner && of?.account ? [{ update, ...fromOwner, ...of, account: of.account }] : [];
+    });
+    const [first] = written;
+    if (!first) return settle?.(undefined);
     const sessions = ownerSessions(ledger.database);
     const sessionId = ownerSession() ?? sessions.find(isOwnerThere) ?? sessions[0];
     const connection = sessionId && ledger.currentSessionConnection(sessionId);
     if (!whatsappChat || !connection) throw new Error("No conversation for a WhatsApp message");
-    const { account, chatId, messageId } = last;
+    const { account } = first;
     const { provider, connectionEpoch } = connection;
     const ownerId = "whatsapp";
-    const { instruction, attachmentIds, ...beside } = await readOwnersMessages(
+    const read = await readOwnersMessages(
       written.map(({ message }) => message),
       {
         account,
-        before: whatsappChat.notAnswers(
-          account,
-          chatId,
-          written.flatMap(({ before }) => before),
-        ),
         files: options.whatsappFiles,
         upload: (bytes, filename) =>
           service.attachments.upload({
@@ -20345,47 +20339,56 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     );
     if (closing || !current()) return;
     service.followSettings(sessionId, ASKED_IN_APP);
-    const command: Extract<CommandEnvelope, { type: "TaskSteer" }> = {
-      type: "TaskSteer",
-      protocolVersion: 1,
-      sessionId,
-      provider,
-      connectionEpoch,
-      eventId: crypto.randomUUID(),
-      commandId: crypto.randomUUID(),
-      taskId: crypto.randomUUID(),
-      source: "system",
-      ingestionPolicy: "eligible",
-      createdAt: new Date().toISOString(),
-      payload: { instruction, ...(attachmentIds.length && { attachmentIds }) },
-    };
-    const lane = laneFor(command);
     const saved = inOneTransaction(ledger.database, () => {
-      // Each is taken once, also when the same chat was read twice at a time.
-      const isNew = updates.filter((update) => {
-        let taken = false;
-        recordWhatsApp(ledger, update, false, { take: () => (taken = true) });
-        return taken;
+      // Another event of the same chat can have taken some of them while their files were read.
+      const taken = written.flatMap((message, index) => {
+        let isNew = false;
+        recordWhatsApp(ledger, message.update, false, { take: () => (isNew = true) });
+        return isNew ? [{ ...message, read: read[index]! }] : [];
       });
       settle?.(undefined);
-      if (!isNew.length) return [];
+      const last = taken.at(-1);
+      if (!last) return;
+      const { instruction, attachmentIds, ...beside } = ownersRequest(
+        taken.map((message) => message.read),
+        account,
+        whatsappChat.notAnswers(
+          account,
+          taken.flatMap(({ before }) => before),
+        ),
+      );
+      const command: Extract<CommandEnvelope, { type: "TaskSteer" }> = {
+        type: "TaskSteer",
+        protocolVersion: 1,
+        sessionId,
+        provider,
+        connectionEpoch,
+        eventId: crypto.randomUUID(),
+        commandId: crypto.randomUUID(),
+        taskId: crypto.randomUUID(),
+        source: "system",
+        ingestionPolicy: "eligible",
+        createdAt: new Date().toISOString(),
+        payload: { instruction, ...(attachmentIds.length && { attachmentIds }) },
+      };
       const { events } = ledger.commitCommand(
         command,
         () => holdTask(command) ?? [taskAccepted(command, true)],
         undefined,
         undefined,
         ownerId,
-        { queued: true, needsOwner: true, lane },
+        { queued: true, needsOwner: true, lane: laneFor(command) },
       );
+      const { chatId, messageId } = last;
       whatsappChat.begin(
         { taskId: taskId(command), sessionId, account, chatId, messageId, ...beside },
         events[0]!.sequence,
       );
-      return events;
+      return { events, task: ledger.taskDispatchForCommand(command.commandId) };
     });
-    const task = ledger.taskDispatchForCommand(command.commandId);
-    if (!saved.length || !task) return;
-    for (const event of saved) service.publish(event);
+    if (!saved?.task) return;
+    const { events, task } = saved;
+    for (const event of events) service.publish(event);
     service.ownerTyped(task);
     followRequest(task);
     // The next event need not wait for what is being stopped.

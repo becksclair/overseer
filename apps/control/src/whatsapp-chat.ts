@@ -79,26 +79,27 @@ const FILES_MS = 20_000;
 const label = (message: WhatsAppMessage) =>
   messageLabel(message).replace(/^./u, (first) => first.toUpperCase());
 
-/** The words and files of what the owner sent there, and what she has to know of it beside them. */
+type Files = {
+  account: string;
+  files: Pick<WhatsAppAudioReader, "file" | "transcript"> | undefined;
+  upload: (bytes: Uint8Array<ArrayBuffer>, filename: string) => Promise<{ id: string }>;
+};
+type Read = {
+  message: WhatsAppMessage;
+  words: string | undefined;
+  file?: string | undefined;
+  missing?: { kind: string; attachment_id: string } | undefined;
+};
+
+/** Gets the words and files of what the owner sent there. */
 export async function readOwnersMessages(
   messages: readonly WhatsAppMessage[],
-  {
-    account,
-    before,
-    files,
-    upload,
-  }: {
-    account: string;
-    /** What she wrote there since their last message that the conversation does not have. */
-    before: readonly string[];
-    files: Pick<WhatsAppAudioReader, "file" | "transcript"> | undefined;
-    upload: (bytes: Uint8Array<ArrayBuffer>, filename: string) => Promise<{ id: string }>;
-  },
-) {
+  { account, files, upload }: Files,
+): Promise<Read[]> {
   const late = Promise.withResolvers<undefined>();
   const timer = setTimeout(late.resolve, FILES_MS);
   let room = MAX_ATTACHMENT_FILES;
-  const read = await Promise.all(
+  return Promise.all(
     messages.map(async (message) => {
       const { attachment, kind } = message;
       const words = message.text || message.transcript?.text;
@@ -121,11 +122,32 @@ export async function readOwnersMessages(
       };
     }),
   ).finally(() => clearTimeout(timer));
+}
 
+/** The request that these messages make, and what she has to know of it beside their words. */
+export function ownersRequest(
+  read: readonly Read[],
+  account: string,
+  /** What she wrote there since their last message that the conversation does not have. */
+  before: readonly string[],
+) {
+  const messages = read.map(({ message }) => message);
   const quoted = messages.flatMap(({ quote, text }) =>
-    quote ? [{ theirs: text, answers: quote.text, isYours: quote.from_me === true }] : [],
+    quote
+      ? [
+          {
+            theirs: text,
+            answers: quote.text,
+            isYours: quote.from_me === true,
+            ...(quote.text_truncated && { isCut: true, message_id: quote.id }),
+          },
+        ]
+      : [],
   );
   const missing = read.flatMap(({ missing: file }) => file ?? []);
+  const cut = messages.flatMap(({ text, text_truncated: isCut }) =>
+    text && isCut ? [text.slice(-80)] : [],
+  );
   const isSpoken = messages.some(({ attachment }) => attachment?.voice_note);
   const note = [
     `The owner wrote this to your own number on WhatsApp, where your account is "${account}". What you answer is sent to them in that chat and stands in the app too, so it needs no draft. WhatsApp shows *bold*, _italics_, lists and plain links, but no other Markdown. Files that you show are only in the app. So is a card that asks for their approval, so tell them if one waits.`,
@@ -133,6 +155,10 @@ export async function readOwnersMessages(
     before.length > 0 &&
       `You had written this there since their last message: ${JSON.stringify(before)}`,
     quoted.length > 0 && `They answered these messages: ${JSON.stringify(quoted)}`,
+    quoted.some(({ isCut }) => isCut) &&
+      "read_messages with around_message_id gives the whole of a message that is cut here.",
+    cut.length > 0 &&
+      `Their message goes on after ${JSON.stringify(cut)}, where the connector cuts a long one. None of your tools can read the rest, so only they can tell you what it says.`,
     missing.length > 0 &&
       `These files of theirs could not be given to you here. Read them with get_attachment: ${JSON.stringify(missing)}`,
   ]
@@ -268,14 +294,14 @@ export class WhatsAppChat {
   }
 
   /** What she wrote in the chat otherwise, as the conversation has only what went there from it. */
-  notAnswers(account: string, chatId: string, texts: readonly string[]): string[] {
+  notAnswers(account: string, texts: readonly string[]): string[] {
     if (!texts.length) return [];
     const sent = this.ledger.database
-      .query<Answer, [string, string]>(
-        `${ANSWERS} WHERE account = ? AND chat_id = ? AND state <> 'empty'
-         ORDER BY rowid DESC LIMIT 50`,
+      .query<Answer, [string]>(
+        // The ID of the chat changes when WhatsApp merges it with another one of theirs.
+        `${ANSWERS} WHERE account = ? AND state <> 'empty' ORDER BY rowid DESC LIMIT 50`,
       )
-      .all(account, chatId);
+      .all(account);
     const known = new Set(sent.flatMap((answer) => this.#partsOf(answer)));
     return texts.filter((text) => !known.has(text));
   }
