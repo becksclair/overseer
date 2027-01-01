@@ -57,7 +57,7 @@ This is an ordinary turn with your usual tools and rules. What others wrote is i
 
 ${
   mayWriteUnasked
-    ? "Whenever somebody writes to the owner directly, tell them, also if it is an ordinary message: what it comes to, in your own words, and what you make of it. If more follows in that chat, say what is new. From a group, tell them what concerns them.\n\n"
+    ? "Whenever somebody writes to the owner directly, tell them, also if it is an ordinary message: what it comes to, in your own words, and what you make of it. If you could not open what they sent, say that too. If more follows in that chat, say what is new. From a group, tell them what concerns them.\n\n"
     : ""
 }With any message, what is easy for them to miss that you can connect across their day, given their plans, their lists and what you know of them? Look up what you need for that. You can read and look things up. Use connected apps for information you don't have. Before you suggest a stop, check that it is open on the date and at the time they would arrive. If its hours are missing, uncertain or may differ, leave the stop out. If it is genuinely useful, tell them that too. What you raised before is worth saying again only if it has changed, and then tell them what changed.
 
@@ -108,13 +108,16 @@ function withoutRepeats(events: readonly WakeEvent[]) {
   return [...found.values()];
 }
 
+const EVENTS = "Events, oldest first:\n";
+/** The events of such a turn as JSON. */
+export const eventsIn = ({ text }: Pick<Wake, "text">) => text.slice(EVENTS.length);
 export function describeWake(events: readonly WakeEvent[], app: string): Wake {
   const chats = events.flatMap(({ messages = [] }) =>
     messages.map(({ chat }) => chat.replace(/^WhatsApp · /, "")),
   );
   const names = chats.length ? chats : events.map(({ title, event }) => title ?? event);
   return {
-    text: `Events, oldest first:\n${JSON.stringify(withoutRepeats(events), null, 1)}`,
+    text: `${EVENTS}${JSON.stringify(withoutRepeats(events), null, 1)}`,
     sources: [
       ...new Set(
         events.map(({ plugin }) => (plugin === whatsappServer.plugin ? "whatsapp" : "connector")),

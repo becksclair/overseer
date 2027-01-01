@@ -4,7 +4,7 @@ import { type ConnectedApps, LIST_PLUGINS_TOOL_NAME, notListedOf } from "./brain
 import { LIST_CONNECTED_READS } from "./connected-reads.ts";
 import { combineOperatorToolBindings } from "./external-phone-policy.ts";
 import { applyAsyncScrubber, type AsyncPersonalDataScrubber } from "./personal-data-scrubber.ts";
-import { holdsPrivate, mayOpenUngiven, OWNERS_READING, sourcesRead } from "./private-reads.ts";
+import { holdsPrivate, isAsWritten, mayOpenUngiven, sourcesRead } from "./private-reads.ts";
 import { PUBLIC_WEB_FETCH_TOOL_NAME, type WebAddresses } from "./public-web-verify.ts";
 import { pluginSources } from "./source-labels.ts";
 
@@ -103,7 +103,7 @@ export function followAddresses(
       if (outside) {
         const now = drawnOn.get(addresses) ?? [];
         drawnOn.set(addresses, joinSources([now, sourcesRead(outside)]));
-        if (OWNERS_READING.has(outside.source)) addresses.read(outside.data);
+        if (isAsWritten(name, outside.source)) addresses.read(outside.data);
       }
       return result;
     },

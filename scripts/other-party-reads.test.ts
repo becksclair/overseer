@@ -420,7 +420,9 @@ test("a call with somebody else reads what the typed chat reads, whoever placed 
       // This daemon cannot wake a phone, and says so.
       expect((await call("find_phone_files")).output).toContain("not set up to wake phones");
       const opened = async (url: string) => (await call("public_web_fetch", { url })).output;
-      expect(await opened("https://example.org/confirm")).toContain("Nothing was opened.");
+      const sent = "https://example.org/confirm";
+      expect(await opened(sent)).not.toContain("Nothing was opened.");
+      expect(await opened(`${sent}?on=thursday`)).toContain("Nothing was opened.");
 
       const nextWeek = { after: "2026-03-09T00:00:00Z", before: "2026-03-14T00:00:00Z" };
       const calendar = { plugin: mail.plugin, tool: appointments.tool };

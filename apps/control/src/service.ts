@@ -27,7 +27,6 @@ import {
   assistantSceneRequest,
   sceneHostTool,
   authorizeSceneTools,
-  SCENE_PLUGIN,
   type VoiceScenes,
 } from "./voice-scenes.ts";
 import { z } from "zod";
@@ -114,9 +113,10 @@ import {
 } from "./outbound-errand.ts";
 import type { OperatorDriver } from "./operator-drivers.ts";
 import { hindsightToolNames, type HindsightIntegration } from "./hindsight-capture.ts";
+import { eventsIn } from "./event-wakes.ts";
 import { ownerReads } from "./owner-reads.ts";
 import { followAddresses, toolsOnCall } from "./other-party-reads.ts";
-import { holdsPrivate, mayOpenUngiven, OWNERS_READING, sourcesRead } from "./private-reads.ts";
+import { holdsPrivate, isAsWritten, mayOpenUngiven, sourcesRead } from "./private-reads.ts";
 import { openMatters, readOpenMattersToolName } from "./open-matters.ts";
 import { places } from "./objective-lookups.ts";
 import type { NamedPlaceSearch } from "./phone-places.ts";
@@ -136,7 +136,6 @@ import {
   type selectWindow,
 } from "./sky-cua-observation.ts";
 import { workerLaneToolNames, type createCodingWorkerLane } from "./worker-lane.ts";
-import { haveWorkersWritten } from "./work-on-record.ts";
 import {
   obsidianFindNotesToolName,
   obsidianReadNoteToolName,
@@ -9226,9 +9225,6 @@ export function createControlService(options: ControlServiceOptions = {}) {
                     goesOn: workGoesOn,
                     turn: (signal, onQueued) => turnForCard(expected, signal, onQueued),
                     progress,
-                    onDecision({ mayChange, approved }) {
-                      if (approved && mayChange) webAddresses.hasPluginWritten = true;
-                    },
                   },
                 ),
               })
@@ -9387,6 +9383,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
        */
       const hasReadPrivate = () => holdsPrivate(drawnOn());
       const webAddresses = webAddressesOf(sessionId, expected.threadGeneration);
+      // An event can bring the words of a message along, so that she has no need to read it.
+      const wake = ledger.taskDispatchForCommand(dispatchId)?.wake;
+      if (wake) webAddresses.read(eventsIn(wake));
       /** The request as the owner typed it. A call passes on their words in its own. */
       const typedWords = () =>
         (trigger === "user" && ledger.taskDispatchForCommand(dispatchId)?.instruction) || "";
@@ -9680,10 +9679,6 @@ export function createControlService(options: ControlServiceOptions = {}) {
             progress,
             ...(bindOptions?.ownRequest && { ownRequest: bindOptions.ownRequest }),
             ...more,
-            onDecision({ plugin, mayChange, approved }) {
-              if (approved && mayChange && plugin !== SCENE_PLUGIN)
-                webAddresses.hasPluginWritten = true;
-            },
           },
         );
       // Neither desktop lane has coding, memory or connector tools.
@@ -10717,14 +10712,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
             const result = await ownerTool.invoke(name, args, call);
             if (call.signal?.aborted || !mayRun()) return denied;
             const { source, data } = (result ?? {}) as { source?: string; data?: unknown };
-            if (
-              isUntrustedToolResult(result) &&
-              OWNERS_READING.has(source ?? "") &&
-              !webAddresses.hasPluginWritten &&
-              !haveWorkersWritten(ledger.database, sessionId, expected.threadGeneration)
-            )
-              webAddresses.read(data);
-            if (isUntrustedToolResult(result)) turnTainted = true;
+            if (isUntrustedToolResult(result)) {
+              turnTainted = true;
+              if (isAsWritten(name, source)) webAddresses.read(data);
+            }
             return result;
           }
           if (subagentBinding?.tools.some((tool) => tool.name === name)) {

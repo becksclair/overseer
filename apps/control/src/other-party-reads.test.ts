@@ -203,6 +203,25 @@ test("after a private read, an address that she put together is not opened", asy
   });
 });
 
+test("a link that stands in an app she looked into is opened, and one that a helper wrote is not", async () => {
+  const sent = "https://example.com/booking/7";
+  const answer = (name: string) =>
+    source(name, () => ({
+      kind: "untrusted",
+      source: "portable-mcp",
+      sourceLabels: [{ kind: "whatsapp" }],
+      data: { text: `See ${sent}` },
+    }));
+  for (const [name, kind] of [
+    ["read_connected_app", "untrusted"],
+    ["wait_agent", "denied"],
+  ] as const) {
+    const binding = reads(answer(name));
+    await binding.invoke(name, {}, call);
+    expect(await binding.invoke("public_web_fetch", { url: sent }, call)).toMatchObject({ kind });
+  }
+});
+
 test("an older private tool of the call counts as a private read too, and a place does not", async () => {
   const older = (name: string, from: string, sourceLabels: object[]) =>
     source(name, () => ({ kind: "untrusted", source: from, sourceLabels, data: { answer: "x" } }));

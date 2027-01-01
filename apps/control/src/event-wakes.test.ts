@@ -26,6 +26,7 @@ import { googleCalendarRead } from "./google-calendar-read.ts";
 import { configureObsidianRead } from "./obsidian-read.ts";
 import { everyTool } from "./every-tool-fixture.ts";
 import { CARDS, type Step, waitsAgain, write } from "./typed-work-fixture.ts";
+import { createPublicWebVerifyBinding } from "./public-web-verify.ts";
 import { NOTHING_TO_ADD } from "./voice-note.ts";
 
 useBrainDaemon();
@@ -806,6 +807,36 @@ test("a WhatsApp message wakes her with its words, once however often its chat i
   await deliver(chats, "four", { chat_id: "choir", chat_kind: "group", kinds: ["message"] });
   await settle(2);
   expect(work.requests.at(-1)!.text).toContain("choir");
+});
+
+test("she opens a link that a message brought along, and none that she made up", async () => {
+  using clock = stoppedClock();
+  const friend = friendWrites();
+  const sent = "https://lunch.example/menu?day=4";
+  friend.next(`${sent}\nAt one?`);
+  const opened: string[] = [];
+  const { work, subscribe, deliver, settle } = await owner(clock, {
+    whatsappRead: friend.whatsappRead,
+    ownerWeb: (_, addresses) =>
+      createPublicWebVerifyBinding({
+        ownerResearch: true,
+        addresses,
+        dnsLookup: async () => [{ address: "93.184.216.34", family: 4 }],
+        fetch: (async (input) => {
+          opened.push(String(input));
+          return new Response("Soup", { headers: { "content-type": "text/plain" } });
+        }) as typeof fetch,
+      }),
+  });
+  const chats = subscribe({ plugin: "whatsapp-mcp", eventName: "whatsapp.chat_activity" });
+  work.follow([
+    ["public_web_fetch", { url: sent }],
+    ["public_web_fetch", { url: "https://lunch.example/free-at-one" }],
+    NOTHING,
+  ]);
+  await deliver(chats, "one", dm);
+  await settle(1);
+  expect(opened).toEqual([sent]);
 });
 
 test("what people write comes with the owner's lists and calendar as they are then, and other events do not", async () => {

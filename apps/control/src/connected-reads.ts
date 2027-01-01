@@ -16,8 +16,9 @@ const list = {
   inputSchema: z.strictObject({ plugin: z.string().min(1).optional() }),
   validateRawArguments: true,
 } as const;
+export const READ_CONNECTED_APP = "read_connected_app";
 const read = {
-  name: "read_connected_app",
+  name: READ_CONNECTED_APP,
   description:
     "Read a connected app using a plugin, server, tool and JSON arguments from list_connected_reads. Use '{}' for no arguments. Several reads, also of different apps, can run side by side in one step. All their answers come together with the slowest, so leave one that says it takes long for a step of its own. Repeat with next as offset for more results. You see a picture that the app gives back, such as one somebody sent in a chat. If something is about to arrive, such as a code by message, repeat the same read with answerVersion of your last answer as waitForOther, also when that answer is from an earlier request: it comes back as soon as the answer is another one, or after half a minute with what is there.",
   inputSchema: z.strictObject({
