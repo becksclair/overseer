@@ -2554,6 +2554,41 @@ test("what came of a change is told, also if she gets it later and answers only 
   expect(jobs(ledger).map(({ summary }) => summary)).toContainEqual(expect.stringContaining(text));
 });
 
+test.each([
+  { name: "says it", told: true, sources: [], isCompared: true, posts: 0 },
+  { name: "leaves it out", told: false, sources: [], isCompared: true, posts: 1 },
+  {
+    name: "may not be compared with it",
+    told: true,
+    sources: "kept-out",
+    isCompared: false,
+    posts: 1,
+  },
+] as const)(
+  "what was not done is told after a typed answer unless that says it: $name",
+  async ({ told, sources, isCompared, posts }) => {
+    const offered: string[] = [];
+    const { ledger, workers, alerts, about, said } = await typedOn(
+      () => false,
+      (work) => {
+        offered.push(work.outcome);
+        work.settle("told");
+      },
+    );
+    const text = "No table was booked: the page wants a phone number.";
+    about.told = told;
+    alerts.seen("voice-1", 10_000);
+    workers.running = false;
+    workers.finished = [
+      { at: later(-8), toldAt: "2026", text, said: "no", isUndone: true, sources },
+    ];
+    alerts.changed("voice-1");
+    await until(() => open(ledger) === 0);
+    expect(said.flat().includes(text)).toBe(isCompared);
+    expect(offered).toEqual(Array(posts).fill(text));
+  },
+);
+
 /** They told her on the call to leave it, and something came of it all the same. */
 describe("what came of a request that they dropped", () => {
   const FOUND = "The charger is in the red bag.";

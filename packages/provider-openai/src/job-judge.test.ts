@@ -435,3 +435,14 @@ test.each([
   expect(await judge(job)).toEqual({ told: false, stands: "done" });
   expect(errors).toHaveLength(1);
 });
+
+test("a question that stands in the chat was told, also without an answer", async () => {
+  const asks: Read = { ...TOLD, asks: "open" };
+  const verdict = async (isWritten: boolean) => {
+    const { judge, asked } = reading(asks, asks);
+    const { told } = await judge({ ...job, isWritten });
+    return { told, isNamed: asked[0]!.instructions.includes("wrote to them in the chat") };
+  };
+  expect(await verdict(true)).toEqual({ told: true, isNamed: true });
+  expect(await verdict(false)).toEqual({ told: false, isNamed: false });
+});

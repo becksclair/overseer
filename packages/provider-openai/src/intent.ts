@@ -4654,6 +4654,8 @@ export type JobJudge = (
      * shows that they know it: "I've sent it" can be wrong, and then nobody corrects it.
      */
     isOutcome?: boolean;
+    /** `said` stands in the chat. What it asks stays there for them to answer, so it was told. */
+    isWritten?: boolean;
     /** Whether a model may still read all this. It is asked again before anything else is sent. */
     isReadable?: () => boolean;
   },
@@ -4712,6 +4714,9 @@ alone: If they read their request and this part and nothing else, would they kno
 const CALL_INSTRUCTIONS = `
 
 call: All that either of them said since the user asked, in order. What the user asked for in their own words they know, such as what a reminder is about, its day or its hour. What they do not know from asking is that it was done, so the evidence needs her words that say it is, in any words: that it is set, noted, in or moved, that she will remind them then, or that hour as settled between them. Then they know the part, and lacks stays empty. Where talked_over is set, the user talked or laughed as well while she said it, so they may have missed it, and she_said leaves it out. Such a turn is evidence too if what the user says next shows that they were with her: they thank her, agree, or take up what she said in that turn. It is none if they ask again, show that they lost it, or only go on with their own story. Copy her words from it into evidence then, and theirs.`;
+const WRITTEN_INSTRUCTIONS = `
+
+There was no call. The user typed their request, and she_said is what the assistant wrote to them in the chat. They read it there and can answer it there. So what a part asks of them counts as heard once she_said asks the same, also if nothing in user_said settles it: her words that ask it are evidence then. That something was not done is told only if she_said says that this very thing was not done. Why it was not done, and what the user has to do for it, matter to them as well: name them in lacks if she_said leaves them out.`;
 const turnForJudge = (
   { role, text, isTalkedOver, isGoodbye, isAfterGoodbye }: Exclude<CallStep, { cameIn: unknown }>,
   name = role === "user" ? "user" : "she",
@@ -4762,6 +4767,7 @@ export function createJobJudge(options: DecisionsOptions): JobJudge {
       isSpoken = false,
       callPlaced,
       isOutcome = false,
+      isWritten = false,
       isReadable = () => true,
     },
     owner,
@@ -4808,7 +4814,13 @@ export function createJobJudge(options: DecisionsOptions): JobJudge {
         {
           model: JOB_JUDGE_MODEL,
           effort: "medium",
-          instructions: JOB_JUDGE_INSTRUCTIONS + (needsOrder ? CALL_INSTRUCTIONS : ""),
+          instructions: [
+            JOB_JUDGE_INSTRUCTIONS,
+            needsOrder && CALL_INSTRUCTIONS,
+            isWritten && WRITTEN_INSTRUCTIONS,
+          ]
+            .filter(Boolean)
+            .join(""),
           input: {
             request,
             ...(askedAt && { asked_at: askedAt }),
@@ -4831,7 +4843,7 @@ export function createJobJudge(options: DecisionsOptions): JobJudge {
         // With nothing heard, a "Done." is news as well.
         const needsNoWord = heard[index] || (part?.heard === "nothing" && heard.includes(true));
         // An answer settles what was asked, and not what else the part says.
-        return !needsNoWord || (part?.asks !== "no" && part?.asks !== "answered");
+        return !needsNoWord || (!isWritten && part?.asks !== "no" && part?.asks !== "answered");
       });
       // What nobody would understand alone brings what stands before it.
       for (let index = parts.length - 1; index > 0; index -= 1)

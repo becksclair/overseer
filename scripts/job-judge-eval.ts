@@ -25,7 +25,7 @@ import { meterCalls } from "./voice-spend.ts";
 
 /** What one of its two readings can come to, rounded up. */
 const TOKENS = { inputTokens: 3_000, outputTokens: 1_500 };
-const KINDS = ["time", "talk", "news", "aside", "early", "other"] as const;
+const KINDS = ["time", "talk", "news", "aside", "early", "chat", "other"] as const;
 
 /** The call in order, as the record of it has it. */
 function callOf({ said = [], asked = [], talkedOver, call }: JobCase): CallTurn[] {
@@ -102,7 +102,7 @@ if (import.meta.main) {
             return response;
           }) as typeof fetch,
         };
-        const { request, askedAt, result, isSaved, records = [] } = one;
+        const { request, askedAt, result, isSaved, isWritten, records = [] } = one;
         const call = callOf(one);
         const wordsOf = (role: CallTurn["role"]) =>
           call.flatMap((turn) => (turn.role === role && !turn.isTalkedOver ? [turn.text] : []));
@@ -115,12 +115,12 @@ if (import.meta.main) {
           said,
           asked: isSaved ? [] : asked,
           // As `JobAlerts` and the news of a watch ask it.
-          call,
+          ...(isWritten ? { isWritten } : { call }),
           ...((isSaved || call.some(({ isTalkedOver }) => isTalkedOver)) && { needsOrder: true }),
-          ...(!isSaved && { isSpoken: true }),
+          ...(!isSaved && !isWritten && { isSpoken: true }),
           callPlaced: false,
         });
-        const lines = isSaved || verdict.told ? [] : sentencesOf(result);
+        const lines = isSaved || isWritten || verdict.told ? [] : sentencesOf(result);
         // An answer that is open then goes through its sentences, which can leave nothing of it.
         const left =
           lines.length + records.length + asked.length > 1 && lines.length

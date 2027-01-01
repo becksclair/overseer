@@ -1093,20 +1093,53 @@ export class JobAlerts {
     // That something was not done is read beside it all the same: the answer can be about what was
     // done, and leave this out. A message that was passed on to this job has an answer of its own,
     // for what it was given.
-    const wasAtHand = ({ toldAt, message }: JobWorkers["finished"][number]) =>
-      toldAt !== undefined &&
-      [terminal, message ? this.#answerOf(sessionId, message) : undefined].some(
-        (end) =>
-          end &&
-          (isSilenceMeant || !(end.type === "TaskCompleted" && end.payload.isSilent)) &&
-          toldAt <= end.createdAt,
+    const answersWith = ({ toldAt, message }: JobWorkers["finished"][number]) =>
+      toldAt === undefined
+        ? []
+        : [terminal, message ? this.#answerOf(sessionId, message) : undefined].filter(
+            (end) =>
+              end !== undefined &&
+              (isSilenceMeant || !(end.type === "TaskCompleted" && end.payload.isSilent)) &&
+              toldAt <= end.createdAt,
+          );
+    const wasAtHand = (result: JobWorkers["finished"][number]) => answersWith(result).length > 0;
+    /** Whether an answer that stays in the chat says itself that this was not done. */
+    const isInAnswer = async (result: JobWorkers["finished"][number]) => {
+      const { isUndone, text, message, sources } = result;
+      const answers = answersWith(result).flatMap((end) =>
+        end?.type === "TaskCompleted" && !end.payload.isSilent ? (end.payload.summary ?? []) : [],
       );
-    const received = workers.finished.filter(
+      if (!this.options.judge || isFromCall || !isUndone || !answers.length) return false;
+      const verdict = await askWhile(
+        () =>
+          isTaskReadable() &&
+          sources !== "kept-out" &&
+          !(message && isHiddenTask(this.#database, sessionId, message)),
+        () =>
+          this.options.judge!(
+            {
+              ...this.#requested(row),
+              result: text,
+              said: answers,
+              asked: [],
+              isWritten: true,
+              callPlaced: false,
+            },
+            commandId,
+          ),
+        this.options.onError,
+      );
+      return verdict?.told === true;
+    };
+    const unanswered = workers.finished.filter(
       (result) =>
         (!isCalledOff || result.isOwed) &&
         ((result.isUndone && !(isSilent && isSilenceMeant)) || !wasAtHand(result)) &&
         (!toldThrough || result.at >= toldThrough),
     );
+    const inAnswer = await Promise.all(unanswered.map(isInAnswer));
+    if (inAnswer.includes(true) && (isOutdated() || hasMore())) return this.#check(key);
+    const received = unanswered.filter((_, index) => !inAnswer[index]);
     // The chat shows nothing of what a worker found, so what the call found told is looked at again.
     const ofFound = await readEach(
       received.filter(isHeardOnCall),
