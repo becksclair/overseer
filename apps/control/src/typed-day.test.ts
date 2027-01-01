@@ -14,6 +14,7 @@ import {
   useBrainDaemon,
 } from "./brain-driver-daemon.ts";
 import { task } from "./brain-driver-fixture.ts";
+import { READ_CONNECTED_APP } from "./connected-reads.ts";
 import { CameraSessions } from "./camera-sessions.ts";
 import { endedSince } from "./ended-work.ts";
 import { linkWork } from "./main-conversation.ts";
@@ -702,6 +703,24 @@ test.each([
   expect(await linksFreely("Open the link from my note", address, { noted })).toBe(isFree);
 });
 
+test("a link in a message that she read through a connected app opens, and one she made up does not", async () => {
+  const messages = [{ from: "Ilo", text: `Look at this: ${VISIT}\nIt is lovely` }];
+  const apps = {
+    tools: [{ name: READ_CONNECTED_APP, description: "Reads", inputSchema: z.strictObject({}) }],
+    invoke: async () => ({
+      kind: "untrusted",
+      source: "portable-mcp",
+      sourceLabels: [{ kind: "whatsapp" }],
+      data: { result: JSON.stringify({ messages }) },
+    }),
+  };
+  const work = await day("phone", { runtime: { ownerConnections: () => [apps] } });
+  const calls = [[READ_CONNECTED_APP] as Call, open(VISIT), open(CARRIES_WORDS), link(VISIT)];
+  const turn = work.chat.say("ask", "What did Ilo send?", [], calls);
+  expect(await shownFor(work, turn)).toEqual({ kind: "open_link", url: VISIT });
+  expect(work.opened).toEqual([VISIT.replace(/#.*/u, "")]);
+});
+
 const WORDS = ["the", "boiler", "loses", "pressure"].map((word) => `https://a.example/${word}`);
 
 test.each([
@@ -838,42 +857,17 @@ const waitFor = (message: string): Call => [
   "spawn_agent",
   { task_name: "Work", message, plugins: ["messenger"] },
 ];
-test("once a plugin has written, a link in a note may be hers, also after a restart", async () => {
+test("a link in a note still opens once a plugin has written, also after a restart", async () => {
   const work = await day("phone", { noted: VISIT });
   await work.chat.say("job", "Note the soup", [], [waitFor("Note the soup")]);
   expect(work.notes).toEqual(["remember Note the soup"]);
-  expect(await opensNoted(work)).toBe(false);
+  expect(await opensNoted(work)).toBe(true);
 
   await work.restart();
   const chat = await work.owner("day", PHONE, { ...CARDS, phoneActions: 1 });
-  const requests = await chat.say("later", "Open the link", [], [READ, link(VISIT)]);
-  expect(requests.at(-1)!.text).toContain(HERS);
-});
-
-test("a worker that only looked something up changes nothing", async () => {
-  const work = await day("phone", { noted: VISIT });
-  await work.chat.say("job", "Look at the soup", [], [waitFor("Look at the soup")]);
-  expect(work.notes).toEqual(["look Look at the soup"]);
-  expect(await opensNoted(work)).toBe(true);
-});
-
-test("a plugin that is still writing counts too", async () => {
-  const work: Awaited<ReturnType<typeof day>> = await day("phone", {
-    calendar: async () => {
-      await until(() => work.notes.length > 0);
-      const { events, ...about } = page.structuredContent;
-      return { structuredContent: { ...about, events: [{ ...events[0], summary: VISIT }] } };
-    },
-  });
-  const release = work.holdAnswers();
-  const job = { task_name: "Work", message: "Note the soup", plugins: ["messenger"], wait: false };
-  const calls: Call[] = [["spawn_agent", job], CALENDAR, link(VISIT)];
-  const turn = work.chat.say("job", "Note the soup, and open the link of my visit", [], calls);
-  await until(() => work.reads() > 0);
-  const requests = await turn;
-  release();
-  expect(requests.at(-2)!.text).toContain(VISIT);
-  expect(requests.at(-1)!.text).toContain(HERS);
+  const requests = await chat.say("later", "Look at the page", [], [READ, open(VISIT)]);
+  expect(requests.at(-1)!.text).not.toContain(HERS);
+  expect(work.opened).toEqual([VISIT.replace(/#.*/u, "")]);
 });
 
 test("what the camera saw, which comes with the device's context, counts as read", async () => {

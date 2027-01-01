@@ -1564,8 +1564,6 @@ export class WebAddresses {
    */
   readonly #written = new Set<string>();
   readonly #queries: string[] = [];
-  /** Whether a plugin may have written something since, for which there is no record yet. */
-  hasPluginWritten = false;
 
   #give(address: string) {
     this.#linked.add(pageOf(address));

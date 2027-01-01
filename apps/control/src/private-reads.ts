@@ -1,18 +1,22 @@
 import { outsideSources } from "@overseer/brain-operator";
 import type { Sources } from "@overseer/protocol";
+import { READ_CONNECTED_APP } from "./connected-reads.ts";
 import type { WebAddresses } from "./public-web-verify.ts";
 import { areOnly, KEPT_BY_OWNER, PUBLIC_KINDS } from "./source-labels.ts";
 
-/**
- * What these give back is as somebody wrote it, so she did not put together an address in it. A
- * script or a worker, also one that read a mail or a chat, writes its answer itself.
- */
-export const OWNERS_READING: ReadonlySet<string> = new Set([
+const OWNERS_READING: ReadonlySet<string> = new Set([
   "call-calendar",
   "fastmail",
   "google-calendar",
   "obsidian",
 ]);
+/**
+ * Whether a tool gives back what somebody wrote as they wrote it, so that she did not put together an
+ * address in it. Her own look into a connected app does. A script or a worker, also one that read a
+ * mail or a chat, writes its answer itself, although that has the same source.
+ */
+export const isAsWritten = (tool: string, source = "") =>
+  OWNERS_READING.has(source) || tool === READ_CONNECTED_APP;
 /** What the owner keeps with Overseer itself. No label tells of it, because it is not from outside. */
 const KEPT_HERE: ReadonlySet<string> = new Set(["reminders", "routines", "now_followup"]);
 

@@ -2323,16 +2323,6 @@ export class PluginApprovals {
        * job is handed over, and says later what the request itself leaves in doubt.
        */
       ownerAsks?: (asked: JobAsked) => AskedCheck;
-      onDecision?: (entry: {
-        plugin: string;
-        server: string;
-        mcpTool: string;
-        /** Whether it is a plugin's own tool that does not say that it only reads. */
-        mayChange: boolean;
-        destructive: boolean;
-        decision: "allow" | "require_approval";
-        approved: boolean;
-      }) => void;
     } = {},
     /** The calls of this request that may have done something, or that the owner declined. */
     acted = this.#recordOf(scope, options.progress),
@@ -2735,15 +2725,6 @@ export class PluginApprovals {
                   ? `The owner was shown a card with this exact message${to ? ` to ${quotedLabel(to)}` : ""} and approved it there.`
                   : "The owner was shown a card for this call and approved it there.",
           });
-        options.onDecision?.({
-          plugin,
-          server,
-          mcpTool: tool.name,
-          mayChange: !isOwnTool && tool.annotations?.readOnlyHint !== true,
-          destructive,
-          decision,
-          approved,
-        });
         return approved;
       };
       /** What the owner approved and this run is to send, or why it is not that. */
