@@ -1,4 +1,10 @@
-import { callSpokenCodeRule, isPublicPersona, personaCallLanguage } from "@overseer/personas";
+import {
+  callSpokenCodeRule,
+  isPublicPersona,
+  personaAccent,
+  personaCallLanguage,
+  resolvePersonaVoice,
+} from "@overseer/personas";
 import { CALL_LANGUAGES } from "@overseer/protocol";
 import { withSpokenCodes } from "@overseer/provider-openai";
 import { createHash } from "node:crypto";
@@ -122,6 +128,9 @@ test.each(CASES)(
       ...pieces.flatMap((piece) => (piece === "callback" ? [] : PHONE_VOICE[piece][language])),
       ...(rules.length ? [`${PHONE_VOICE.standing[language]}\n${list}`] : []),
       ...about,
+      ...(language === "en"
+        ? [personaAccent(persona, resolvePersonaVoice(persona, "openai"))]
+        : []),
     ].join("\n\n");
     expect(briefIn(call.voice, voice)).toBe(withSpokenCodes(brief, language));
 
