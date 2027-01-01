@@ -3,6 +3,8 @@ package com.heliasar.overseer.wear
 import android.Manifest
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.view.accessibility.AccessibilityNodeInfo
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.v2.createEmptyComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
@@ -21,6 +23,7 @@ import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
+import org.junit.Assume.assumeTrue
 import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
@@ -34,6 +37,7 @@ class WearShortcutActivityTest {
 
     private val instrumentation = InstrumentationRegistry.getInstrumentation()
     private val context = ApplicationProvider.getApplicationContext<Context>()
+    private val preferences = context.getSharedPreferences("wear-permissions", Context.MODE_PRIVATE)
     private val kate = WearPhone.Persona("phone-node-1", "Kate", "en")
     private val answers = mutableListOf<(JSONObject?) -> Unit>()
     private var recordings = 0
@@ -43,6 +47,7 @@ class WearShortcutActivityTest {
     @Before fun setUp() {
         WearCallService.end()
         instrumentation.uiAutomation.grantRuntimePermission(context.packageName, Manifest.permission.RECORD_AUDIO)
+        askedForNotifications(true)
         dictation = WearDictation(folder.root, object : WearDictation.Recorder {
             override fun start(file: File, interrupted: () -> Unit) {
                 file.writeText("speech")
@@ -55,7 +60,7 @@ class WearShortcutActivityTest {
             override fun begin() {}
             override fun send(take: Take, withAudio: Boolean, answer: (JSONObject?) -> Unit) { answers += answer }
             override fun pause(milliseconds: Long, then: () -> Unit) = then()
-            override fun end(isSettled: Boolean) {}
+            override fun end(needsNotice: Boolean) {}
         })
         WearActivity.dictations = { dictation }
         WearActivity.connect = { Tasks.forResult(kate) }
@@ -68,6 +73,9 @@ class WearShortcutActivityTest {
         WearCallService.end()
         WearActivity.resetTestHooks()
     }
+
+    private fun askedForNotifications(asked: Boolean) =
+        preferences.edit().putBoolean("asked-for-notifications", asked).commit()
 
     private fun intent(action: String) = Intent(context, WearActivity::class.java)
         .setAction(action).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -99,6 +107,12 @@ class WearShortcutActivityTest {
         runCatching { composeRule.onNodeWithText(text).assertIsDisplayed() }.isSuccess
     }
 
+    private fun recordAndSend() {
+        waitFor("Recording")
+        composeRule.onNodeWithContentDescription("Finish and send").performClick()
+        waitFor("Sending…")
+    }
+
     private fun answer(state: String) = instrumentation.runOnMainSync {
         answers.removeAt(0)(JSONObject().put("state", state))
     }
@@ -114,9 +128,7 @@ class WearShortcutActivityTest {
     }
 
     @Test fun dictateRecordsAtOnceAndEndsOnTheMessages() = open(WearShortcut.DICTATE.action) {
-        waitFor("Recording")
-        composeRule.onNodeWithContentDescription("Finish and send").performClick()
-        waitFor("Sending…")
+        recordAndSend()
         assertFalse(isListening)
         answer("SENT")
         waitFor("No messages yet")
@@ -134,8 +146,7 @@ class WearShortcutActivityTest {
     }
 
     @Test fun recreatingTheScreenDoesNotDictateAgain() = open(WearShortcut.DICTATE.action) { activity ->
-        waitFor("Recording")
-        composeRule.onNodeWithContentDescription("Finish and send").performClick()
+        recordAndSend()
         answer("SENT")
         waitFor("No messages yet")
         instrumentation.runOnMainSync { activity.recreate() }
@@ -155,9 +166,7 @@ class WearShortcutActivityTest {
     }
 
     @Test fun whatFailsAfterLeavingShowsOnReturnAndCanBeTriedAgain() = open(WearShortcut.DICTATE.action) { activity ->
-        waitFor("Recording")
-        composeRule.onNodeWithContentDescription("Finish and send").performClick()
-        waitFor("Sending…")
+        recordAndSend()
         leave(activity)
         repeat(6) { answer("OFFLINE") }
         WearActivity.connect = { Tasks.forException(WearPhone.PhoneError("Open Overseer on your paired phone.")) }
@@ -168,6 +177,91 @@ class WearShortcutActivityTest {
         waitFor("Sending…")
         answer("SENT")
         waitFor("No messages yet")
+    }
+
+    @Test fun aBlankTranscriptCanBeTriedAgain() = open(WearShortcut.DICTATE.action) {
+        recordAndSend()
+        answer("SILENT")
+        waitFor("Nothing heard")
+        composeRule.onNodeWithText("Discard").assertIsDisplayed()
+        composeRule.onNodeWithText("Try again").performClick()
+        waitFor("Sending…")
+        answer("SENT")
+        waitFor("No messages yet")
+    }
+
+    /** The buttons of Android's question, of which the last one is "Don't allow". */
+    private fun buttons(node: AccessibilityNodeInfo): List<AccessibilityNodeInfo> =
+        (if (node.isClickable) listOf(node) else emptyList()) +
+            (0 until node.childCount).mapNotNull(node::getChild).flatMap(::buttons)
+
+    @Test fun itRecordsWhateverTheAnswerAboutNotificationsIs() {
+        assumeTrue("Notifications are already allowed",
+            context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_DENIED)
+        askedForNotifications(false)
+        open(WearShortcut.DICTATE.action) {
+            composeRule.waitUntil(10_000) {
+                instrumentation.uiAutomation.rootInActiveWindow?.takeIf {
+                    "permissioncontroller" in it.packageName
+                }?.let(::buttons)?.lastOrNull()
+                    ?.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                isListening
+            }
+            waitFor("Recording")
+            assertEquals(1, recordings)
+            assertTrue(preferences.getBoolean("asked-for-notifications", false))
+        }
+    }
+
+    @Test fun aCallInterruptsTheRecordingAndKeepsTheScreen() = open(WearShortcut.DICTATE.action) {
+        waitFor("Recording")
+        instrumentation.runOnMainSync { WearCallService.start(context, kate) }
+        assertFalse(isListening)
+        waitFor("End call")
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("End call").assertIsDisplayed().performClick()
+        waitFor("Not sent yet")
+    }
+
+    @Test fun messagesInterruptsTheRecordingAndOpensOnItsPage() = open(WearShortcut.DICTATE.action) {
+        waitFor("Recording")
+        tap(WearShortcut.MESSAGES)
+        waitFor("No messages yet")
+        assertFalse(isListening)
+        composeRule.onNodeWithText("Not sent yet").performClick()
+        waitFor("Send")
+    }
+
+    @Test fun whatFailsDuringACallWaitsForItsEnd() = open(WearShortcut.DICTATE.action) {
+        recordAndSend()
+        instrumentation.runOnMainSync { WearCallService.start(context, kate) }
+        waitFor("End call")
+        repeat(6) { answer("OFFLINE") }
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("End call").assertIsDisplayed().performClick()
+        waitFor("Try again")
+    }
+
+    @Test fun messagesOpensOverAnUnsentRecordingFromTheRunningApp() = open(WearShortcut.DICTATE.action) { activity ->
+        recordAndSend()
+        leave(activity)
+        repeat(6) { answer("OFFLINE") }
+        tap(WearShortcut.MESSAGES)
+        waitFor("No messages yet")
+        composeRule.onNodeWithText("Not sent yet").performClick()
+        waitFor("Try again")
+    }
+
+    @Test fun messagesOpensOverAnUnsentRecordingFromAColdStart() {
+        instrumentation.runOnMainSync {
+            dictation.start()
+            dictation.interrupt()
+        }
+        open(WearShortcut.MESSAGES.action) {
+            waitFor("No messages yet")
+            composeRule.onNodeWithText("Not sent yet").performClick()
+            waitFor("Send")
+        }
     }
 
     @Test fun aRunningCallKeepsTheMicrophone() = open {

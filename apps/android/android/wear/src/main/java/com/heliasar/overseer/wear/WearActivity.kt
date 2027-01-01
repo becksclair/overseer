@@ -62,7 +62,9 @@ class WearActivity : ComponentActivity() {
     private var dictating by mutableStateOf(false)
     /** Asked for on the watch face, so that is where cancelling leads back to. */
     private var dictatingFromFace = false
-    private val microphone = registerForActivityResult(ActivityResultContracts.RequestPermission()) {}
+    /** The recording starts as the activity comes back. */
+    private val dictationPermissions =
+        registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {}
 
     private var permissionTarget: WearPhone.Persona? = null
     private val permissions = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
@@ -81,7 +83,10 @@ class WearActivity : ComponentActivity() {
         call = update
         if (update.phase == WearCallService.Phase.IDLE) {
             if (!update.error.isNullOrBlank()) notice = update.error
-            if (wasCalling) refresh()
+            if (wasCalling) {
+                refresh()
+                showUnsent()
+            }
         } else {
             stopDictating()
             assistantLaunch.clear()
@@ -111,16 +116,12 @@ class WearActivity : ComponentActivity() {
                 if (pageRequest === request) pageRequest = null
             }
             LaunchedEffect(dictation.state) {
-                when (dictation.state) {
-                    WearDictation.State.Sent -> {
-                        dictation.discard()
-                        if (dictating) pageRequest = PageRequest(1)
-                        dictating = false
-                        // The phone was out of reach when the app opened, and no longer is.
-                        if (persona == null) refresh()
-                    }
-                    is WearDictation.State.NotSent -> dictating = true
-                    else -> Unit
+                if (dictation.state == WearDictation.State.Sent) {
+                    dictation.discard()
+                    if (dictating) pageRequest = PageRequest(1)
+                    dictating = false
+                    // The phone was out of reach when the app opened, and no longer is.
+                    if (persona == null) refresh()
                 }
             }
 
@@ -197,7 +198,7 @@ class WearActivity : ComponentActivity() {
         super.onStart()
         WearDictation.isShown = true
         WearDictationService.clearNotice(this)
-        if (dictation.state is WearDictation.State.NotSent) dictating = true
+        showUnsent()
         WearCallService.observe(callListener)
         if (call?.phase == WearCallService.Phase.IDLE && !loading) refresh()
         else if (viewingMessages) main.post(checkUpdates)
@@ -221,7 +222,7 @@ class WearActivity : ComponentActivity() {
         else if (asked == WearShortcut.MESSAGES) {
             stopDictating()
             pageRequest = PageRequest(1)
-        // The owner just allowed the microphone.
+        // The questions of Android are answered, and the microphone is allowed.
         } else if (dictating && dictation.state == WearDictation.State.Idle &&
             hasPermission(Manifest.permission.RECORD_AUDIO)) dictation.start()
     }
@@ -254,8 +255,13 @@ class WearActivity : ComponentActivity() {
         dictating = true
         viewingMessages = false
         main.removeCallbacks(checkUpdates)
-        if (hasPermission(Manifest.permission.RECORD_AUDIO)) dictation.start()
-        else microphone.launch(Manifest.permission.RECORD_AUDIO)
+        val needed = neededPermissions()
+        if (needed.isEmpty()) dictation.start() else dictationPermissions.launch(needed)
+    }
+
+    /** On a return and after a call. Otherwise the messages have a button for it, so it covers nothing. */
+    private fun showUnsent() {
+        if (dictation.state is WearDictation.State.NotSent) dictating = true
     }
 
     /** Something else takes the screen. */
@@ -343,20 +349,25 @@ class WearActivity : ComponentActivity() {
         assistantLaunch.clear()
         val target = persona ?: return
         if (call?.phase != WearCallService.Phase.IDLE) return
+        val needed = neededPermissions()
+        if (needed.isEmpty()) {
+            start(target)
+        } else {
+            permissionTarget = target
+            permissions.launch(needed)
+        }
+    }
+
+    private fun neededPermissions(): Array<String> {
         val needed = mutableListOf<String>()
         if (!hasPermission(Manifest.permission.RECORD_AUDIO)) needed += Manifest.permission.RECORD_AUDIO
-        // The ongoing notification lets the wearer return to a background call; it is optional.
+        // Notifications lead back to a background call and tell of a dictation that did not go out. They are optional.
         if (Build.VERSION.SDK_INT >= 33 && !hasPermission(Manifest.permission.POST_NOTIFICATIONS) &&
             !preferences.getBoolean("asked-for-notifications", false)) {
             needed += Manifest.permission.POST_NOTIFICATIONS
             preferences.edit().putBoolean("asked-for-notifications", true).apply()
         }
-        if (needed.isEmpty()) {
-            start(target)
-        } else {
-            permissionTarget = target
-            permissions.launch(needed.toTypedArray())
-        }
+        return needed.toTypedArray()
     }
 
     private fun hasPermission(permission: String) =

@@ -480,9 +480,13 @@ internal fun DictationScreen(
                 }
                 WearDictation.State.Idle, WearDictation.State.NoMicrophone -> {
                     Orb()
-                    Status(stringResource(if (needsPermission) R.string.mic_required else R.string.dictation_no_microphone))
-                    if (needsPermission) Action(stringResource(R.string.app_settings), onSettings, Modifier.fillMaxWidth(), Rose)
-                    else Action(stringResource(R.string.retry), onStart, Modifier.fillMaxWidth(), Rose)
+                    if (needsPermission) {
+                        Status(stringResource(R.string.mic_required))
+                        Action(stringResource(R.string.app_settings), onSettings, Modifier.fillMaxWidth(), Rose)
+                    } else if (state == WearDictation.State.NoMicrophone) {
+                        Status(stringResource(R.string.dictation_no_microphone))
+                        Action(stringResource(R.string.retry), onStart, Modifier.fillMaxWidth(), Rose)
+                    }
                     discard(R.string.cancel)
                 }
             }

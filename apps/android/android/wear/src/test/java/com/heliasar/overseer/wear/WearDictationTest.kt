@@ -15,7 +15,7 @@ class WearDictationTest {
     private var answer: (JSONObject?) -> Unit = {}
     private val pauses = mutableListOf<Long>()
     private var goOn: () -> Unit = {}
-    private val ends = mutableListOf<Boolean>()
+    private val notices = mutableListOf<Boolean>()
     private var isPlayable = true
     private var isListening = false
     private var clock = 1_000L
@@ -37,7 +37,7 @@ class WearDictationTest {
             pauses += milliseconds
             goOn = then
         }
-        override fun end(isSettled: Boolean) { ends += isSettled }
+        override fun end(needsNotice: Boolean) { notices += needsNotice }
     }, { clock })
 
     private fun reply(state: String) = JSONObject().put("state", state)
@@ -55,7 +55,7 @@ class WearDictationTest {
         answer(reply("SENT"))
         assertEquals(State.Sent, dictation.state)
         assertEquals(emptyList<String>(), files())
-        assertEquals(listOf(true), ends)
+        assertEquals(listOf(false), notices)
     }
 
     @Test fun aFailureThatPassesRecoversWithoutATapAndAsksBeforeSendingTheAudioAgain() {
@@ -72,7 +72,7 @@ class WearDictationTest {
         assertEquals(State.Sent, dictation.state)
         assertEquals(listOf(true, false, true, false), sent.map { it.second })
         assertEquals(1, sent.map { it.first.id }.toSet().size)
-        assertEquals(listOf(true), ends)
+        assertEquals(listOf(false), notices)
     }
 
     @Test fun givesUpAfterGrowingPausesAndKeepsTheSameRecordingForTryAgainAlsoAfterARestart() {
@@ -84,7 +84,7 @@ class WearDictationTest {
         assertEquals(pauses.sorted().distinct(), pauses)
         assertEquals(5, pauses.size)
         assertEquals(State.NotSent(R.string.phone_unavailable_detail), dictation.state)
-        assertEquals(listOf(false), ends)
+        assertEquals(listOf(true), notices)
 
         val restarted = dictation()
         assertEquals(State.NotSent(), restarted.state)
@@ -100,10 +100,23 @@ class WearDictationTest {
         dictation.finish()
         answer(JSONObject().put("error", "Reconnect Overseer on your phone."))
         assertEquals("Reconnect Overseer on your phone.", (dictation.state as State.NotSent).detail)
-        dictation.send()
-        answer(reply("SILENT"))
-        assertEquals(State.Silent, dictation.state)
         assertEquals(emptyList<Long>(), pauses)
+    }
+
+    @Test fun aBlankTranscriptKeepsTheRecordingForTheOwner() {
+        val dictation = dictation()
+        dictation.start()
+        dictation.finish()
+        answer(reply("SILENT"))
+        assertEquals(State.NotSent(R.string.dictation_silent), dictation.state)
+        assertEquals(emptyList<Long>(), pauses)
+        assertEquals(listOf(false), notices)
+        assertEquals(1, files().size)
+
+        dictation.send()
+        assertEquals(listOf(true, true), sent.map { it.second })
+        answer(reply("SENT"))
+        assertEquals(State.Sent, dictation.state)
         assertEquals(emptyList<String>(), files())
     }
 

@@ -98,6 +98,8 @@ public class WearDictationTest {
         daemon.heard = "  ";
         assertEquals(WearDictation.Outcome.SILENT, send("a", AUDIO));
         assertEquals(0, daemon.chat.size());
+        daemon.heard = "Buy milk";
+        assertEquals(WearDictation.Outcome.SENT, send("a", AUDIO));
     }
 
     @Test public void tellsARefusalFromAnUnknownOutcome() throws Exception {

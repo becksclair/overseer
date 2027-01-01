@@ -55,7 +55,8 @@ internal class WearDictation(
         /** Answers with the reply of the phone, or null without one. */
         fun send(take: Take, withAudio: Boolean, answer: (JSONObject?) -> Unit)
         fun pause(milliseconds: Long, then: () -> Unit)
-        fun end(isSettled: Boolean)
+        /** A notice tells of a failure that nobody saw. */
+        fun end(needsNotice: Boolean)
     }
 
     sealed interface State {
@@ -65,6 +66,7 @@ internal class WearDictation(
         data object Sent : State
         /** Without a reason it was not tried since the app started. */
         data class NotSent(val reason: Int? = null, val detail: String? = null) : State
+        /** Nothing was recorded that can be played. */
         data object Silent : State
         data object NoMicrophone : State
     }
@@ -128,7 +130,11 @@ internal class WearDictation(
             val refusal = reply?.optString("error")?.ifEmpty { null }
             when {
                 result == "SENT" -> end(State.Sent)
-                result == "SILENT" -> end(State.Silent)
+                // Speech can come back empty too, so the owner decides. Another try at once would hear the same.
+                result == "SILENT" -> {
+                    state = State.NotSent(R.string.dictation_silent)
+                    phone.end(needsNotice = false)
+                }
                 result == "AUDIO" && !withAudio -> attempt(sending, withAudio = true, pauses)
                 refusal == null && pauses.isNotEmpty() -> {
                     state = State.Sending(isAgain = true)
@@ -144,7 +150,7 @@ internal class WearDictation(
                         },
                         refusal,
                     )
-                    phone.end(isSettled = false)
+                    phone.end(needsNotice = true)
                 }
             }
         }
@@ -152,7 +158,7 @@ internal class WearDictation(
 
     private fun end(next: State) {
         clear(next)
-        phone.end(isSettled = true)
+        phone.end(needsNotice = false)
     }
 
     /** Ends this dictation for good, with the recording if there still is one. */
@@ -247,9 +253,9 @@ private class PairedPhone(private val app: Context) : WearDictation.Phone {
         main.postDelayed(then, milliseconds)
     }
 
-    override fun end(isSettled: Boolean) {
+    override fun end(needsNotice: Boolean) {
         app.stopService(service)
-        if (!isSettled && !WearDictation.isShown) WearDictationService.notifyUnsent(app)
+        if (needsNotice && !WearDictation.isShown) WearDictationService.notifyUnsent(app)
     }
 }
 

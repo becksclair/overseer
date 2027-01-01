@@ -67,7 +67,7 @@
                 <action android:name="android.support.wearable.complications.ACTION_COMPLICATION_UPDATE_REQUEST" />
             </intent-filter>
             <meta-data android:name="android.support.wearable.complications.SUPPORTED_TYPES"
-                android:value="MONOCHROMATIC_IMAGE,SHORT_TEXT,SMALL_IMAGE,LONG_TEXT" />
+                android:value="ICON,SHORT_TEXT,SMALL_IMAGE,LONG_TEXT" />
             <meta-data android:name="android.support.wearable.complications.UPDATE_PERIOD_SECONDS"
                 android:value="0" />
         </service>
@@ -80,7 +80,7 @@
                 <action android:name="android.support.wearable.complications.ACTION_COMPLICATION_UPDATE_REQUEST" />
             </intent-filter>
             <meta-data android:name="android.support.wearable.complications.SUPPORTED_TYPES"
-                android:value="MONOCHROMATIC_IMAGE,SHORT_TEXT,SMALL_IMAGE,LONG_TEXT" />
+                android:value="ICON,SHORT_TEXT,SMALL_IMAGE,LONG_TEXT" />
             <meta-data android:name="android.support.wearable.complications.UPDATE_PERIOD_SECONDS"
                 android:value="0" />
         </service>

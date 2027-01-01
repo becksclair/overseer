@@ -52,7 +52,7 @@ public final class WearPhoneService extends WearableListenerService {
     private static final String CALLS = "/v1/openai/calls";
     // Access to the bootstrap socket and retries is serialized on io.
     private static Bootstrap control;
-    private static String monitored;
+    static volatile String monitored;
     private static volatile String negotiatingSession;
 
     static boolean negotiating(String session) { return session.equals(negotiatingSession); }
@@ -199,10 +199,14 @@ public final class WearPhoneService extends WearableListenerService {
         });
     }
 
-    private static boolean deliverMessage(Context c, SecureCredentialPlugin.DeviceConfig device, JSONObject leg,
-                                          String commandId, WearDictation.Frame frame) throws Exception {
+    static boolean deliverMessage(Context c, SecureCredentialPlugin.DeviceConfig device, JSONObject leg,
+                                  String commandId, WearDictation.Frame frame) throws Exception {
         String session = leg.getString("sessionId");
-        if (binding(c) != null) throw new PhoneBusy();
+        if (binding(c) != null) {
+            // It can be left over from a call that this process does not know about.
+            recover(c);
+            throw new PhoneBusy();
+        }
         try {
             negotiatingSession = session;
             if (!SecureCredentialPlugin.pauseForWatch(session)) throw new PhoneBusy();
@@ -455,7 +459,7 @@ public final class WearPhoneService extends WearableListenerService {
     }
 
     /** A call has the connection, here or on the watch. */
-    private static final class PhoneBusy extends IOException {}
+    static final class PhoneBusy extends IOException {}
 
     private static Request.Builder controlRequest(SecureCredentialPlugin.DeviceConfig device) throws IOException {
         return new Request.Builder().url(SecureCredentialPlugin.endpointFor(device, "/v1/control"))
