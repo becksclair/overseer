@@ -65,11 +65,12 @@ import { SubagentRow } from "./subagent.tsx";
 import type { Findable } from "./search.tsx";
 import { leavesNoFocus } from "../leaving-focus.ts";
 import { createTableEdits } from "../table-edits.ts";
+import { MessageTranslation, type Reveal } from "./translation.tsx";
 import "./timeline.css";
 
 export { mountChatPreferences, readChatPreferences } from "./preferences.tsx";
 
-export { ReadAloudProblem, readAloudProblem } from "./read-aloud.ts";
+export { ReadAloudProblem, readAloudProblem, translatorsFor } from "./read-aloud.ts";
 export type { ChatAsset, ChatTimelineOptions, ChatTimelineRow, GithubPreview } from "./model.ts";
 
 const FRESH_ENTRY_WINDOW_MS = 15_000;
@@ -91,7 +92,8 @@ const LINE_PX = 24;
 const LONG_PRESS_MS = 350;
 const LONG_PRESS_MOVE_LIMIT_PX = 10;
 /** These have something of their own to do when they are pressed. */
-const PRESSED_ITSELF = ".chat-message-meta, button, a, input, textarea, summary, audio, video";
+const PRESSED_ITSELF =
+  ".chat-message-meta, .chat-translation, button, a, input, textarea, summary, audio, video";
 /** React also tells a message of what happens in an opened picture, which covers the whole page. */
 const isElsewhere = ({ currentTarget, target }: React.SyntheticEvent) =>
   !currentTarget.contains(target as Node);
@@ -173,9 +175,14 @@ export const Message = memo(function Message({
   selecting,
   found,
   again,
+  reader,
+  reveal,
   onMenu,
 }: {
   copy: boolean;
+  /** Has the translation of a message. */
+  reader?: MessageReader;
+  reveal?: Reveal;
   /** This says why a typed request failed, and the request can be sent again. */
   again?: SendableAgain;
   /** Offers the time of the message. */
@@ -275,11 +282,12 @@ export const Message = memo(function Message({
     });
   }
 
-  const prose = (
+  const proseOf = (shown: IdentifiedRow) => (
     <div className="chat-prose" dir="auto" data-verbatim={row.verbatim}>
-      {row.verbatim ? row.text : <ChatMarkdown row={row} options={options} />}
+      {row.verbatim ? shown.text : <ChatMarkdown row={shown} options={options} />}
     </div>
   );
+  const prose = proseOf(row);
 
   return (
     <article
@@ -328,6 +336,14 @@ export const Message = memo(function Message({
             onOpen={(place) => onMenu({ rowId: row.id, ...place })}
           />
         </div>
+      )}
+      {reader && reveal && (
+        <MessageTranslation rowId={row.id} reader={reader} reveal={reveal}>
+          {(text) =>
+            // Files that the text does not show stay with the original.
+            proseOf({ ...row, text, assets: row.assets?.filter(({ id }) => text.includes(id)) })
+          }
+        </MessageTranslation>
       )}
     </article>
   );
@@ -448,7 +464,7 @@ function Feed({
   empty,
   options,
   voice,
-  follower: { follow, settle, shift, show },
+  follower: { follow, settle, shift, show, reveal },
   pinned,
   thinking,
   onStage,
@@ -587,6 +603,8 @@ function Feed({
       selecting={selectingId === row.id}
       found={found?.id === row.id}
       again={offered?.get(row.id)}
+      reader={voice?.reader}
+      reveal={reveal}
       onMenu={openMenu}
     />
   );
@@ -743,6 +761,9 @@ function createFollower(
   let lastFollowTop = 0;
   /** The place the reader keeps, for as long as the end of the content is the one it was then. */
   let held: { top: number; bottom: number } | undefined;
+  /** It goes along with a panel that grows, for as long as the reader stays where that put them. */
+  let revealing: { panel: HTMLElement; top: number } | undefined;
+  let revealed: string | undefined;
   function setPinned(next: boolean) {
     if (next) kept?.forget();
     else kept?.remember();
@@ -751,7 +772,7 @@ function createFollower(
     onPinned();
   }
   function follow() {
-    if (!view.clientHeight) return;
+    if (!view.clientHeight || goAlong()) return;
     const bottom = view.scrollHeight - view.clientHeight;
     if (!pinned) {
       // Everything fits, so there is no end to go back to.
@@ -769,6 +790,28 @@ function createFollower(
     held = undefined;
     view.scrollTop = bottom;
     lastFollowTop = view.scrollTop;
+  }
+  /** Shows all of the panel, or what fits from its beginning. Says whether it still grows. */
+  function goAlong() {
+    if (!revealing) return false;
+    const { panel, top } = revealing;
+    if (!panel.isConnected || Math.abs(view.scrollTop - top) > 2) {
+      revealing = undefined;
+      settle();
+      return false;
+    }
+    const area = view.getBoundingClientRect();
+    const place = panel.getBoundingClientRect();
+    // The pill is over the top of the chat, and the composer over its end.
+    const over = Number.parseFloat(getComputedStyle(panel).scrollMarginTop) || 0;
+    const under = Number.parseFloat(getComputedStyle(view).scrollPaddingBottom) || 0;
+    const above = place.top - area.top - over;
+    const below = place.bottom - area.bottom + under;
+    view.scrollTop += above < 0 ? above : Math.max(0, Math.min(above, below));
+    revealing.top = view.scrollTop;
+    settle();
+    if (panel.ariaBusy !== "true") revealing = undefined;
+    return true;
   }
   /** Where the reader is now decides, after they scrolled or opened something. */
   function settle() {
@@ -814,6 +857,11 @@ function createFollower(
       view.scrollTop += place.top - view.getBoundingClientRect().top - above;
       held = undefined;
       settle();
+    },
+    reveal(panel: HTMLElement, id: string) {
+      if (revealed !== id) revealing = { panel, top: view.scrollTop };
+      revealed = id;
+      follow();
     },
     pinned: () => pinned,
     jump() {
@@ -922,10 +970,11 @@ export function mountChatTimeline(container: HTMLElement, options: ChatTimelineO
       (row.sessionId ?? ownLeg) === undefined
         ? cardTexts(options.language?.()).chat.offline
         : readAloud.blocked?.(),
-    start({ id: rowId, sessionId = ownLeg!, text, verbatim, assets }) {
+    translators: (row) => readAloud.translators?.(row.sessionId ?? ownLeg) ?? [],
+    start({ id: rowId, sessionId = ownLeg!, text, verbatim, assets }, translator) {
       for (const media of document.querySelectorAll<HTMLMediaElement>(CHAT_MEDIA)) media.pause();
       const hasFiles = Boolean(assets?.length);
-      messageReader.start({ rowId, sessionId, text, verbatim, hasFiles });
+      messageReader.start({ rowId, sessionId, text, verbatim, hasFiles, translator });
     },
   };
   const readingHost = messageReader && document.createElement("div");
@@ -1417,6 +1466,7 @@ export function mountChatTimeline(container: HTMLElement, options: ChatTimelineO
     /** Forgets what was shown, for the same conversation read anew. The reader stays in place. */
     forget() {
       messageReader?.stop();
+      messageReader?.hideTranslation();
       records.clear();
       calls.clear();
       cards = undefined;
@@ -1535,8 +1585,11 @@ export function mountChatTimeline(container: HTMLElement, options: ChatTimelineO
     },
     /** Ends reading aloud, for example because a call begins. */
     stopReading: () => messageReader?.stop(),
+    /** Puts a translation away, because the owner left the chat. */
+    hideTranslation: () => messageReader?.hideTranslation(),
     clear(message?: string) {
       messageReader?.stop();
+      messageReader?.hideTranslation();
       thinking = undefined;
       onStage = false;
       hydrated = false;

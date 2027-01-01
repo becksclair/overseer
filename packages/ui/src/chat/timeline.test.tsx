@@ -7,6 +7,7 @@ import {
   type EventEnvelope,
   type SessionCall,
   type SessionRequest,
+  type VoiceLocale,
 } from "@overseer/protocol";
 import { createChatProjection } from "../chat-events.ts";
 import { elementTree, mountComponent } from "../component-fixture.ts";
@@ -27,6 +28,7 @@ import {
 } from "./model.ts";
 import { formatDividerLabel, OpenElsewhere } from "./parts.tsx";
 import { ChatSample } from "./preferences.tsx";
+import type { MessageReader } from "./read-aloud.ts";
 
 const renderedElements: unknown[] = [];
 mock.module("react-dom/client", () => ({
@@ -125,6 +127,40 @@ test("a message shows no speaker or time, and keeps its speaker and copy action"
   expect(message(false)).toContain('aria-label="Message actions"');
   expect(message(false, true)).toContain('<time dateTime="2026-11-27T19:04:00.000Z"');
   expect(message(false, true)).toContain('data-meta="true"');
+});
+
+test("a translation stands under its own message, in its language and formatted like it", () => {
+  const translation = {
+    id: "1",
+    rowId: "a1",
+    translator: { id: "renata", name: "Renata", language: "it-IT" },
+    text: "**Ciao**, [qui](https://example.org)",
+    isWhole: false,
+  };
+  const reader = { translation: () => translation, subscribe: () => () => {} };
+  const message = (id: string, language?: VoiceLocale) =>
+    renderToStaticMarkup(
+      <Message
+        row={{ id, role: "assistant", verbatim: true, text: "Hello" }}
+        options={{}}
+        copy={false}
+        entering={false}
+        reader={{ ...reader, language: () => language } as unknown as MessageReader}
+        reveal={() => {}}
+        onMenu={() => {}}
+      />,
+    );
+  const html = message("a1");
+  expect(html).toContain(">Hello</div>");
+  expect(html).toContain('aria-label="Italian · Renata" aria-busy="true"');
+  expect(html).toContain('<div lang="it-IT" aria-live="polite">');
+  expect(html).toContain("Ciao");
+  // Only all of it is worth a copy.
+  expect(html).not.toContain("Copy translation");
+  translation.isWhole = true;
+  expect(message("a1")).toContain("Copy translation");
+  expect(message("a1", "es-ES")).toContain("Italiano · Renata");
+  expect(message("a2")).not.toContain("chat-translation");
 });
 
 test("assistant messages use the configured assistant name", () => {

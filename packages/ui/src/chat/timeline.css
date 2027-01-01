@@ -130,6 +130,62 @@
   padding-inline-start: 0.7rem;
   color: var(--t3-danger-foreground);
 }
+/* A translation of the message above it, to read along. */
+.chat-translation {
+  --chat-fence-bg: var(--t3-md-code-bg);
+  --chat-code-text: var(--t3-md-code-text);
+  --chat-inline-code-text: var(--t3-foreground-secondary);
+  --chat-link: var(--t3-md-link);
+  box-sizing: border-box;
+  align-self: stretch;
+  margin-top: 0.6rem;
+  /* Room for the pill above it. */
+  scroll-margin-top: 4rem;
+  padding: 0 1rem 0.75rem;
+  border: 1px solid var(--t3-border);
+  border-radius: 1.1rem;
+  color: var(--t3-foreground);
+  background: var(--t3-card);
+}
+.chat-translation > header {
+  display: flex;
+  align-items: center;
+  min-height: 2.75rem;
+  margin-inline-end: -0.75rem;
+  color: var(--t3-foreground-secondary);
+  font-size: 0.8125rem;
+}
+.chat-translation > header > span:first-child {
+  flex: 1;
+  min-width: 0;
+}
+.chat-translation > header button {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  min-width: max(2.75rem, 44px);
+  height: max(2.75rem, 44px);
+  padding: 0;
+  border: 0;
+  border-radius: 999px;
+  color: inherit;
+  background: transparent;
+  cursor: pointer;
+}
+.chat-translation > header svg {
+  width: 1rem;
+  height: 1rem;
+}
+.chat-translation > header button:focus-visible {
+  outline: 2px solid var(--t3-focus);
+  outline-offset: -3px;
+}
+@media (hover: hover) {
+  .chat-translation > header button:hover {
+    background: var(--t3-row-hover);
+  }
+}
 .chat-send-again {
   display: flex;
   flex-direction: column;

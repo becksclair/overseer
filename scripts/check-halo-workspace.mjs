@@ -113,7 +113,21 @@ const responses = {
           { id: "gleam", label: "Gleam" },
         ],
       },
+      {
+        id: "marta",
+        displayName: "Marta",
+        language: "es-ES",
+        revision: 1,
+        description: "Test persona",
+      },
+      {
+        id: "renata",
+        displayName: "Renata",
+        revision: 1,
+        description: "Test persona",
+      },
     ],
+    translated_reading: true,
     operator: {
       available: false,
       providers: [],

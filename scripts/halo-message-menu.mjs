@@ -1,10 +1,11 @@
 // Presses messages in the built clients: the menu, reading aloud, and what ends either of them.
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
-import { OTHER } from "./halo-one-conversation.mjs";
+import { MAC, OTHER } from "./halo-one-conversation.mjs";
 
 const CLIP = new URL("../packages/ui/src/media/voices/marin.mp3", import.meta.url);
 const LEAST = 12_000;
+const IN_ITALIAN = "Alle nove da **Kennacraig**, e di ritorno alle sei.";
 
 /** Holds a finger on a point for longer than a long press, as the system reports it. */
 async function hold(page, { x, y }) {
@@ -20,7 +21,7 @@ async function hold(page, { x, y }) {
 }
 
 const middle = async (row) => {
-  const prose = row.locator(".chat-prose");
+  const prose = row.locator(".chat-prose").first();
   // Waits until the message has stopped moving and nothing covers it.
   await prose.click({ trial: true });
   const { x, y, width, height } = await prose.boundingBox();
@@ -71,7 +72,10 @@ export async function proveMessageMenu(page, { served, theme, picture, name, rea
     const from = request.from === "start" ? 0 : request.from;
     const next = Math.min(clip.length, from + LEAST);
     const audio = clip.subarray(from, next).toString("base64");
-    return { chunk: { audio, next, done: next === clip.length, leftOut: false } };
+    const chunk = { audio, next, done: next === clip.length, leftOut: false };
+    if (request.personaId)
+      chunk.translation = { text: IN_ITALIAN.slice(request.translated), done: true };
+    return { chunk };
   };
   answer = speak;
   await page.exposeFunction("answerReading", (request) => {
@@ -81,6 +85,7 @@ export async function proveMessageMenu(page, { served, theme, picture, name, rea
       : answer(request);
   });
   await page.addInitScript(watchAudio);
+  daemon.device({ sessionId: OTHER, ...MAC, personaId: "renata" });
   await page.reload();
   await reply.getByText("Nine o'clock from Kennacraig").waitFor();
   await page.evaluate(() => {
@@ -100,7 +105,8 @@ export async function proveMessageMenu(page, { served, theme, picture, name, rea
   assert(box.x + box.width <= view.width && box.y + box.height <= view.height);
   assert(Math.min(Math.abs(box.y - at.y), Math.abs(box.y + box.height - at.y)) < 60);
   assert.equal(await selection(), "", "The press selects nothing under the menu");
-  const labels = [...(reads ? ["Read aloud"] : []), "Copy", ...(byTouch ? ["Select text"] : [])];
+  const readings = ["Read aloud", "Read in Spanish\nMarta", "Read in Italian\nRenata"];
+  const labels = [...(reads ? readings : []), "Copy", ...(byTouch ? ["Select text"] : [])];
   assert.deepEqual(await menu.getByRole("menuitem").allInnerTexts(), labels);
   for (const target of await menu.getByRole("menuitem").all())
     assert((await target.boundingBox()).height >= (byTouch ? 44 : 32));
@@ -204,6 +210,65 @@ export async function proveMessageMenu(page, { served, theme, picture, name, rea
     await closed();
   }
 
+  /** A long translation comes in pieces: it is in view from its beginning, and then left alone. */
+  const proveItGrows = async () => {
+    const panel = chat.getByRole("region", { name: "Spanish · Marta" });
+    const pieces = Array.from(
+      { length: 24 },
+      (_, index) => `${index + 1}. Una línea larga de la traducción que se lee en la calle.\n`,
+    );
+    /** How many lines are there after each answer, and when it comes. */
+    const counts = [2, 4, 18, 24];
+    const steps = counts.map(() => Promise.withResolvers());
+    let [answers, sent] = [0, 0];
+    answer = async ({ translated }) => {
+      const count = counts[answers];
+      if (!count) return new Promise(() => {});
+      assert.equal(translated, pieces.slice(0, sent).join("").length);
+      await steps[answers++].promise;
+      const text = pieces.slice(sent, count).join("");
+      sent = count;
+      const translation = { text, done: sent === pieces.length };
+      return { chunk: { audio: "", next: 0, done: false, leftOut: false, translation } };
+    };
+    /** Where the panel is in the part of the chat that nothing covers. */
+    const place = () =>
+      panel.evaluate((element) => {
+        const scroller = element.closest(".chat-timeline");
+        const { top, bottom } = element.getBoundingClientRect();
+        const area = scroller.getBoundingClientRect();
+        const covered = Number.parseFloat(getComputedStyle(scroller).scrollPaddingBottom) || 0;
+        return { top: top - area.top, under: bottom - (area.bottom - covered) };
+      });
+    await open(reply);
+    await item("Read in Spanish").click();
+    steps[0].resolve();
+    // No sound has come yet.
+    await panel.getByText("Una línea larga").nth(1).waitFor();
+    assert((await place()).under <= 1, JSON.stringify(await place()));
+    steps[1].resolve();
+    await panel.getByText("Una línea larga").nth(3).waitFor();
+    await page.waitForTimeout(100);
+    assert((await place()).under <= 1, JSON.stringify(await place()));
+    steps[2].resolve();
+    await panel.getByText("Una línea larga").nth(17).waitFor();
+    await page.waitForTimeout(100);
+    const long = await place();
+    assert(long.top > 40 && (long.top < 80 || long.under <= 1), JSON.stringify(long));
+
+    const scrolled = await chat.evaluate((element) => (element.scrollTop -= 200));
+    steps[3].resolve();
+    await panel.getByText("Una línea larga").nth(23).waitFor();
+    await page.waitForTimeout(100);
+    assert.equal(await chat.evaluate((element) => element.scrollTop), scrolled);
+    await panel.getByRole("button", { name: "Close translation" }).click();
+    await page
+      .getByRole("group", { name: "Reading in Spanish" })
+      .getByRole("button", { name: "Stop reading" })
+      .click();
+    await chat.evaluate((element) => (element.scrollTop = element.scrollHeight));
+  };
+
   /** The menu is about its message as it is now, and goes with it. */
   const proveItsMessage = async () => {
     const ferry = "Compare the two ferries to Islay";
@@ -268,6 +333,62 @@ export async function proveMessageMenu(page, { served, theme, picture, name, rea
   await pill.waitFor({ state: "detached" });
   assert(await page.evaluate(() => window.qaAudio.every(({ paused }) => paused)));
 
+  // Somebody else can hear it in their language, from the persona who speaks it.
+  const translated = page.getByRole("group", { name: "Reading in Italian" });
+  await open(reply);
+  await item("Read in Italian").click();
+  await translated.getByText("Reading in Italian").waitFor();
+  await translated.getByText("Renata", { exact: true }).waitFor();
+  const { personaId, text: original } = requests.at(-1);
+  assert.deepEqual([personaId, original], ["renata", "Nine o'clock from Kennacraig, back at six."]);
+  const panel = chat.getByRole("region", { name: "Italian · Renata" });
+  await panel.getByText("Alle nove").waitFor();
+  assert.equal(await reply.getByRole("region").count(), 1);
+  const sizes = await reply
+    .locator(".chat-prose")
+    .evaluateAll((all) => all.map((prose) => Number.parseFloat(getComputedStyle(prose).fontSize)));
+  assert(sizes[1] >= sizes[0], `It is as large as the message: ${sizes}`);
+  assert.equal(await panel.locator("[lang]").getAttribute("lang"), "it-IT");
+  const { bottom } = await chat.evaluate((element) => ({
+    bottom: element.scrollHeight - element.clientHeight - element.scrollTop,
+  }));
+  assert(bottom <= 32, `The end of the chat is still followed: ${bottom}`);
+  assert.equal(await page.getByRole("button", { name: /^Jump to/u }).count(), 0);
+  await shot("reading-translated");
+  // Its own entry ends it, and the others begin another reading.
+  await open(reply);
+  assert.deepEqual((await menu.getByRole("menuitem").allInnerTexts()).slice(0, 3), [
+    ...readings.slice(0, 2),
+    "Stop reading\nRenata",
+  ]);
+  await item("Stop reading").click();
+  await translated.waitFor({ state: "detached" });
+  // The voice is over, and the words stay until they are put away.
+  await shot("translation");
+  await panel.getByRole("button", { name: "Copy translation" }).click();
+  assert.match(await page.evaluate(() => window.copied), /^Alle nove da \*\*Kennacraig\*\*/u);
+  await panel.getByRole("button", { name: "Close translation" }).click();
+  await panel.waitFor({ state: "detached" });
+  await proveItGrows();
+  // A message that Renata wrote is read by the two others.
+  await open(chat.locator(".chat-row--assistant").filter({ hasText: "Port Ellen" }));
+  assert.deepEqual((await menu.getByRole("menuitem").allInnerTexts()).slice(0, 3), [
+    "Read aloud",
+    "Read in English\nKate",
+    "Read in Spanish\nMarta",
+  ]);
+  await page.keyboard.press("Escape");
+  await closed();
+  answer = () => ({ status: 424 });
+  await open(reply);
+  await item("Read in Italian").click();
+  await translated.getByText("Could not translate this message.").waitFor();
+  await shot("reading-not-translated");
+  answer = (request) => (request.from !== "start" ? new Promise(() => {}) : speak(request));
+  await translated.getByRole("button", { name: "Try again" }).click();
+  await translated.getByText("Reading in Italian").waitFor();
+  assert.equal(requests.at(-1).personaId, "renata");
+
   // A failure says why, and can be tried again.
   answer = () => ({ status: 402 });
   await open(reply);
@@ -292,6 +413,7 @@ export async function proveMessageMenu(page, { served, theme, picture, name, rea
   // It ends when the conversation is read anew.
   daemon.delete("nobody");
   await pill.waitFor({ state: "detached" });
+  assert.equal(await chat.getByRole("region", { name: "Italian · Renata" }).count(), 0);
   await proveItsMessage();
   await open(reply);
   await item("Read aloud").click();

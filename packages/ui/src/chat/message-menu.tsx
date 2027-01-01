@@ -1,6 +1,6 @@
 import { cardTexts } from "../card-texts.ts";
 import type { VoiceLocale } from "@overseer/protocol";
-import { Copy, Ellipsis, Square, TextSelect, Volume2 } from "lucide-react";
+import { Copy, Ellipsis, Languages, Square, TextSelect, Volume2 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import {
   DropdownMenu,
@@ -11,7 +11,7 @@ import {
 } from "../dropdown-menu.tsx";
 import { type IdentifiedRow, rowTime } from "./model.ts";
 import { MessageTime } from "./parts.tsx";
-import type { MessageReader } from "./read-aloud.ts";
+import type { MessageReader, Translator } from "./read-aloud.ts";
 
 /** How a menu was asked for, and where it goes. */
 export type MenuRequest = {
@@ -25,7 +25,9 @@ export type MenuRequest = {
 
 export type ReadingVoice = {
   reader: MessageReader;
-  start: (row: IdentifiedRow) => void;
+  /** Reads it as it is, or in the language of a translator. */
+  start: (row: IdentifiedRow, translator?: Translator) => void;
+  translators: (row: IdentifiedRow) => readonly Translator[];
   /** Why this message cannot be read aloud now. */
   blocked: (row: IdentifiedRow) => string | undefined;
 };
@@ -82,8 +84,10 @@ export function MessageMenu({
   const opener = useRef(document.activeElement);
   const at = rowTime(row);
   const reading = voice?.reader.read();
-  const isRead = reading?.message.rowId === row.id && reading.phase !== "failed";
-  const blocked = isRead ? undefined : voice?.blocked(row);
+  const isReadBy = (translator?: Translator) =>
+    reading?.message.rowId === row.id &&
+    reading.phase !== "failed" &&
+    reading.message.translator?.id === translator?.id;
 
   useEffect(() => {
     onOpenChange?.(true);
@@ -131,18 +135,28 @@ export function MessageMenu({
             <MessageTime language={language} at={at} />
           </DropdownMenuLabel>
         )}
-        {voice && row.text && (
-          <DropdownMenuItem
-            disabled={blocked !== undefined}
-            onSelect={() => (isRead ? voice.reader.stop() : voice.start(row))}
-          >
-            {isRead ? <Square aria-hidden="true" /> : <Volume2 aria-hidden="true" />}
-            <span>
-              {isRead ? texts.stop : texts.read}
-              {blocked && <small>{blocked}</small>}
-            </span>
-          </DropdownMenuItem>
-        )}
+        {voice &&
+          row.text &&
+          [undefined, ...voice.translators(row)].map((translator) => {
+            const isRead = isReadBy(translator);
+            const blocked = isRead ? undefined : voice.blocked(row);
+            const Icon = isRead ? Square : translator ? Languages : Volume2;
+            const label = translator ? texts.readIn[translator.language] : texts.read;
+            const note = translator?.name ?? blocked;
+            return (
+              <DropdownMenuItem
+                key={translator?.id ?? ""}
+                disabled={blocked !== undefined}
+                onSelect={() => (isRead ? voice.reader.stop() : voice.start(row, translator))}
+              >
+                <Icon aria-hidden="true" />
+                <span>
+                  {isRead ? texts.stop : label}
+                  {note && <small>{note}</small>}
+                </span>
+              </DropdownMenuItem>
+            );
+          })}
         {selected && (
           <DropdownMenuItem onSelect={(event) => void write(event, selected)}>
             <Copy aria-hidden="true" />

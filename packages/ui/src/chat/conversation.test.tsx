@@ -390,6 +390,20 @@ test("work is on this device only if that is certain, and not because of a name"
   ]);
 });
 
+test("tells who talks in each leg, also once an older daemon that did not is replaced", async () => {
+  const { daemon, conversation } = setup();
+  daemon.device({ sessionId: "phone", name: "Pixel" });
+  daemon.ask("phone", "List", "Here");
+  await conversation.open();
+  expect(conversation.personaOf("phone")).toBeUndefined();
+  daemon.device({ sessionId: "phone", name: "Pixel", personaId: "renata" });
+  conversation.lost();
+  daemon.ask("phone", "More", "Here");
+  await conversation.connected("phone");
+  await calm();
+  expect(conversation.personaOf("phone")).toBe("renata");
+});
+
 test("a table can be edited only in the leg its request was made in", async () => {
   const { daemon, timeline, conversation } = setup();
   daemon.device({ sessionId: "mac", name: "Studio" });
