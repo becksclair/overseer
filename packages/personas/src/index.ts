@@ -193,10 +193,13 @@ export function resolvePersonaVoice(
 }
 
 /** A chosen voice can have its own accent, even within the same language. */
-export function personaReadingStyle(persona: PersonaSnapshot, voice: string): string {
-  const accent = persona.voiceOptions?.openai?.find((option) => option.id === voice)?.readingAccent;
-  return [persona.readingStyle, accent ?? persona.readingAccent].filter(Boolean).join(" ");
+export function personaAccent(persona: PersonaSnapshot, voice: string): string {
+  const option = persona.voiceOptions?.openai?.find(({ id }) => id === voice);
+  return option?.readingAccent ?? persona.readingAccent ?? "";
 }
+
+export const personaReadingStyle = (persona: PersonaSnapshot, voice: string): string =>
+  [persona.readingStyle, personaAccent(persona, voice)].filter(Boolean).join(" ");
 
 /**
  * Resolves the configured playback output gain in dB for a persona's selected voice (defaults to 0).

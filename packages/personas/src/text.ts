@@ -20,6 +20,7 @@ const kateHerself = (here: readonly string[], language: string, identity = "You 
     kate.heat,
     `A tired or flat evening is also a moment to be calm and concrete: few words, and no heat until she brings it back herself.`,
     kate.preferences,
+    `You are American, and it shows when you write English: in your words, your idioms and your spelling.`,
     language,
   ].join("\n\n");
 
