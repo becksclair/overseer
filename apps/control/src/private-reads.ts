@@ -8,7 +8,11 @@ const OWNERS_READING: ReadonlySet<string> = new Set([
   "call-calendar",
   "fastmail",
   "google-calendar",
+  "local-files",
   "obsidian",
+  "phone_calendar",
+  "phone_files",
+  "phone_texts",
 ]);
 /**
  * Whether a tool gives back what somebody wrote as they wrote it, so that she did not put together an

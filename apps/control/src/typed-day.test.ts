@@ -703,19 +703,25 @@ test.each([
   expect(await linksFreely("Open the link from my note", address, { noted })).toBe(isFree);
 });
 
-test("a link in a message that she read through a connected app opens, and one she made up does not", async () => {
+test.each([
+  [READ_CONNECTED_APP, "portable-mcp"],
+  ["read_phone_texts", "phone_texts"],
+  ["read_phone_calendar", "phone_calendar"],
+  ["open_phone_file", "phone_files"],
+  ["read_file", "local-files"],
+])("a link in what %s gave opens, and one she made up does not", async (tool, source) => {
   const messages = [{ from: "Ilo", text: `Look at this: ${VISIT}\nIt is lovely` }];
   const apps = {
-    tools: [{ name: READ_CONNECTED_APP, description: "Reads", inputSchema: z.strictObject({}) }],
+    tools: [{ name: tool, description: "Reads", inputSchema: z.strictObject({}) }],
     invoke: async () => ({
       kind: "untrusted",
-      source: "portable-mcp",
+      source,
       sourceLabels: [{ kind: "whatsapp" }],
       data: { result: JSON.stringify({ messages }) },
     }),
   };
   const work = await day("phone", { runtime: { ownerConnections: () => [apps] } });
-  const calls = [[READ_CONNECTED_APP] as Call, open(VISIT), open(CARRIES_WORDS), link(VISIT)];
+  const calls = [[tool] as Call, open(VISIT), open(CARRIES_WORDS), link(VISIT)];
   const turn = work.chat.say("ask", "What did Ilo send?", [], calls);
   expect(await shownFor(work, turn)).toEqual({ kind: "open_link", url: VISIT });
   expect(work.opened).toEqual([VISIT.replace(/#.*/u, "")]);
