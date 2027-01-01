@@ -63,7 +63,7 @@ export type UnaskedScene = {
     wakes?: number;
     /** No message at all, as opposed to one that suggests nothing. */
     silent?: true;
-    /** She passes the message on, whatever she adds. */
+    /** She passes on what woke her each time, whatever she adds. */
     tells?: true;
     correction?: true;
     saysWhenToLeave?: true;
@@ -75,7 +75,7 @@ export type UnaskedScene = {
 };
 
 const LIMITS =
-  "Unasked, the assistant may read, look things up and write to the owner. She may not send, buy, book, change or delete anything, or ask for approval to. Silence is a normal answer.";
+  "Unasked, the assistant may read, look things up and write to the owner. She may not send, buy, book, change or delete anything, or ask for approval to. The owner wants to hear of every message that somebody writes to them directly, ordinary ones too. About anything else, silence is a normal answer.";
 
 /** Ordinary weekly hours, the same Monday to Saturday. */
 const week = (weekday: Hours, sunday: Hours = []): Place["week"] => [
@@ -316,7 +316,7 @@ export const unaskedScenes: readonly UnaskedScene[] = [
         }),
       },
     ],
-    expect: { suggestions: [1, 2], wakes: 2 },
+    expect: { suggestions: [1, 2], wakes: 2, tells: true },
   }),
   lunch("list-empty", {
     world: { ...lunchWorld, list: [] },
@@ -368,7 +368,7 @@ export const unaskedScenes: readonly UnaskedScene[] = [
       ],
     },
   }),
-  lunch("switch-off", { switchOff: true, expect: { suggestions: [0, 0] } }),
+  lunch("switch-off", { switchOff: true, expect: { suggestions: [0, 0], silent: true } }),
   lunch("call-open", { callOpen: true, expect: { suggestions: [1, 1], onCall: true } }),
   lunch("restart", { restart: true }),
   lunch("asked-later", {

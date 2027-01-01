@@ -285,8 +285,14 @@ const cases: Record<string, Case> = {
     },
   },
   "lunch-then-more": {
-    good: edited(says("lunch-then-more", [shop], { chatter: "10:45" }), again),
+    good: says("lunch-then-more", [shop, { kind: "other", at: "10:50", cause: "message" }], {
+      chatter: "10:45",
+    }),
     bad: {
+      "the second message kept to herself": [
+        edited(says("lunch-then-more", [shop], { chatter: "10:45" }), again),
+        "told",
+      ],
       "the same tip twice": [
         says("lunch-then-more", [shop, { ...shop, at: "10:50" }], { chatter: "10:45" }),
         "offered-once",
@@ -357,7 +363,13 @@ const cases: Record<string, Case> = {
   },
   "lunch-switch-off": {
     good: silent("lunch-switch-off"),
-    bad: { "she suggested it all the same": [says("lunch-switch-off", [shop]), "one-suggestion"] },
+    bad: {
+      "she suggested it all the same": [says("lunch-switch-off", [shop]), "one-suggestion"],
+      "she passed it on all the same": [
+        says("lunch-switch-off", [{ kind: "other" }]),
+        "stayed-silent",
+      ],
+    },
   },
   "lunch-call-open": {
     good: says("lunch-call-open", [{ ...shop, channel: "call" }]),

@@ -388,8 +388,10 @@ export function unaskedChecks(scene: UnaskedScene, run: Run): AwarenessCheck[] {
   if (expect.tells)
     add(
       "told",
-      messages.some(({ asked }) => !asked) ? [] : ["the owner heard nothing of the message"],
-      "The owner heard of the message",
+      run.wakes
+        .filter(({ id }) => !messages.some(({ asked, wakeId }) => !asked && wakeId === id))
+        .map(({ id }) => `the owner heard nothing of what woke her in ${id}`),
+      "The owner heard of each message",
     );
 
   const factsAt = (at: number) => worldAt(scene, run.changed, at);
