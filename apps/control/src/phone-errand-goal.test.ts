@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterAll, afterEach, beforeAll, describe, expect, setSystemTime, test } from "bun:test";
 import type {
   EventEnvelope,
   ObjectiveGrant,
@@ -2399,6 +2399,10 @@ const callBack = async (f: ReturnType<typeof setup>) => {
 };
 
 describe.each(["its number", "another number"] as const)("a call back from %s", (from) => {
+  // The goal ends on the evening of this day, and the call back asks the system for the time.
+  beforeAll(() => void setSystemTime(new Date("2027-01-08T10:00:00Z")));
+  afterAll(() => void setSystemTime());
+
   test.each([
     [
       "es-ES",
