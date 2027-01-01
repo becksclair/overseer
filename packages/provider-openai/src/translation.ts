@@ -3,6 +3,10 @@ import type { DecisionsOptions } from "./intent.ts";
 import { LiveCreditsExhausted } from "./live-session-rate-limit.ts";
 import { readMeteredResponse } from "./request-usage.ts";
 
+/**
+ * Of two that got every fact right, `gpt-6-luna` was 0.7 s faster, and this one wrote more like a
+ * native speaker. `scripts/read-in-language-eval.ts` compares them.
+ */
 export const TRANSLATION_MODEL = "gpt-6.1-terra";
 /** Nothing of the answer came for so long. */
 const STALLED_MS = 10_000;
