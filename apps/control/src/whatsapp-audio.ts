@@ -18,7 +18,7 @@ const RETRY_DELAYS_MS = [5_000, 30_000, 2 * 60_000, 10 * 60_000];
 const CACHED_FILES = 8;
 
 /** Connector failures that can clear up without the owner changing anything. */
-const TEMPORARY = new Set([
+export const TEMPORARY = new Set([
   "busy",
   "internal_error",
   "job_expired",
@@ -35,6 +35,14 @@ const pendingJob = z.object({
   retry_after_seconds: z.number().positive().max(30).optional(),
 });
 const messagePage = z.object({ messages: z.array(z.unknown()).nullable() });
+const label = z.object({ account: z.string(), account_label: z.string() });
+
+/** With several accounts, the connector names the one of a transcript in a line of its own. */
+function withoutLabel({ data, text }: PortableMcpCallOutcome) {
+  const given = label.safeParse(data);
+  const line = given.success ? `\n${JSON.stringify(given.data)}` : "";
+  return line && text.endsWith(line) ? text.slice(0, -line.length) : text;
+}
 
 class AttachmentError extends Error {
   constructor(
@@ -44,6 +52,13 @@ class AttachmentError extends Error {
     super(message);
   }
 }
+
+/** An attachment, with its account unless that is the owner's own. */
+type FileRef = { attachmentId: string; account?: string | undefined };
+const argsOf = ({ attachmentId, account }: FileRef) => ({
+  attachment_id: attachmentId,
+  ...(account && { account }),
+});
 
 /** Fetches WhatsApp audio through the connector and fills in voice note transcripts. */
 export class WhatsAppAudioReader {
@@ -95,24 +110,27 @@ export class WhatsAppAudioReader {
     };
     const audio = current();
     if (!this.#enabled()) throw new Error("WhatsApp is turned off in Overseer.");
-    // The connector refuses more than two downloads at once.
-    const next = this.#download.then(() => this.#file(audio.attachmentId));
-    this.#download = next.catch(() => undefined);
-    const bytes = await next;
+    const bytes = await this.file(audio);
     current();
     return bytes;
   }
 
-  async #file(attachmentId: string): Promise<Buffer> {
-    const cached = this.#files.get(attachmentId);
+  /** Any file of a message. */
+  file(ref: FileRef): Promise<Buffer> {
+    // The connector refuses more than two downloads at once.
+    const next = this.#download.then(() => this.#file(ref));
+    this.#download = next.catch(() => undefined);
+    return next;
+  }
+
+  async #file(ref: FileRef): Promise<Buffer> {
+    const key = JSON.stringify(argsOf(ref));
+    const cached = this.#files.get(key);
     if (cached) return cached;
-    const { file } = await this.#request("get_attachment", {
-      attachment_id: attachmentId,
-      format: "original",
-    });
-    if (!file?.length) throw new Error("WhatsApp did not return the audio.");
+    const { file } = await this.#request("get_attachment", { ...argsOf(ref), format: "original" });
+    if (!file?.length) throw new Error("WhatsApp did not return the file.");
     const bytes = Buffer.from(file);
-    this.#files.set(attachmentId, bytes);
+    this.#files.set(key, bytes);
     if (this.#files.size > CACHED_FILES) this.#files.delete(this.#files.keys().next().value!);
     return bytes;
   }
@@ -180,7 +198,8 @@ export class WhatsAppAudioReader {
         audio = await this.#findAudio(item);
         if (audio?.transcript?.status !== "pending") return;
       }
-      const text = await this.#transcript(audio.attachmentId);
+      const { account } = item.whatsappMessage ?? {};
+      const text = await this.transcript({ attachmentId: audio.attachmentId, account });
       store.setWhatsAppAudio(item.itemId, { ...audio, transcript: { status: "complete", text } });
       this.#attempts.delete(item.itemId);
     } catch (error) {
@@ -207,8 +226,9 @@ export class WhatsAppAudioReader {
 
   /** Looks up the attachment for audio saved before attachments were recorded. */
   async #findAudio(item: PhoneInboxItem): Promise<WhatsAppAudio | undefined> {
-    const { chatId, messageId } = item.whatsappMessage!;
+    const { chatId, messageId, account } = item.whatsappMessage!;
     const { data } = await this.#request("read_messages", {
+      ...(account && { account }),
       chat_id: chatId,
       around_message_id: messageId,
       context: 0,
@@ -230,20 +250,20 @@ export class WhatsAppAudioReader {
     return audio;
   }
 
-  async #transcript(attachmentId: string): Promise<string> {
+  async transcript(ref: FileRef): Promise<string> {
     const deadline = Date.now() + TRANSCRIPT_TIMEOUT_MS;
-    let outcome = await this.#request("get_attachment", {
-      attachment_id: attachmentId,
-      format: "transcript",
-    });
+    let outcome = await this.#request("get_attachment", { ...argsOf(ref), format: "transcript" });
     for (;;) {
       const job = pendingJob.safeParse(outcome.data);
       if (!job.success) break;
       if (Date.now() > deadline) throw new AttachmentError(true, "Transcription timed out.");
       await Bun.sleep((job.data.retry_after_seconds ?? 2) * 1000);
-      outcome = await this.#request("get_attachment", { job_id: job.data.job_id });
+      outcome = await this.#request("get_attachment", {
+        job_id: job.data.job_id,
+        ...(ref.account && { account: ref.account }),
+      });
     }
-    const text = outcome.text.replaceAll("\0", "").trim();
+    const text = withoutLabel(outcome).replaceAll("\0", "").trim();
     if (!text) throw new AttachmentError(false, "No intelligible speech was recognized.");
     return text;
   }

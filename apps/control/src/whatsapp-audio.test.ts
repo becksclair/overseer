@@ -63,7 +63,7 @@ const audioMessage = (voice_note: boolean) => ({
 });
 
 async function receive(ledger: Ledger, voiceNote = true) {
-  const [update] = await whatsappUpdates(
+  const [update] = (await whatsappUpdates(
     async () => ({
       chats: [{ id: "dm", kind: "direct", name: "Nora" }],
       messages: [audioMessage(voiceNote)],
@@ -71,7 +71,7 @@ async function receive(ledger: Ledger, voiceNote = true) {
     { chat_id: "dm", chat_kind: "direct", kinds: ["message"] },
     new Date().toISOString(),
     AbortSignal.timeout(GIVE_UP_MS),
-  );
+  ))!;
   recordWhatsApp(ledger, update!, false);
   return update!;
 }
@@ -99,6 +99,19 @@ test("a voice note arrives as pending and gains its transcript without being reo
   expect(after.updatedAt).toBe(before.updatedAt);
   // Cloud transcription needs the owner's approval, so nothing here may ask for it.
   expect(calls).toEqual([{ attachment_id: "att_1", format: "transcript" }, { job_id: "job" }]);
+});
+
+test("the account that the connector adds to a transcript is no part of what was said", async () => {
+  const label = { account: "own", account_label: "Personal" };
+  const { ledger, reader, until } = setup(() =>
+    outcome({ status: "ready", ...label }, { text: `Hello\n${JSON.stringify(label)}` }),
+  );
+  await receive(ledger);
+  reader.start();
+  expect((await until("complete")).whatsappAudio?.transcript).toEqual({
+    status: "complete",
+    text: "Hello",
+  });
 });
 
 test("a busy connector is retried, while silence is reported once", async () => {
