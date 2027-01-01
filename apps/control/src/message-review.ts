@@ -3,6 +3,7 @@ import { outgoingMessageSchema, type OutgoingMessage } from "@overseer/protocol"
 import { createHash } from "node:crypto";
 import { z } from "zod";
 import { HIDDEN_CONTROL_CHARS, LINE_BREAK_CHARS } from "./approval-display.ts";
+import { ACCOUNT_ARGUMENT, accountOf } from "./whatsapp-accounts.ts";
 
 /**
  * How a plugin lets the owner see a message before it is sent. The send tool's `_meta` names the
@@ -67,6 +68,9 @@ const chatReview = z.object({
   kind: z.literal("chat"),
   digest: z.string().min(1),
   service: z.string().min(1),
+  /** Set if the owner has several there. */
+  account: z.string().min(1).optional(),
+  account_label: z.string().min(1).optional(),
   recipient: z
     .object({
       kind: z.enum(["person", "group", "self"]),
@@ -157,6 +161,8 @@ export function draftSubject(
   const subject = [review.tool];
   for (const field of fields) {
     const value = data[field];
+    // A call can leave out the owner's own account, which the saved draft names.
+    if (field === ACCOUNT_ARGUMENT && !accountOf(data)) continue;
     if (typeof value !== "string" || !value) return;
     subject.push(value);
   }
@@ -316,6 +322,9 @@ export function outgoingMessage(
       ? {
           kind: data.kind,
           service: line(data.service),
+          ...((data.account_label || data.account) && {
+            account: line(data.account_label || data.account!),
+          }),
           recipient: {
             kind: data.recipient.kind,
             ...(data.recipient.name && { name: line(data.recipient.name) }),

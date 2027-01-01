@@ -80,6 +80,8 @@ async function mailbox(
     scriptMs?: number;
     idleTtlMs?: number;
     sendHints?: ToolAnnotations;
+    /** The chat app has several accounts of the owner, so its tools take one. */
+    hasAccounts?: boolean;
   } = {},
 ) {
   const root = mkdtempSync(join(tmpdir(), "overseer-email-"));
@@ -88,6 +90,8 @@ async function mailbox(
     chat: syntheticChatDraft() as Record<string, unknown> | undefined,
     sent: [] as string[],
     deleted: [] as string[],
+    /** The account that each call about the chat draft named. */
+    accounts: [] as string[],
     /** Whether each reading of the chat draft asked for its files. */
     filesAsked: [] as boolean[],
     cancelled: 0,
@@ -109,6 +113,11 @@ async function mailbox(
     onCall: undefined as CardOnCall | undefined,
   };
   const review = { tool: "show_draft", arguments: ["draftId"], digest: "expectedDraftDigest" };
+  const withAccount = <Shape extends z.ZodRawShape>(shape: Shape) => {
+    const all = { ...shape, account: z.string().optional() };
+    // Without several accounts a tool takes none.
+    return options.hasAccounts ? all : (shape as typeof all);
+  };
   const build = () => {
     const server = new McpServer({ name: "mail", version: "1.0.0" });
     server.registerTool(
@@ -161,8 +170,12 @@ async function mailbox(
     );
     server.registerTool(
       "show_chat",
-      { inputSchema: { id: z.string(), proof: z.string() }, annotations: { readOnlyHint: true } },
-      async (_args, { _meta }) => {
+      {
+        inputSchema: withAccount({ id: z.string(), proof: z.string() }),
+        annotations: { readOnlyHint: true },
+      },
+      async (args, { _meta }) => {
+        if (options.hasAccounts) state.accounts.push(`show ${args.account}`);
         if (!state.chat) return text("This draft was cancelled.");
         state.filesAsked.push(JSON.stringify(_meta?.[REVIEW]) === '{"files":true}');
         return { ...text("A chat draft"), _meta: { [REVIEW]: state.chat } };
@@ -171,19 +184,24 @@ async function mailbox(
     server.registerTool(
       "decide_chat",
       {
-        inputSchema: { id: z.string(), proof: z.string(), decision: z.enum(["send", "cancel"]) },
+        inputSchema: withAccount({
+          id: z.string(),
+          proof: z.string(),
+          decision: z.enum(["send", "cancel"]),
+        }),
         annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
         _meta: {
           [REVIEW]: {
             tool: "show_chat",
-            arguments: ["id", "proof"],
+            arguments: ["id", "proof", ...(options.hasAccounts ? ["account"] : [])],
             digest: "proof",
             when: { decision: "send" },
             otherwise: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
           },
         },
       },
-      async ({ proof, decision }) => {
+      async ({ proof, decision, ...args }) => {
+        if (options.hasAccounts) state.accounts.push(`${decision} ${args.account}`);
         if (decision === "cancel" && state.refuseCancel)
           return { ...text("Refused."), isError: true };
         if (decision === "cancel") state.cancelled += 1;
@@ -1870,6 +1888,19 @@ for (const tier of ["ask", "allow_low_risk"] as const) {
     expect(mail.state.cancelled).toBe(0);
   });
 }
+
+test("a chat message names the account it goes from, and is shown and sent through that one", async () => {
+  await using mail = await mailbox({ hasAccounts: true });
+  mail.state.chat = { ...syntheticChatDraft(), account: "kate", account_label: "Assistant" };
+  const sending = mail.run(sendChat.replace("{ id", '{ account: "kate", id'));
+  const card = await mail.card();
+  expect(card.args.message).toMatchObject({ kind: "chat", account: "Assistant" });
+
+  mail.answer(card.approvalId, "approve");
+  expect((await sending).ok).toBe(true);
+  expect(mail.state.sent).toEqual(["proof-1"]);
+  expect(new Set(mail.state.accounts)).toEqual(new Set(["show kate", "send kate"]));
+});
 
 test("a long chat message to a group, with what it replies to, is shown whole", async () => {
   await using mail = await mailbox();

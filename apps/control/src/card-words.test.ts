@@ -877,6 +877,7 @@ test("a message on a card is told with everybody's address, its files and what i
     '- (the message it answers, after the name of its sender) "Nora: The Juniper bench?"',
     '- (its text) "Yes!"',
   ]);
+  expect(said({ ...CHAT, account: "Assistant" })[0]).toBe('- (sent from) "Assistant"');
   expect(said({ ...CHAT, text: "👍", reactionTo: quoted })).toEqual([
     '- (addressed to) "Nora <+34 600 000 000>"',
     '- (the message it reacts to, after the name of its sender) "Nora: The Juniper bench?"',
