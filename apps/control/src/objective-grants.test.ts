@@ -1,9 +1,13 @@
 import { ObjectiveTool } from "./objective-tool.ts";
-import { afterEach, expect, test } from "bun:test";
+import { afterAll, afterEach, beforeAll, expect, setSystemTime, test } from "bun:test";
 import type { ObjectiveGrant, ObjectiveResult } from "@overseer/protocol";
 import { Ledger } from "./ledger.ts";
 import { append, exchange, startSession, excludeTask } from "./main-conversation-fixture.ts";
 import { ObjectiveStore } from "./objective-store.ts";
+
+// What the owner writes gets the system's time, and the goals here start at 10:00 on 1 January 2027.
+beforeAll(() => void setSystemTime(new Date("2027-01-01T09:00:00Z")));
+afterAll(() => void setSystemTime());
 
 const ledgers: Ledger[] = [];
 afterEach(() => {
