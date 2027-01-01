@@ -53,6 +53,7 @@ import {
   resolveLiveAudioControlFlags,
 } from "@overseer/provider-openai";
 import { readAloudWithOpenAi } from "@overseer/provider-openai/read-aloud";
+import { translateWithOpenAi } from "@overseer/provider-openai/translation";
 import { generateOpenAiVoicePreview } from "@overseer/provider-openai/voice-preview";
 import projectPackage from "../../../package.json";
 import { withoutCredentialsIn, withoutCredentialsListed } from "./kept-for-owner.ts";
@@ -1699,6 +1700,11 @@ async function startDaemon(
       fetch: checks.wrap(),
       onUsage: onAuxiliaryUsage,
     }),
+    translateMessage: ({ signal, ...input }) =>
+      translateWithOpenAi(
+        { apiKey: openAiApiKey, fetch: checks.wrap(), onUsage: onAuxiliaryUsage },
+        { ...input, signal: AbortSignal.any([signal, shutdown.signal]) },
+      ),
     generateReadAloud: ({ signal, ...input }) =>
       readAloudWithOpenAi({
         ...input,

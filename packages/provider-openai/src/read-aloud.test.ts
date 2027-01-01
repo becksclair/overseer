@@ -550,3 +550,45 @@ test("a session that sends anything but a reading times out as well", async () =
   }
   expect((await failing).message).toContain("timed out");
 });
+
+test("a text that is still being written is read from its first sentences on", async () => {
+  const live = provider((session) => say(session, session.text));
+  const text = Array.from(
+    { length: 30 },
+    (_, n) => `Sentence ${n} says a little about the long garden wall. `,
+  ).join("");
+  const written = Promise.withResolvers<void>();
+  async function* write() {
+    for (let at = 0; at < text.length; at += 7) {
+      if (at === 420) await written.promise;
+      yield text.slice(at, at + 7);
+    }
+  }
+  const { done, heard } = read(live.url, { text: write() });
+  // The rest of it is not there yet.
+  await until(() => heard().length > 0, "the first sound");
+  expect(live.texts()).toHaveLength(1);
+  written.resolve();
+  await done;
+  const pieces = live.texts();
+  expect(pieces[0]!.length).toBeLessThanOrEqual(300);
+  expect(pieces.join(" ")).toBe(text.trim());
+});
+
+test("where the writing of a text fails, what came before is read and the failure is told", async () => {
+  const live = provider((session) => say(session, session.text));
+  const broken = new Error("broken off");
+  async function* write(text: string) {
+    yield text;
+    throw broken;
+  }
+  expect(await failure(read(live.url, { text: write("Too short to begin.") }).done)).toBe(broken);
+  expect(live.received).toHaveLength(0);
+
+  const { done, heard } = read(live.url, {
+    text: write("A wall runs past the house. ".repeat(12)),
+  });
+  expect(await failure(done)).toBe(broken);
+  expect(heard().length).toBeGreaterThan(0);
+  expect(live.received).toHaveLength(1);
+});

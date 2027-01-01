@@ -5,6 +5,7 @@
   "exports": {
     ".": "./src/index.ts",
     "./read-aloud": "./src/read-aloud.ts",
+    "./translation": "./src/translation.ts",
     "./voice-preview": "./src/voice-preview.ts",
     "./testing": "./src/gateway-fixture.ts"
   },

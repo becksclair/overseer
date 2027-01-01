@@ -40,6 +40,8 @@ const CLOSE_GRACE_MS = 2_000;
 
 /** An append takes 500 tokens. This is about a minute of speech. */
 const PIECE_BYTES = 900;
+/** Of a text that is still being written: enough to speak while the next piece is made. */
+const FIRST_PIECE_BYTES = 300;
 /** How far the voice may be ahead of the listener before the piece after next is begun. */
 const AHEAD_MS = 30_000;
 
@@ -50,7 +52,8 @@ export type ReadAloudInput = {
   /** A built-in voice name or a custom `voice_...` id. */
   voice: string;
   style: string;
-  text: string;
+  /** All of it, or its parts as they are written. */
+  text: string | AsyncIterable<string>;
   signal?: AbortSignal;
   /** Mono PCM16LE at 24 kHz, in order, as soon as it is spoken. */
   onAudio: (pcm: Uint8Array) => void;
@@ -64,6 +67,8 @@ export type ReadAloudInput = {
 
 /** Read to its end, silent before that, or something else than the text. */
 type Outcome = "read" | "stopped" | "misread";
+
+type PieceInput = Omit<ReadAloudInput, "onAudio" | "text"> & { text: string };
 
 type ReadAloudTransport = { url?: string; closeGraceMs?: number };
 
@@ -178,7 +183,7 @@ function speak(
     onOpen,
     onCompared,
     wasSilent,
-  }: Omit<ReadAloudInput, "onAudio"> & { wasSilent: boolean },
+  }: PieceInput & { wasSilent: boolean },
   emit: Emit,
   { url = LIVE_SOCKET_URL, closeGraceMs = CLOSE_GRACE_MS }: ReadAloudTransport,
 ): Promise<Reading> {
@@ -342,11 +347,7 @@ const hasWords = (text: string) => /[\p{L}\p{N}]/u.test(text);
  * Reads a piece to its end. Where she falls silent early, another session goes on from there. What
  * was then said again without a word that the text has, like "month" for "mo", counts as read.
  */
-async function readPiece(
-  input: Omit<ReadAloudInput, "onAudio">,
-  emit: Emit,
-  transport: ReadAloudTransport,
-) {
+async function readPiece(input: PieceInput, emit: Emit, transport: ReadAloudTransport) {
   let rest = input.text;
   let silentTries = 0;
   let isRepeat = false;
@@ -394,6 +395,20 @@ function inAdvance(make: (emit: Emit) => Promise<void>) {
   };
 }
 
+/** The pieces of a text, each as soon as all of it is there. */
+async function* piecesOf(text: string | AsyncIterable<string>) {
+  let most = typeof text === "string" ? PIECE_BYTES : FIRST_PIECE_BYTES;
+  let rest = "";
+  for await (const part of typeof text === "string" ? [text] : text) {
+    const pieces = splitText(rest + part, most);
+    rest = pieces.pop()!;
+    if (!pieces.length) continue;
+    yield* pieces;
+    most = PIECE_BYTES;
+  }
+  yield rest;
+}
+
 /**
  * Has GPT-Live read a text aloud in a voice, with nothing added to it. It uses the call model, the
  * only one that has the voices of the personas, so it sounds like her on a call.
@@ -403,14 +418,11 @@ function inAdvance(make: (emit: Emit) => Promise<void>) {
  * it has been read. The sessions are not stored.
  */
 export async function readAloudWithOpenAi(
-  { onAudio, ...input }: ReadAloudInput,
+  { onAudio, text, ...input }: ReadAloudInput,
   transport: ReadAloudTransport = {},
 ): Promise<void> {
   if (!input.apiKey || !input.voice) throw new Error("Read aloud needs an API key and a voice");
-  // The text cannot close the marks around it.
-  const pieces = splitText(input.text.replace(/<\/?say>/giu, " "), PIECE_BYTES)
-    .map((piece) => piece.trim())
-    .filter(Boolean);
+  const pieces = piecesOf(text);
   const ended = new AbortController();
   const signal = AbortSignal.any([ended.signal, ...(input.signal ? [input.signal] : [])]);
   let firstAt: number | undefined;
@@ -430,20 +442,29 @@ export async function readAloudWithOpenAi(
     signal.addEventListener("abort", () => resolve(), { once: true });
     await promise;
     clearTimeout(timer);
-    signal.throwIfAborted();
   };
-  const begin = (text: string | undefined) =>
-    text === undefined
-      ? undefined
-      : inAdvance((emit) => readPiece({ ...input, text, signal }, emit, transport));
+  const begin = async (isTime?: Promise<void>) => {
+    let piece = "";
+    while (!piece) {
+      const { value, done } = await pieces.next();
+      if (done) return;
+      // The text cannot close the marks around it.
+      piece = value.replace(/<\/?say>/giu, " ").trim();
+    }
+    await isTime;
+    signal.throwIfAborted();
+    return inAdvance((emit) => readPiece({ ...input, text: piece, signal }, emit, transport));
+  };
 
   try {
-    let next = begin(pieces[0]);
-    for (let index = 1; next; index += 1) {
+    let next = await begin();
+    while (next) {
       const current = next;
-      if (index < pieces.length) await untilHeard();
-      next = begin(pieces[index]);
+      // The words after it can still be on their way, and it does not wait for them.
+      const following = begin(untilHeard());
+      following.catch(() => {});
       await current(pass);
+      next = await following;
     }
   } finally {
     ended.abort(new Error("Read aloud has ended"));

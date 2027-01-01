@@ -268,7 +268,8 @@ export type VoicePreview = z.infer<typeof voicePreviewSchema>;
 export const READ_ALOUD_REQUEST_BYTES = 1_048_576;
 
 /**
- * Asks for the audio of a message, in the voice of its conversation. The audio comes while it is
+ * Asks for the audio of a message, in the voice of its conversation, or translated for one of the
+ * owner's other personas, in the voice of that one. The audio comes while it is
  * being spoken: ask again with `from` as the last answer's `next`, until it says `done`.
  */
 export const readAloudRequestSchema = z.strictObject({
@@ -278,11 +279,15 @@ export const readAloudRequestSchema = z.strictObject({
   text: z.string().min(1),
   /** The chat shows the text as it is, and not as Markdown. */
   verbatim: z.boolean().optional(),
+  /** Has it translated into the language of this persona, who reads it. */
+  personaId: voicePreviewRequestSchema.shape.personaId.optional(),
   /**
    * Where to go on. Only the first request begins a reading, and has `"start"` instead. After that,
    * one that ended or failed stays so.
    */
   from: z.union([z.literal("start"), z.number().int().min(0)]),
+  /** How many characters of the translation the app has already. */
+  translated: z.number().int().min(0).optional(),
   /** This reading is not listened to any more. Another one of the same words goes on. */
   stop: z.boolean().optional(),
 });
@@ -295,6 +300,11 @@ export const readAloudChunkSchema = z.object({
   done: z.boolean(),
   /** The message has a table, code, a file or a scene that is not read. */
   leftOut: z.boolean(),
+  /**
+   * What the app does not have yet of the translation, in Markdown if the message is. It is there
+   * before it is read. Also the answer to a stop, if the app shows some of it already.
+   */
+  translation: z.object({ text: z.string(), done: z.boolean() }).optional(),
 });
 export type ReadAloudChunk = z.infer<typeof readAloudChunkSchema>;
 
@@ -1566,6 +1576,8 @@ export const settingsCapabilitiesSchema = z
     brain_use: modelUseSchema.optional(),
     /** Missing where the chat has no model of its own. */
     chat: chatUseSchema.optional(),
+    /** A message can be read aloud in the language of another persona. */
+    translated_reading: z.literal(true).optional(),
     application: z
       .object({
         live: z.array(z.string().min(1)),
@@ -3437,6 +3449,8 @@ export const conversationDeviceSchema = z.object({
   kind: z.enum(["desktop", "phone", "watch", "ipad"]).optional(),
   /** What the owner called it when it was enrolled. */
   name: z.string().min(1).optional(),
+  /** Who talks with the owner in this leg. */
+  personaId: z.string().min(1).optional(),
 });
 export type ConversationDevice = z.infer<typeof conversationDeviceSchema>;
 

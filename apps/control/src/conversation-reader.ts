@@ -1023,22 +1023,37 @@ export class ConversationReader {
   devices(sessionIds: Iterable<string>): ConversationDevice[] {
     return this.#options.database
       .query<
-        { sessionId: string; name: string | null; isDesktop: number; kinds: string },
+        {
+          sessionId: string;
+          name: string | null;
+          personaId: string | null;
+          isDesktop: number;
+          kinds: string;
+        },
         [string]
       >(`
-        SELECT s.session_id AS sessionId, d.display_name AS name,
+        SELECT s.session_id AS sessionId, d.display_name AS name, p.persona_id AS personaId,
           s.android_device_id IS NULL AND s.owner = 'desktop' AS isDesktop,
           (SELECT json_group_array(DISTINCT e.device_kind) FROM call_episode_summaries e
             WHERE e.voice_session_id = s.session_id AND e.device_kind IS NOT NULL) AS kinds
         FROM sessions s LEFT JOIN android_devices d ON d.device_id = s.android_device_id
+          LEFT JOIN session_persona_snapshots p ON p.session_id = s.session_id
         WHERE s.session_id IN (SELECT value FROM json_each(?)) ORDER BY s.session_id
       `)
       .all(JSON.stringify([...new Set(sessionIds)]))
-      .flatMap(({ sessionId, name, isDesktop, kinds }) => {
+      .flatMap(({ sessionId, name, personaId, isDesktop, kinds }) => {
         // Calls of one leg can come from a watch and from its phone. Then nothing says which it is.
         const [recorded, other] = JSON.parse(kinds) as string[];
         const kind = isDesktop ? "desktop" : other === undefined ? KINDS.get(recorded) : undefined;
-        return kind || name ? [{ sessionId, ...(kind && { kind }), ...(name && { name }) }] : [];
+        if (!kind && !name) return [];
+        return [
+          {
+            sessionId,
+            ...(kind && { kind }),
+            ...(name && { name }),
+            ...(personaId && { personaId }),
+          },
+        ];
       });
   }
 
