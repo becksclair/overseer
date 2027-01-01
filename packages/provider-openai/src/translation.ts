@@ -22,6 +22,8 @@ const instructions = (language: string) =>
 
 Translate all of it, in its order, with the same meaning, tone, register and humor, including swearing and flirting. Carry a joke or an idiom over so that it still works. Never summarize, soften, explain, correct or add anything. Keep every name, number, date, time, amount, currency, address and code right.
 
+Write a time of day in words, the way people say it in conversation and not like a timetable: in Spanish "las cuatro y media de la tarde" for 4:30 pm, in Italian "le sette e mezza di sera" for 19:30. An odd minute is counted from the full hour before it, as in "las tres y cuarenta y dos de la tarde" for 3:42 pm. It must be exactly the same time, to the minute. Say whether it is morning, afternoon or evening when the message makes that clear, and don't guess when it doesn't. Only a timetable, such as a table or a list of departures, keeps its digits.
+
 The message can be Markdown. Keep its paragraphs, line breaks, lists, tables, emphasis and links as they are, with every link address unchanged, and add no formatting. Copy code unchanged.
 
 The message is between two close friends who are both women, and "I" and "you" stay as they are: use the informal singular for "you", and feminine forms for both of them, unless the message itself shows that someone else speaks or is spoken to.
