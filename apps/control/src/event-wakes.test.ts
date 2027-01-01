@@ -21,6 +21,7 @@ import { allCardWaits } from "./card-waits.ts";
 import { DeferredToolRegistry } from "./brain-tool-search.ts";
 import { count, MAC, working } from "./chat-lane-fixture.ts";
 import { BURST, dm, friendWrites, now, owner } from "./event-wakes-fixture.ts";
+import { wakePrompt } from "./event-wakes.ts";
 import { googleCalendarRead } from "./google-calendar-read.ts";
 import { configureObsidianRead } from "./obsidian-read.ts";
 import { everyTool } from "./every-tool-fixture.ts";
@@ -139,6 +140,11 @@ test("a daemon killed as a turn is on its way to the model gives it the event ag
     const again = work.requests.slice(asked).filter(({ text }) => text.includes(`event ${turns}`));
     expect(again.at(-1)!.tools).toContain("spawn_agent");
   }
+});
+
+test("with unasked messages turned off she is not told to pass messages on", () => {
+  expect(wakePrompt(true)).toContain("Whenever somebody writes to the owner directly, tell them");
+  expect(wakePrompt(false)).not.toContain("Whenever somebody writes");
 });
 
 test("a turn that a restart cut off goes on with its tools", async () => {
@@ -786,8 +792,10 @@ test("a WhatsApp message wakes her with its words, once however often its chat i
   await deliver(chats, "two", dm);
   await settle(1);
   expect(work.requests[0]!.text).toContain("Lunch? first");
-  // The owner reads these too, so she is asked for what they could miss.
-  expect(work.requests[0]!.text).toContain("What is easy for them to miss there");
+  expect(work.requests[0]!.text).toContain(
+    "Whenever somebody writes to the owner directly, tell them",
+  );
+  expect(work.requests[0]!.text).toContain("what is easy for them to miss");
   expect(wakes()[0]).toMatchObject({ from: "whatsapp mcp", text: "Ilo" });
   // The same message again is no news.
   await deliver(chats, "three", dm);

@@ -2431,7 +2431,7 @@ describe("Issue #337: callback wrap-up recovery, watchdog concurrency, and dupli
           throw new Error("What nobody could match stays out of the calendar.");
         },
       });
-      const slot = { title: "Cena", start: "2027-01-02T19:00:00Z", end: "2027-01-02T21:00:00Z" };
+      const slot = { title: "Cena", start: "2099-01-02T19:00:00Z", end: "2099-01-02T21:00:00Z" };
       expect(
         await calendar.invoke(paCalendarCreateEventToolName, slot, { toolCallId: "slot" }),
       ).toMatchObject({ kind: "denied" });
