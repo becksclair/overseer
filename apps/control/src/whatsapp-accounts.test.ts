@@ -269,19 +269,26 @@ test("what waits from one account is known after the update that brings the seco
   expect(work.ledger.phoneErrands.listInboxItems()).toEqual([]);
 });
 
-test("she knows that a message goes on where the connector cuts it", async () => {
+test("she knows how to read on where the connector cuts a message", async () => {
   using clock = stoppedClock();
   const { work, write, sent } = await daemon(clock);
   work.follow([{ says: "How does it end?" }]);
   await write({
     text: "Buy flour, eggs and",
     text_truncated: true,
-    quote: { id: "m0", from_me: true, text: "For the cake you need", text_truncated: true },
+    next_text_cursor: "more-eggs",
+    quote: {
+      id: "m0",
+      from_me: true,
+      text: "For the cake you need",
+      text_truncated: true,
+      next_text_cursor: "more-cake",
+    },
   });
   await sent(["How does it end?"]);
   const { text } = work.requests[0]!;
-  expect(text).toMatch(/goes on after[^\n]*flour, eggs and/u);
-  expect(text).toMatch(/message_id\W+m0[^]*around_message_id/u);
+  expect(text).toMatch(/around_message_id\W+m0\W+text_cursor\W+more-cake/u);
+  expect(text).toMatch(/text_cursor\W+more-eggs\W+ends[^\n]*flour, eggs and/u);
 });
 
 test("the same answer to two questions goes out twice", async () => {

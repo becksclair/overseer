@@ -139,14 +139,24 @@ export function ownersRequest(
             theirs: text,
             answers: quote.text,
             isYours: quote.from_me === true,
-            ...(quote.text_truncated && { isCut: true, message_id: quote.id }),
           },
         ]
       : [],
   );
   const missing = read.flatMap(({ missing: file }) => file ?? []);
-  const cut = messages.flatMap(({ text, text_truncated: isCut }) =>
-    text && isCut ? [text.slice(-80)] : [],
+  const cut = messages.flatMap(({ chat_id, quote, ...message }) =>
+    [quote, message].flatMap((of) =>
+      of?.text && of.text_truncated
+        ? [
+            {
+              chat_id,
+              around_message_id: of.id,
+              text_cursor: of.next_text_cursor,
+              ends: of.text.slice(-80),
+            },
+          ]
+        : [],
+    ),
   );
   const isSpoken = messages.some(({ attachment }) => attachment?.voice_note);
   const note = [
@@ -155,10 +165,8 @@ export function ownersRequest(
     before.length > 0 &&
       `You had written this there since their last message: ${JSON.stringify(before)}`,
     quoted.length > 0 && `They answered these messages: ${JSON.stringify(quoted)}`,
-    quoted.some(({ isCut }) => isCut) &&
-      "read_messages with around_message_id gives the whole of a message that is cut here.",
     cut.length > 0 &&
-      `Their message goes on after ${JSON.stringify(cut)}, where the connector cuts a long one. None of your tools can read the rest, so only they can tell you what it says.`,
+      `The connector cuts long messages, and these go on after the words in "ends": ${JSON.stringify(cut)}. Read the rest before you answer: call read_messages with the chat_id, around_message_id and text_cursor of each, and then with the next_text_cursor that it gives you, until there is none.`,
     missing.length > 0 &&
       `These files of theirs could not be given to you here. Read them with get_attachment: ${JSON.stringify(missing)}`,
   ]

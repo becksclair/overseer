@@ -34,6 +34,7 @@ export const whatsappMessageSchema = z.object({
       time: time.optional(),
       text: z.string().optional(),
       text_truncated: z.boolean().optional(),
+      next_text_cursor: z.string().optional(),
     })
     .optional(),
   origin: z.string().optional(),
@@ -41,6 +42,7 @@ export const whatsappMessageSchema = z.object({
   deleted: z.boolean().optional(),
   text: z.string().nullish(),
   text_truncated: z.boolean().optional(),
+  next_text_cursor: z.string().optional(),
   kind: z.string(),
   attachment: z
     .object({
