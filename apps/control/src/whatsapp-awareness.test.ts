@@ -42,7 +42,7 @@ test("delayed activity reads through the burst, excludes pre-subscription messag
     AbortSignal.timeout(GIVE_UP_MS),
     "2026-12-21T11:30:00Z",
   );
-  expect(updates.map((m) => [m.summary, m.sentAt])).toEqual([
+  expect(updates!.map((m) => [m.summary, m.sentAt])).toEqual([
     ["answer", Date.parse(sent.time)],
     ["aside", Date.parse(sent.time)],
   ]);
@@ -169,12 +169,12 @@ test("an explicit quote answers the earlier of two sends even when delivered out
       sends,
     );
   try {
-    const [first] = await push();
+    const [first] = (await push())!;
     recordWhatsApp(ledger, first!, false);
     const answer = { ...message("Thursday", "38"), quote: { id: "survey", from_me: true } };
     history.splice(1, 0, answer);
     history.unshift(message("newer", "41"));
-    const delayed = (await push()).find((m) => m.summary === "Thursday");
+    const delayed = (await push())!.find((m) => m.summary === "Thursday");
     expect(delayed).toBeDefined();
     expect(delayed?.sentText).toBe("survey");
     expect(delayed?.quoted).toBeTrue();

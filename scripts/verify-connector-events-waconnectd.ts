@@ -1147,12 +1147,13 @@ async function main(): Promise<void> {
       invariant(!result.isError, "Native WhatsApp read failed: " + tool);
       return result.data;
     };
-    const activity = await whatsappUpdates(
-      read,
-      { chat_id: fixture.chatId, chat_kind: "direct", kinds: ["message"] },
-      new Date().toISOString(),
-      AbortSignal.timeout(10000),
-    );
+    const activity =
+      (await whatsappUpdates(
+        read,
+        { chat_id: fixture.chatId, chat_kind: "direct", kinds: ["message"] },
+        new Date().toISOString(),
+        AbortSignal.timeout(10000),
+      )) ?? [];
     invariant(
       activity.some((row) => row.summary.includes(SYNTHETIC_TEXT_1)),
       "Live activity omitted the fixture DM",
@@ -1176,7 +1177,7 @@ async function main(): Promise<void> {
       ledger,
     );
     invariant(
-      delayed.some((row) => row.key === first.key),
+      delayed?.some((row) => row.key === first.key),
       "Out-of-order fixture DM missed behind watermark",
     );
     const startup = await whatsappUnread(read, undefined, (e) => {

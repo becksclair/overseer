@@ -2423,13 +2423,15 @@ export class PhoneErrandStore {
     if (changes) this.#inboxChanged();
   }
 
-  getCurrentWhatsAppAudio(itemId: string): WhatsAppAudio | undefined {
+  getCurrentWhatsAppAudio(itemId: string): (WhatsAppAudio & { account?: string }) | undefined {
     const row = this.#database
       .query<PhoneInboxItemRow, [string, string]>(
         "SELECT * FROM phone_inbox_items WHERE item_id=? AND kind='whatsapp' AND state<>'expired' AND expires_at>?",
       )
       .get(itemId, new Date().toISOString());
-    return row ? rowToInboxItem(row).whatsappAudio : undefined;
+    if (!row) return;
+    const { whatsappAudio: audio, whatsappMessage: { account } = {} } = rowToInboxItem(row);
+    return audio && { ...audio, ...(account && { account }) };
   }
 
   hasCurrentWhatsAppItem(itemId: string): boolean {

@@ -122,7 +122,12 @@ export const phoneInboxItemSchema = z
     title: boundedSafeString(160),
     summary: boundedSafeString(PHONE_INBOX_SUMMARY_MAX),
     whatsappMessage: z
-      .object({ chatId: boundedSafeString(256), messageId: boundedSafeString(256) })
+      .object({
+        chatId: boundedSafeString(256),
+        messageId: boundedSafeString(256),
+        /** The WhatsApp account that it came to, unless that is the owner's own. */
+        account: boundedSafeString(64).optional(),
+      })
       .strict()
       .optional(),
     whatsappAudio: whatsappAudioSchema.optional(),

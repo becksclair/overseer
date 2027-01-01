@@ -1,3 +1,4 @@
+import { accountOf } from "./whatsapp-accounts.ts";
 import { whatsappServer, type WhatsAppUpdate } from "./whatsapp-awareness.ts";
 import { type EventWakes, type WakeEvent, wakeMessage } from "./event-wakes.ts";
 import type { BrainOperatorManager } from "@overseer/brain-operator";
@@ -85,6 +86,8 @@ export type ConnectorEventDispatcherOptions = {
     subscribedAt: string,
     settle: SettleWhatsApp,
   ) => Promise<void>;
+  /** Whether the owner and she write to each other in the chat of this event. */
+  isWhatsAppBetweenUs?: (data: Record<string, unknown>, signal: AbortSignal) => Promise<boolean>;
   /** Each event wakes her through this, whatever else is done with it. */
   wakes?: Pick<EventWakes, "offer"> & {
     /** Whether the owner is on a call, so that the wake comes later and the call is told now. */
@@ -340,7 +343,8 @@ function computeSubjectId(
   const proposalIds = new Set<string>();
   for (const envelope of envelopes) {
     const chatId = nonEmptyString(envelope.data.chat_id);
-    if (chatId) chatIds.add(chatId);
+    const account = accountOf(envelope.data);
+    if (chatId) chatIds.add(account ? `${account}/${chatId}` : chatId);
     const proposalId = nonEmptyString(envelope.data.proposal_id);
     if (proposalId) proposalIds.add(proposalId);
   }
@@ -689,6 +693,7 @@ export class ConnectorEventDispatcher {
   readonly #pool: PortableMcpPool;
   readonly #watchRules: WatchRulesBroker;
   readonly #whatsappActivity?: ConnectorEventDispatcherOptions["whatsappActivity"];
+  readonly #isWhatsAppBetweenUs?: ConnectorEventDispatcherOptions["isWhatsAppBetweenUs"];
   readonly #wakes?: ConnectorEventDispatcherOptions["wakes"];
   readonly #brain?: Pick<BrainOperatorManager, "createSubagent" | "discard">;
   readonly #resolveModel?: () => OperatorModelSelection;
@@ -714,6 +719,7 @@ export class ConnectorEventDispatcher {
     this.#pool = options.pool;
     this.#watchRules = options.watchRules;
     this.#whatsappActivity = options.whatsappActivity;
+    this.#isWhatsAppBetweenUs = options.isWhatsAppBetweenUs;
     this.#wakes = options.wakes;
     this.#brain = options.brain;
     this.#resolveModel = options.resolveModel;
@@ -981,15 +987,21 @@ export class ConnectorEventDispatcher {
         }
       }
 
-      const receipts = remainingItems.map((item) => item.receipt);
-      if (
+      const isWhatsApp =
         this.#whatsappActivity &&
         subscription.plugin === whatsappServer.plugin &&
         subscription.server === whatsappServer.server &&
+        ["whatsapp.chat_activity", "whatsapp.send_failed"].includes(subscription.eventName);
+      const isRead =
+        isWhatsApp &&
         subscription.hydrationMode === "read_only_summary" &&
-        !subscription.instructions &&
-        ["whatsapp.chat_activity", "whatsapp.send_failed"].includes(subscription.eventName)
-      ) {
+        !subscription.instructions;
+      // What the owner and she write to each other is read there whatever else was subscribed to.
+      const ours =
+        isWhatsApp && !isRead
+          ? await this.#betweenUs(subscription, remainingItems, shutdownAbort.signal)
+          : [];
+      if (this.#whatsappActivity && (isRead || ours.length)) {
         const current = () => {
           const latest = this.#store.getSubscription(subscription.id);
           return (
@@ -1001,7 +1013,8 @@ export class ConnectorEventDispatcher {
             latest.instructions === subscription.instructions
           );
         };
-        for (const receipt of receipts) {
+        for (const item of isRead ? remainingItems : ours) {
+          const { receipt } = item;
           if (!current()) return;
           const event = extractEventEnvelope(receipt, subscription);
           let isSettled = false;
@@ -1050,11 +1063,12 @@ export class ConnectorEventDispatcher {
             }
           }
           queue.retryAttempt = 0;
-          remainingItems = remainingItems.slice(1);
+          remainingItems = remainingItems.filter((other) => other !== item);
         }
         queue.retryAttempt = 0;
-        return;
+        if (!remainingItems.length) return;
       }
+      const receipts = remainingItems.map((item) => item.receipt);
       let eventToDeliver: WatchEventInput;
       // Whatever there is to read, she reads in the turn that this begins. Only a call that is up
       // needs a summary before that.
@@ -1141,6 +1155,22 @@ export class ConnectorEventDispatcher {
 
       this.#schedule();
     }
+  }
+
+  async #betweenUs(
+    subscription: ConnectorEventSubscriptionRecord,
+    items: readonly QueuedReceiptItem[],
+    closing: AbortSignal,
+  ): Promise<QueuedReceiptItem[]> {
+    const signal = AbortSignal.any([closing, AbortSignal.timeout(this.#hydrationTimeoutMs)]);
+    const found = await Promise.all(
+      items.map(({ receipt }) =>
+        this.#isWhatsAppBetweenUs?.(extractEventEnvelope(receipt, subscription).data, signal).catch(
+          (error) => this.#reportError(error),
+        ),
+      ),
+    );
+    return items.filter((_, index) => found[index] === true);
   }
 
   /** Belongs in the transaction that settles the receipts. */

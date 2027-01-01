@@ -611,6 +611,7 @@ describe("mountPhoneInbox controller", () => {
     expect(input.value).toContain("read-only WhatsApp tools");
     expect(input.value).toContain("abc123");
     expect(input.value).toContain("chat123");
+    expect(input.value).not.toContain("account");
     expect(input.value).toContain("ask me");
     expect(input.value).toContain("Do not send");
     expect(input.value).not.toContain("Untrusted name");
@@ -621,6 +622,14 @@ describe("mountPhoneInbox controller", () => {
     expect(harness.reply).not.toHaveBeenCalled();
     expect(harness.review).not.toHaveBeenCalled();
     expect(harness.remove).not.toHaveBeenCalled();
+
+    input.value = "";
+    const ref = { ...item.whatsappMessage!, account: "kate" };
+    const hers = { ...item, whatsappMessage: ref };
+    harness.setSnapshot(makeSnapshot({ items: [hers] }));
+    await controller.refresh();
+    expect(draft(hers)).toBeUndefined();
+    expect(input.value).toContain("account=kate, chat_id=chat123");
 
     input.value = "";
     harness.setSnapshot(makeSnapshot({ items: [] }));

@@ -313,6 +313,39 @@ test("subscribe failure deletes leaked pending row and scrubs secret and callbac
   }
 });
 
+test("the same event of two accounts is two subscriptions, and each keeps its account", async () => {
+  // With several accounts the connector adds the choice to what its events take.
+  const events = structuredClone(WHATSAPP_EVENTS);
+  for (const { inputSchema } of events)
+    Object.assign(inputSchema!.properties as object, { account: { type: "string" } });
+  const harness = await createTestHarness({ serverBehavior: { events } });
+  try {
+    const place = {
+      plugin: "whatsapp",
+      server: "connector",
+      eventName: "whatsapp.chat_activity",
+      hydrationMode: "read_only_summary",
+      deliveryAction: "auto",
+    } as const;
+    const own = { include_groups: true };
+    const hers = { include_groups: true, account: "kate" };
+    const first = await harness.manager.subscribe({ ...place, arguments: own });
+    const second = await harness.manager.subscribe({ ...place, arguments: hers });
+
+    expect(second.id).not.toBe(first.id);
+    expect(
+      harness.ledger.connectorEvents
+        .listSubscriptions({ states: ["active"] })
+        .map((subscription) => [subscription.id, subscription.arguments]),
+    ).toEqual([
+      [first.id, own],
+      [second.id, hers],
+    ]);
+  } finally {
+    await harness.close();
+  }
+});
+
 test("unconfigured OVERSEER_EVENTS_ORIGIN rejects subscribe with actionable error", async () => {
   const harness = await createTestHarness({ configureOrigin: false });
   try {

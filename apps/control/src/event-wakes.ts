@@ -8,6 +8,7 @@ import type { EventEnvelope, Sources } from "@overseer/protocol";
 import { inOneTransaction } from "./leg-reads.ts";
 import { tableExists } from "./main-conversation.ts";
 import { NOTHING_TO_ADD } from "./voice-note.ts";
+import { accountOf } from "./whatsapp-accounts.ts";
 import { whatsappServer, type WhatsAppUpdate } from "./whatsapp-awareness.ts";
 
 /** What comes in together wakes her once, but a chat that never pauses still gets its turn. */
@@ -81,9 +82,15 @@ export const wakeMessage = ({ title, summary, time, whatsappMessage }: WhatsAppU
   id: whatsappMessage?.messageId,
 });
 
-/** A whole chat gets one turn, and so does all that an app without chats sends at once. */
-const groupOf = ({ plugin, server, data }: WakeEvent) =>
-  JSON.stringify([plugin, server, typeof data.chat_id === "string" ? data.chat_id : null]);
+/**
+ * A whole chat gets one turn, and so does all that an app without chats sends at once. Two accounts
+ * can have a chat with the same ID.
+ */
+const groupOf = ({ plugin, server, data }: WakeEvent) => {
+  const account = accountOf(data);
+  const chat = typeof data.chat_id === "string" ? data.chat_id : null;
+  return JSON.stringify([plugin, server, chat, ...(account ? [account] : [])]);
+};
 
 /** An app can say many times that there is something new in the same place. */
 function withoutRepeats(events: readonly WakeEvent[]) {

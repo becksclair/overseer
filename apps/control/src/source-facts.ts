@@ -10,6 +10,7 @@ import { phoneContactsTool } from "./phone-contacts.ts";
 import { removeAppointment, saveAppointment } from "./phone-appointments.ts";
 import { findPhoneFilesTool, openPhoneFileTool, saveToPhone } from "./phone-files.ts";
 import { phoneTextsTool, WHAT_TEXTS_ARE } from "./phone-texts.ts";
+import { TWO_ACCOUNTS } from "./whatsapp-accounts.ts";
 import { ambientKinds, pluginSources } from "./source-labels.ts";
 import { NOTHING_TO_ADD } from "./voice-note.ts";
 
@@ -224,6 +225,8 @@ export type TurnSources = {
   listsInNotes: boolean;
   /** The plugins that a worker can use now, as far as that is known. */
   usablePlugins: readonly string[];
+  /** Whether Overseer has a WhatsApp number beside the owner's. */
+  hasOwnWhatsApp?: boolean;
   /** What the voice assistant of the call that is under way was given. */
   voiceHas: readonly AmbientSource[];
   desktopApp?: "away";
@@ -328,6 +331,7 @@ export function sourceFacts(turn: TurnSources): string | undefined {
       `The request has no active connection to resume its tools for the ${and.format(elsewhere)}.`,
     );
   if (tools.size) facts.push(WHAT_TEXTS_ARE);
+  if (tools.size && turn.hasOwnWhatsApp) facts.push(TWO_ACCOUNTS);
   if (tools.size && !tools.has(phoneTextsTool.name)) facts.push(NO_SMS);
   return facts.length ? facts.join(" ") : undefined;
 }

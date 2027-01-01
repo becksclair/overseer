@@ -629,7 +629,9 @@ describe("external phone runtime integration", () => {
             },
           ]);
           expect(service.waitingCards(sessionId)).toEqual(
-            approvalId === "shared" ? [{ taskId: scope.taskId, waitsFor: "approval" }] : [],
+            approvalId === "shared"
+              ? [{ cardId: approvalId, taskId: scope.taskId, waitsFor: "approval" }]
+              : [],
           );
         }
       } finally {

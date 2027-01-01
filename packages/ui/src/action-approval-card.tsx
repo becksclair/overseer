@@ -322,6 +322,14 @@ function ChatDetails({ message, loadFile, language }: MessageProps<OutgoingChat>
       {message.mayAlreadyBeSent && <Warning text={texts.chatMayArriveTwice} />}
       {message.hiddenCharacters && <Warning text={texts.hiddenInMessage} />}
       <dl>
+        {message.account && (
+          <>
+            <dt>{texts.from}</dt>
+            <dd>
+              <bdi>{message.account}</bdi>
+            </dd>
+          </>
+        )}
         <dt>{kind === "group" ? texts.group : texts.to}</dt>
         {name && (
           <dd>

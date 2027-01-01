@@ -17,6 +17,8 @@ import {
   whatsappItem,
   whatsAppForCall,
   whatsappText,
+  isWhatsAppBetweenUs,
+  whatsappServer,
   whatsappUnread,
   whatsappUpdates,
   whatsappFailure,
@@ -25,6 +27,8 @@ import {
   type WhatsAppRead,
   type WhatsAppUpdate,
 } from "./whatsapp-awareness.ts";
+import { accountOf } from "./whatsapp-accounts.ts";
+import { ownersRequest, readOwnersMessages, WhatsAppChat } from "./whatsapp-chat.ts";
 import type { MessageOnCard } from "./message-on-card.ts";
 import { keptForOwner, savedOnCall } from "./kept-for-owner.ts";
 import { clockIn, localClock, writtenTime } from "./owner-clock.ts";
@@ -1727,6 +1731,7 @@ export type OperatorRuntimeOptions = Omit<
   phoneRecordings?: import("./phone-recordings.ts").PhoneRecordings;
   recordingUnavailable?: boolean;
   readWhatsAppAudio?: (itemId: string) => Promise<Buffer>;
+  whatsappFiles?: Pick<import("./whatsapp-audio.ts").WhatsAppAudioReader, "file" | "transcript">;
   backgroundChecksEnabled?: boolean;
   /** How long one background check may take before it is aborted. */
   quietPrepTimeoutMs?: number;
@@ -5724,11 +5729,18 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       workerReads: options.brainSubagents?.workerReads(sessionId) ?? { files: false, notes: false },
       listsInNotes: !!options.dashboardRead?.(),
       usablePlugins: options.brainSubagents?.usablePlugins() ?? [],
+      hasOwnWhatsApp: hasOwnWhatsApp(),
       voiceHas: [...complete, ...partial],
       ...(isDesktopChat && isAway && { desktopApp: "away" }),
     });
     return { text, accepted };
   };
+
+  /** Once her number is linked, its chats are subscribed to beside the owner's. */
+  const hasOwnWhatsApp = () =>
+    ledger.connectorEvents
+      .listSubscriptions(whatsappServer)
+      .some((subscription) => accountOf(subscription.arguments));
 
   const assertOpenAiCall = (call: FunctionCall) => {
     const connection = openAiConnections.get(call.voiceSessionId);
@@ -6334,6 +6346,18 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     for (const id of new Set([...openAiConnections.keys(), ...creatingOpenAiCalls.keys()]))
       noteForCall(id, task, event);
   };
+  /** A new request of the owner is told to the end, and to a call that is up. */
+  const followRequest = (task: TaskDispatch): void => {
+    // The owner can leave the app at any time, and the work goes on without them.
+    if (isPrivateConversation(task.sessionId)) jobAlerts.track(task.sessionId, task.taskId);
+    try {
+      const accepted = ledger.findSessionEventById(`accepted:${task.commandId}`);
+      const event = accepted && ledger.eventAt(accepted.sessionId, accepted.sequence);
+      if (event && ledger.isTyped(task.commandId)) noteForCalls(task, event);
+    } catch (error) {
+      options.onError?.(error);
+    }
+  };
   /** Whether the owner's other devices may not show this work. */
   const isHiddenElsewhere = (task: ActiveTask) =>
     task.ingestionPolicy === "exclude" || service.showsTask(task.sessionId, task.taskId) !== true;
@@ -6815,6 +6839,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         committed = save();
       }
     else committed = save();
+    whatsappChat?.answered(task.taskId);
     if (terminalState) {
       if (spokenDesktop?.run.id === task.commandId) {
         const { run, deliver, hostLabel } = spokenDesktop;
@@ -7730,7 +7755,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     }
     if (
       !ledger.actionSession(task.sessionId)?.deviceId &&
-      !service.currentDaemonToolContext(task.sessionId)
+      !service.currentDaemonToolContext(task.sessionId) &&
+      // The owner is in WhatsApp, and needs no app for the answer.
+      whatsappChat?.noteFor(task.taskId) === undefined
     )
       return;
     const scope = service.daemonToolScopeForDispatch(task.sessionId, {
@@ -8367,6 +8394,15 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     return jobAlerts.heardSince(sessionId, at, news, more);
   }
 
+  const whatsappChat =
+    options.whatsappCall &&
+    new WhatsAppChat(ledger, {
+      call: options.whatsappCall,
+      enabled: whatsappAvailable,
+      onSent: () => jobAlerts.sentElsewhere(),
+      onError: (error) => options.onError?.(error),
+    });
+
   const usageOf = (commandId: string) => {
     const dispatch = ledger.taskDispatchForCommand(commandId);
     return dispatch ? taskUsageCall(dispatch) : undefined;
@@ -8509,6 +8545,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         }));
     },
     onSaved: (sessionId, dedupeKey) => service.resultSaved(sessionId, dedupeKey),
+    isSentElsewhere: (sessionId, sequence) => whatsappChat?.isSent(sessionId, sequence) === true,
     onError: options.onError,
     ...options.jobAlertTiming,
   });
@@ -8528,7 +8565,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     sessionId: string,
     text: string,
     sources: Sources,
-    works: readonly Pick<EndedWork, "about" | "status">[] | undefined,
+    works: readonly Pick<EndedWork, "about" | "status" | "taskId">[] | undefined,
     turnId = `own-post:${crypto.randomUUID()}` as string,
     objectives?: EventEnvelope["objectives"],
   ) {
@@ -8547,8 +8584,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       payload: { turnId, text },
     });
     const alert = jobAlerts.posted(sessionId, event, text, works);
+    const asked = works?.flatMap(({ taskId: id }) => id ?? []) ?? [];
+    const isForWhatsApp = whatsappChat?.follow(event, asked);
     return () => {
       service.publish(event);
+      if (isForWhatsApp) whatsappChat?.send();
       alert();
     };
   }
@@ -8709,6 +8749,19 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         type: "TaskProgress",
         payload: { message: controlPrompts(sessionLocale(sessionId)).waitsForCard },
       });
+    }
+  }
+
+  /** Who asked in WhatsApp does not see that a card opened in the app. */
+  function tellCardsInWhatsApp(sessionId: string) {
+    if (closing || !whatsappChat) return;
+    for (const card of service.waitingCards(sessionId)) {
+      // A question is written there as it is.
+      if (card.waitsFor !== "approval") continue;
+      const task = runningTask(sessionId, card.taskId);
+      const isWaiting = task && cardWaitOf(ledger.database, task.commandId)?.state === "waiting";
+      const request = isWaiting ? "waits" : task ? "goes on" : "is over";
+      whatsappChat.cardIsUp(card, request, cardLanguage(ledger, sessionId));
     }
   }
 
@@ -9506,6 +9559,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
               : undefined;
           const hostNote = [
             isTold && (isTyped || wake) && spokenWithOwner(cardLanguage(ledger, claimed.sessionId)),
+            isTold && whatsappChat?.noteFor(claimed.taskId),
             answer && returning?.text,
             asked && answerNote(asked.prompt, claimed.instruction, asked.leavesRest),
             settledWith(claimed),
@@ -12269,7 +12323,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       onCardsChanged(sessionId) {
         // Work that has ended does not wait with a card, whichever of them came first.
         drainSoon();
-        queueMicrotask(() => noteEventCards(sessionId));
+        queueMicrotask(() => {
+          noteEventCards(sessionId);
+          tellCardsInWhatsApp(sessionId);
+        });
         moveCards(sessionId);
       },
       showFiles,
@@ -14586,16 +14643,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           // TaskSteer contains private owner instructions, not a decision-card response.
           const pending = ledger.taskDispatchForCommand(command.commandId);
           if (!pending) throw new Error(`Missing task dispatch ${command.commandId}`);
-          // The owner can leave the app at any time, and the work goes on without them.
-          if (isPrivateConversation(command.sessionId))
-            jobAlerts.track(command.sessionId, pending.taskId);
-          try {
-            const accepted = ledger.findSessionEventById(`accepted:${command.commandId}`);
-            const event = accepted && ledger.eventAt(accepted.sessionId, accepted.sequence);
-            if (event && ledger.isTyped(command.commandId)) noteForCalls(pending, event);
-          } catch (error) {
-            options.onError?.(error);
-          }
+          followRequest(pending);
           if (pending.state === "queued") {
             await makeWay(lineOf[pending.lane], command.sessionId);
             return drainSoon();
@@ -15245,10 +15293,12 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     return approved.length + closed.length > 0 || service.awaitsOwner(own);
   };
   /** Its run can end from here on, and it goes on once these cards are settled. */
-  const waitOnCards = (task: ActiveTask, agentIds: Iterable<string>) =>
+  const waitOnCards = (task: ActiveTask, agentIds: Iterable<string>) => {
     beginCardWait(ledger.database, task, [
       ...new Set([...agentIds, ...(task.isOwnerSilent ? [UNASKED] : [])]),
     ]);
+    queueMicrotask(() => tellCardsInWhatsApp(task.sessionId));
+  };
 
   /** Lets the request go on after its run, once the owner has answered a card that it put up itself. */
   const ownRequestOf = (
@@ -17152,6 +17202,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     else resumeRecoveredWork(line);
   }
   drainSoon();
+  whatsappChat?.start();
   for (const delegation of ledger.recoverEligibleDelegations()) {
     if (!delegation.terminalEventSequence) continue;
     const terminal = ledger
@@ -20114,7 +20165,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             calls.length ? whatsappSends : undefined,
           );
     if (closing || signal.aborted || !current() || !whatsappAvailable()) return;
-    if (data.chat_kind === "direct" && typeof data.chat_id === "string")
+    if (!updates) return settle?.(undefined);
+    if (updates.some((update) => update.fromOwner))
+      return ownerWrote(unseenWhatsApp(ledger, updates), current, settle);
+    if (data.chat_kind === "direct" && typeof data.chat_id === "string" && !accountOf(data))
       objectiveMessages?.activity(data.chat_id);
     // Of a group only mentions are read here, so it can have news that is not among them.
     const known = data.chat_kind === "group" ? [] : undefined;
@@ -20244,6 +20298,103 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
               : "",
         });
     }
+  }
+
+  /**
+   * The owner wrote to her own number. That is a request like any that they type, in the
+   * conversation that they used last, and she answers it in WhatsApp.
+   */
+  async function ownerWrote(
+    updates: readonly WhatsAppUpdate[],
+    current: () => boolean,
+    settle?: SettleWhatsApp,
+  ) {
+    const written = updates.flatMap((update) => {
+      const { fromOwner, whatsappMessage: of } = update;
+      return fromOwner && of?.account ? [{ update, ...fromOwner, ...of, account: of.account }] : [];
+    });
+    const [first] = written;
+    if (!first) return settle?.(undefined);
+    const sessions = ownerSessions(ledger.database);
+    const sessionId = ownerSession() ?? sessions.find(isOwnerThere) ?? sessions[0];
+    const connection = sessionId && ledger.currentSessionConnection(sessionId);
+    if (!whatsappChat || !connection) throw new Error("No conversation for a WhatsApp message");
+    const { account } = first;
+    const { provider, connectionEpoch } = connection;
+    const ownerId = "whatsapp";
+    const read = await readOwnersMessages(
+      written.map(({ message }) => message),
+      {
+        account,
+        files: options.whatsappFiles,
+        upload: (bytes, filename) =>
+          service.attachments.upload({
+            sessionId,
+            ownerId,
+            epoch: connectionEpoch,
+            body: new Blob([bytes]).stream(),
+            filename,
+          }),
+      },
+    );
+    if (closing || !current()) return;
+    service.followSettings(sessionId, ASKED_IN_APP);
+    const saved = inOneTransaction(ledger.database, () => {
+      // Another event of the same chat can have taken some of them while their files were read.
+      const taken = written.flatMap((message, index) => {
+        let isNew = false;
+        recordWhatsApp(ledger, message.update, false, { take: () => (isNew = true) });
+        return isNew ? [{ ...message, read: read[index]! }] : [];
+      });
+      settle?.(undefined);
+      const last = taken.at(-1);
+      if (!last) return;
+      const { instruction, attachmentIds, ...beside } = ownersRequest(
+        taken.map((message) => message.read),
+        account,
+        whatsappChat.notAnswers(
+          account,
+          taken.flatMap(({ before }) => before),
+        ),
+      );
+      const command: Extract<CommandEnvelope, { type: "TaskSteer" }> = {
+        type: "TaskSteer",
+        protocolVersion: 1,
+        sessionId,
+        provider,
+        connectionEpoch,
+        eventId: crypto.randomUUID(),
+        commandId: crypto.randomUUID(),
+        taskId: crypto.randomUUID(),
+        source: "system",
+        ingestionPolicy: "eligible",
+        createdAt: new Date().toISOString(),
+        payload: { instruction, ...(attachmentIds.length && { attachmentIds }) },
+      };
+      const { events } = ledger.commitCommand(
+        command,
+        () => holdTask(command) ?? [taskAccepted(command, true)],
+        undefined,
+        undefined,
+        ownerId,
+        { queued: true, needsOwner: true, lane: laneFor(command) },
+      );
+      const { chatId, messageId } = last;
+      whatsappChat.begin(
+        { taskId: taskId(command), sessionId, account, chatId, messageId, ...beside },
+        events[0]!.sequence,
+      );
+      return { events, task: ledger.taskDispatchForCommand(command.commandId) };
+    });
+    if (!saved?.task) return;
+    const { events, task } = saved;
+    for (const event of events) service.publish(event);
+    service.ownerTyped(task);
+    followRequest(task);
+    // The next event need not wait for what is being stopped.
+    makeWay(lineOf[task.lane], sessionId)
+      .catch((error: unknown) => options.onError?.(error))
+      .finally(drainSoon);
   }
 
   /**
@@ -22825,6 +22976,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     outboundErrands: outboundErrands!,
     watchRules,
     whatsappActivity,
+    async isWhatsAppBetweenUs(data: Record<string, unknown>, signal: AbortSignal) {
+      // One account has no other to write to.
+      if (!options.whatsappRead || !hasOwnWhatsApp() || !whatsappAvailable()) return false;
+      return isWhatsAppBetweenUs(options.whatsappRead, data, signal);
+    },
     eventWakes: {
       offer: eventWakes.offer.bind(eventWakes),
       isHeld: isOwnerOnCall,
@@ -22838,6 +22994,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       beginLooks();
       t3WatchNews.close();
       eventWakes.close();
+      whatsappChat?.close();
       ownPosts.close();
       clearTimeout(cutShortTimer);
       episodeRefinerAbort.abort();

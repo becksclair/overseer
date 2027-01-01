@@ -46,6 +46,13 @@ export const ASKED_BY_CALLER = (receipt: string) =>
 export const STARTED_BY_EVENT = (receipt: string) =>
   `${receipt}.envelope_json -> '$.wake' IS NOT NULL`;
 
+/**
+ * Whether no app sent this request, so that any of the owner's can come and go: events of connected
+ * apps started it, or the owner wrote it on WhatsApp.
+ */
+export const CAME_FROM_NO_APP = (receipt: string) =>
+  `${receipt}.envelope_json ->> '$.source' = 'system'`;
+
 /** The app and the names of the events that started the task of this event, as JSON, if any did. */
 export const EVENT_BEHIND = (event: string) => `(SELECT receipt.envelope_json -> '$.wake.shown'
   FROM task_dispatches begun JOIN command_receipts receipt ON receipt.command_id = begun.command_id

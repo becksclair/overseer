@@ -236,6 +236,12 @@ test("shows a chat message as a message, not as an email", () => {
     expect(html).not.toContain(part);
 });
 
+test("says which account a chat message goes from, if the owner has several", () => {
+  expect(render(chatApproval())).not.toContain("From");
+  const html = render(chatApproval({ account: "Assistant" }));
+  expect(html).toContain("<dt>From</dt><dd><bdi>Assistant</bdi></dd>");
+});
+
 test("says that a chat message may have been sent before", () => {
   expect(render(chatApproval())).not.toContain("could arrive twice");
   expect(render(chatApproval({ mayAlreadyBeSent: true }))).toContain(

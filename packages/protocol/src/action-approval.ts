@@ -80,6 +80,8 @@ const outgoingChatSchema = z.strictObject({
   kind: z.literal("chat"),
   /** The chat app it goes out through. */
   service: quotedText,
+  /** Which of the owner's accounts there it goes from, if they have several. */
+  account: quotedText.optional(),
   recipient: z.strictObject({
     kind: z.enum(["person", "group", "self"]),
     name: quotedText.optional(),

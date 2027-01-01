@@ -422,6 +422,8 @@ type JobAlertsOptions = {
   given?: (report: ResultItem, at: string) => void;
   /** Decides which devices the saved outcome alerts, before any of them is woken. */
   onSaved?: (sessionId: string, dedupeKey: string) => void;
+  /** The owner had this message of hers sent to them in another app, which shows it to them. */
+  isSentElsewhere?: (sessionId: string, sequence: number) => boolean;
   onError?: (error: unknown) => void;
   seenWaitMs?: number;
   reconnectWaitMs?: number;
@@ -860,6 +862,14 @@ export class JobAlerts {
     for (const wake of this.#seenWaiters) wake();
   }
 
+  /** An answer has just gone to the owner in another app, as with `isSentElsewhere`. */
+  sentElsewhere(): void {
+    this.#wake();
+  }
+
+  #isSentElsewhere = (sessionId: string, sequence: number) =>
+    this.options.isSentElsewhere?.(sessionId, this.#shownAs(sessionId, sequence)) === true;
+
   /**
    * Somebody spoke on a call. Without `heardFrom` it can have told nobody what came of a card, and
    * without `beganAt` nothing that a worker found.
@@ -1183,7 +1193,10 @@ export class JobAlerts {
     if (isTooEarly()) return;
     // That it did not work out is no news to them then, but why is.
     const isReasonOwed = hasFailed && ledger.wasToldWithoutReason(terminal);
-    const wasRead = () => isHeardElsewhere || this.#seenThrough(key) >= answeredAt;
+    const wasRead = () =>
+      isHeardElsewhere ||
+      this.#seenThrough(key) >= answeredAt ||
+      this.#isSentElsewhere(sessionId, answeredAt);
     const standingOf = (part: Part): Standing =>
       isFound(part) ? "unsure" : (standings.get(part) ?? "open");
     /**
@@ -2566,7 +2579,8 @@ export class JobAlerts {
     sequence: number,
     isOver = () => false,
   ): Promise<boolean> {
-    const seen = () => this.#seenThrough(task_id) >= sequence;
+    const seen = () =>
+      this.#seenThrough(task_id) >= sequence || this.#isSentElsewhere(session_id, sequence);
     const deadline = Date.now() + (this.options.seenWaitMs ?? SEEN_WAIT_MS);
     while (!seen() && !this.#closed && !isOver()) {
       const until = this.options.mayBeSeen(session_id)

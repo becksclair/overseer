@@ -228,7 +228,7 @@ export async function dinner(
       undefined,
       ledger,
     );
-    for (const update of updates)
+    for (const update of updates ?? [])
       if (recordWhatsApp(ledger, update, false, messages.replies)) ordinary.push(update.summary);
   }
   return {

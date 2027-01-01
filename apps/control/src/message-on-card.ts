@@ -99,6 +99,7 @@ function partsOf(message: OutgoingMessage): CardPart[] {
     const { kind, name, number } = message.recipient;
     const recipient = named(name, number);
     return [
+      ...(message.account ? [{ what: "from" as const, text: message.account }] : []),
       ...(recipient ? [{ what: kind === "group" ? kind : ("to" as const), text: recipient }] : []),
       ...files,
       ...quoted("answers", message.replyTo),

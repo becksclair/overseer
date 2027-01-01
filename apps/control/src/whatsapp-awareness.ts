@@ -10,6 +10,7 @@ import { ownerLanguage } from "./card-language.ts";
 import type { Ledger } from "./ledger.ts";
 import { ledgerHint } from "./ledger-hint.ts";
 import { type Clock, clockIn } from "./owner-clock.ts";
+import { accountOf, isBetweenUs } from "./whatsapp-accounts.ts";
 
 export const whatsappServer = { plugin: "whatsapp-mcp", server: "whatsapp" };
 export type WhatsAppRead = (
@@ -32,28 +33,33 @@ export const whatsappMessageSchema = z.object({
       from_me: z.boolean().optional(),
       time: time.optional(),
       text: z.string().optional(),
+      text_truncated: z.boolean().optional(),
     })
     .optional(),
   origin: z.string().optional(),
   send_outcome: z.string().optional(),
   deleted: z.boolean().optional(),
   text: z.string().nullish(),
+  text_truncated: z.boolean().optional(),
   kind: z.string(),
   attachment: z
     .object({
       id: id.optional(),
+      filename: z.string().optional(),
       duration_seconds: z.number().nonnegative().optional(),
       voice_note: z.boolean().optional(),
     })
     .optional(),
   transcript: z.object({ text: z.string().optional(), status: z.string() }).optional(),
 });
-type Message = z.infer<typeof whatsappMessageSchema>;
+export type WhatsAppMessage = z.infer<typeof whatsappMessageSchema>;
+type Message = WhatsAppMessage;
 const chat = z.object({
   id,
   kind: z.string(),
   name: z.string(),
   is_self_chat: z.boolean().optional(),
+  peer_account: z.string().nullish(),
   messages: z.array(whatsappMessageSchema).nullish(),
   signals: z.array(z.object({ reason: z.string(), message_id: id.optional() })).nullish(),
   missed_calls: z.array(z.object({ call_id: id, time, media: z.string() })).nullish(),
@@ -67,17 +73,21 @@ const activity = z.object({
   chat_id: id,
   chat_kind: z.enum(["direct", "group", "self"]),
   kinds: z.array(z.string()),
+  account: z.string().optional(),
+  account_label: z.string().optional(),
 });
 
 export type WhatsAppUpdate = {
   // One delivery can reach several calls, each with its own persona.
   labels?: (language: VoiceLocale) => { title: string; summary: string };
   key: string;
-  whatsappMessage?: { chatId: string; messageId: string };
+  whatsappMessage?: { chatId: string; messageId: string; account?: string };
   whatsappAudio?: WhatsAppAudio;
   sentText?: string;
   quoted?: boolean;
   chatKey?: string;
+  /** The owner wrote this to her, with what she had written there since their last message. */
+  fromOwner?: { message: Message; before: string[] };
   time: string;
   title: string;
   summary: string;
@@ -88,6 +98,18 @@ export type WhatsAppUpdate = {
 function key(...parts: string[]) {
   return "wa-" + createHash("sha256").update(JSON.stringify(parts)).digest("hex");
 }
+
+/** A chat has the same ID in both accounts. */
+const keyIn = (account: string | undefined, ...parts: string[]) =>
+  key(...(account ? [account] : []), ...parts);
+
+/**
+ * WhatsApp can merge two chats with one person, by their number and by their hidden ID, and then the
+ * messages have the ID of the other chat. So her account does without it. The owner's keeps the keys
+ * that earlier releases wrote.
+ */
+const messageKey = (account: string | undefined, chatId: string, messageId: string) =>
+  account ? key(account, "message", messageId) : key(chatId, "message", messageId);
 
 function oneLine(text: string) {
   return text.replace(/[\p{Cc}\p{Cf}]+/gu, " ").trim();
@@ -112,22 +134,36 @@ export function messageLabel(m: Message, locale: VoiceLocale = "en"): string {
   return Object.hasOwn(labels, m.kind) ? labels[m.kind]! : words.message;
 }
 
-function describe(c: z.infer<typeof chat>, m: Message, locale: VoiceLocale): WhatsAppUpdate {
+/** An account other than the owner's own, as a call names it and as the owner reads it. */
+type Account = { id: string; label: string } | undefined;
+const titleOf = (account: Account, name: string) =>
+  ["WhatsApp", ...(account ? [oneLine(account.label)] : []), name].join(" · ");
+
+function describe(
+  c: z.infer<typeof chat>,
+  m: Message,
+  locale: VoiceLocale,
+  account?: Account,
+): WhatsAppUpdate {
   const name = oneLine(c.name);
   const sender = c.kind === "group" ? oneLine(m.sender_name ?? "") : "";
   const labels = (language: VoiceLocale) => {
     const text =
       oneLine(m.text || m.transcript?.text || messageLabel(m, language)) || TEXTS[language].message;
     return {
-      title: "WhatsApp · " + (name || TEXTS[language].contact),
+      title: titleOf(account, name || TEXTS[language].contact),
       summary: sender ? sender + " · " + text : text,
     };
   };
   return {
     ...labels(locale),
     ...(!name || !(m.text || m.transcript?.text)?.trim() ? { labels } : {}),
-    key: key(c.id, "message", m.id),
-    whatsappMessage: { chatId: c.id, messageId: m.id },
+    key: messageKey(account?.id, c.id, m.id),
+    whatsappMessage: {
+      chatId: c.id,
+      messageId: m.id,
+      ...(account && { account: account.id }),
+    },
     whatsappAudio: messageAudio(m),
     time: m.time,
   };
@@ -161,11 +197,13 @@ async function inbox(
   signal: AbortSignal,
   locale: VoiceLocale,
   chatId?: string,
+  account?: Account,
 ) {
   const updates: WhatsAppUpdate[] = [];
   const args = {
     ...(actionable && { actionable: true, include_groups: true }),
     ...(chatId && { chat_id: chatId }),
+    ...(account && { account: account.id }),
   };
   for await (const p of pages(read, "get_unread_messages", args, signal)) {
     for (const c of p.chats ?? []) {
@@ -173,6 +211,8 @@ async function inbox(
         continue;
       const group = c.kind === "group";
       if ((group && !actionable) || (chatId && actionable && !group)) continue;
+      // What she wrote to the owner is no news to them or to her.
+      if (!account && isBetweenUs(undefined, c)) continue;
       if (!chatId || actionable)
         for (const m of c.messages ?? []) {
           if (m.chat_id !== c.id || m.from_me || m.deleted) continue;
@@ -185,16 +225,16 @@ async function inbox(
             )
           )
             continue;
-          updates.push(describe(c, m, locale));
+          updates.push(describe(c, m, locale, account));
         }
       if (!group && !actionable)
         for (const call of c.missed_calls ?? []) {
           const labels = (language: VoiceLocale) => ({
-            title: "WhatsApp · " + oneLine(c.name),
+            title: titleOf(account, oneLine(c.name)),
             summary: TEXTS[language].missed(oneLine(call.media)),
           });
           updates.push({
-            key: key(c.id, "call", call.call_id),
+            key: keyIn(account?.id, c.id, "call", call.call_id),
             time: call.time,
             labels,
             ...labels(locale),
@@ -254,6 +294,25 @@ export async function whatsappUnread(
   };
 }
 
+/** Whether the owner and she write to each other in the chat of an event, as it stands now. */
+export async function isWhatsAppBetweenUs(
+  read: WhatsAppRead,
+  data: Record<string, unknown>,
+  signal: AbortSignal,
+): Promise<boolean> {
+  const { chat_id, chat_kind } = data;
+  if (chat_kind !== "direct" || typeof chat_id !== "string") return false;
+  const account = accountOf(data);
+  const args = { chat_id, limit: 1, ...(account && { account }) };
+  const raw = await read("read_messages", args, signal);
+  const { chats } = page.parse(typeof raw === "string" ? JSON.parse(raw) : raw);
+  return chats?.length === 1 && isBetweenUs(account, chats[0]!);
+}
+
+/**
+ * What is new in the chat of an event. Nothing at all if it is the chat where she and the owner
+ * write to each other and there is nothing for her to answer.
+ */
 export async function whatsappUpdates(
   read: WhatsAppRead,
   data: unknown,
@@ -262,10 +321,16 @@ export async function whatsappUpdates(
   subscribedAt?: string,
   ledger?: Ledger,
   pending?: Map<string, { id: string; time: number; text: string }>,
-) {
+): Promise<WhatsAppUpdate[] | undefined> {
   const locale = ledger ? ownerLanguage(ledger) : "en";
   const event = activity.parse(data);
   const chatId = event.chat_id;
+  const accountId = accountOf(event);
+  const account: Account =
+    accountId === undefined
+      ? undefined
+      : { id: accountId, label: event.account_label || accountId };
+  const inAccount = accountId && { account: accountId };
   if (event.chat_kind === "self") return [];
   // The webhook timestamp marks the end of coalescing or quiet hours. Read back
   // to subscription start within inbox retention, allowing second-resolution WhatsApp clocks.
@@ -274,16 +339,16 @@ export async function whatsappUpdates(
     subscribedAt ? Math.floor(Date.parse(time.parse(subscribedAt)) / 1000) * 1000 : 0,
   );
   if (event.chat_kind === "group") {
-    const mentions = await inbox(read, true, signal, locale, chatId);
+    const mentions = await inbox(read, true, signal, locale, chatId, account);
     return mentions.filter((m) => Date.parse(m.time) >= start);
   }
   const updates: WhatsAppUpdate[] = [];
   if (event.kinds.includes("missed_call")) {
-    const missed = await inbox(read, false, signal, locale, chatId);
+    const missed = await inbox(read, false, signal, locale, chatId, account);
     updates.push(...missed.filter((m) => Date.parse(m.time) >= start));
   }
   if (event.kinds.includes("message")) {
-    const chatKey = key(chatId);
+    const chatKey = keyIn(accountId, chatId);
     const previous = ledger?.database
       .query<{ last: number | null }, [string]>(
         "SELECT max(message_ms) AS last FROM whatsapp_deliveries WHERE chat_key=?",
@@ -293,7 +358,8 @@ export async function whatsappUpdates(
     const messages: Message[] = [];
     let direct: z.infer<typeof chat> | undefined;
     const collect = async (range: Record<string, string>) => {
-      for await (const p of pages(read, "search_messages", { chat_id: chatId, ...range }, signal)) {
+      const args = { chat_id: chatId, ...range, ...inAccount };
+      for await (const p of pages(read, "search_messages", args, signal)) {
         // A named search resolves a merged chat to its surviving ID. Self-chat pointers
         // can be labeled direct even when the returned chat is marked as self.
         if (p.chats?.length === 1) direct ??= p.chats[0];
@@ -313,7 +379,7 @@ export async function whatsappUpdates(
           !m.deleted &&
           !ledger.database
             .query("SELECT 1 FROM whatsapp_deliveries WHERE item_id=?")
-            .get(key(m.chat_id, "message", m.id)),
+            .get(messageKey(accountId, m.chat_id, m.id)),
       );
       if (!hasNew) await collect({ since: new Date(start).toISOString(), until: since });
       else {
@@ -321,7 +387,12 @@ export async function whatsappUpdates(
         for await (const p of pages(
           read,
           "get_unread_messages",
-          { chat_id: chatId, include_missed_calls: false, transcribe_voice_notes: false },
+          {
+            chat_id: chatId,
+            include_missed_calls: false,
+            transcribe_voice_notes: false,
+            ...inAccount,
+          },
           signal,
         )) {
           for (const c of p.chats ?? []) {
@@ -341,6 +412,9 @@ export async function whatsappUpdates(
       }
     }
     if (!direct || direct.kind !== "direct" || direct.is_self_chat) return [];
+    const isOurs = isBetweenUs(accountId, direct);
+    if (isOurs && !accountId) return;
+    const before: string[] = [];
     const sends = pending ?? new Map<string, { id: string; time: number; text: string }>();
     let sent = pending?.get(chatKey);
     for (const m of messages.toReversed()) {
@@ -352,6 +426,7 @@ export async function whatsappUpdates(
             : undefined;
         if (outgoing) sends.set(key(chatKey, m.id), outgoing);
         if (!sent || at >= sent.time) sent = outgoing;
+        if (m.text) before.push(m.text);
       } else if (!m.deleted && at >= start) {
         const match = m.quote?.id
           ? m.quote.from_me
@@ -361,7 +436,8 @@ export async function whatsappUpdates(
         const candidate = match && match.time <= at ? match : undefined;
         const quoted = !!candidate && !!m.quote?.id;
         updates.push({
-          ...describe(direct, m, locale),
+          ...describe(direct, m, locale, account),
+          ...(isOurs && { fromOwner: { message: m, before: before.splice(0) } }),
           chatKey,
           sentAt: candidate?.time,
           sentText: candidate?.text,
@@ -371,6 +447,7 @@ export async function whatsappUpdates(
     }
     if (sent) pending?.set(chatKey, sent);
     else pending?.delete(chatKey);
+    if (isOurs && !updates.length) return;
   }
   return updates;
 }
@@ -543,7 +620,7 @@ export function startWhatsAppSubscriptions(
         if (signal.aborted) return;
         const existing = ledger.connectorEvents
           .listSubscriptions(whatsappServer)
-          .find((sub) => sub.eventName === eventName);
+          .find((sub) => sub.eventName === eventName && !accountOf(sub.arguments));
         if (existing?.state === "pending") continue;
         if (!existing) {
           try {
