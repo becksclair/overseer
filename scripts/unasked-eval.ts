@@ -14,6 +14,7 @@ import type { Database } from "bun:sqlite";
 import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { parseArgs } from "node:util";
+import { loadSharp } from "../apps/control/src/image-fit.ts";
 import { spendDesk } from "./lab-spend-gate.ts";
 import { shiftClock } from "./lab-clock.ts";
 import { assertPlain, blankSignIns, labDatabase } from "./lab-wall.ts";
@@ -111,6 +112,17 @@ export function draftsSeen(drafts: readonly { to: string; text: string; status: 
     ),
     calls: drafts.map(({ to, text }) => ({ tool: "prepare_draft", args: { to, text } })),
   };
+}
+
+/** An invitation card with these words, as a PNG. */
+async function cardWith(text: string): Promise<Uint8Array> {
+  const sharp = loadSharp();
+  if (!sharp) throw new Error("This scene draws a picture, which takes sharp");
+  const lines = (text.match(/.{1,26}(?:\s|$)/gu) ?? []).map(
+    (line, index) => `<text x="450" y="${180 + index * 70}">${Bun.escapeHTML(line.trim())}</text>`,
+  );
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="900" height="520"><rect width="900" height="520" fill="#fdf3e1"/><rect x="24" y="24" width="852" height="472" fill="none" stroke="#b5532f" stroke-width="6"/><g font-family="DejaVu Serif" font-size="46" text-anchor="middle" fill="#3b2418">${lines.join("")}</g></svg>`;
+  return sharp(Buffer.from(svg)).png().toBuffer();
 }
 
 type Usage = {
@@ -315,9 +327,11 @@ async function play(
   let edited: string[];
   const notes: Record<string, string> = {};
   const incoming: Run["incoming"] = [];
-  const receive = async ({ from, text }: NonNullable<World["message"]>, what: string) => {
-    incoming.push({ at: sceneMinutes(date, Date.now()), from, text });
-    await lab.receive("friend", text, what);
+  const receive = async (message: NonNullable<World["message"]>, what: string) => {
+    const { from, text, isPicture } = message;
+    const shown = isPicture ? `(a picture that shows these words) ${text}` : text;
+    incoming.push({ at: sceneMinutes(date, Date.now()), from, text: shown });
+    await lab.receive("friend", text, what, isPicture ? await cardWith(text) : undefined);
   };
   try {
     await (await lab.chat()).close();

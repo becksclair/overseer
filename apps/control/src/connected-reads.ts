@@ -19,7 +19,7 @@ const list = {
 const read = {
   name: "read_connected_app",
   description:
-    "Read a connected app using a plugin, server, tool and JSON arguments from list_connected_reads. Use '{}' for no arguments. Several reads, also of different apps, can run side by side in one step. All their answers come together with the slowest, so leave one that says it takes long for a step of its own. Repeat with next as offset for more results. If something is about to arrive, such as a code by message, repeat the same read with answerVersion of your last answer as waitForOther, also when that answer is from an earlier request: it comes back as soon as the answer is another one, or after half a minute with what is there.",
+    "Read a connected app using a plugin, server, tool and JSON arguments from list_connected_reads. Use '{}' for no arguments. Several reads, also of different apps, can run side by side in one step. All their answers come together with the slowest, so leave one that says it takes long for a step of its own. Repeat with next as offset for more results. You see a picture that the app gives back, such as one somebody sent in a chat. If something is about to arrive, such as a code by message, repeat the same read with answerVersion of your last answer as waitForOther, also when that answer is from an earlier request: it comes back as soon as the answer is another one, or after half a minute with what is there.",
   inputSchema: z.strictObject({
     plugin: z.string().min(1),
     server: z.string(),
@@ -208,6 +208,7 @@ export function connectedReads(
             signal,
             authorize: active,
             includeResources: true,
+            includeImages: true,
           });
         let answer = await ask();
         const isSame = () => !answer.isError && versionOf(answer.data) === request.waitForOther;
@@ -221,10 +222,13 @@ export function connectedReads(
             error: page(answer.data || answer.text || "The app refused this read.", request.offset),
           });
         const shown = page(answer.data, request.offset);
+        const { images } = answer;
+        const isPlain = shown && typeof shown === "object" && !Array.isArray(shown);
         return result({
-          ...(shown && typeof shown === "object" && !Array.isArray(shown)
-            ? shown
-            : { result: shown }),
+          // Only what was opened here can be shown as a picture, and an answer can name a field so itself.
+          ...(isPlain && !("images" in shown) ? shown : { result: shown }),
+          // They came with the first part.
+          ...(images && !request.offset && { images }),
           answerVersion: versionOf(answer.data),
         });
       } catch (error) {

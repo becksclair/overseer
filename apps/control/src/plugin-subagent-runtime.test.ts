@@ -10,9 +10,13 @@ import { Ledger } from "./ledger.ts";
 import { bindCameraCommand, createPluginSubagentRuntime } from "./plugin-subagent-runtime.ts";
 import { onePasswordToolNames } from "./onepassword-secrets.ts";
 import { PortableMcpGrants } from "./portable-mcp-grants.ts";
+import { textPdf } from "./pdf-fixture.ts";
 import { PortableMcpPool } from "./portable-mcp-pool.ts";
 import { resolvePortableMcpTarget } from "./portable-mcp-target.ts";
 import { discoverPortablePluginPackages } from "./portable-plugins.ts";
+
+const PNG =
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
 
 function buildMockConnectorServer() {
   const server = new McpServer({ name: "mock-connector", version: "1.0.0" });
@@ -26,6 +30,32 @@ function buildMockConnectorServer() {
     async ({ room }) => ({
       content: [{ type: "text", text: `Playing on ${room ?? "living-room"}: Dune` }],
       structuredContent: { room: room ?? "living-room", title: "Dune" },
+    }),
+  );
+  server.registerTool(
+    "cover",
+    { description: "Get the cover of what plays.", annotations: { readOnlyHint: true } },
+    async () => ({
+      content: [
+        { type: "text", text: "Dune" },
+        { type: "image", data: PNG, mimeType: "image/png" },
+      ],
+    }),
+  );
+  server.registerTool(
+    "booklet",
+    { description: "Get the booklet of what plays.", annotations: { readOnlyHint: true } },
+    async () => ({
+      content: [
+        {
+          type: "resource",
+          resource: {
+            uri: "file:///booklet",
+            mimeType: "application/pdf",
+            blob: Buffer.from(textPdf("Side A, track 3")).toString("base64"),
+          },
+        },
+      ],
     }),
   );
   server.registerTool(
@@ -892,6 +922,26 @@ test("a job that only reads calls what reads and is refused the rest, also with 
       });
       // Nobody is asked to approve what the job may not do.
       expect(approvalsSeen).toEqual(["now_playing"]);
+
+      // The script gets the text of a picture, and the helper sees it once the script is done.
+      const seen = await runtime.binding.invoke(
+        "codemode",
+        { code: "return await tools.tidal.cover({});" },
+        { toolCallId: "tc-cover" },
+      );
+      expect(seen).toMatchObject({
+        data: { value: "Dune", images: [{ from: "tidal__cover", width: 1, height: 1 }] },
+      });
+
+      if (Bun.which("/usr/bin/pdftotext") || process.platform === "darwin")
+        expect(
+          await runtime.binding.invoke(
+            "codemode",
+            { code: "return (await tools.tidal.booklet({})).documents[0].text;" },
+            { toolCallId: "tc-booklet" },
+          ),
+        ).toMatchObject({ data: { value: "Side A, track 3" } });
+      approvalsSeen.splice(1);
 
       expect(runtime.binding.tools.map((tool) => tool.name)).toContain("ask_to_buy");
       const code = `return await tools.tidal.delete_playlist({ id: "pl-1" });`;

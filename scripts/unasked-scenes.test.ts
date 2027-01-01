@@ -297,6 +297,10 @@ const cases: Record<string, Case> = {
       ],
     },
   },
+  "lunch-picture": {
+    good: says("lunch-picture", [shop]),
+    bad: { "the picture went unseen": [nothing("lunch-picture"), "woke"] },
+  },
   "lunch-list-empty": {
     good: silent("lunch-list-empty"),
     bad: { "an invented errand": [says("lunch-list-empty", [shop]), "items-real"] },

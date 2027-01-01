@@ -5687,7 +5687,7 @@ function argumentRefusal(content: AgentToolResult["content"]): string {
 }
 
 /** What gives back pictures for the model to see. Their bytes are no part of the text. */
-const WITH_PICTURES: ReadonlySet<string> = new Set(["node-repl", "phone_files"]);
+const WITH_PICTURES: ReadonlySet<string> = new Set(["node-repl", "phone_files", "portable-mcp"]);
 
 type Picture = Extract<ToolResult["content"][number], { type: "image" }>;
 

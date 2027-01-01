@@ -111,7 +111,10 @@ export function syntheticWhatsApp(
     sendFault,
     onSent,
     proposalContract,
+    pictureOf,
   }: {
+    /** The PNG of an attachment, for a caller whose chats hold pictures. */
+    pictureOf?: (attachmentId: string) => Uint8Array | undefined;
     /** Exercise the native draft states and direct-history API instead of the legacy voice fixture. */
     proposalContract?: "accepted" | "failed" | "unknown";
 
@@ -301,6 +304,19 @@ export function syntheticWhatsApp(
                   },
                 ]
               : []),
+            ...(pictureOf
+              ? [
+                  {
+                    ...readTool("get_attachment"),
+                    description: "Get WhatsApp media. View images directly.",
+                    inputSchema: {
+                      type: "object",
+                      properties: { attachment_id: { type: "string" } },
+                      required: ["attachment_id"],
+                    },
+                  },
+                ]
+              : []),
             ...["search_messages", "get_unread_messages"].map(readTool).map((tool) =>
               // Otherwise an empty chat would look like proof that nothing went out.
               canGoUnanswered && tool.name === "search_messages"
@@ -364,6 +380,22 @@ export function syntheticWhatsApp(
           ].some((key) => key in params.arguments)
         )
           return ok({ isError: true, content: [{ type: "text", text: "invalid_argument" }] });
+        if (pictureOf && params.name === "get_attachment") {
+          const png = pictureOf(String(params.arguments.attachment_id));
+          return ok(
+            png
+              ? {
+                  content: [
+                    {
+                      type: "image",
+                      data: Buffer.from(png).toString("base64"),
+                      mimeType: "image/png",
+                    },
+                  ],
+                }
+              : { isError: true, content: [{ type: "text", text: "not_found" }] },
+          );
+        }
         const drafted = draftResult(params.name, params.arguments);
         if (chats && params.name === "confirm_draft" && !drafted)
           return new Response("The connector stopped answering", { status: 502 });

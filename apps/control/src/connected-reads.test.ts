@@ -1,7 +1,8 @@
 import { expect, test } from "bun:test";
 import { connectedReads } from "./connected-reads.ts";
 import { PortableMcpAuthRequiredError } from "./portable-mcp-oauth.ts";
-import { readContent } from "./portable-mcp-pool.ts";
+import { textPdf } from "./pdf-fixture.ts";
+import { openFiles, readContent } from "./portable-mcp-pool.ts";
 
 const id = { plugin: "catalog", server: "library" };
 const request = { ...id, tool: "find", argumentsJson: "{}" };
@@ -11,6 +12,7 @@ function fixture(
   answer: () => unknown,
   isError = false,
   sleep?: (ms: number, signal?: AbortSignal) => Promise<unknown>,
+  images?: { data: string; mimeType: string; width: number; height: number }[],
 ) {
   // Each request of a call gets a binding of its own.
   const bind = () =>
@@ -38,6 +40,7 @@ function fixture(
           ] as never,
         callReadOnlyTool: async () => ({
           data: answer(),
+          ...(images && { images }),
           isError,
           text: "",
           durationMs: 0,
@@ -116,6 +119,50 @@ test("a resource link, embedded text and the presence of a binary survive projec
     ],
   });
   expect(JSON.stringify(data)).not.toContain("omitted bytes");
+});
+
+const PNG =
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+
+test("pictures come out of an answer to be seen, and what is broken stays named", async () => {
+  const broken = { type: "image", data: "bm90IG9uZQ==", mimeType: "image/png" };
+  const { images, rest } = await openFiles([
+    { type: "text", text: "From Nora" },
+    { type: "image", data: PNG, mimeType: "image/png" },
+    { type: "resource", resource: { uri: "file:///2", blob: PNG, mimeType: "image/png" } },
+    broken,
+  ]);
+  expect(images).toMatchObject([
+    { data: expect.any(String), width: 1, height: 1 },
+    { width: 1, height: 1 },
+  ]);
+  expect(rest).toEqual([{ type: "text", text: "From Nora" }, broken]);
+  expect(readContent(rest, undefined, "From Nora")).toEqual({
+    result: "From Nora",
+    resources: [{ omitted: "image/png" }],
+  });
+});
+
+test.skipIf(process.platform !== "darwin" && !Bun.which("/usr/bin/pdftotext"))(
+  "a PDF in an answer is read",
+  async () => {
+    const blob = Buffer.from(textPdf("Gate 4, 18:30")).toString("base64");
+    const resource = { uri: "file:///ticket", blob, mimeType: "application/pdf" };
+    const { rest } = await openFiles([{ type: "resource", resource }]);
+    expect(rest).toMatchObject([{ resource: { uri: "file:///ticket", text: "Gate 4, 18:30" } }]);
+  },
+);
+
+test("she gets the picture beside the answer, whatever the app calls its own fields", async () => {
+  const images = [{ data: PNG, mimeType: "image/png", width: 1, height: 1 }];
+  const own = { images: ["cover.png"] };
+  expect((await fixture(() => own, false, undefined, images)()).data).toMatchObject({
+    result: own,
+    images,
+  });
+  expect((await fixture(() => own)()).data).toMatchObject({ result: own });
+  const next = await fixture(() => ["a", "b"], false, undefined, images)({ ...request, offset: 1 });
+  expect(next.data).not.toHaveProperty("images");
 });
 
 test("a failed read reports sign-in, an outage or the app's own outside words", async () => {

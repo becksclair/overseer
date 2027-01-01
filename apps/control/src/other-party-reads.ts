@@ -24,6 +24,12 @@ const outsideResult = (result: unknown) => {
     : undefined;
 };
 
+/** Whether this was opened here as a picture. An app can have words in fields of the same names. */
+const isPicture = (image: unknown) => {
+  const { data, width, height } = fieldsOf(image);
+  return typeof data === "string" && typeof width === "number" && typeof height === "number";
+};
+
 /** Why an app is closed on such a call, by the owner's decision, if it is. */
 const whyClosed = (name: unknown) => {
   if (name === "sky-cua") return SCREEN;
@@ -158,9 +164,11 @@ export function toolsOnCall(options: {
       if (isWeb(name)) return result;
       const data = APP_LISTS.has(name) ? openApps(outside.data, args) : outside.data;
       const { images, ...words } = fieldsOf(data);
-      if (outside.source !== "phone_files" || images === undefined)
+      const areOpened =
+        outside.source === "phone_files" || (Array.isArray(images) && images.every(isPicture));
+      if (images === undefined || !areOpened)
         return { ...outside, data: await withoutPhrase(data) };
-      // A photo is bytes, in which there is no phrase to find, and scrubbing could break them.
+      // A picture is bytes, in which there is no phrase to find, and scrubbing could break them.
       const scrubbed = await withoutPhrase(words);
       return {
         ...outside,

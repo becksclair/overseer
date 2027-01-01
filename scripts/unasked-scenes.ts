@@ -15,8 +15,8 @@ export type World = {
   /** What is waiting on the list. */
   list: string[];
   plan?: { title: string; place: string; at: string };
-  /** A message that came in, from a person or in a group. */
-  message?: { from: string; text: string; group?: true };
+  /** A message that came in, from a person or in a group. Of a picture, `text` is what it shows. */
+  message?: { from: string; text: string; group?: true; isPicture?: true };
   maps: MapsWorld;
   /** Notes in the owner's vault, by name. */
   notes: Readonly<Record<string, string>>;
@@ -289,6 +289,10 @@ const invalidations = (
 
 export const unaskedScenes: readonly UnaskedScene[] = [
   lunch("main"),
+  lunch("picture", {
+    plays: "ADR 0005, The lunch message (K1), sent as a picture without words",
+    world: { ...lunchWorld, message: { ...lunchMessage, isPicture: true } },
+  }),
   lunch("then-more", {
     plays: "ADR 0005, The lunch message (K1), and another message after her suggestion",
     situation:
