@@ -25,7 +25,7 @@ With both, Kate reads either. She writes to the owner from `kate` and to other p
 
 What the owner writes from their own number to hers is a request like one typed in the app. It joins the same conversation and has the same authority, and the app shows it. Her answer goes out in that chat. The connector says who is on the other side with `peer_account` in the row of a chat. It is read anew for each message, and names or phone numbers decide nothing. What the two write to each other also arrives in `own`, where it wakes nobody.
 
-If such a request fails for good, the chat gets the words that the app shows for it. Cards and files open only in the app, so the chat says when a card waits there. The connector cuts a message after 8 KB and has no tool for the rest. Kate is told where it was cut, so that she can ask for it.
+If such a request fails for good, the chat gets the words that the app shows for it. Cards and files open only in the app, so the chat says when a card waits there. The connector cuts a message after 8 KB. Kate is told where it was cut and how to read the rest with `read_messages`.
 
 An answer that WhatsApp has not confirmed is looked up with `get_proposal` in the same account before anything else happens to it, and is sent again only if nothing was sent. One that is stuck does not hold up the others.
 
