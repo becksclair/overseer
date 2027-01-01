@@ -5,9 +5,16 @@
 import { expect, test } from "bun:test";
 import { stoppedClock } from "@overseer/test-support/clock";
 import { useBrainDaemon } from "./brain-driver-daemon.ts";
+import { task } from "./brain-driver-fixture.ts";
 import { MAC } from "./chat-lane-fixture.ts";
 import { BURST, owner } from "./event-wakes-fixture.ts";
-import type { Step } from "./typed-work-fixture.ts";
+import {
+  asks,
+  passesOnTo,
+  type Step,
+  waitsAgain,
+  write as writeToNora,
+} from "./typed-work-fixture.ts";
 import { NOTHING_TO_ADD } from "./voice-note.ts";
 import { FRIEND, US, whatsappConnector } from "./whatsapp-accounts-fixture.ts";
 import { TWO_ACCOUNTS } from "./whatsapp-accounts.ts";
@@ -192,6 +199,121 @@ test("without the app, and while another request is answered, a message waits it
   expect(work.requests).toHaveLength(0);
   release();
   await sent(["Six.", "Noon."]);
+});
+
+const PAINT = "Order the paint for the shed";
+const COLOUR = "Dark green or light green?";
+
+test("the owner answers there what she asked them there, also after a restart", async () => {
+  using clock = stoppedClock();
+  const { work, asked, write, sent } = await daemon(clock);
+  work.follow([{ says: COLOUR }]);
+  await write({ text: PAINT });
+  await sent([COLOUR]);
+  await clock.through(work.restart());
+  work.follow([{ says: "Two tins are on their way." }]);
+  await write({ text: "The dark one" });
+  await sent([COLOUR, "Two tins are on their way."]);
+  const { text } = work.requests.at(-1)!;
+  for (const words of [PAINT, COLOUR, "The dark one"]) expect(text).toContain(words);
+  expect(asked().map(({ text: words }) => words)).toEqual([PAINT, "The dark one"]);
+});
+
+test("their answer there reaches work that a call left waiting for it", async () => {
+  using clock = stoppedClock();
+  const { work, begin, write, sent } = await daemon(clock);
+  const events = (type: string) =>
+    work.ledger.replay(MAC, 0).events.filter((event) => event.type === type);
+  const { hangUp } = await clock.through(begin());
+  work.follow([asks(COLOUR)]);
+  await work.runtime.handleOpenAiFunctionCall({
+    voiceSessionId: MAC,
+    providerSessionId: `rtc_${MAC}`,
+    providerCallId: "paint",
+    name: "delegate_to_operator",
+    instruction: PAINT,
+  });
+  await clock.until(() => events("TaskQuestion").length === 1);
+  await clock.through(hangUp());
+  work.followInChat([passesOnTo(COLOUR), { says: "I will order that." }]);
+  work.follow([{ says: "Two tins are on their way." }]);
+  await write({ text: "The dark one" });
+  await clock.until(() => events("TaskCompleted").length === 2);
+  const { taskId } = events("TaskQuestion")[0]!;
+  expect(work.ledger.askedOwner({ sessionId: MAC, taskId: taskId! })?.answer?.answers).toEqual([
+    ["The dark one"],
+  ]);
+  await sent(["I will order that."]);
+});
+
+test("a request that failed for good says so there once, in the words of the app", async () => {
+  using clock = stoppedClock();
+  const { work, socket, write, sent } = await daemon(clock);
+  const failures = () =>
+    work.ledger
+      .replay(MAC, 0)
+      .events.flatMap((event) => (event.type === "TaskFailed" ? [event.payload.message] : []));
+  work.follow(["fails", "fails"]);
+  await write({ text: "When is high tide?" });
+  await clock.until(() => failures().length === 1);
+  await sent(failures());
+  await clock.through(work.restart());
+  await sent(failures());
+
+  // What was typed in the app fails there alone.
+  const [words] = failures();
+  const { socket: again } = await clock.through(work.owner(MAC, undefined));
+  expect(again).not.toBe(socket);
+  work.follow(["fails", "fails"]);
+  again.send({ ...task(MAC, again.epoch, "tide", "And low tide?"), source: "desktop" });
+  await clock.until(() => failures().length === 2);
+  await sent([words!]);
+});
+
+const CARD = "A card waits for you in the app.";
+
+test("a request that waits for a card says there that one waits in the app", async () => {
+  using clock = stoppedClock();
+  const { work, connect, write, sent } = await daemon(clock);
+  const desk = await clock.through(connect());
+  work.follow([writeToNora("See you at eight"), waitsAgain, { says: "Nora knows." }]);
+  await write({ text: "Tell Nora about eight" });
+  const card = await clock.through(desk.card());
+  await sent([CARD]);
+  desk.approve(card);
+  await sent([CARD, "Nora knows."]);
+});
+
+test("a card that goes up after her answer is told of there as well", async () => {
+  using clock = stoppedClock();
+  const { work, connect, write, sent } = await daemon(clock);
+  const desk = await clock.through(connect());
+  const answer = { says: "I am on it." };
+  const release = work.holdWorkers();
+  const [name, args] = writeToNora("See you at eight");
+  work.follow([[name, { ...args, wait: false }], answer]);
+  await write({ text: "Tell Nora about eight" });
+  await sent([answer.says]);
+  release();
+  await clock.through(desk.card());
+  await sent([answer.says, CARD]);
+});
+
+test("she tells of a card herself if her request goes on beside it", async () => {
+  using clock = stoppedClock();
+  const isUp = Promise.withResolvers<void>();
+  const { work, connect, write, sent } = await daemon(clock, undefined, {
+    // Her request is not over before there is a card.
+    judgeReply: () => isUp.promise.then(() => "complete"),
+  });
+  const desk = await clock.through(connect());
+  work.follow([writeToNora("See you at eight"), { says: "It waits for you in the app." }]);
+  await write({ text: "Tell Nora about eight" });
+  await clock.through(desk.card());
+  isUp.resolve();
+  await sent(["It waits for you in the app."]);
+  await clock.through(work.restart());
+  await sent(["It waits for you in the app."]);
 });
 
 test("a message that arrives during a call is answered once in WhatsApp", async () => {

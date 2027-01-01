@@ -11201,8 +11201,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
       pluginApprovals.isActingOnCard(sessionId, taskId),
     /** The tasks of the cards and questions that wait for the owner in a session. */
     waitingCards: (sessionId: string) =>
-      openCards(sessionId).map(({ taskId, kind }) => ({
+      openCards(sessionId).map(({ taskId, cardId, kind }) => ({
         taskId,
+        cardId,
         waitsFor: kind === "question" ? ("answer" as const) : ("approval" as const),
       })),
     ownerCardNews: (...asked: Parameters<PluginApprovals["news"]>) =>

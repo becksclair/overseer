@@ -8752,6 +8752,19 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     }
   }
 
+  /** Who asked in WhatsApp does not see that a card opened in the app. */
+  function tellCardsInWhatsApp(sessionId: string) {
+    if (closing || !whatsappChat) return;
+    for (const card of service.waitingCards(sessionId)) {
+      // A question is written there as it is.
+      if (card.waitsFor !== "approval") continue;
+      const task = runningTask(sessionId, card.taskId);
+      const isWaiting = task && cardWaitOf(ledger.database, task.commandId)?.state === "waiting";
+      const request = isWaiting ? "waits" : task ? "goes on" : "is over";
+      whatsappChat.cardIsUp(card, request, cardLanguage(ledger, sessionId));
+    }
+  }
+
   /** What she writes to the owner by herself once work has ended. */
   const ownPosts = new OwnPosts({
     ...(options.codingWorkers?.answerQuestion && {
@@ -12310,7 +12323,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       onCardsChanged(sessionId) {
         // Work that has ended does not wait with a card, whichever of them came first.
         drainSoon();
-        queueMicrotask(() => noteEventCards(sessionId));
+        queueMicrotask(() => {
+          noteEventCards(sessionId);
+          tellCardsInWhatsApp(sessionId);
+        });
         moveCards(sessionId);
       },
       showFiles,
@@ -15277,10 +15293,12 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     return approved.length + closed.length > 0 || service.awaitsOwner(own);
   };
   /** Its run can end from here on, and it goes on once these cards are settled. */
-  const waitOnCards = (task: ActiveTask, agentIds: Iterable<string>) =>
+  const waitOnCards = (task: ActiveTask, agentIds: Iterable<string>) => {
     beginCardWait(ledger.database, task, [
       ...new Set([...agentIds, ...(task.isOwnerSilent ? [UNASKED] : [])]),
     ]);
+    queueMicrotask(() => tellCardsInWhatsApp(task.sessionId));
+  };
 
   /** Lets the request go on after its run, once the owner has answered a card that it put up itself. */
   const ownRequestOf = (

@@ -3,7 +3,7 @@
  * app, and what she says to it goes back to that chat as well. Each answer waits here from its event
  * until WhatsApp has it, so a restart neither loses it nor sends it twice.
  */
-import { MAX_ATTACHMENT_FILES } from "@overseer/protocol";
+import { MAX_ATTACHMENT_FILES, type VoiceLocale } from "@overseer/protocol";
 import { z } from "zod";
 import type { Ledger } from "./ledger.ts";
 import { projectSessionChatMessages } from "./ledger-projections.ts";
@@ -13,6 +13,12 @@ import { messageLabel, type WhatsAppMessage, whatsappServer } from "./whatsapp-a
 
 const KEPT_MS = 30 * 86_400_000;
 const RETRY_DELAYS_MS = [1_000, 5_000, 30_000, 2 * 60_000, 10 * 60_000];
+/** Cards open only in the app. */
+const CARD_WAITS: Record<VoiceLocale, string> = {
+  en: "A card waits for you in the app.",
+  "es-ES": "Hay una tarjeta esperándote en la app.",
+  "it-IT": "C’è una scheda che ti aspetta nell’app.",
+};
 /** What the connector takes in one message. */
 const LONGEST = 4_000;
 
@@ -42,6 +48,8 @@ type Answer = {
   account: string;
   chatId: string;
   messageId: string;
+  /** What she did not write herself. Otherwise the chat of the app has the words. */
+  text: string | null;
   part: number;
   draft: string | null;
 };
@@ -119,7 +127,7 @@ export async function readOwnersMessages(
   const missing = read.flatMap(({ missing: file }) => file ?? []);
   const isSpoken = messages.some(({ attachment }) => attachment?.voice_note);
   const note = [
-    `The owner wrote this to your own number on WhatsApp, where your account is "${account}". What you answer is sent to them in that chat and stands in the app too, so it needs no draft. WhatsApp shows *bold*, _italics_, lists and plain links, but no other Markdown. Files and cards that you show are only in the app.`,
+    `The owner wrote this to your own number on WhatsApp, where your account is "${account}". What you answer is sent to them in that chat and stands in the app too, so it needs no draft. WhatsApp shows *bold*, _italics_, lists and plain links, but no other Markdown. Files that you show are only in the app. So is a card that asks for their approval, so tell them if one waits.`,
     isSpoken && "They spoke it in a voice note, which was written down by a model.",
     before.length > 0 &&
       `You had written this there since their last message: ${JSON.stringify(before)}`,
@@ -164,7 +172,7 @@ export class WhatsAppChat {
       CREATE TABLE IF NOT EXISTS whatsapp_answers (
         event_id TEXT PRIMARY KEY, session_id TEXT NOT NULL, sequence INTEGER NOT NULL,
         begun INTEGER NOT NULL, account TEXT NOT NULL, chat_id TEXT NOT NULL,
-        message_id TEXT NOT NULL, part INTEGER NOT NULL DEFAULT 0, draft TEXT,
+        message_id TEXT NOT NULL, text TEXT, part INTEGER NOT NULL DEFAULT 0, draft TEXT,
         state TEXT NOT NULL DEFAULT 'waiting', created_ms INTEGER NOT NULL
       ) STRICT;
       CREATE INDEX IF NOT EXISTS whatsapp_answers_event ON whatsapp_answers(session_id, sequence);
@@ -218,6 +226,35 @@ export class WhatsAppChat {
     );
   }
 
+  /**
+   * A card of this request is up. While the request goes on beside it, she can tell of it herself.
+   * Nobody does if the request waits for the card, or was over before there was one.
+   */
+  cardIsUp(
+    { taskId, cardId }: { taskId: string; cardId: string },
+    request: "goes on" | "waits" | "is over",
+    language: VoiceLocale,
+  ) {
+    const { changes } = this.ledger.database
+      .query(`
+        INSERT INTO whatsapp_answers (event_id, session_id, sequence, begun, account, chat_id,
+          message_id, text, state, created_ms)
+        SELECT 'card:' || ?1, session_id, 0, 0, account, chat_id, message_id, ?2, ?3, ?4
+        FROM whatsapp_turns WHERE task_id = ?5
+        ON CONFLICT (event_id) DO UPDATE SET state = 'waiting'
+          WHERE state = 'seen' AND ?6
+      `)
+      .run(
+        cardId,
+        CARD_WAITS[language],
+        request === "goes on" ? "seen" : "waiting",
+        Date.now(),
+        taskId,
+        request === "waits",
+      );
+    if (changes) this.send();
+  }
+
   /** Whether the owner has the words of this event in WhatsApp. */
   isSent(sessionId: string, sequence: number): boolean {
     return (
@@ -242,18 +279,22 @@ export class WhatsAppChat {
     return texts.filter((text) => !known.has(text));
   }
 
-  /** Finds what the chat of the app shows as hers for the requests that came in this way. */
+  /** Finds what the chat of the app shows of the requests that came in this way, also why one failed. */
   #collect(taskId?: string): boolean {
     return (
       this.ledger.database
         .query(`
           INSERT OR IGNORE INTO whatsapp_answers
-            (event_id, session_id, sequence, begun, account, chat_id, message_id, created_ms)
-          SELECT e.event_id, t.session_id, e.sequence, t.begun, t.account, t.chat_id, t.message_id, ?1
+            (event_id, session_id, sequence, begun, account, chat_id, message_id, text, created_ms)
+          SELECT e.event_id, t.session_id, e.sequence, t.begun, t.account, t.chat_id, t.message_id,
+            CASE e.event_type
+              WHEN 'TaskFailed' THEN json_extract(e.envelope_json, '$.payload.message')
+              WHEN 'TaskCancelled' THEN json_extract(e.envelope_json, '$.payload.reason') END, ?1
           FROM whatsapp_turns t
           CROSS JOIN session_events e INDEXED BY session_events_task_projection
           WHERE (?2 IS NULL OR t.task_id = ?2) AND e.session_id = t.session_id
-            AND e.event_type IN ('AssistantTurnFinal', 'TaskDisplay', 'TaskQuestion', 'TaskCompleted')
+            AND e.event_type IN ('AssistantTurnFinal', 'TaskDisplay', 'TaskQuestion',
+              'TaskCompleted', 'TaskFailed', 'TaskCancelled')
             AND json_extract(e.envelope_json, '$.taskId') = t.task_id
           ORDER BY e.session_id, e.sequence
         `)
@@ -261,7 +302,8 @@ export class WhatsAppChat {
     );
   }
 
-  #partsOf({ sessionId, sequence, begun }: Answer): string[] {
+  #partsOf({ sessionId, sequence, begun, text }: Answer): string[] {
+    if (text !== null) return whatsappParts(text);
     const shown = projectSessionChatMessages(
       this.ledger.database,
       sessionId,
@@ -373,4 +415,4 @@ export class WhatsAppChat {
 }
 
 const ANSWERS = `SELECT event_id AS eventId, session_id AS sessionId, sequence, begun, account,
-  chat_id AS chatId, message_id AS messageId, part, draft FROM whatsapp_answers`;
+  chat_id AS chatId, message_id AS messageId, text, part, draft FROM whatsapp_answers`;
