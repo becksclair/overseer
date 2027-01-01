@@ -589,9 +589,9 @@ describe("calls", () => {
     record("phone-two", "b", "phone");
     record("phone-two", "c", "watch");
     expect(conversation.devices(["desk-one", "phone-one", "phone-two", "unknown"])).toEqual([
-      { sessionId: "desk-one", kind: "desktop" },
-      { sessionId: "phone-one", kind: "phone", name: "Test phone" },
-      { sessionId: "phone-two", name: "Test phone" },
+      { sessionId: "desk-one", kind: "desktop", personaId: "sky" },
+      { sessionId: "phone-one", kind: "phone", name: "Test phone", personaId: "sky" },
+      { sessionId: "phone-two", name: "Test phone", personaId: "sky" },
     ]);
   });
 });

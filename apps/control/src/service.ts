@@ -34,6 +34,7 @@ import {
   isPrivatePersona,
   personaLanguage,
   personaReadingStyle,
+  type PersonaSnapshot,
   resolvePersonaVoice,
   resolvePersonaVoiceOutputGainDb,
 } from "@overseer/personas";
@@ -74,6 +75,7 @@ import {
   voiceTroubleOf,
 } from "@overseer/provider-openai";
 import { NotReadAsWritten } from "@overseer/provider-openai/read-aloud";
+import { TranslationFailed } from "@overseer/provider-openai/translation";
 import { cardLanguage, chatAskedFrom, ownerLanguage } from "./card-language.ts";
 import { CallConnectLatencyStore } from "./call-latency-store.ts";
 import { asOfThread, type DeliveryThread } from "./delivery-thread.ts";
@@ -495,6 +497,8 @@ import {
   NothingToRead,
   ReadingGone,
   type GenerateReadAloud,
+  type ReadAloudVoice,
+  type TranslateMessage,
 } from "./read-aloud.ts";
 import { createVoicePreviewer, type GenerateVoicePreview } from "./voice-preview.ts";
 import { handleSessionPlanRoute, matchSessionPlanRoute } from "./session-plan-routes.ts";
@@ -1139,6 +1143,7 @@ export type ControlServiceOptions = {
   generateVoicePreview?: GenerateVoicePreview;
   transcribeDictation?: (audio: Blob, seconds: number, signal: AbortSignal) => Promise<string>;
   generateReadAloud?: GenerateReadAloud;
+  translateMessage?: TranslateMessage;
   prepareSession?: (session: SessionBootstrap) => Promise<PreparedSession>;
   /** Ends work that would block this Reset although its outcome can no longer be known. */
   beforeReset?: (command: Extract<CommandEnvelope, { type: "SessionReset" }>) => Promise<void>;
@@ -1948,7 +1953,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
   const sessionTools = new SessionTools();
   const previewVoice =
     options.generateVoicePreview && createVoicePreviewer(options.generateVoicePreview);
-  const readings = options.generateReadAloud && createReadings(options.generateReadAloud);
+  const readings =
+    options.generateReadAloud &&
+    createReadings(options.generateReadAloud, options.translateMessage);
   /** The voice of a conversation on its calls. */
   function openAiVoiceOf(sessionId: string) {
     const persona = ledger.personaSnapshot(sessionId);
@@ -1960,6 +1967,18 @@ export function createControlService(options: ControlServiceOptions = {}) {
     } catch {
       return persona.voices.openai;
     }
+  }
+  /** How a persona reads what is translated for it. The owner has chosen a voice for one at most. */
+  function translatorVoice(persona: PersonaSnapshot): ReadAloudVoice {
+    const { persona_id, realtime } = ledger.defaultSettings().settings;
+    const chosen = persona_id === persona.id ? realtime.voice : undefined;
+    const voice = resolvePersonaVoice(persona, "openai", chosen, { fallbackToDefault: true });
+    return {
+      voice,
+      style: personaReadingStyle(persona, voice),
+      outputGainDb: resolvePersonaVoiceOutputGainDb(persona, "openai", voice),
+      language: personaLanguage(persona),
+    };
   }
   const callUsage = (sessionId: string, logicalCallId?: string) => {
     const rollup = ledger.usage.callRollup(sessionId, logicalCallId);
@@ -5974,6 +5993,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
           ...(chosen && { brain }),
           ...(offered && { brains }),
           ...(uses && options.modelUses?.()),
+          // Asked for by apps that know the field, like the ones above.
+          ...(readings &&
+            options.translateMessage &&
+            url.searchParams.get("translatedReading") === "1" && { translated_reading: true }),
         });
       }
       if (url.pathname === "/v1/settings/standing-instructions") {
@@ -6125,16 +6148,19 @@ export function createControlService(options: ControlServiceOptions = {}) {
             ? errorResponse("too_long", "This message is too long to read aloud.", 413)
             : errorResponse("invalid_request", "Invalid reading", 400);
         }
-        let voice;
+        let voice: ReadAloudVoice;
         try {
-          const id = openAiVoiceOf(input.sessionId);
-          const persona = ledger.personaSnapshot(input.sessionId);
-          voice = {
-            voice: id,
-            // How she sounds follows today's persona, as a conversation outlives many versions of it.
-            style: personaReadingStyle(ledger.personaSnapshot(input.sessionId, persona.id), id),
-            outputGainDb: resolvePersonaVoiceOutputGainDb(persona, "openai", id),
-          };
+          if (input.personaId) voice = translatorVoice(ledger.personaPackage(input.personaId));
+          else {
+            const id = openAiVoiceOf(input.sessionId);
+            const persona = ledger.personaSnapshot(input.sessionId);
+            voice = {
+              voice: id,
+              // How she sounds follows today's persona, as a conversation outlives many versions of it.
+              style: personaReadingStyle(ledger.personaSnapshot(input.sessionId, persona.id), id),
+              outputGainDb: resolvePersonaVoiceOutputGainDb(persona, "openai", id),
+            };
+          }
         } catch (error) {
           if (busy(error)) return ledgerBusy();
           return errorResponse("not_found", "Session not found", 404);
@@ -6149,6 +6175,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
           if (error instanceof ReadingGone) return errorResponse("interrupted", error.message, 410);
           if (error instanceof NotReadAsWritten)
             return errorResponse("misread", error.message, 409);
+          if (error instanceof TranslationFailed) {
+            options.onError?.(error);
+            return errorResponse("not_translated", "Could not translate this message", 424);
+          }
           if (error instanceof LiveCreditsExhausted) {
             options.openAiChecks?.failed("credit");
             return errorResponse("out_of_credits", error.message, 402);

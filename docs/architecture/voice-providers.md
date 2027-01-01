@@ -73,3 +73,31 @@ without any words.
 memory only, for a day after they were made, and drops them when history is deleted. A reading that
 nobody asks for any more stops after 30 seconds. An app that is paused does not ask. When the daemon
 stops, it waits until the last sessions are billed.
+
+### In the language of another persona
+
+The owner's other personas can read the same message to somebody in their own language. The request then
+has the `personaId` of the reader. She uses the voice that the owner chose for her, or else her default,
+with her reading style and gain. The conversation only decides what is offered: the daemon names the
+persona of each leg with its device, and the menu leaves out the one the message is from.
+
+[`translation.ts`](../../packages/provider-openai/src/translation.ts) translates the whole message with its Markdown in one request to the Responses API, with the key and the
+accounting of the other background requests. What already is in the language comes back as it is, and so
+does code.
+
+The app shows the translation under the message as it arrives. Each request says how many characters of
+it the app has (`translated`), and the answer brings what follows in `translation`, also before there is
+any sound. The voice gets the same words without the marks, like any message, once no later word can
+change how they are read: a finished paragraph, or a finished sentence in one that has no marks. Its
+first piece is short, about 300 bytes, so that it begins before a long message is translated. It is
+compared with the translation, not with the original.
+
+A translation that fails or breaks off is an error (`424`). The app removes the part that it shows, and
+the original is never read in its place. A voice that fails hands out the rest of the translation first.
+A stop ends only the voice: if the app shows some of the translation already, it goes on asking, with
+`stop`, until it has the rest. What has nothing to say, such as a table alone, is only shown.
+Translations have the same lifetime as the clips, a day in memory, and apart from them. So trying the
+voice again, or playing it once more, translates nothing.
+
+The daemon offers this as `translated_reading` in the settings capabilities, to apps that ask with
+`translatedReading=1`. Without it an app shows only **Read aloud**.

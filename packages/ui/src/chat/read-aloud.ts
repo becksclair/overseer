@@ -1,14 +1,41 @@
 import { cardTexts } from "../card-texts.ts";
-import type { VoiceLocale, ReadAloudChunk, ReadAloudRequest } from "@overseer/protocol";
+import {
+  personaSummaryLanguage,
+  resolveVoiceLocale,
+  type ReadAloudChunk,
+  type ReadAloudRequest,
+  type SettingsCapabilities,
+  type VoiceLocale,
+} from "@overseer/protocol";
 import { fallSilent, isSounding, takeOver, type Sound } from "../sounding.ts";
 
 /** Asks the daemon. A `ReadAloudProblem` is its answer, and any other error is the connection. */
 export type RequestReading = (request: ReadAloudRequest) => Promise<ReadAloudChunk>;
 
+/** A persona that reads a message in its own language. */
+export type Translator = { id: string; name: string; language: VoiceLocale };
+
+/** Who can read a message in another language: the owner's personas except the one it is from. */
+export const translatorsFor = (
+  capabilities: SettingsCapabilities | undefined,
+  personaId: string | undefined,
+): Translator[] =>
+  capabilities?.translated_reading
+    ? capabilities.personas
+        .filter(({ id, audience }) => audience !== "public" && id !== personaId)
+        .map((persona) => ({
+          id: persona.id,
+          name: persona.displayName,
+          language: resolveVoiceLocale(personaSummaryLanguage(persona)),
+        }))
+    : [];
+
 export type Spoken = Pick<ReadAloudRequest, "sessionId" | "text" | "verbatim"> & {
   rowId: string;
   /** Files are shown with it that its text may not mention. */
   hasFiles?: boolean;
+  /** Who reads a translation of it, instead of the persona of its conversation. */
+  translator?: Translator | undefined;
 };
 
 export type ReadingState = {
@@ -17,6 +44,18 @@ export type ReadingState = {
   /** Some of the message has to be looked at. */
   leftOut: boolean;
   problem?: string;
+};
+
+/** A message in another language, under the original. It is only here, and not in the conversation. */
+export type Translation = {
+  /** Stays the same while it grows, and when its voice is tried again. */
+  id: string;
+  rowId: string;
+  translator: Translator;
+  /** Markdown, if the message is. */
+  text: string;
+  /** More of it is still to come. */
+  isWhole: boolean;
 };
 
 /** Why a message is not read, in words for the owner. */
@@ -106,9 +145,12 @@ class Stream {
 
 const bytesOf = (base64: string) => Uint8Array.from(atob(base64), (char) => char.charCodeAt(0));
 
-/** Reads one message aloud at a time, in the voice of its conversation. */
+/** Reads one message aloud at a time, in the voice of its conversation or of a translator. */
 export class MessageReader {
   #state: ReadingState | undefined;
+  #translation: Translation | undefined;
+  /** How often a translation was put away. One that is still on its way then is not shown either. */
+  #hidden = 0;
   #sound: Sound | undefined;
   #resume: (() => void) | undefined;
   readonly #listeners = new Set<() => void>();
@@ -120,14 +162,30 @@ export class MessageReader {
   ) {}
 
   readonly read = () => this.#state;
+  readonly translation = () => this.#translation;
   readonly subscribe = (listener: () => void) => {
     this.#listeners.add(listener);
     return () => void this.#listeners.delete(listener);
   };
 
+  #changed() {
+    for (const listener of this.#listeners) listener();
+  }
+
   #set(state: ReadingState | undefined) {
     this.#state = state;
-    for (const listener of this.#listeners) listener();
+    this.#changed();
+  }
+
+  #show(translation: Translation | undefined) {
+    this.#translation = translation;
+    this.#changed();
+  }
+
+  /** It stays after the reading, until the owner puts it away. */
+  hideTranslation() {
+    this.#hidden += 1;
+    if (this.#translation) this.#show(undefined);
   }
 
   /** Reads a message from its beginning, instead of whatever plays now. */
@@ -142,14 +200,44 @@ export class MessageReader {
       pause?.resolve();
       pause = undefined;
     };
+    let translated = "";
+    let isTranslated = !message.translator;
+    if (message.translator) {
+      const { rowId, translator, isWhole: isKept } = this.#translation ?? {};
+      // The same one again only brings its voice.
+      if (!isKept || rowId !== message.rowId || translator?.id !== message.translator.id)
+        this.hideTranslation();
+    }
+    const hidden = this.#hidden;
+    const show = ({ translation }: ReadAloudChunk) => {
+      const { translator, rowId } = message;
+      if (!translation || !translator || isTranslated) return;
+      translated += translation.text;
+      isTranslated = translation.done;
+      if (!translated || this.#hidden !== hidden) return;
+      const key = this.#translation?.id ?? crypto.randomUUID();
+      this.#show({ id: key, rowId, translator, text: translated, isWhole: isTranslated });
+    };
+    /** Ends the voice, so that nobody pays for what nobody hears. What is shown still gets its end. */
+    const end = async (): Promise<void> => {
+      const isCut = Boolean(translated) && !isTranslated;
+      const place = { from, translated: translated.length, stop: true };
+      const rest = await this.#ask(id, message, place);
+      if (!isCut) return;
+      if (!rest.translation) throw new Error("The rest of the translation is gone");
+      show(rest);
+      if (!isTranslated && this.#hidden === hidden) return end();
+    };
     const sound: Sound = {
       stop: () => {
         fallSilent(sound);
         stream.close();
         goOn();
         this.#set(undefined);
-        // Nobody has to pay for what nobody hears.
-        if (!isWhole) this.#ask(id, message, { from, stop: true }).catch(() => {});
+        if (isWhole) return;
+        end().catch(() => {
+          if (translated && !isTranslated && this.#hidden === hidden) this.hideTranslation();
+        });
       },
     };
     takeOver(sound);
@@ -207,24 +295,25 @@ export class MessageReader {
     void (async () => {
       let tries = 0;
       while (!isWhole && isCurrent()) {
-        if (pause) {
+        // What is read along goes on.
+        if (pause && isTranslated) {
           await pause.promise;
           continue;
         }
-        const chunk = await this.#ask(id, message, { from: hasBegun ? from : "start" }).catch(
-          async (error: unknown) => {
-            // Once it speaks, a phone that changes its network does not end it.
-            tries += 1;
-            if (error instanceof ReadAloudProblem || !hasBegun || tries === TRIES) throw error;
-            await this.wait(RETRY_MS);
-          },
-        );
+        const place = { from: hasBegun ? from : ("start" as const), translated: translated.length };
+        const chunk = await this.#ask(id, message, place).catch(async (error: unknown) => {
+          // Once it speaks, a phone that changes its network does not end it.
+          tries += 1;
+          if (error instanceof ReadAloudProblem || !hasBegun || tries === TRIES) throw error;
+          await this.wait(RETRY_MS);
+        });
         if (!isCurrent()) return;
         if (!chunk) continue;
         tries = 0;
         hasBegun = true;
         from = chunk.next;
         isWhole = chunk.done;
+        show(chunk);
         const leftOut = chunk.leftOut || hasFiles;
         if (leftOut !== this.#state!.leftOut) update({ leftOut });
         if (!chunk.audio) continue;
@@ -233,6 +322,8 @@ export class MessageReader {
           .then(() => stream.seconds >= START_SECONDS && play())
           .catch(cannotPlay);
       }
+      // All of a translation can be there to look at, like a table.
+      if (isWhole && !from && isCurrent()) sound.stop();
     })()
       .catch((error: unknown) => {
         problem =
@@ -250,10 +341,17 @@ export class MessageReader {
 
   #ask(
     reading: string,
-    { sessionId, text, verbatim }: Spoken,
-    part: Pick<ReadAloudRequest, "from" | "stop">,
+    { sessionId, text, verbatim, translator }: Spoken,
+    { translated, ...part }: Pick<ReadAloudRequest, "from" | "translated" | "stop">,
   ) {
-    return this.request({ reading, sessionId, text, ...(verbatim && { verbatim }), ...part });
+    return this.request({
+      reading,
+      sessionId,
+      text,
+      ...(verbatim && { verbatim }),
+      ...(translator && { personaId: translator.id, translated }),
+      ...part,
+    });
   }
 
   /** Goes on after the system has paused it. */

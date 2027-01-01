@@ -381,7 +381,12 @@ export function createConversation(options: ConversationOptions) {
     let isNew = false;
     for (const device of found) {
       const last = devices.get(device.sessionId);
-      if (last?.name === device.name && last?.kind === device.kind) continue;
+      if (
+        last?.name === device.name &&
+        last?.kind === device.kind &&
+        last?.personaId === device.personaId
+      )
+        continue;
       devices.set(device.sessionId, device);
       if (through !== undefined) history?.device(device);
       isNew = true;
@@ -786,6 +791,8 @@ export function createConversation(options: ConversationOptions) {
     older,
     /** Where a leg is if this device does not write to it. For `elsewhere` of the timeline. */
     elsewhere,
+    /** Who talks with the owner in a leg, once the daemon has said so. */
+    personaOf: (sessionId: string | undefined) => devices.get(sessionId ?? "")?.personaId,
     /**
      * The leg to go on with, and where to connect to it. Ask when the app comes back or something
      * changed that the daemon chooses the leg by. Stops asking once the signal says so.

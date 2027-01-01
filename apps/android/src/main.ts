@@ -80,6 +80,7 @@ import {
   mountChatTimeline,
   ReadAloudProblem,
   readAloudProblem,
+  translatorsFor,
 } from "@overseer/ui/chat";
 import type { MediaAction, OpenMedia } from "@overseer/ui/chat-model";
 import { createConversation, type Reach } from "@overseer/ui/conversation";
@@ -1470,6 +1471,11 @@ const chatTimeline = mountChatTimeline(conversation, {
     readAloud: {
       request: readAloud,
       blocked: () => (voiceCall.phase === "idle" ? undefined : duringCall()),
+      translators: (sessionId) =>
+        translatorsFor(
+          settingsCapabilities,
+          chat.personaOf(sessionId) ?? thread.identity?.persona.id,
+        ),
     },
   }),
   downloadAsset: (asset, sessionId) => {
@@ -1725,7 +1731,10 @@ const chatDrawerController = mountChatDrawer(
   $(".page-header"),
   (open) => {
     callShell?.drawerOpened(open);
-    if (!open) composerAttachments.close();
+    if (!open) {
+      composerAttachments.close();
+      chatTimeline.hideTranslation();
+    }
     void phoneInboxHost?.onDrawerOpenChange(open);
     if (open) seenReporter.check();
     attention.check();

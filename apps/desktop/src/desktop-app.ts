@@ -5,6 +5,7 @@ import {
   mountChatPreferences,
   mountChatTimeline,
   readAloudProblem,
+  translatorsFor,
   type ChatTimelineRow,
 } from "@overseer/ui/chat";
 import { createConversation, type Reach } from "@overseer/ui/conversation";
@@ -1732,6 +1733,11 @@ const chatTimeline = mountChatTimeline(timeline, {
     // A call that ends still holds the microphone for a moment, and would hear the reading.
     blocked: () =>
       running || microphone ? cardTexts(ownCards.language()).chat.blocked : undefined,
+    translators: (sessionId) =>
+      translatorsFor(
+        settingsCapabilities,
+        conversation.personaOf(sessionId) ?? lastIdentity?.persona.id,
+      ),
   },
   assistantName: "Kate",
   onPinnedChange: (pinned) => {

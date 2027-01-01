@@ -237,7 +237,7 @@ describe("each of the owner's devices", () => {
       {
         type: "conversation.event",
         event,
-        device: { sessionId: "phone-leg", name: "Test phone" },
+        device: { sessionId: "phone-leg", name: "Test phone", personaId: "sky" },
       },
     ]);
     expect(await phone.others()).toEqual([]);
@@ -282,7 +282,7 @@ describe("each of the owner's devices", () => {
       {
         type: "conversation.call",
         ...calls[0]!,
-        device: { sessionId: "phone-leg", name: "Test phone" },
+        device: { sessionId: "phone-leg", name: "Test phone", personaId: "sky" },
       },
     ]);
     desk.send({ type: "session.call.brief", sessionId: "phone-leg", callId: "unknown" });

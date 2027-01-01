@@ -1,8 +1,19 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import type { ReadAloudChunk, ReadAloudRequest } from "@overseer/protocol";
+import {
+  SETTINGS_CAPABILITIES_BASE,
+  settingsCapabilitiesSchema,
+  type ReadAloudChunk,
+  type ReadAloudRequest,
+} from "@overseer/protocol";
 import { until } from "@overseer/test-support";
 import { takeOver } from "../sounding.ts";
-import { MessageReader, ReadAloudProblem, readAloudProblem, type Spoken } from "./read-aloud.ts";
+import {
+  MessageReader,
+  ReadAloudProblem,
+  readAloudProblem,
+  translatorsFor,
+  type Spoken,
+} from "./read-aloud.ts";
 
 const BYTES_PER_SECOND = 100;
 
@@ -389,4 +400,180 @@ test("nothing of a very long message is lost when the player is full", async () 
   FakeAudio.all[0]!.dispatchEvent(new Event("timeupdate"));
   await until(() => source!.hasEnded, "the end of the audio");
   expect(source!.buffer!.bytes).toHaveLength(120);
+});
+
+const renata = { id: "renata", name: "Renata", language: "it-IT" } as const;
+const marta = { id: "marta", name: "Marta", language: "es-ES" } as const;
+const kate = { id: "sky", name: "Kate", language: "en" } as const;
+
+const persona = (id: string, displayName: string, more = {}) => ({
+  id,
+  displayName,
+  revision: 1,
+  description: displayName,
+  ...more,
+});
+
+test("the owner's other personas read a message in their language, if the daemon can", () => {
+  const older = settingsCapabilitiesSchema.parse({
+    ...SETTINGS_CAPABILITIES_BASE,
+    personas: [
+      persona("sky", "Kate"),
+      persona("marta", "Marta", { language: "es-ES" }),
+      // The daemon leaves her language out, as installed apps do not know it.
+      persona("renata", "Renata"),
+      persona("renata-public", "Renata (Public)", { audience: "public" }),
+    ],
+    operator: {
+      available: false,
+      providers: [],
+      runtime_modes: ["full-access", "auto-accept-edits"],
+    },
+  });
+  const now = { ...older, translated_reading: true } as const;
+  expect(translatorsFor(now, "sky")).toEqual([marta, renata]);
+  expect(translatorsFor(now, "renata")).toEqual([kate, marta]);
+  expect(translatorsFor(older, "sky")).toEqual([]);
+  expect(translatorsFor(undefined, "sky")).toEqual([]);
+});
+
+test("a translation names its reader in every request, and trying again asks for it anew", async () => {
+  const { reader, asked } = daemon();
+  reader.start({ ...message, translator: renata });
+  asked[0]!.refuse(readAloudProblem(424, "en"));
+  await until(() => phase(reader) === "failed", "the failure");
+  expect(reader.read()!.problem).toBe("Could not translate this message.");
+
+  reader.start(reader.read()!.message);
+  const again = asked.at(-1)!;
+  expect(again).toMatchObject({ personaId: "renata", text: message.text, from: "start" });
+  // Stopped while it is still being translated.
+  reader.stop();
+  expect(asked.at(-1)).toMatchObject({
+    personaId: "renata",
+    reading: again.reading,
+    stop: true,
+  });
+  expect(reader.read()).toBeUndefined();
+});
+
+/** More of a translation, before or with some audio. */
+const words = (text: string, done = false, chunk = part(0, 0)): ReadAloudChunk => ({
+  ...chunk,
+  translation: { text, done },
+});
+const inItalian = { ...message, translator: renata };
+
+test("a translation is shown before it is heard, grows, and stays after the reading", async () => {
+  const { reader, asked, next } = daemon();
+  reader.start(inItalian);
+  expect(reader.translation()).toBeUndefined();
+  asked[0]!.answer(words("Ci vediamo "));
+  expect(await next(2)).toMatchObject({ from: 0, translated: 11 });
+  expect(phase(reader)).toBe("loading");
+  const opening = reader.translation()!;
+  expect(opening).toMatchObject({ rowId: "one", translator: renata, text: "Ci vediamo " });
+  expect(opening.isWhole).toBe(false);
+
+  asked[1]!.answer(words("alle otto.", true, part(0, 60, true)));
+  await until(() => phase(reader) === "playing", "the voice");
+  const whole = { ...opening, text: "Ci vediamo alle otto.", isWhole: true };
+  expect(reader.translation()).toEqual(whole);
+  FakeAudio.all[0]!.finish();
+  expect(reader.read()).toBeUndefined();
+  expect(reader.translation()).toEqual(whole);
+
+  // Another message read as it is leaves it, and another translation takes its place.
+  reader.start(other);
+  expect(reader.translation()).toEqual(whole);
+  reader.start({ ...inItalian, translator: marta });
+  expect(reader.translation()).toBeUndefined();
+});
+
+test("stopping the voice keeps the translation, and gets what is missing of it", async () => {
+  const { reader, asked, next } = daemon();
+  reader.start(inItalian);
+  asked[0]!.answer(words("Ci vediamo "));
+  await next(2);
+  reader.stop();
+  const stop = await next(3);
+  expect(stop).toMatchObject({ stop: true, translated: 11 });
+  expect(reader.translation()!.isWhole).toBe(false);
+  // A long one takes more than one answer.
+  stop.answer(words("alle "));
+  const more = await next(4);
+  expect(more).toMatchObject({ stop: true, translated: 16 });
+  more.answer(words("otto.", true));
+  await until(() => reader.translation()!.isWhole, "the rest");
+  expect(reader.translation()!.text).toBe("Ci vediamo alle otto.");
+
+  // One that the owner put away does not come back.
+  reader.hideTranslation();
+  reader.start(inItalian);
+  asked[4]!.answer(words("Ci vediamo "));
+  await next(6);
+  reader.hideTranslation();
+  asked[5]!.answer(words("alle otto.", true, part(0, 60)));
+  await next(7);
+  expect(reader.translation()).toBeUndefined();
+  expect(phase(reader)).toBe("playing");
+});
+
+test("a translation that is still on its way when the chat is left does not appear", async () => {
+  const { reader, asked, next } = daemon();
+  reader.start(inItalian);
+  reader.hideTranslation();
+  asked[0]!.answer(words("Ci vediamo alle otto.", true, part(0, 60)));
+  await next(2);
+  expect(reader.translation()).toBeUndefined();
+  expect(phase(reader)).not.toBe("failed");
+});
+
+test("a translation with nothing to say ends by itself and stays on the screen", async () => {
+  const { reader, asked } = daemon();
+  reader.start(inItalian);
+  asked[0]!.answer(words("| Lunedì | 9:20 |\n| --- | --- |", true, part(0, 0, true)));
+  await until(() => !reader.read(), "the end");
+  expect(reader.translation()!.isWhole).toBe(true);
+  expect(asked).toHaveLength(1);
+});
+
+test("a voice that fails leaves the whole translation, and is tried again under the same one", async () => {
+  const { reader, asked, next } = daemon();
+  reader.start(inItalian);
+  asked[0]!.answer(words("Ci vediamo alle otto.", true));
+  (await next(2)).refuse(readAloudProblem(502));
+  await until(() => phase(reader) === "failed", "the failure");
+  const shown = reader.translation()!;
+  expect(shown.isWhole).toBe(true);
+
+  reader.start(reader.read()!.message);
+  expect(reader.translation()).toBe(shown);
+  const again = asked.at(-1)!;
+  again.answer(words("Ci vediamo alle otto.", true, part(0, 60, true)));
+  await until(() => phase(reader) === "playing", "the voice");
+  expect(reader.translation()).toEqual(shown);
+});
+
+test("a translation that breaks off is not left on the screen", async () => {
+  const { reader, asked, next } = daemon();
+  reader.start(inItalian);
+  asked[0]!.answer(words("Ci vediamo "));
+  (await next(2)).refuse(readAloudProblem(424));
+  await until(() => phase(reader) === "failed", "the failure");
+  (await next(3)).refuse(readAloudProblem(424));
+  await until(() => !reader.translation(), "the end of the part");
+});
+
+test("a translation goes on while its voice is paused", async () => {
+  const { reader, asked, next } = daemon();
+  reader.start(inItalian);
+  asked[0]!.answer(words("Ci vediamo ", false, part(0, 60)));
+  await until(() => phase(reader) === "playing", "the voice");
+  FakeAudio.all[0]!.pause();
+  (await next(2)).answer(words("alle ", false, part(60, 0)));
+  (await next(3)).answer(words("otto.", true, part(60, 0)));
+  await until(() => reader.translation()!.isWhole, "the rest");
+  await Bun.sleep(0);
+  expect(asked).toHaveLength(3);
 });

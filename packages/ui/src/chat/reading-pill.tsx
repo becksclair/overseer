@@ -26,14 +26,17 @@ export function ReadingPill({ reader }: { reader: MessageReader }) {
   const { phase, problem, leftOut, message } = reading;
   const texts = cardTexts(reader.language?.()).chat;
   const { Icon } = LOOK[phase];
-  const label = texts[phase];
+  const { translator } = message;
+  const reads = translator ? texts.readingIn[translator.language] : texts.playing;
+  const label = phase === "playing" ? reads : texts[phase];
   const hasFailed = phase === "failed";
+  const notes = [translator?.name, leftOut && texts.partial].filter(Boolean);
   return (
-    <div className="chat-reading" role="group" aria-label={texts.playing} data-phase={phase}>
+    <div className="chat-reading" role="group" aria-label={reads} data-phase={phase}>
       <Icon className="chat-reading-icon" aria-hidden="true" />
       <span className="chat-reading-label" role="status">
         {problem ?? label}
-        {leftOut && !hasFailed && <small>{texts.partial}</small>}
+        {notes.length > 0 && !hasFailed && <small>{notes.join(" · ")}</small>}
       </span>
       {phase === "paused" && (
         <button type="button" aria-label={texts.resume} onClick={() => reader.resume()}>

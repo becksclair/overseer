@@ -1,7 +1,8 @@
 import { afterEach, expect, jest, mock, test } from "bun:test";
-import { readAloudChunkSchema } from "@overseer/protocol";
+import { readAloudChunkSchema, settingsCapabilitiesSchema } from "@overseer/protocol";
 import { LiveCreditsExhausted, LiveSessionRateLimit } from "@overseer/provider-openai";
 import { NotReadAsWritten } from "@overseer/provider-openai/read-aloud";
+import { TranslationFailed } from "@overseer/provider-openai/translation";
 import { until } from "@overseer/test-support";
 import { stoppedClock } from "@overseer/test-support/clock";
 import { Ledger } from "./ledger.ts";
@@ -10,6 +11,7 @@ import {
   NothingToRead,
   ReadingGone,
   type GenerateReadAloud,
+  type TranslateMessage,
 } from "./read-aloud.ts";
 import { createControlService } from "./service.ts";
 
@@ -265,18 +267,188 @@ test("a voice that nobody listens to any more stops, and one that is slow does n
   await reader.close();
 });
 
+const RENATA = { ...VOICE, voice: "renata", language: "it-IT" } as const;
+
+/** A translator that writes what the test tells it to. */
+function translator() {
+  const asked: Array<
+    Parameters<TranslateMessage>[0] & {
+      say: (words: string) => void;
+      end: () => void;
+      fail: (error: Error) => void;
+    }
+  > = [];
+  const translate = mock<TranslateMessage>((input) => {
+    let writer!: ReadableStreamDefaultController<string>;
+    const words = new ReadableStream<string>({ start: (controller) => void (writer = controller) });
+    asked.push({
+      ...input,
+      say: (part) => writer.enqueue(part),
+      end: () => writer.close(),
+      fail: (error) => writer.error(error),
+    });
+    return words;
+  });
+  return { translate, asked };
+}
+
+/** What a voice was given of a text that still grows. */
+function given(text: string | AsyncIterable<string>) {
+  const heard = { words: "", isOver: false };
+  void (async () => {
+    for await (const part of text) heard.words += part;
+    heard.isOver = true;
+  })().catch(() => {});
+  return heard;
+}
+
+test("a translation is shown as it is written, and read once its Markdown is settled", async () => {
+  const { generate, readings } = voice();
+  const { translate, asked } = translator();
+  const reader = createReadings(generate, translate);
+  const text = "**Plan**\n\n1. [Bar](https://bar.example)\n2. Home";
+  const first = reader.read({ ...ask, text }, RENATA);
+  expect(asked[0]).toMatchObject({ text, language: "it-IT" });
+  const heard = given(readings[0]!.text);
+
+  const opening = "Ecco il piano di stasera. Prima andiamo ";
+  asked[0]!.say(opening);
+  // No sound is there yet.
+  expect(await first).toEqual({
+    audio: "",
+    next: 0,
+    done: false,
+    leftOut: false,
+    translation: { text: opening, done: false },
+  });
+  await until(() => heard.words === "Ecco il piano di stasera.", "the first sentence");
+
+  const second = reader.read({ ...more, text, translated: opening.length }, RENATA);
+  const rest = "al [bar](https://bar.example), poi **a casa**.\n\n1. Luci\n2. Musica";
+  asked[0]!.say(rest);
+  asked[0]!.end();
+  expect((await second).translation!.text).toBe(rest);
+  await until(() => heard.isOver, "the end of the words");
+  expect(heard.words).toBe(
+    "Ecco il piano di stasera. Prima andiamo al bar, poi a casa.\n\n1. Luci\n\n2. Musica",
+  );
+  await reader.close();
+});
+
+test("a stop while it is being translated ends the voice, and what is shown gets its end", async () => {
+  const { generate, readings } = voice();
+  const { translate, asked } = translator();
+  const reader = createReadings(generate, translate);
+  const waiting = failure(reader.read(ask, RENATA));
+  // Nothing is shown yet, so nothing is waited for.
+  expect(await reader.read({ ...more, translated: 0, stop: true }, RENATA)).not.toHaveProperty(
+    "translation",
+  );
+  expect(readings[0]!.signal.aborted).toBe(true);
+  expect(await waiting).toBeInstanceOf(ReadingGone);
+
+  const opening = "Ci vediamo alle otto, davanti al cinema, ";
+  const again = reader.read({ ...ask, reading: "two" }, RENATA);
+  asked[0]!.say(opening);
+  expect((await again).translation!.text).toBe(opening);
+  const stop = { ...more, reading: "two", translated: opening.length, stop: true };
+  const stopped = reader.read(stop, RENATA);
+  expect(readings[1]!.signal.aborted).toBe(true);
+  // It goes on growing, for as long as it takes.
+  const middle = "e porta le chiavi della casa al mare, ";
+  asked[0]!.say(`${middle}mi `);
+  expect((await stopped).translation).toEqual({ text: `${middle}mi `, done: false });
+  const text = `${opening}${middle}mi `;
+  const rest = reader.read({ ...stop, translated: text.length }, RENATA);
+  asked[0]!.say("servono.");
+  asked[0]!.end();
+  expect((await rest).translation).toEqual({ text: "servono.", done: true });
+
+  const third = reader.read({ ...ask, reading: "three" }, RENATA);
+  expect((await third).translation).toEqual({ text: `${text}servono.`, done: true });
+  expect(translate).toHaveBeenCalledTimes(1);
+  await reader.close();
+});
+
+test("a voice that fails still hands out the whole translation, and trying again keeps it", async () => {
+  const { generate, readings } = voice();
+  const { translate, asked } = translator();
+  const reader = createReadings(generate, translate);
+  const first = reader.read(ask, RENATA);
+  readings[0]!.fail(new NotReadAsWritten());
+  asked[0]!.say("Ci vediamo ");
+  asked[0]!.say("alle otto.");
+  asked[0]!.end();
+  const { translation } = await first;
+  expect(translation).toEqual({ text: "Ci vediamo alle otto.", done: true });
+  const translated = translation!.text.length;
+  expect(await failure(reader.read({ ...more, translated }, RENATA))).toBeInstanceOf(
+    NotReadAsWritten,
+  );
+
+  await reader.read({ ...ask, reading: "two" }, RENATA);
+  expect(generate).toHaveBeenCalledTimes(2);
+  expect(translate).toHaveBeenCalledTimes(1);
+  await reader.close();
+});
+
+test("a table is translated to be looked at, and has nothing to say", async () => {
+  const { translate, asked } = translator();
+  const said: string[] = [];
+  const reader = createReadings(async ({ text }) => {
+    for await (const part of text) said.push(part);
+  }, translate);
+  const text = "| Monday | 9:20 |\n| --- | --- |";
+  const italian = "| Lunedì | 9:20 |\n| --- | --- |";
+  expect(await failure(reader.read({ ...ask, text }, VOICE))).toBeInstanceOf(NothingToRead);
+
+  const request = { ...ask, reading: "two", text };
+  const first = reader.read(request, RENATA);
+  asked[0]!.say(italian);
+  asked[0]!.end();
+  const translated = (await first).translation!.text.length;
+  expect(translated).toBe(italian.length);
+  expect(await reader.read({ ...request, from: 0, translated }, RENATA)).toMatchObject({
+    audio: "",
+    done: true,
+    leftOut: true,
+  });
+  expect(said).toEqual([]);
+  await reader.close();
+});
+
+test("a failed translation is told and never replaced by the original", async () => {
+  const { translate, asked } = translator();
+  const said: string[] = [];
+  const reader = createReadings(async ({ text }) => {
+    for await (const part of text) said.push(part);
+  }, translate);
+  const first = failure(reader.read(ask, RENATA));
+  asked[0]!.say("Ci");
+  asked[0]!.fail(new TranslationFailed("it broke off"));
+  expect(await first).toBeInstanceOf(TranslationFailed);
+  expect(said).toEqual([]);
+
+  const again = reader.read({ ...ask, reading: "two" }, RENATA);
+  asked[1]!.say("Ci vediamo alle otto.");
+  asked[1]!.end();
+  expect((await again).translation!.done).toBe(true);
+  await reader.close();
+});
+
 const services: Array<{ close(): Promise<void> }> = [];
 afterEach(async () => {
   for (const service of services.splice(0)) await service.close();
 });
 
-function api(generateReadAloud?: GenerateReadAloud) {
+function api(generateReadAloud?: GenerateReadAloud, translateMessage?: TranslateMessage) {
   const ledger = new Ledger(":memory:");
   const service = createControlService({
     ledger,
     authenticate: (request) =>
       request.headers.get("authorization") === "desktop" ? { kind: "admin" } : false,
     generateReadAloud,
+    translateMessage,
   });
   services.push({
     async close() {
@@ -298,7 +470,15 @@ function api(generateReadAloud?: GenerateReadAloud) {
       headers: { authorization, "content-type": "application/json" },
       body: JSON.stringify(input),
     });
-  return { ledger, open, read };
+  const capabilities = async (query = "") =>
+    settingsCapabilitiesSchema.parse(
+      await (
+        await fetch(`http://127.0.0.1:${service.port}/v1/settings/capabilities${query}`, {
+          headers: { authorization: "desktop" },
+        })
+      ).json(),
+    );
+  return { ledger, open, read, capabilities };
 }
 
 test("a message is read in the voice that its own conversation has on calls", async () => {
@@ -391,6 +571,61 @@ test("the daemon uses each bundled voice and its call gain, including public ses
   }
 });
 
+test("another persona reads a translation, as the owner has set that one, and once a day", async () => {
+  const { generate, readings } = voice();
+  const { translate, asked } = translator();
+  const { ledger, open, read } = api(generate, translate);
+  open("chat", "sky", "coral");
+  const hear = async (personaId: string) => {
+    const [count, translations] = [readings.length, asked.length];
+    const response = read({ ...ask, reading: crypto.randomUUID(), personaId });
+    await Promise.race([response, until(() => readings[count], "the voice to be asked")]);
+    asked[translations]?.say("Ci vediamo alle otto.");
+    asked[translations]?.end();
+    readings[count]?.onAudio(tone(400));
+    readings[count]?.end();
+    return readAloudChunkSchema.parse(await (await response).json());
+  };
+
+  const renata = ledger.personaPackage("renata");
+  await hear("renata");
+  expect(asked[0]).toMatchObject({ text: ask.text, language: "it-IT" });
+  expect(readings[0]).toMatchObject({
+    voice: renata.voices.openai,
+    style: expect.stringContaining(renata.readingStyle!),
+  });
+  // Played again, nothing is translated or said anew.
+  expect(await hear("renata")).toMatchObject({
+    done: true,
+    translation: { text: "Ci vediamo alle otto.", done: true },
+  });
+  expect(generate).toHaveBeenCalledTimes(1);
+  expect(translate).toHaveBeenCalledTimes(1);
+
+  await hear("marta");
+  expect(asked[1]).toMatchObject({ language: "es-ES" });
+  expect(readings[1]).toMatchObject({ voice: "senda" });
+  const { revision, settings } = ledger.defaultSettings();
+  const madrid = "voice_6b2495e7072081918a470e776700814c";
+  const realtime = { ...settings.realtime, voice: madrid };
+  ledger.updateDefaultSettings(revision, { ...settings, persona_id: "marta", realtime });
+  await hear("marta");
+  expect(readings[2]).toMatchObject({ voice: madrid });
+  expect(translate).toHaveBeenCalledTimes(2);
+  await hear("sky");
+  expect(asked[2]).toMatchObject({ language: "en" });
+  expect(readings[3]).toMatchObject({ voice: KATE_VOICE });
+});
+
+test("translations are offered only to apps that ask, by a daemon that can read", async () => {
+  const { generate } = voice();
+  const { capabilities } = api(generate, translator().translate);
+  expect(await capabilities()).not.toHaveProperty("translated_reading");
+  const query = "?translatedReading=1";
+  expect(await capabilities(query)).toHaveProperty("translated_reading", true);
+  expect(await api().capabilities(query)).not.toHaveProperty("translated_reading");
+});
+
 test("only a paired app and a known conversation reach the voice", async () => {
   const { generate } = voice();
   const { open, read } = api(generate);
@@ -411,6 +646,7 @@ test("only a paired app and a known conversation reach the voice", async () => {
 test.each([
   [402, new LiveCreditsExhausted()],
   [409, new NotReadAsWritten()],
+  [424, new TranslationFailed("sensitive provider message")],
   [429, new LiveSessionRateLimit(null)],
   [502, new Error("sensitive provider message")],
 ])("a failure of the voice is a %i without its details", async (status, error) => {
