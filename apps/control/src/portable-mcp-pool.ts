@@ -101,6 +101,8 @@ import {
 } from "./portable-mcp-target.ts";
 import type { Reopening } from "./purchase-look.ts";
 import type { PurchaseOrder } from "./purchase-order.ts";
+import { pictureForResult, type ResultPicture } from "./image-fit.ts";
+import { readPublicPdf } from "./public-web-pdf.ts";
 import {
   Refused,
   withHandedFiles,
@@ -718,6 +720,8 @@ export type PortableMcpCallOutcome = {
   text: string;
   /** The first embedded file, only when the caller asked for it. */
   file?: Uint8Array;
+  /** The pictures in the answer, only when the caller asked for them. */
+  images?: ResultPicture[];
   isError: boolean;
   durationMs: number;
 };
@@ -747,6 +751,38 @@ function extractToolFile(content: unknown): Uint8Array | undefined {
       return Buffer.from(item.resource.blob, "base64");
   }
   return undefined;
+}
+
+/**
+ * Takes the pictures out of an answer, in a form that a model can see, and puts the text of a PDF in
+ * its place. What cannot be opened stays as it is.
+ */
+export async function openFiles(content: unknown, signal?: AbortSignal) {
+  const images: ResultPicture[] = [];
+  const rest: unknown[] = [];
+  for (const block of Array.isArray(content) ? content : []) {
+    const { mimeType, blob } =
+      block?.type === "image" ? { ...block, blob: block.data } : (block?.resource ?? {});
+    const isFile = typeof blob === "string" && typeof mimeType === "string";
+    if (isFile && mimeType.startsWith("image/")) {
+      const picture = await pictureForResult(blob, mimeType);
+      if (picture) {
+        images.push(picture);
+        continue;
+      }
+    }
+    const text =
+      isFile && mimeType === "application/pdf"
+        ? await readPublicPdf(
+            Buffer.from(blob, "base64"),
+            signal ?? AbortSignal.timeout(DEFAULT_CALL_TIMEOUT_MS),
+          ).catch(() => "")
+        : "";
+    rest.push(
+      text ? { type: "resource", resource: { uri: block.resource.uri, mimeType, text } } : block,
+    );
+  }
+  return { images, rest };
 }
 
 /** Direct readers also get the links and embedded text. Never copy binary blocks into a prompt. */
@@ -1491,6 +1527,7 @@ export class PortableMcpPool {
       authorize?: PortableMcpCallAuthorization;
       includeFile?: boolean;
       includeResources?: boolean;
+      includeImages?: boolean;
     } = {},
   ): Promise<PortableMcpCallOutcome> {
     return this.#admitWork(
@@ -1515,6 +1552,8 @@ export class PortableMcpPool {
       /** Return an embedded file. Off by default so its bytes never reach a model. */
       includeFile?: boolean;
       includeResources?: boolean;
+      /** Return the pictures for a model to see. They are never part of the text. */
+      includeImages?: boolean;
       /**
        * A connector identified a pending draft, or something became of one. `isToldOf`: a call from
        * here had saved it and none had ended it, so a job may be telling of it.
@@ -2101,8 +2140,12 @@ export class PortableMcpPool {
           ? undefined
           : describeSendReviews([...conn.rawTools.values()]).get(rawTool.name);
       const text = unseen ? `${unseen}\n\n${said}` : said;
+      const opened =
+        options.includeImages && !result.isError
+          ? await openFiles(result.content, signal)
+          : undefined;
       const data = options.includeResources
-        ? readContent(result.content, result.structuredContent, text)
+        ? readContent(opened?.rest ?? result.content, result.structuredContent, text)
         : result.structuredContent !== undefined
           ? result.structuredContent
           : text;
@@ -2114,6 +2157,7 @@ export class PortableMcpPool {
           files,
         ),
         ...(file && { file }),
+        ...(opened?.images.length && { images: opened.images }),
         isError: result.isError === true,
         durationMs,
       };

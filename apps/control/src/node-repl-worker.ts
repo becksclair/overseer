@@ -16,7 +16,7 @@ import type { OperatorToolBinding, Sources } from "@overseer/operator-contract";
 import { asCarried, ContextSources } from "@overseer/protocol";
 import { z } from "zod";
 import { environmentSecrets, sanitize } from "./diagnostic-sanitize.ts";
-import { fitPicture } from "./image-fit.ts";
+import { pictureForResult } from "./image-fit.ts";
 import { scriptClock } from "./script-clock.ts";
 import {
   accessOf,
@@ -294,21 +294,13 @@ export function sanitizedNodeReplEnv(base: NodeJS.ProcessEnv = process.env): Nod
  * broken, too large or of another kind, so such a picture is only described.
  */
 async function pictureToShow(data: string, mimeType: string): Promise<NodeReplEmittedImage> {
-  const picture = await fitPicture(Buffer.from(data, "base64"), mimeType).catch(() => undefined);
-  if (!picture)
-    return {
+  return (
+    (await pictureForResult(data, mimeType)) ?? {
       mimeType,
       notShown:
         "This is no still picture that can be shown, or it is too large even when made smaller. Emit it again as a PNG, JPEG or WebP with fewer pixels, for example with sharp.",
-    };
-  const { bytes, width, height, original } = picture;
-  return {
-    mimeType: picture.mimeType,
-    data: Buffer.from(bytes).toString("base64"),
-    width,
-    height,
-    ...((original.width !== width || original.height !== height) && { original }),
-  };
+    }
+  );
 }
 
 /** Text for her, without credentials. She learns what is missing of a very long one. */

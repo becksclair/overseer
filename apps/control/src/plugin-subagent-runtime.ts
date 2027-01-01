@@ -23,6 +23,7 @@ import { note } from "./diagnostic-note.ts";
 import { scriptsInLog } from "./diagnostic-sources.ts";
 import { environmentSecrets, sanitize } from "./diagnostic-sanitize.ts";
 import { withoutDraftKeys } from "./message-review.ts";
+import type { ResultPicture } from "./image-fit.ts";
 import { onePasswordToolNames } from "./onepassword-secrets.ts";
 import { RESTARTING } from "./open-cards.ts";
 import type { CachedMcpTool } from "./plugin-state-store.ts";
@@ -860,6 +861,8 @@ export async function createPluginSubagentRuntime(
         const savedHere = new Set<string>();
         /** A plugin's answer says nothing of the card, and a script can drop what an error says. */
         const ownerApprovals: { tool: string; at: string; answer: string; cameTo?: string }[] = [];
+        /** What the tools gave back to look at. The script itself gets only text. */
+        const images: (ResultPicture & { from: string })[] = [];
         const started = performance.now();
 
         const clock = scriptClock(runTimeoutMs);
@@ -1170,6 +1173,7 @@ export async function createPluginSubagentRuntime(
                     return () => void cutOff.delete(made);
                   },
                   isStopped,
+                  includeImages: true,
                   ...(options.files && { files: options.files }),
                 },
               );
@@ -1225,6 +1229,8 @@ export async function createPluginSubagentRuntime(
             if (outcome.isError) {
               throw new Error(outcome.text || `MCP tool "${matched.name}" returned an error.`);
             }
+            for (const image of outcome.images ?? [])
+              images.push({ ...image, from: `${bindingForNs.namespace}__${matched.name}` });
             return outcome.data;
           },
         });
@@ -1305,6 +1311,7 @@ export async function createPluginSubagentRuntime(
             ...(result.ok ? { value: result.value } : { error: result.error }),
             output: result.output,
             calls: result.calls,
+            ...(images.length > 0 && { images }),
             ...(ownerApprovals.length > 0 && { ownerApprovals }),
             ...(pending.length
               ? {

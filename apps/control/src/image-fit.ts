@@ -449,6 +449,21 @@ export async function fitPicture(
   };
 }
 
+/** The same as a tool result has it, from its bytes as base64. */
+export async function pictureForResult(data: string, mimeType: string) {
+  const picture = await fitPicture(Buffer.from(data, "base64"), mimeType).catch(() => undefined);
+  if (!picture) return undefined;
+  const { bytes, width, height, original } = picture;
+  return {
+    mimeType: picture.mimeType,
+    data: Buffer.from(bytes).toString("base64"),
+    width,
+    height,
+    ...((original.width !== width || original.height !== height) && { original }),
+  };
+}
+export type ResultPicture = NonNullable<Awaited<ReturnType<typeof pictureForResult>>>;
+
 /** The bytes of a GIF's color table, by the field that says how large it is. */
 const colorTable = (packed = 0) => (packed & 0x80 ? 3 * 2 ** ((packed & 7) + 1) : 0);
 

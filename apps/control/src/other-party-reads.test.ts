@@ -70,6 +70,11 @@ test("a photo of the owner's phone arrives whole, without the phrase in its word
   expect(await reads(mail({ images })).invoke("read_mail", {}, call)).toMatchObject({
     data: { images: [{ data: "[REDACTED]" }] },
   });
+  // One that an app gave back was opened as a picture, which the size of it shows.
+  const opened = { text: PHRASE, images: [{ ...images[0], width: 3, height: 2 }] };
+  expect(await reads(mail(opened)).invoke("read_mail", {}, call)).toMatchObject({
+    data: { text: "[REDACTED]", images: opened.images },
+  });
   const url = "https://example.org/?photo=ticket";
   expect(await binding.invoke("public_web_fetch", { url }, call)).toMatchObject({ kind: "denied" });
 });
