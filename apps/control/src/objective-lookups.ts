@@ -4,6 +4,7 @@ import { paCalendarCreateEventToolName } from "./phone-calendar-tools.ts";
 import type { ObjectiveGrants } from "./objective-grants.ts";
 import { goalCalendar, removeAppointment } from "./objective-calendar.ts";
 import type { Browse } from "./objective-browse.ts";
+import type { SavedLogins } from "./saved-logins.ts";
 import { BOOKING_RESULT, type ObjectiveBookings } from "./objective-bookings.ts";
 import { GOAL_CALL, WITHDRAW_GOAL_CALL } from "./phone-errand-goal.ts";
 import type { OutboundErrandOrchestrator } from "./outbound-errand.ts";
@@ -144,6 +145,7 @@ export function objectiveLookups(options: {
   /** Gives the run a JavaScript session under its ID. Who runs it closes the session afterwards. */
   nodeRepl?: NodeReplSessions;
   browse?: Browse | undefined;
+  savedLogins?: (() => SavedLogins | undefined) | undefined;
   coding?: ReturnType<typeof goalCoding> | undefined;
   bookings?: ObjectiveBookings;
   phone?: () => OutboundErrandOrchestrator | undefined;
@@ -194,6 +196,7 @@ export function objectiveLookups(options: {
           undefined,
           onSeen,
           options.bookings,
+          options.savedLogins,
         ),
       );
     if ("limits" in objective && options.messages) offers.push(options.messages.offer(objective));

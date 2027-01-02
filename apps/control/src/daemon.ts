@@ -930,6 +930,11 @@ async function startDaemon(
       flightRecorder.protect(secret);
     },
   });
+  /** Read for every use, because the owner can switch 1Password on and off in Settings. */
+  const savedLogins = () =>
+    onePassword.hasForegroundToolsConfigured() ? onePassword.savedLogins() : undefined;
+  // Sky CUA on a Mac refuses to write in a password field and does not report a page's address.
+  const desktopLogins = () => (process.platform === "linux" ? savedLogins() : undefined);
   await onePassword.loadConfig().catch((error: unknown) => {
     console.error("1Password configuration", errorMessage(error));
   });
@@ -1757,7 +1762,12 @@ async function startDaemon(
     desktop: localDesktop
       ? {
           installed: () => skyCuaClient().isInstalled && computerUse(),
-          open: () => createSkyDesktop(process.env, undefined, browser?.()),
+          open: () =>
+            createSkyDesktop(process.env, undefined, {
+              browser: browser?.(),
+              logins: desktopLogins(),
+            }),
+          hasLogins: () => !!desktopLogins(),
           files: (run) => openFinderFiles(process.env, run),
           written: process.platform === "darwin" ? () => watchWrittenFiles() : undefined,
           preview: createDesktopPreview(),
@@ -2142,7 +2152,7 @@ async function startDaemon(
     }),
     routineOwner,
     ...(process.env.OVERSEER_OBJECTIVES === "1" && {
-      objectiveBrain: { ...unattended, browse: localBrowse() },
+      objectiveBrain: { ...unattended, browse: localBrowse(), savedLogins },
     }),
     callNotesBrain: unattended,
     handoffPush: process.env.OVERSEER_FCM_PROJECT_ID

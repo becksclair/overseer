@@ -12,7 +12,7 @@ const alias = (handle: string) =>
   `handle:${createHash("sha256").update(handle.toLowerCase()).digest("hex").slice(0, 8)}`;
 
 type Text = (value: string, key: string) => unknown;
-function mapText(value: unknown, text: Text, key = ""): unknown {
+export function mapText(value: unknown, text: Text, key = ""): unknown {
   if (typeof value === "string") return text(value, key);
   if (Array.isArray(value)) return value.map((item) => mapText(item, text, key));
   if (!value || Object.getPrototypeOf(value) !== Object.prototype) return value;

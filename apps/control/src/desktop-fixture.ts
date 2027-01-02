@@ -35,6 +35,7 @@ export function fakeMac() {
     async listWindows() {
       return [{ ...mac.window }];
     },
+    pageAddress: () => Promise.reject(new Error("No web page in this fixture")),
     screen: () => Promise.reject(new Error("No whole display in this fixture")),
     menu: () => Promise.reject(new Error("Unexpected menu read")),
     async capture() {
