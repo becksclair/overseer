@@ -140,7 +140,7 @@ final class AssistantVoice {
         Binding warm = SecureCredentialPlugin.assistantBinding();
         if (warm != null) {
             follow(app, warm, status);
-            if (acceptsCapture(app, ticket)) SecureCredentialPlugin.assistantCapture(ticket);
+            if (acceptsCapture(app, ticket, warm.callId())) SecureCredentialPlugin.assistantCapture(ticket);
             status.accept(LISTENING);
             return;
         }
@@ -237,7 +237,6 @@ final class AssistantVoice {
         Consumer<String> window = status;
         successor = null;
         current = null;
-        clearScreenOffer();
         stopLocalWork();
         control.close();
         next.take(new Running(live, control.sequence(), service, devices, peer, focused));
@@ -400,7 +399,6 @@ final class AssistantVoice {
 
     static void screenOff() {
         AssistantScenes.screenOff();
-        AssistantScreenPlugin.clearCapture(null);
         stopCallLocation();
         AssistantVoice owner = current;
         if (owner != null && owner.live == null) owner.finish("Unlock your phone to start Overseer voice.");
@@ -451,6 +449,9 @@ final class AssistantVoice {
         if (live != null) {
             // The same call over another connection. A window that shows it needs the new one.
             live = binding;
+            captureId = AssistantScreenPlugin.state.forCall(callId);
+            offered = false;
+            updateScreenOffer();
             watchCalendar(binding, calendarRequested, calendarAnswers);
             control.send(CallLocality.sharingFrame(binding.sessionId(), binding.epoch(), CallLocality.enabled(app)));
             if (status != null) status.accept(LISTENING);
@@ -535,9 +536,9 @@ final class AssistantVoice {
         }
     }
 
-    private static boolean acceptsCapture(Context app, String ticket) {
+    private static boolean acceptsCapture(Context app, String ticket, String callId) {
         if (AssistantScreenPlugin.mayCapture(app)
-                && AssistantScreenPlugin.state.accept(ticket, SystemClock.elapsedRealtime())) {
+                && AssistantScreenPlugin.state.accept(ticket, callId)) {
             AssistantScreenPlugin.changed();
             return true;
         }
@@ -546,8 +547,9 @@ final class AssistantVoice {
     }
 
     private void acceptCapture(String ticket) {
+        if (!acceptsCapture(app, ticket, callId)) return;
         clearScreenOffer();
-        if (acceptsCapture(app, ticket)) captureId = ticket;
+        captureId = ticket;
         updateScreenOffer();
     }
 
@@ -561,11 +563,10 @@ final class AssistantVoice {
     private void updateScreenOffer() {
         String id = captureId;
         if (id == null) return;
-        if (!AssistantScreenPlugin.state.expectsCapture(id, SystemClock.elapsedRealtime()) ||
-            !AssistantScreenPlugin.mayCapture(app)) {
+        if (!AssistantScreenPlugin.state.expectsCapture(id)) {
             clearScreenOffer();
         } else if (live != null && !offered) {
-            var metadata = AssistantScreenPlugin.state.metadata(SystemClock.elapsedRealtime());
+            var metadata = AssistantScreenPlugin.state.metadata();
             if (metadata != null && id.equals(metadata.id())) {
                 try {
                     offered = control.send(screenFrame("android.screen.offer", id));
@@ -605,14 +606,13 @@ final class AssistantVoice {
                 offered = false;
                 String consumed = captureId;
                 captureId = null;
-                if (AssistantScreenPlugin.state.consumeText(consumed)) AssistantScreenPlugin.changed();
+                AssistantScreenPlugin.clearCapture(consumed);
             } else if ("android.screen.read".equals(type)) {
                 String request = frame.getString("requestId");
                 if (request.isBlank()) return;
-                String text = AssistantScreenPlugin.takeText(app, captureId);
-                if (text == null) clearScreenOffer();
-                else control.send(screenFrame("android.screen.result", captureId)
-                    .put("requestId", request).put("text", text));
+                JSONObject result = screenFrame("android.screen.result", captureId);
+                if (!AssistantScreenPlugin.result(result, captureId, request) || !control.send(result))
+                    clearScreenOffer();
             }
         }
     }

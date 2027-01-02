@@ -27,7 +27,7 @@ public final class AssistantScreenPlugin extends Plugin {
     }
 
     static boolean enabled(Context context) {
-        return preferences(context).getBoolean("enabled", false);
+        return preferences(context).getBoolean("enabled", true);
     }
 
     private static boolean available(Context context) {
@@ -49,11 +49,6 @@ public final class AssistantScreenPlugin extends Plugin {
 
     static String begin(boolean capture) {
         String ticket = state.begin(capture, SystemClock.elapsedRealtime());
-        if (capture) main.postDelayed(() -> {
-            state.clear(ticket);
-            // A status read may already have observed expiry. Still wake the bound socket.
-            changed();
-        }, AssistantScreenState.TTL_MS);
         changed();
         return ticket;
     }
@@ -66,17 +61,17 @@ public final class AssistantScreenPlugin extends Plugin {
         SecureCredentialPlugin.screenCaptureChanged();
         AssistantVoice.screenChanged();
         main.post(() -> {
+            CallWindow.screenChanged();
             if (current != null) current.notifyListeners("changed", new JSObject());
         });
     }
 
-    static String takeText(Context context, String captureId) {
-        if (captureId == null) return null;
-        if (!mayCapture(context)) {
-            clearCapture(captureId);
-            return null;
-        }
-        return state.take(captureId, SystemClock.elapsedRealtime());
+    static boolean result(org.json.JSONObject frame, String id, String requestId) throws org.json.JSONException {
+        var meta = state.metadata();
+        String text = state.read(id);
+        if (meta == null || text == null || !meta.id().equals(id)) return false;
+        frame.put("requestId", requestId).put("text", text).put("capturedAt", meta.capturedAt());
+        return true;
     }
 
     @Override public void load() { current = this; }
@@ -97,10 +92,10 @@ public final class AssistantScreenPlugin extends Plugin {
         boolean granted = active && systemAllowed(context);
         if (Build.VERSION.SDK_INT >= 37) result.put("systemAllowed", granted);
         if (!on || !active || !granted) clearCapture(null);
-        var meta = state.metadata(SystemClock.elapsedRealtime());
+        var meta = state.metadata();
         if (meta != null) {
             result.put("captureId", meta.id()).put("appName", meta.appName())
-                .put("expiresAt", System.currentTimeMillis() + meta.remainingMs());
+                .put("capturedAt", meta.capturedAt());
         }
         call.resolve(result);
     }
@@ -118,6 +113,15 @@ public final class AssistantScreenPlugin extends Plugin {
     }
 
     @PluginMethod public void requestAccess(PluginCall call) {
+        if (Boolean.TRUE.equals(call.getBoolean("offer"))) {
+            var prefs = preferences(getContext());
+            if (!enabled(getContext()) || prefs.getBoolean("asked", false)
+                    || (available(getContext()) && Build.VERSION.SDK_INT >= 37 && systemAllowed(getContext()))) {
+                call.resolve();
+                return;
+            }
+            prefs.edit().putBoolean("asked", true).apply();
+        }
         main.post(() -> {
             if (!(getActivity() instanceof MainActivity activity)) {
                 call.reject("Android assistant settings unavailable");

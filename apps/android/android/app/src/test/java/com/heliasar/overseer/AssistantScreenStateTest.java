@@ -4,27 +4,31 @@ import org.junit.Test;
 import static org.junit.Assert.*;
 
 public class AssistantScreenStateTest {
-    @Test public void publishesOnlyAfterAcceptedLaunchAndKeepsRemovableChipAfterSingleRead() {
+    @Test public void followUpAfterTenMinutesReadsSameBookingUntilClear() {
         var state = new AssistantScreenState();
         String id = state.begin(true, 1000);
-        state.stage(id, "Reader", "phrase", 1001);
-        assertNull(state.metadata(1001));
-        assertNull(state.take(id, 1001));
-        assertFalse(state.accept(id, 1001));
+        state.stage(id, "Booking", "Free until Friday", 123456);
+        assertNull(state.metadata());
+        assertNull(state.read(id));
+        assertFalse(state.accept(id, "call"));
         assertFalse(state.claimLaunch("other", 1001));
         assertTrue(state.claimLaunch(id, 1002));
         assertFalse(state.claimLaunch(id, 1003));
-        assertTrue(state.accept(id, 1004));
-        assertEquals("Reader", state.metadata(1004).appName());
-        assertEquals("phrase", state.take(id, 1004));
-        state.stage(id, "Other", "duplicate callback", 1005);
-        assertNull(state.take(id, 1005));
-        assertEquals(id, state.metadata(1005).id());
+        assertTrue(state.accept(id, "call"));
+        assertEquals("Free until Friday", state.read(id));
+        state.stage(id, "Other", "duplicate callback", 123457);
+        String unlock = state.begin(false, 601000);
+        assertTrue(state.claimLaunch(unlock, 601001));
+        assertFalse(state.accept(unlock, "call"));
+        assertEquals(123456, state.metadata().capturedAt());
+        assertEquals("Free until Friday", state.read(state.forCall("call")));
+        assertNull(state.forCall("other"));
         assertTrue(state.clear(id));
-        assertNull(state.metadata(1006));
+        assertNull(state.read(id));
+        assertNull(state.metadata());
     }
 
-    @Test public void clearReplacementAndExpiryFenceLateCallbacksWithoutCancellingVoice() {
+    @Test public void replacementAndClearFenceLateCallbacksWithoutCancellingVoice() {
         var state = new AssistantScreenState();
         String old = state.begin(true, 1000);
         String id = state.begin(true, 1001);
@@ -32,51 +36,24 @@ public class AssistantScreenStateTest {
         assertFalse(state.claimLaunch(old, 1002));
         assertFalse(state.clear(old));
         assertTrue(state.claimLaunch(id, 1002));
-        assertTrue(state.accept(id, 1003));
-        assertNull(state.metadata(1003));
+        assertTrue(state.accept(id, "call"));
+        assertNull(state.metadata());
         state.stage(id, "Reader", "new phrase", 1004);
-        assertEquals(id, state.metadata(1004).id());
-        assertNull(state.metadata(1001 + AssistantScreenState.TTL_MS));
-        assertNull(state.take(id, 1001 + AssistantScreenState.TTL_MS));
+        assertEquals(id, state.metadata().id());
+        assertEquals("new phrase", state.read(id));
 
-        id = state.begin(true, 50_000);
+        id = state.begin(true, 50000);
         assertTrue(state.clear(id));
-        assertTrue(state.claimLaunch(id, 50_001));
-        assertFalse(state.accept(id, 50_002));
-        state.stage(id, "Reader", "late", 50_003);
-        assertNull(state.metadata(50_003));
-
-        id = state.begin(false, 60_000);
-        assertTrue(state.claimLaunch(id, 60_001));
-        assertFalse(state.accept(id, 60_001));
-        assertNull(state.take(id, 60_002));
+        assertTrue(state.claimLaunch(id, 50001));
+        assertFalse(state.accept(id, "call"));
+        state.stage(id, "Reader", "late", 50003);
+        assertNull(state.metadata());
     }
 
-    @Test public void oneTurnTextDoesNotExtendOrRevokeCurrentPlacement() {
-        var state = new AssistantScreenState();
-        String id = state.begin(true, 1000);
-        assertTrue(state.claimLaunch(id, 1001));
-        assertTrue(state.accept(id, 1002));
-        state.stage(id, "Reader", "text", 1003);
-        assertTrue(state.consumeText(id));
-        assertNull(state.take(id, 1004));
-        assertNull(state.metadata(1004));
-        assertTrue(state.mayPlace(id, 1004));
-        assertFalse(state.mayPlace("old", 1004));
-        assertFalse(state.mayPlace(id, 1000 + AssistantScreenState.TTL_MS));
-        id = state.begin(true, 100000);
-        assertTrue(state.consumeText(id));
-        assertTrue(state.clear(id));
-        assertFalse(state.mayPlace(id, 100001));
-        id = state.begin(false, 100002);
-        assertFalse(state.mayPlace(id, 100003));
-    }
-
-    @Test public void launchTicketExpiresBeforeWebViewCaptureDeadline() {
+    @Test public void launchTicketStillExpires() {
         var state = new AssistantScreenState();
         String id = state.begin(true, 0);
         assertFalse(state.claimLaunch(id, AssistantLaunchState.TTL_MILLIS + 1));
-        assertFalse(state.accept(id, AssistantLaunchState.TTL_MILLIS + 2));
-        assertNull(state.metadata(AssistantLaunchState.TTL_MILLIS + 3));
+        assertFalse(state.accept(id, "call"));
     }
 }

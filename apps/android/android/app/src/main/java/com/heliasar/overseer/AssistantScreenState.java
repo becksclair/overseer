@@ -2,88 +2,69 @@ package com.heliasar.overseer;
 
 import java.util.UUID;
 
-/** Process-local, single invocation. The launch ticket is independent of consent to share text. */
+/** The launch ticket expires quickly. The screen belongs to the call, including a change of window or socket. */
 final class AssistantScreenState {
-    static final long TTL_MS = 30_000;
-    record Metadata(String id, String appName, long remainingMs) {}
+    record Metadata(String id, String appName, long capturedAt) {}
 
-    private String id;
+    private String launch;
     private long startedAt;
     private boolean launchClaimed;
-    private boolean captureAllowed;
-    private boolean geometryAllowed;
-    private boolean accepted;
-    private String appName;
+    private String id;
+    private String call;
+    private Metadata metadata;
     private String text;
 
-    synchronized String begin(boolean allowCapture, long now) {
-        id = UUID.randomUUID().toString();
+    synchronized String begin(boolean capture, long now) {
+        launch = UUID.randomUUID().toString();
         startedAt = now;
-        launchClaimed = accepted = false;
-        captureAllowed = geometryAllowed = allowCapture;
-        text = appName = null;
-        return id;
+        launchClaimed = false;
+        if (capture) {
+            clear(null);
+            id = launch;
+        }
+        return launch;
     }
 
     synchronized boolean claimLaunch(String ticket, long now) {
-        if (!matches(ticket, now) || launchClaimed || now - startedAt > AssistantLaunchState.TTL_MILLIS) {
-            return false;
-        }
+        if (ticket == null || !ticket.equals(launch) || launchClaimed || now < startedAt
+                || now - startedAt > AssistantLaunchState.TTL_MILLIS) return false;
         launchClaimed = true;
         return true;
     }
 
-    synchronized boolean expectsCapture(String ticket, long now) {
-        return matches(ticket, now) && captureAllowed;
+    synchronized boolean expectsCapture(String ticket) {
+        return id != null && id.equals(ticket);
     }
 
-    synchronized boolean accept(String ticket, long now) {
-        if (!launchClaimed || !expectsCapture(ticket, now)) return false;
-        accepted = true;
+    synchronized boolean accept(String ticket, String callId) {
+        if (!launchClaimed || !launch.equals(ticket) || !expectsCapture(ticket)) return false;
+        call = callId;
         return true;
     }
 
-    synchronized void stage(String ticket, String source, String value, long now) {
-        if (expectsCapture(ticket, now) && appName == null) {
-            appName = source;
+    synchronized String forCall(String callId) {
+        return call != null && call.equals(callId) ? id : null;
+    }
+
+    synchronized void stage(String ticket, String source, String value, long capturedAt) {
+        if (expectsCapture(ticket) && metadata == null) {
+            metadata = new Metadata(id, source, capturedAt);
             text = value;
         }
     }
 
-    synchronized Metadata metadata(long now) {
-        if (!matches(id, now) || !accepted || appName == null) return null;
-        return new Metadata(id, appName, TTL_MS - (now - startedAt));
+    synchronized Metadata metadata() {
+        return call == null ? null : metadata;
     }
 
-    synchronized String take(String ticket, long now) {
-        if (!accepted || !expectsCapture(ticket, now)) return null;
-        String result = text;
-        text = null;
-        return result;
-    }
-
-    // The provider consumes a single text offer. Placement still needs the non-text
-    // rectangles on this same invocation until expiry, explicit revocation or hide.
-    synchronized boolean consumeText(String ticket) {
-        if (!captureAllowed || !id.equals(ticket)) return false;
-        captureAllowed = accepted = false;
-        text = appName = null;
-        return true;
-    }
-
-    synchronized boolean mayPlace(String ticket, long now) {
-        return matches(ticket, now) && geometryAllowed;
+    synchronized String read(String ticket) {
+        return call != null && expectsCapture(ticket) ? text : null;
     }
 
     synchronized boolean clear(String ticket) {
-        if (!geometryAllowed || (ticket != null && !ticket.equals(id))) return false;
-        geometryAllowed = captureAllowed = accepted = false;
-        text = appName = null;
+        if (id == null || (ticket != null && !ticket.equals(id))) return false;
+        id = call = text = null;
+        metadata = null;
         return true;
-    }
-
-    private boolean matches(String ticket, long now) {
-        if (now < startedAt || now - startedAt >= TTL_MS) clear(null);
-        return ticket != null && ticket.equals(id) && now >= startedAt && now - startedAt < TTL_MS;
     }
 }

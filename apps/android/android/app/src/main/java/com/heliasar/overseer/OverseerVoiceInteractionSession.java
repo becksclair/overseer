@@ -10,7 +10,6 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
-import android.os.SystemClock;
 import android.service.voice.VoiceInteractionSession;
 
 final class OverseerVoiceInteractionSession extends VoiceInteractionSession {
@@ -27,6 +26,7 @@ final class OverseerVoiceInteractionSession extends VoiceInteractionSession {
     private int shows;
     private boolean closing;
     private long shownAt;
+    private long capturedAt;
 
     OverseerVoiceInteractionSession(Context context) { super(context); }
 
@@ -50,7 +50,15 @@ final class OverseerVoiceInteractionSession extends VoiceInteractionSession {
     }
 
     void renderPersona() {
-        if (content != null) content.persona(CallPersona.load(getContext()), VoiceCallService.connectedAt(),
+        if (content == null) return;
+        var meta = AssistantScreenPlugin.state.metadata();
+        content.clearScreen.setVisibility(meta == null ? View.GONE : View.VISIBLE);
+        if (meta != null) {
+            var time = android.text.format.DateFormat.getTimeFormat(getContext()).format(new java.util.Date(meta.capturedAt()));
+            content.clearScreen.setText(meta.appName() + " · " + time + " · Clear shared screen");
+            content.clearScreen.setOnClickListener(v -> AssistantScreenPlugin.clearCapture(meta.id()));
+        }
+        content.persona(CallPersona.load(getContext()), VoiceCallService.connectedAt(),
             AssistantVoice.isMuted());
     }
 
@@ -121,10 +129,7 @@ final class OverseerVoiceInteractionSession extends VoiceInteractionSession {
         ticket = AssistantScreenPlugin.begin(capture);
         waiting = capture;
         main.postDelayed(expire, CALLBACK_TIMEOUT_MS);
-        String invocation = ticket;
-        if (capture) main.postDelayed(() -> {
-            if (invocation.equals(ticket) && content != null) content.clearControls();
-        }, AssistantScreenState.TTL_MS);
+        capturedAt = System.currentTimeMillis();
         AssistantVoice.start(getContext(), ticket, status());
     }
 
@@ -177,7 +182,7 @@ final class OverseerVoiceInteractionSession extends VoiceInteractionSession {
         if (!waiting || !data.isFocused()) return;
         waiting = false;
         try {
-            if (!AssistantScreenPlugin.state.expectsCapture(ticket, SystemClock.elapsedRealtime())
+            if (!AssistantScreenPlugin.state.expectsCapture(ticket)
                     || !AssistantScreenPlugin.mayCapture(getContext())
                     || (getUserDisabledShowContext() & SHOW_WITH_ASSIST) != 0) return;
             var structure = data.getAssistStructure();
@@ -187,8 +192,7 @@ final class OverseerVoiceInteractionSession extends VoiceInteractionSession {
             String value = AssistantScreenText.read(structure, data.getAssistContent(), controls);
             if (content != null && AssistantScreenPlugin.mayCapture(getContext())) {
                 String invocation = ticket;
-                content.avoid(controls, () -> showing && AssistantScreenPlugin.state.mayPlace(
-                    invocation, SystemClock.elapsedRealtime()) && AssistantScreenPlugin.mayCapture(getContext())
+                content.avoid(controls, () -> showing && AssistantScreenPlugin.state.expectsCapture(invocation) && AssistantScreenPlugin.mayCapture(getContext())
                     && (getUserDisabledShowContext() & SHOW_WITH_ASSIST) == 0);
             }
             if (value == null) return;
@@ -200,7 +204,7 @@ final class OverseerVoiceInteractionSession extends VoiceInteractionSession {
             } catch (PackageManager.NameNotFoundException ignored) {
                 // Android package visibility can hide the source's display label.
             }
-            AssistantScreenPlugin.state.stage(ticket, source, value, SystemClock.elapsedRealtime());
+            AssistantScreenPlugin.state.stage(ticket, source, value, capturedAt);
             AssistantScreenPlugin.changed();
         } catch (RuntimeException malformedStructure) {
             // Assist data is optional. Never report exception details containing source app data.
@@ -212,7 +216,6 @@ final class OverseerVoiceInteractionSession extends VoiceInteractionSession {
     @Override public void onHide() {
         showing = waiting = false;
         main.removeCallbacksAndMessages(null);
-        AssistantScreenPlugin.clearCapture(ticket);
         if (scenes != null) scenes.hidden();
         scenes = null;
         if (content != null) {

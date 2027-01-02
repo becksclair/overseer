@@ -468,7 +468,7 @@ const ChatMedia = registerPlugin<{
 const Screen = registerPlugin<{
   status(): Promise<AssistantScreenStatus>;
   setEnabled(options: { enabled: boolean }): Promise<void>;
-  requestAccess(): Promise<void>;
+  requestAccess(options?: { offer: boolean }): Promise<void>;
   clear(options: { captureId: string }): Promise<void>;
   addListener(event: "changed", listener: () => void): Promise<PluginListenerHandle>;
 }>("AssistantScreen");
@@ -1146,12 +1146,13 @@ function currentScreenCall() {
 const discardScreen = (captureId: string) => {
   void Screen.clear({ captureId }).catch(showError);
 };
+let sharedCapture: string | undefined;
 const screenShare = new AssistantScreenShare({
   current: currentScreenCall,
   discard: discardScreen,
   render(app) {
     $("#screen-chip").hidden = app === undefined;
-    $("#screen-source").textContent = app ? `Screen text · ${app}` : "";
+    $("#screen-source").textContent = app ? `Screen · ${app}` : "";
   },
   send: (frame) => Native.sendScreenControl(frame).then(({ sent }) => sent),
 });
@@ -3769,6 +3770,13 @@ async function refreshScreen() {
       ? "Android screen context settings"
       : `Android screen access · ${status.systemAllowed ? "allowed" : "off"}`;
   screenShare.status(status);
+  sharedCapture = status.captureId;
+  $("#screen-chip").hidden = !sharedCapture;
+  if (status.capturedAt)
+    $("#screen-source").textContent = [
+      status.appName,
+      new Date(status.capturedAt).toLocaleTimeString(),
+    ].join(" · ");
 }
 screenEnabled.addEventListener("change", () => {
   const enabled = screenEnabled.checked;
@@ -3778,7 +3786,10 @@ screenEnabled.addEventListener("change", () => {
 screenAccess.addEventListener("click", () => {
   void Screen.requestAccess().then(refreshScreen).catch(showError);
 });
-$("#clear-screen").addEventListener("click", () => screenShare.clear());
+$("#clear-screen").addEventListener("click", () => {
+  if (sharedCapture) discardScreen(sharedCapture);
+  screenShare.clear();
+});
 if (Capacitor.getPlatform() === "android")
   void Screen.addListener("changed", () => {
     void refreshScreen().catch(showError);
@@ -4053,6 +4064,7 @@ async function displayApp(status: EnrollmentStatus | { pending: true }, paired =
       await callAudio.offerNotifications();
       await configureMessages({ offer: true }).catch(showError);
       await configureFiles({ offer: true }).catch(showError);
+      await Screen.requestAccess({ offer: true }).catch(showError);
     },
     startAssistantVoice: assistantStarter(),
     discardCapture: discardScreen,

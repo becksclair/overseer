@@ -1,6 +1,7 @@
 package com.heliasar.overseer;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertTrue;
 import static org.junit.Assume.assumeNoException;
 
 import android.app.Activity;
@@ -91,6 +92,20 @@ public class AssistantScreenTextDeviceTest {
         return text;
     }
 
+    @Test public void includesTheWholeSelectedFieldUnderADialog() throws Exception {
+        String screen = read(activity -> {
+            var guest = new android.widget.EditText(activity);
+            guest.setText("Alex Vega");
+            guest.setSelection(0, 4);
+            var dialog = new android.app.Dialog(activity);
+            dialog.setContentView(text(activity, "Confirm booking"));
+            dialog.show();
+            return guest;
+        });
+        assertTrue(screen, screen.contains("Alex Vega"));
+        assertTrue(screen, screen.contains("Confirm booking"));
+    }
+
     @Test public void readsBoxesAndSwitches() throws Exception {
         assertEquals("Extras\nBreakfast basket\tchecked\nLate checkout\tnot checked\nQuiet room\tchecked\nSave",
             read(activity -> {
@@ -164,6 +179,7 @@ public class AssistantScreenTextDeviceTest {
             Sea view\tchecked
             Garden view\tnot checked
             Some rooms\tstate unknown
+            Alex Vega
             Bed linen""", read(activity -> {
                 WebView page = new WebView(activity);
                 page.loadDataWithBaseURL("https://booking.casatamarind.example", """
@@ -173,7 +189,7 @@ public class AssistantScreenTextDeviceTest {
                     <p role="switch" aria-checked="false" data-tap onclick="this.setAttribute('aria-checked', true)">Sea view</p>
                     <p><button role="checkbox" aria-checked="false" value="on"></button><span>Garden view</span></p>
                     <p role="checkbox" aria-checked="mixed">Some rooms</p>
-                    <p><input type="text" aria-checked="true" value="typed"><input type="password" value="hidden">Bed linen</p>
+                    <form><p><input type="text" value="Alex Vega">Bed linen</p></form>
                     """, "text/html", "utf-8", null);
                 return page;
             }));

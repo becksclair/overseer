@@ -14,7 +14,7 @@ const SESSION = "session";
 const ASKED = "What does the label say?";
 const SEEN = "It says 4711 Rosenweg.";
 /** How each kind of look comes about. */
-const KINDS = ["camera", "capture", "phone screen", "Mac window", "Mac task"] as const;
+const KINDS = ["camera", "capture", "Mac window", "Mac task"] as const;
 type Kind = (typeof KINDS)[number];
 const isMac = (kind: Kind) => kind.startsWith("Mac");
 
@@ -122,13 +122,6 @@ async function call(
       generation,
     });
   if (kind === "capture") arm();
-  if (kind === "phone screen")
-    gateway.offerAndroidScreen(SESSION, "live_1", {
-      connectionEpoch: 1,
-      signal: new AbortController().signal,
-      finish: () => {},
-      read: async () => SEEN,
-    });
   owner(100, 900, ASKED);
   socket().emit({ type: "session.delegation.created", event_id: "d", delegation: { id: "d" } });
   await turnEnds();

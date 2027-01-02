@@ -116,6 +116,10 @@ final class CallWindow {
         MAIN.post(() -> { if (window != null) window.follow(); });
     }
 
+    static void screenChanged() {
+        if (window != null) window.renderPersona();
+    }
+
     static void refresh() {
         if (Looper.myLooper() != Looper.getMainLooper()) {
             MAIN.post(CallWindow::refresh);

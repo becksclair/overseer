@@ -152,7 +152,7 @@ export type TurnIntentRequest = {
   isCallOver?: boolean;
   /** The user's camera is on. `visual` then means a question about what it shows. */
   cameraOn?: boolean;
-  /** The user has offered what is on her phone screen, and no turn has used it yet. */
+  /** The user has offered what is on her phone screen for this call. */
   screenOffered?: boolean;
   /** How many of the last turns in `dialogue` were said since that offer. */
   saidSinceOffer?: number;
@@ -2005,7 +2005,7 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
         ? [
             {
               role: "developer" as const,
-              text: `The user has offered her phone screen, and nobody has looked at it yet. ${
+              text: `The user has offered a snapshot of her phone screen for this call. ${
                 askShown === "camera"
                   ? "Her camera is on as well"
                   : "The assistant can look at her computer screen as well"
@@ -2356,8 +2356,7 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
           onOfferedScreen?.("yes");
           return "visual";
         }
-        // Looking at the wrong one would answer about something else, and the phone gives its
-        // screen only once. So nothing is looked at, and she can ask which one is meant.
+        // When either view fits, she can ask which one is meant.
         if (
           shown?.choice === "unclear" &&
           (answer.choice === "visual" || answer.choice === "none")
