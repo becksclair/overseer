@@ -16,7 +16,7 @@ After a daemon restart the job recovers saved files. An interrupted provider req
 
 ## Retouching photos
 
-Save general preferences in **Settings → Pictures → Your retouching style** or ask in chat for a lasting change. The retouch guide reads `settings.retouchStyle` and updates it with `defaults.retouchStyle`. One-off instructions stay with the job. For different edits per person, `picture_settings` with `identify_owner` compares a photo to the existing shared profile in memory. The result gives a face number from the left, or no match. Use a separate edit for each treatment. Other detected face boxes are excluded from both the blend and its colour samples.
+Save general preferences in **Settings → Pictures → Your retouching style** or ask in chat for a lasting change. The retouch guide reads `settings.retouchStyle` and updates it with `defaults.retouchStyle`. One-off instructions stay with the job. The portrait guide prefers OpenAI even with a Google editing default. An explicit provider choice takes priority. For different edits per person, `picture_settings` with `identify_owner` compares a photo to the existing shared profile in memory. The result gives a face number from the left, or no match. Use a separate edit for each treatment. Other detected face boxes are excluded from both the blend and its colour samples.
 
 For today's photos, find the camera originals by capture time in the owner's time zone and look at the folders. Edits appear in chat without changing the gallery. If the owner asks to save as part of the edit, set `save_to_gallery: true` on `edit_pictures`. The phone gets each successful copy as it finishes.
 
@@ -31,6 +31,12 @@ Created art and transparent results use PNG. Camera JPEGs get a new name based o
 HEIC inputs use the system decoder (`sips` on macOS, `heif-dec` on Linux). The gallery gets HEIC if the system encoder (`sips` or `heif-enc`) can reproduce the dimensions and metadata of the edited JPEG on a round trip. Otherwise the gallery gets the JPEG and the receipt says so. Chat uses a WebP preview when smaller. Opening, sharing with apps and desktop downloads use the full-size JPEG or PNG.
 
 Face checks use YuNet and the [existing SFace model](admin-recognition.md) in memory. Only warnings go into receipts. The provisional cosine threshold of 0.60 was chosen using [a public-domain couple portrait](<https://commons.wikimedia.org/wiki/File:Couple_outdoors_(4).jpg>). Same-person scores ranged from 0.87 to 0.99 across mirroring, exposure and JPEG tests. The two subjects compared against each other scored −0.02. This small calibration cannot establish accuracy on other subjects or model redraws. A faces edit fails before saving if YuNet can no longer find a face in its original region. Changes in likeness, missing SFace and uncertain comparisons produce warnings. Likeness never grants authority.
+
+## Checking the gallery workflow
+
+Run `bun --no-env-file scripts/picture-gallery-eval.ts --rehearse` on a Linux lab host. The isolated daemon uses a simulated chat model, phone and image transports. Three typed requests exercise showing the camera photos without saving, keeping numbers 1 and 3, then editing and saving directly. A screenshot, a received image and yesterday’s photo remain outside the selection.
+
+To evaluate the configured chat model, run `OVERSEER_VOICE_PURPOSE="Check camera photo selection and gallery saves" bun --no-env-file scripts/picture-gallery-eval.ts --live` with the lab's model and credentials configured. Only chat uses a real model. Check the printed replies against the cards and phone receipts, including whether the owner heard that the first batch was unsaved and could be saved in whole or in part.
 
 ## Comparing providers
 

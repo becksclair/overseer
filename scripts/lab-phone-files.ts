@@ -18,6 +18,7 @@ export function pretendedPhone(
   { phone: { url, credential }, fromPhone }: Pick<Lab, "phone" | "fromPhone">,
   files: Invented[],
   photos: () => Photos = () => "on",
+  received?: (path: string) => void,
 ) {
   let revision = 0;
   const done = new Set<string>();
@@ -91,6 +92,7 @@ export function pretendedPhone(
     const same = files.find(
       (file) => dirname(file.path) === folder && Buffer.from(file.bytes).equals(bytes),
     );
+    received?.(same?.path ?? `${folder}/${name}`);
     if (same) return answer({ id, kind: "saved", file: describe(same), wasThere: true });
     const path = `${folder}/${name}`;
     const saved: Invented = { path, type: mime, minutesAgo: 0, bytes };
@@ -100,7 +102,9 @@ export function pretendedPhone(
   const report = async () => {
     const state = { revision: ++revision, photos: photos(), files: "on" };
     const { asked } = (await fromPhone("files", state)) as { asked: Asked[] };
-    for (const one of asked.filter(({ id }) => !done.has(id))) {
+    for (const one of asked) {
+      // Another push can poll the same queue while the previous file is in flight.
+      if (done.has(one.id)) continue;
       done.add(one.id);
       if (one.kind === "find") await answer(find(one));
       else if (one.kind === "open") await open(one);
