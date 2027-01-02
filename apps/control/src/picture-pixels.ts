@@ -1,3 +1,4 @@
+import type { OwnerFaceBox } from "@overseer/camera-vision";
 import { PNG } from "pngjs";
 import { z } from "zod";
 import { heicToJpeg, isHeic } from "./heic.ts";
@@ -278,7 +279,13 @@ function borderColours(width: number, height: number) {
 }
 
 /** Feather inward only. Estimate the provider's RGB shift in a narrow ring just outside the seam. */
-export async function blend(original: Buffer, edit: Buffer, region: PNG) {
+type ProtectedBox = { left: number; top: number; right: number; bottom: number };
+export async function blend(
+  original: Buffer,
+  edit: Buffer,
+  region: PNG,
+  neighbours: ProtectedBox[] = [],
+) {
   const source = PNG.sync.read(original);
   const { width, height, data } = source;
   const patch = await centerPatch(edit, width, height);
@@ -309,6 +316,15 @@ export async function blend(original: Buffer, edit: Buffer, region: PNG) {
       ((i + 1) % width && distance[i + 1])
     ) {
       if (patch[4 * i + 3] !== 255) continue;
+      // Changes to a neighbouring face must not tint this one through the seam.
+      const x = i % width,
+        y = Math.floor(i / width);
+      if (
+        neighbours.some(
+          (area) => x >= area.left && x < area.right && y >= area.top && y < area.bottom,
+        )
+      )
+        continue;
       border.sample(i, data, patch);
     }
   }
@@ -338,7 +354,7 @@ export async function blend(original: Buffer, edit: Buffer, region: PNG) {
 export type Region = z.infer<typeof rectangle> | Buffer;
 
 /** Include surrounding texture, keeping even a chin or stray hair near an edge in the crop. */
-export async function editCrop(source: PNG, mask: Region) {
+export async function editCrop(source: PNG, mask: Region, others: OwnerFaceBox[] = []) {
   const { width, height } = source;
   let bounds;
   let bitmap: PNG | undefined;
@@ -372,19 +388,53 @@ export async function editCrop(source: PNG, mask: Region) {
     PNG.bitblt(picture, part, x, y, w, h, 0, 0);
     return PNG.sync.write(part);
   };
+  // The detector boxes themselves can overlap, even after splitting the padding.
+  // Remove every other face from both the provider guide and the local composite.
+  let clipped: PNG | undefined;
+  const neighbours: ProtectedBox[] = [];
+  for (const other of others) {
+    const otherBox = {
+      left: Math.floor(other.xMin * width) - x,
+      top: Math.floor(other.yMin * height) - y,
+      right: Math.ceil(other.xMax * width) - x,
+      bottom: Math.ceil(other.yMax * height) - y,
+    };
+    neighbours.push(otherBox);
+    const left = Math.max(bounds.x, otherBox.left + x);
+    const top = Math.max(bounds.y, otherBox.top + y);
+    const right = Math.min(bounds.x + bounds.w, otherBox.right + x);
+    const bottom = Math.min(bounds.y + bounds.h, otherBox.bottom + y);
+    if (left >= right || top >= bottom) continue;
+    if (!clipped) {
+      clipped = new PNG({ width: w, height: h, fill: true });
+      for (let row = bounds.y; row < bounds.y + bounds.h; row++) {
+        const start = 4 * ((row - y) * w + bounds.x - x);
+        clipped.data.fill(255, start, start + 4 * bounds.w);
+      }
+    }
+    for (let row = top; row < bottom; row++) {
+      const start = 4 * ((row - y) * w + left - x);
+      clipped.data.fill(0, start, start + 4 * (right - left));
+    }
+  }
+  // An alpha mask uses zero for editable pixels. Make this bitmap opaque instead.
+  if (clipped) for (let i = 3; i < clipped.data.length; i += 4) clipped.data[i] = 255;
   return {
     x,
     y,
     width: w,
     height: h,
+    neighbours,
     original: crop(source),
-    mask: bitmap
-      ? crop(bitmap)
-      : {
-          left: (bounds.x - x) / w,
-          top: (bounds.y - y) / h,
-          width: bounds.w / w,
-          height: bounds.h / h,
-        },
+    mask: clipped
+      ? PNG.sync.write(clipped)
+      : bitmap
+        ? crop(bitmap)
+        : {
+            left: (bounds.x - x) / w,
+            top: (bounds.y - y) / h,
+            width: bounds.w / w,
+            height: bounds.h / h,
+          },
   };
 }

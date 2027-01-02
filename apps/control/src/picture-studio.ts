@@ -1,5 +1,5 @@
 import { pictureDefaults, pictureProvider, type DisplayAsset } from "@overseer/protocol";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { readdir, readFile, rm, mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { z } from "zod";
@@ -11,7 +11,9 @@ import type { AttachmentStore } from "./attachments.ts";
 import { isHeic, heicPixels } from "./heic.ts";
 import { isPhoneFile, type PhoneFiles } from "./phone-files.ts";
 import { pictureFile, picturePath, pictureAsset, picturePreview } from "./picture-files.ts";
-import { corrections, rectangle } from "./picture-pixels.ts";
+import { sharedFace } from "./paired-owner-profile.ts";
+import { locateOwner } from "./picture-faces.ts";
+import { corrections, rectangle, upright } from "./picture-pixels.ts";
 import { pictureModels, renderOptions } from "./picture-provider.ts";
 import type { makePicture, PictureInput } from "./picture-render.ts";
 import type { PictureSettingsStore } from "./picture-settings.ts";
@@ -57,6 +59,12 @@ const editing = z
       .describe("Destination phone name from find_phone_files when saving."),
     prompt: z.string().trim().min(1).optional().describe("Omit for local corrections only."),
     adjustments: corrections.optional(),
+    local_mask_only: z
+      .boolean()
+      .optional()
+      .describe(
+        "Send the intact context crop without a provider mask or outline. Still blend only the selected region.",
+      ),
     mask: z
       .union([
         fileReference,
@@ -76,6 +84,11 @@ const settings = z.strictObject({
   defaults: pictureDefaults.partial().optional(),
   guide: z.enum(["create", "retouch", "batches", "models"]).optional(),
   job: z.uuid().optional(),
+  identify_owner: fileReference
+    .optional()
+    .describe(
+      "Find the owner in this portrait using the shared camera profile. Returns a face number from the left or null.",
+    ),
   recent: z
     .boolean()
     .optional()
@@ -104,14 +117,14 @@ export const pictureTools = [
   {
     name: "edit_pictures",
     description:
-      "Edit or retouch photos in the background. For today's photos find camera originals by folder and capture time in the owner's time zone with find_phone_files. Show every copy in chat. Save only if asked, using save_to_gallery. Otherwise mention they are unsaved and offer all or selected numbers. On calls keep talking while the job runs. Without a mask a model redraws the whole picture and can change faces or reduce resolution. Choose a face mask to retouch people. Use references for compositing. See picture_settings guides for portraits and batches.",
+      "Edit photos in the background. For portrait retouching read picture_settings with guide retouch first, including the saved retouchStyle. For today's photos find camera originals by folder and capture time in the owner's time zone with find_phone_files. Show every copy in chat. Save only if asked, using save_to_gallery. Otherwise mention they are unsaved and offer all or selected numbers. On calls keep talking while the job runs. Without a mask a model redraws the whole picture and can change faces or reduce resolution. Choose a face mask to retouch people. Use references for compositing. See picture_settings guides for portraits and batches.",
     validateRawArguments: true,
     inputSchema: editing,
   },
   {
     name: "picture_settings",
     description:
-      "Read picture defaults, model IDs, a Picture Studio guide or a job's progress and overseer-file: results. Set defaults only for lasting changes. Use recent to recover a job. With job, open shows numbered pictures. When asked to save, save_to_gallery takes all or selected numbers and handles large groups. stop with job cancels remaining work.",
+      "Read or change defaults including retouchStyle. Read model IDs, a Picture Studio guide or a job's progress and overseer-file: results. Set defaults only for lasting changes. Use recent to recover a job. With job, open shows numbered pictures. When asked to save, save_to_gallery takes all or selected numbers and handles large groups. stop with job cancels remaining work.",
     validateRawArguments: true,
     inputSchema: settings,
   },
@@ -267,8 +280,18 @@ export class PictureStudio {
   async invoke(scope: Scope, name: string, args: unknown) {
     const { store } = this.options;
     if (name === "picture_settings") {
-      const { defaults, guide, job, stop, open, recent, save_to_gallery, phone } =
+      const { defaults, guide, job, stop, open, recent, save_to_gallery, phone, identify_owner } =
         settings.parse(args);
+      if (identify_owner) {
+        const profile = await sharedFace(dirname(this.options.ledger));
+        if (!profile) return { owner: null, reason: "No shared camera profile." };
+        const { bytes } = await this.#read(
+          scope.sessionId,
+          identify_owner,
+          new AbortController().signal,
+        );
+        return locateOwner(await upright(bytes), this.options.models, profile.profile.vector);
+      }
       if (save_to_gallery && !job) throw new Error("Choose a job to save. Use recent to find it.");
       const current = await store.settings();
       if (job) {

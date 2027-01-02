@@ -16,6 +16,8 @@ After a daemon restart the job recovers saved files. An interrupted provider req
 
 ## Retouching photos
 
+Save general preferences in **Settings → Pictures → Your retouching style** or ask in chat for a lasting change. The retouch guide reads `settings.retouchStyle` and updates it with `defaults.retouchStyle`. One-off instructions stay with the job. For different edits per person, `picture_settings` with `identify_owner` compares a photo to the existing shared profile in memory. The result gives a face number from the left, or no match. Use a separate edit for each treatment. Other detected face boxes are excluded from both the blend and its colour samples.
+
 For today's photos, find the camera originals by capture time in the owner's time zone and look at the folders. Edits appear in chat without changing the gallery. If the owner asks to save as part of the edit, set `save_to_gallery: true` on `edit_pictures`. The phone gets each successful copy as it finishes.
 
 For a later save, use `picture_settings` with `recent: true` to find the job, then pass `job` and `save_to_gallery: [1, 3]` or `save_to_gallery: "all"`. Numbers follow input order. The daemon sends groups of ten and records the phone's receipt for each item. Check for failures and unconfirmed saves. To lighten a single result first, pass its file reference to a new edit.
