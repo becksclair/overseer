@@ -25,6 +25,7 @@
     "@overseer/provider-openai": "workspace:*",
     "@overseer/session-core": "workspace:*",
     "@overseer/t3-operator": "workspace:*",
+    "cronstrue": "3.38.0",
     "google-auth-library": "11.3.4",
     "onnxruntime-web": "1.31.1",
     "pngjs": "8.0.0",

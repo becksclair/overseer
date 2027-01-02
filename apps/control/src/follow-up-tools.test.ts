@@ -218,6 +218,11 @@ async function conversation() {
         },
         Date.now(),
       ),
+    saveTulipsDaily: () =>
+      ledger.reminders.create(
+        { title: tulips.title, cron: "0 7 * * *", timezone: "Atlantic/Canary" },
+        Date.now(),
+      ),
     /** What was recorded of each call that a worker needed approval for. */
     approvals: () =>
       ledger.database
@@ -673,8 +678,42 @@ describe("while the owner has said nothing since the reply", () => {
     expect(at.titles()).toEqual([]);
     expect(at.screen.shown().open).toEqual([]);
     expect(at.check.asked).toMatchObject([
-      { tool: "delete_reminder", given: [{ value: expect.stringContaining("Water the tulips") }] },
+      {
+        tool: "delete_reminder",
+        given: [
+          { value: "Water the tulips" },
+          { value: expect.stringContaining("3 January 2099 at 18:00 (Europe/Madrid)") },
+        ],
+      },
     ]);
+  });
+
+  test("of two reminders with the same title the time and repetition tell which one it is", async () => {
+    const at = await conversation();
+    at.saveTulips();
+    at.saveTulipsDaily();
+    const { id, revision } = at.ledger.reminders.scheduled().find(({ cron }) => cron)!;
+    await at.ask(ASKS, [], [["delete_reminder", { reminderId: id, revision }]]);
+    const card = await at.screen.sees();
+    const daily = "At 07:00, every day (Atlantic/Canary)";
+    expect(JSON.stringify(card)).toContain(`Repeats: ${daily}`);
+    const { asked } = at.check;
+    expect(asked).toMatchObject([
+      {
+        given: [
+          { value: "Water the tulips" },
+          { label: "When", value: expect.stringContaining("at 07:00 (Atlantic/Canary)") },
+          { label: "Repeats", value: daily },
+          { label: "Another reminder, which stays. Reminder", value: "Water the tulips" },
+          {
+            label: "Another reminder, which stays. When",
+            value: expect.stringContaining("3 January 2099 at 18:00 (Europe/Madrid)"),
+          },
+        ],
+      },
+    ]);
+    at.screen.elsewhere(at.screen.approval(card, "deny"));
+    await at.over();
   });
 
   test.each(["allow_low_risk", "ask", "full_access"] as const)(

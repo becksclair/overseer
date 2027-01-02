@@ -559,7 +559,9 @@ import {
   brokenOff,
   NEEDS_OWNERS_WORDS,
   ownOutcome,
+  aboutReminder,
   OWN_CARD_LABELS,
+  sameTitle,
   refusedOnCard,
   SILENT_OWNER_RULES,
   silentOwnerRule,
@@ -2374,6 +2376,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
     },
     onError: options.onError,
   });
+  const allReminders = () => {
+    const { reminders: scheduled, pausedReminders } = reminders.list();
+    return [...scheduled, ...pausedReminders];
+  };
   // Only the fired strip and paused list are visible here. Compare what the phone actually
   // read, including edits from another ledger connection. Never cache authority or contents.
   const reminderFingerprint = ({
@@ -10623,10 +10629,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
         const { reminderId, id, text } = given;
         switch (tool) {
           case deleteReminderTool.name: {
-            const { reminders: scheduled, pausedReminders } = reminders.list();
-            const all = [...scheduled, ...pausedReminders];
-            const reminder = all.find((one) => one.id === reminderId)?.title;
-            return aboutCall(["reminderId", "revision"], { reminder }, OWN_CARD_LABELS);
+            const reminder = allReminders().find((one) => one.id === reminderId);
+            return reminder && aboutReminder(reminder);
           }
           case "update_standing_instruction":
           case "delete_standing_instruction": {
@@ -10740,7 +10744,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
           const isSilent = progress?.().isOwnerSilent === true;
           const rule = isSilent || isApprovedOwn(name, args) ? ruleOf(name) : "free";
           const needsOwner = rule === "refused" || rule === "card" || rule === "destroys";
-          const shown = () => cardDetails(name, args)?.details("en") ?? args;
+          const shown = () => {
+            const details = cardDetails(name, args)?.details("en");
+            return details ? [...details, ...sameTitle(allReminders(), args)] : args;
+          };
           const asks = needsOwner && !(isSilent && (await isInRequest(name, shown(), call.signal)));
           if (call.signal?.aborted || !runs()) return denied;
           if (asks && rule === "refused") return { kind: "denied", reason: NEEDS_OWNERS_WORDS };

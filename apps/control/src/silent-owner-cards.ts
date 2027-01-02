@@ -7,8 +7,9 @@
  * binding it reports an error, which fails the tests that bind it.
  */
 import { currentModelToolName, NothingDoneError } from "@overseer/operator-contract";
-import { defineLocaleCatalog, PURCHASE_CARD_TOOL } from "@overseer/protocol";
-import type { ActionDetails } from "./action-review.ts";
+import { defineLocaleCatalog, PURCHASE_CARD_TOOL, type VoiceLocale } from "@overseer/protocol";
+import cronstrue from "cronstrue/i18n";
+import { aboutCall, type ActionDetails } from "./action-review.ts";
 import {
   CLOSE_AGENT_TOOL_NAME,
   LIST_AGENTS_TOOL_NAME,
@@ -66,6 +67,8 @@ import type {
 } from "./portable-mcp-pool.ts";
 import { PUBLIC_WEB_FETCH_TOOL_NAME, PUBLIC_WEB_SEARCH_TOOL_NAME } from "./public-web-verify.ts";
 import { changeReminderTool, deleteReminderTool } from "./reminder-changes.ts";
+import type { ReminderDefinition } from "./reminders.ts";
+import { spokenTime } from "./spoken-clock.ts";
 import {
   SESSION_PLAN_READ_TOOL_NAME,
   SESSION_PLAN_UPDATE_TOOL_NAME,
@@ -260,27 +263,79 @@ export const NEEDS_OWNERS_WORDS =
 
 /** What the cards of these tools call what they are about. */
 export const OWN_CARD_LABELS = defineLocaleCatalog<
-  Record<"reminder" | "now" | "next" | "instruction", string>
+  Record<"reminder" | "when" | "repeats" | "now" | "next" | "instruction", string>
 >({
   en: {
     reminder: "Reminder",
+    when: "When",
+    repeats: "Repeats",
     now: "The instruction now",
     next: "Would become",
     instruction: "Standing instruction",
   },
   "es-ES": {
     reminder: "Recordatorio",
+    when: "Cuándo",
+    repeats: "Se repite",
     now: "Instrucción actual",
     next: "Nueva instrucción",
     instruction: "Instrucción permanente",
   },
   "it-IT": {
     reminder: "Promemoria",
+    when: "Quando",
+    repeats: "Si ripete",
     now: "Istruzione attuale",
     next: "Nuova istruzione",
     instruction: "Istruzione permanente",
   },
 });
+
+/** A reminder with what tells it from another of the same title: when it is due, where and how often. */
+export function aboutReminder(reminder: ReminderDefinition): ActionDetails | undefined {
+  const { title, dueAt, cron, timezone } = reminder;
+  const inZone = (words: string) => `${words} (${timezone})`;
+  const about = (language: VoiceLocale) =>
+    aboutCall(
+      ["reminderId", "revision"],
+      {
+        reminder: title,
+        ...(dueAt && {
+          when: inZone(
+            spokenTime(Date.parse(dueAt), timezone, language === "en" ? undefined : language),
+          ),
+        }),
+        ...(cron && {
+          repeats: inZone(
+            cronstrue.toString(cron, {
+              locale: language.slice(0, 2),
+              verbose: true,
+              use24HourTimeFormat: true,
+              throwExceptionOnParseError: false,
+            }),
+          ),
+        }),
+      },
+      OWN_CARD_LABELS,
+    );
+  const first = about("en");
+  return first && { ...first, details: (language) => about(language)!.details(language) };
+}
+
+const titleKey = ({ title }: ReminderDefinition) => title.trim().toLowerCase();
+/** The others that the owner can mean by the title of this one, for who compares it with their words. */
+export function sameTitle(all: readonly ReminderDefinition[], given: unknown) {
+  const { reminderId } = given as { reminderId?: unknown };
+  const own = all.find(({ id }) => id === reminderId);
+  return all.flatMap((other) =>
+    own && other !== own && titleKey(other) === titleKey(own)
+      ? (aboutReminder(other)?.details("en") ?? []).map(({ label, value }) => ({
+          label: `Another reminder, which stays. ${label}`,
+          value,
+        }))
+      : [],
+  );
+}
 
 /** Shows the owner a card for a tool of Overseer's own. Returns why it must not run, if so. */
 export async function refusedOnCard(
