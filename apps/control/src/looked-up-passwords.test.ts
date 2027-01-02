@@ -51,6 +51,22 @@ test("only the password itself is replaced, and not where it is part of somethin
     expect(withoutPasswordsAndKeys(text)).toBe(kept);
 });
 
+test("an address from any field stays readable, and one with a login in it does not", () => {
+  const field = (name: string, value: string) =>
+    keepLookedUpOut({ reference: `op://Agents/Library/${name}`, value });
+  field("email", "bex@example.com");
+  field("website", "https://library.example.com/login");
+  field("endpoint", "https://bex:sunflower@db.example/one");
+  field("password", "kiln@Marigold.fern");
+  const kept = withoutPasswordsAndKeys(
+    "bex@example.com reads at https://library.example.com/login with kiln@Marigold.fern",
+  );
+  expect(kept).toBe("bex@example.com reads at https://library.example.com/login with [password]");
+  expect(withoutPasswordsAndKeys("See https://bex:sunflower@db.example/one")).toBe(
+    "See [password]",
+  );
+});
+
 test("a looked-up number stays out of its answer, and the same number everywhere else stays", () => {
   const lookup = { kind: "connector", ref: "onepassword" } as const;
   for (const id of ["mac", "other"]) startSession(ledger, id);

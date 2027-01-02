@@ -32,14 +32,23 @@ const asWhole = (value: string) =>
     /[\p{L}\p{N}]$/u.test(value) ? String.raw`(?![\p{L}\p{N}])` : ""
   }`;
 
+/** An e-mail or web address says who or where, and a field of any name can hold one. */
+const isAddress = (value: string): boolean => {
+  if (/^[^\s@:/]+@[^\s@:/]+\.\p{L}{2,}$/u.test(value)) return true;
+  const url = /^https?:\/\/\S+$/iu.test(value) ? URL.parse(value) : null;
+  return !!url && !url.username && !url.password;
+};
+
 /**
  * From here on this value stays out of memory, recaps, logs and what is read back of older
  * conversations, or only out of its own answer if it is a number. The user name of a login is no
- * secret, and often the owner's address.
+ * secret, and neither is an address, unless it is what the password field holds.
  */
 export function keepLookedUpOut({ reference, value, sessionId }: LookedUp): void {
   const secret = value.trim();
-  if (!secret || reference.split("?")[0]!.endsWith("/username") || values.has(secret)) return;
+  const field = reference.split("?")[0]!.split("/").at(-1);
+  if (!secret || field === "username" || values.has(secret)) return;
+  if (field !== "password" && isAddress(secret)) return;
   if (/^\d+$/u.test(secret)) {
     if (sessionId) numbers.set(sessionId, (numbers.get(sessionId) ?? new Set()).add(secret));
     return;
