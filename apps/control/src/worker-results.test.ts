@@ -2143,7 +2143,7 @@ describe("a source still preparing the answer", () => {
     expect(made.coordinator.results.pendingLookups()[0]?.delayMs).toBe(1000);
   });
 
-  test("seven reads due at once share the places that become free", async () => {
+  test("many reads due at once all go ahead", async () => {
     using clock = stoppedClock();
     const made = session(async (_id, prompt, _turn, tools) => {
       if (prompt === schedule.message) {
@@ -2193,17 +2193,13 @@ describe("a source still preparing the answer", () => {
     expect(third.results()!.at(-1)?.outcome).toBe("failed");
   });
 
-  test("a full session resumes the read when a place opens", async () => {
+  test("any number of workers can be there, and a read that is due goes on beside them", async () => {
     using clock = stoppedClock();
     const made = session(lookupHandler);
-    const original = await made.call("spawn_agent", schedule, 1, "kiln");
-    // All six places are taken, including the original worker.
-    for (let i = 1; i < 6; i++) await made.spawn("Other work");
+    await made.call("spawn_agent", schedule, 1, "kiln");
+    for (let i = 0; i < 12; i++) await made.spawn("Other work");
+    expect(made.brain.created).toHaveLength(13);
     await advance(clock, 1000);
-    expect(made.coordinator.results.pendingLookups()).toHaveLength(1);
-    expect(made.brain.created).toHaveLength(6);
-    await made.call("close_agent", { target: original.data.agentId });
-    await clock.pass(1);
     await until(() => !made.coordinator.jobWorkers(SESSION, 1, "kiln").running);
     expect(made.coordinator.jobWorkers(SESSION, 1, "kiln").finished.at(-1)?.text).toBe(
       free.decision,
