@@ -1224,13 +1224,11 @@ function createWindow() {
           ? await captureDesktopRegionSnapshot({
               bundleRoot,
               excludePid: process.pid,
-              allowMessaging: true,
               policy: parsePolicyFromEnv(process.env),
             })
           : await captureDesktopWindowSnapshot({
               bundleRoot,
               excludePid: process.pid,
-              allowMessaging: true,
               policy: parsePolicyFromEnv(process.env),
             });
     } finally {
@@ -1946,7 +1944,6 @@ ipcMain.handle("control-connect", async (event, request) => {
                 const captured = await captureDesktopWindowSnapshot({
                   bundleRoot: snapBundleRoot,
                   excludePid: process.pid,
-                  allowMessaging: false,
                   policy: parsePolicyFromEnv(process.env),
                 });
                 const midGen = snapshotUiByWindow.get(event.sender.id)?.generation();

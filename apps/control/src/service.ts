@@ -10951,9 +10951,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
     },
     async dispatchDesktopSnapshotAction(
       sessionId: string,
-      action:
-        | { kind: "capture_window_snapshot"; allowMessaging: false; turnId?: string }
-        | { kind: "read_selection" },
+      action: { kind: "capture_window_snapshot"; turnId?: string } | { kind: "read_selection" },
     ) {
       const currentTarget = () => {
         const current = ledger.currentSessionConnection(sessionId);

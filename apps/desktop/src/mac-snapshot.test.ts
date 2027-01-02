@@ -10,34 +10,24 @@ import {
 } from "./mac-snapshot.ts";
 
 describe("mac-snapshot policy and focus safety", () => {
-  test("blocks password managers regardless of gesture override", () => {
+  test("blocks password managers", () => {
     const verdict = evaluateSnapshotEligibility({
       bundleId: "com.1password.1password",
       ownerName: "1Password",
       title: "Vault",
-      allowMessaging: true,
     });
     expect(verdict.allowed).toBe(false);
     if (!verdict.allowed) expect(verdict.reason).toBe("denied_app");
   });
 
-  test("gates Messages and Signal strictly on explicit user gesture", () => {
-    const voiceAttempt = evaluateSnapshotEligibility({
-      bundleId: "com.apple.MobileSMS",
-      ownerName: "Messages",
-      title: "Messages",
-      allowMessaging: false,
-    });
-    expect(voiceAttempt.allowed).toBe(false);
-    if (!voiceAttempt.allowed) expect(voiceAttempt.reason).toBe("denied_messaging");
-
-    const gestureAttempt = evaluateSnapshotEligibility({
-      bundleId: "com.apple.MobileSMS",
-      ownerName: "Messages",
-      title: "Messages",
-      allowMessaging: true,
-    });
-    expect(gestureAttempt.allowed).toBe(true);
+  test("captures a chat like any other window", () => {
+    for (const bundleId of ["com.apple.MobileSMS", "org.whispersystems.signal-desktop"]) {
+      const chat = { bundleId, ownerName: "Chat", title: "Ana" };
+      expect(evaluateSnapshotEligibility(chat)).toEqual({ allowed: true });
+      expect(evaluateWindowListEligibility({ ...chat, pid: 200, id: 300 })).toEqual({
+        allowed: true,
+      });
+    }
   });
 
   test("fails closed on browser domain denylist when origin is unverified or switches mid-capture (TOCTOU)", () => {
@@ -48,7 +38,6 @@ describe("mac-snapshot policy and focus safety", () => {
       bundleId: "com.brave.Browser",
       ownerName: "Brave Browser",
       title: "Dashboard",
-      allowMessaging: true,
       preCaptureOriginHost: null,
       policy,
     });
@@ -60,7 +49,6 @@ describe("mac-snapshot policy and focus safety", () => {
       bundleId: "com.brave.Browser",
       ownerName: "Brave Browser",
       title: "Dashboard",
-      allowMessaging: true,
       preCaptureOriginHost: "portal.bank.example.com",
       policy,
     });
@@ -72,7 +60,6 @@ describe("mac-snapshot policy and focus safety", () => {
       bundleId: "com.brave.Browser",
       ownerName: "Brave Browser",
       title: "Dashboard",
-      allowMessaging: true,
       preCaptureOriginHost: "docs.example.org",
       postCaptureOriginHost: "bank.example.com",
       policy,
@@ -85,7 +72,6 @@ describe("mac-snapshot policy and focus safety", () => {
       bundleId: "com.brave.Browser",
       ownerName: "Brave Browser",
       title: "Dashboard",
-      allowMessaging: true,
       preCaptureOriginHost: "docs.example.org",
       postCaptureOriginHost: "docs.example.org",
       policy,
@@ -133,7 +119,7 @@ describe("mac-snapshot policy and focus safety", () => {
           bounds: { x: 0, y: 0, width: 800, height: 600 },
         },
       ],
-      { excludePid: 999, allowMessaging: true, policy },
+      { excludePid: 999, policy },
     );
     expect(clean.allowed).toBe(true);
 
@@ -156,7 +142,7 @@ describe("mac-snapshot policy and focus safety", () => {
           bounds: { x: 450, y: 350, width: 300, height: 300 },
         },
       ],
-      { excludePid: 999, allowMessaging: true, policy },
+      { excludePid: 999, policy },
     );
     expect(overlapVault.allowed).toBe(false);
     if (!overlapVault.allowed) expect(overlapVault.reason).toBe("denied_app");
@@ -175,7 +161,7 @@ describe("mac-snapshot policy and focus safety", () => {
           postCaptureOriginHost: "bank.example.com",
         },
       ],
-      { excludePid: 999, allowMessaging: true, policy },
+      { excludePid: 999, policy },
     );
     expect(overlapBrowserToctou.allowed).toBe(false);
     if (!overlapBrowserToctou.allowed)
@@ -230,7 +216,7 @@ describe("mac-snapshot metadata-only window listing (list-windows)", () => {
     }
   });
 
-  test("blocks sensitive bundles, messaging apps, system chrome, configured CG titles, and browser windows when domain denylist is active (no AX reads)", async () => {
+  test("blocks sensitive bundles, system chrome, configured CG titles, and browser windows when domain denylist is active (no AX reads)", async () => {
     const policy = {
       deniedBundles: ["com.acme.Vault"],
       deniedTitles: ["payroll", "private"],
@@ -241,8 +227,6 @@ describe("mac-snapshot metadata-only window listing (list-windows)", () => {
       ["com.1password.1password", "1Password", "denied_app"],
       ["com.1password.1password.helper", "1Password", "denied_app"],
       ["com.acme.Vault", "Vault", "denied_app"],
-      ["com.apple.MobileSMS", "Messages", "denied_messaging"],
-      ["org.whispersystems.signal-desktop", "Signal", "denied_messaging"],
       ["com.apple.dock", "Dock", "system_chrome"],
     ] as const) {
       expect(

@@ -58,7 +58,7 @@ export type PhoneAction =
   | { kind: "location" }
   | { kind: "local_context" }
   /** Session-scoped desktop-only visual triggers; never exposed as a tool. */
-  | { kind: "capture_window_snapshot"; allowMessaging: false }
+  | { kind: "capture_window_snapshot" }
   | { kind: "read_selection" }
   | {
       kind: "walk_to";

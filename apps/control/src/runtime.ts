@@ -22907,7 +22907,6 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         if (question.trigger === "voice") {
           const captured = await service.dispatchDesktopSnapshotAction(question.voiceSessionId, {
             kind: "capture_window_snapshot",
-            allowMessaging: false,
             turnId: question.turnId,
           });
           if (!isStillValid()) {
