@@ -147,9 +147,8 @@ async function shop(
     ...(options.nodeRepl && { nodeRepl: options.nodeRepl }),
     coding: lane && goalCoding(ledger, lane, (sessionId) => sessionId === "owner"),
     search: options.places ? async () => [] : undefined,
-    web: (addresses, maxLookupsPerCall) => {
+    web: (maxLookupsPerCall) => {
       const web = createPublicWebVerifyBinding({
-        addresses,
         maxLookupsPerCall,
         ownerResearch: true,
         searchBackend: async () => ({

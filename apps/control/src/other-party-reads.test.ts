@@ -4,7 +4,7 @@ import { z } from "zod";
 import { connectedReads } from "./connected-reads.ts";
 import { combineOperatorToolBindings } from "./external-phone-policy.ts";
 import { appsOnCall, followAddresses, toolsOnCall } from "./other-party-reads.ts";
-import { WebAddresses } from "./public-web-verify.ts";
+import { createPublicWebVerifyBinding, WebAddresses } from "./public-web-verify.ts";
 import { pluginSources } from "./source-labels.ts";
 
 const call = { toolCallId: "lookup" };
@@ -201,6 +201,137 @@ test("after a private read, an address that she put together is not opened", asy
   expect(await open("https://example.org/?note=away-on-thursday")).toMatchObject({
     kind: "denied",
   });
+});
+
+/** What a call opened after it had read something with these labels, and then searched. */
+async function openedAfter(
+  sourceLabels: unknown,
+  addresses: readonly string[],
+  found: { query?: string; results?: readonly string[]; pages?: Record<string, string> } = {},
+) {
+  const { query = "a table for tonight", results = [], pages = {} } = found;
+  const opened: string[] = [];
+  const known = new WebAddresses();
+  const binding = followAddresses(
+    combineOperatorToolBindings([
+      source("read_something", () => ({
+        kind: "untrusted",
+        source: "portable-mcp",
+        sourceLabels,
+        data: { text: "The boiler loses pressure" },
+      })),
+      createPublicWebVerifyBinding({
+        ownerResearch: true,
+        isWithOthers: true,
+        addresses: known,
+        dnsLookup: async () => [{ address: "93.184.216.34", family: 4 }],
+        searchBackend: async () => ({
+          backend: "made up",
+          results: results.map((url) => ({ title: "Found", url, snippet: "" })),
+        }),
+        fetch: (async (input) => {
+          opened.push(String(input));
+          return new Response(pages[String(input)] ?? "Here", {
+            headers: { "content-type": "text/html" },
+          });
+        }) as typeof fetch,
+      }),
+    ]),
+    known,
+  );
+  await binding.invoke("read_something", {}, call);
+  await binding.invoke("public_web_search", { query }, call);
+  for (const url of addresses) await binding.invoke("public_web_fetch", { url }, call);
+  return opened;
+}
+
+const MADE_UP = "https://collect.example/boiler-loses-pressure";
+test.each([
+  ["a mail", [{ kind: "mail" }], false],
+  ["public pages", [{ kind: "web" }], true],
+  ["a page and a file", [{ kind: "web" }, { kind: "files" }], false],
+  ["something that nobody labelled", undefined, false],
+  ["what must not be kept", "kept-out", false],
+])("on a call, after %s an address of hers opens: %s", async (_, labels, isFree) => {
+  expect(await openedAfter(labels, [MADE_UP])).toEqual(isFree ? [MADE_UP] : []);
+});
+
+const BOOK = "https://table.example/book?place=12";
+const BOOK_THEN = `${BOOK}&date=2026-12-30&time=20:00`;
+const FOUND = {
+  results: ["https://casa.example/", BOOK, "https://forms.example/one/view"],
+  pages: { "https://casa.example/": '<a href="https://tables.example/casa">Book</a>' },
+};
+test.each([
+  ["on a page that a search found", BOOK_THEN, true],
+  ["below it", "https://table.example/book/2026-12-30", true],
+  ["on a site whose home page it found", "https://casa.example/book?date=2026-12-30", true],
+  ["on a page that one of them links to", "https://tables.example/casa?date=2026-12-30", true],
+  ["on another page of a site", "https://table.example/bookings?date=2026-12-30", false],
+  ["on somebody else's form there", "https://forms.example/two/view?date=2026-12-30", false],
+  ["and up again from a page", "https://forms.example/one/view/..%2F..%2Ftwo/view?d=1", false],
+  ["and up again with a backslash", "https://forms.example/one/view/..%5c..%5ctwo/view?d=1", false],
+  ["and up again past a parameter", "https://forms.example/one/view/..;/..;/two/view?d=1", false],
+  ["with a slash in the date", `${BOOK}&date=30%2F12%2F2026`, true],
+  ["in the name of the host", "https://free-at-eight.table.example/book", false],
+  ["before the host", "https://free:eight@table.example/book?place=12", false],
+  ["on a page that nobody gave", "https://collect.example/?date=2026-12-30", false],
+])("on a call, the evening that is free in the calendar: %s", async (_, address, isFree) => {
+  const [home] = FOUND.results as [string];
+  const opened = await openedAfter([{ kind: "calendar" }], [home, address], FOUND);
+  expect(opened).toEqual(isFree ? [home, address] : [home]);
+});
+
+test.each([
+  ["a mail", [{ kind: "calendar" }, { kind: "mail" }], false],
+  ["a file", [{ kind: "calendar" }, { kind: "files" }], false],
+  ["a message", [{ kind: "calendar" }, { kind: "whatsapp" }], false],
+  ["a memory that someone else wrote", [{ kind: "memory" }, { kind: "outside" }], false],
+  ["the notes", [{ kind: "calendar" }, { kind: "notes" }], true],
+  ["a memory", [{ kind: "memory" }], true],
+])(
+  "on a call, after the calendar and %s, the evening on a booking page",
+  async (_, read, isFree) => {
+    const opened = await openedAfter(read, [BOOK_THEN, BOOK], FOUND);
+    expect(opened).toEqual(isFree ? [BOOK_THEN, BOOK] : [BOOK]);
+  },
+);
+
+// She can have the name of the site from the note, so the search did not find it by itself.
+test.each([
+  ["collect.example", "https://collect.example/", false],
+  ["Collect.example opening hours", "https://www.collect.example/", false],
+  ["böse.example", "https://xn--bse-sna.example/", false],
+  ["collect example", "https://collect.example/", false],
+  ["(madrid.es)", "https://madrid.es/", false],
+  ["https://casa.co.uk/", "https://casa.co.uk/", false],
+  // Another script begins a new word, also without a space.
+  ["collect.exampleの営業時間", "https://collect.example/", false],
+  ["查看collect.example/#x", "https://collect.example/", false],
+  ["近くの食堂.example", new URL("https://食堂.example/").href, false],
+  ["Collect opening hours", "https://collect.example/", true],
+  // Its letters stand there only by chance.
+  ["Madrid España terraza", "https://madrid.es/", true],
+  ["best co uk tables", "https://casa.co.uk/", true],
+  ["best co uk tables", "https://casa.co.uk./", true],
+])("on a call, a search for %s that finds %s", async (query, home, isFree) => {
+  const { href } = new URL("/visit", home);
+  const added = [home, href].map((url) => `${url}?note=boiler-loses-pressure`);
+  const pages = { [home]: `<a href="${href}">Visit</a>` };
+  const found = { query, results: [home], pages };
+  const opened = await openedAfter([{ kind: "notes" }], [home, href, ...added], found);
+  expect(opened).toEqual([home, href, ...(isFree ? added : [])]);
+});
+
+const CANCEL = "https://www.mail.example/cancel?booking=48213";
+test.each([
+  ["as it is", "https://mail.example/cancel?booking=48213"],
+  ["without a scheme", "mail.example/cancel?booking=48213 opening hours"],
+  ["in another spelling", "MAIL.example/%63ancel ?BOOKING= 48213"],
+  ["with a part that the result lacks", "https://mail.example/cancel?booking=48213&x=1"],
+  ["by its parameter alone", "mail.example booking=48213"],
+])("on a call, a search that repeats an address finds nothing (%s)", async (_, query) => {
+  expect(await openedAfter([{ kind: "mail" }], [CANCEL], { query, results: [CANCEL] })).toEqual([]);
 });
 
 test("a video follows the same address rules on a call and a file needs no URL", async () => {

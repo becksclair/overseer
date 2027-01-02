@@ -72,8 +72,8 @@ const APP_LISTS = new Set([LIST_CONNECTED_READS, LIST_PLUGINS_TOOL_NAME]);
 const drawnOn = new WeakMap<WebAddresses, Sources>();
 
 /**
- * All tools of a call with somebody else. What any of them read decides, as in the typed chat, which
- * address she may have opened afterwards.
+ * All tools of a call with somebody else. What any of them read decides which address she may have
+ * opened afterwards.
  */
 export function followAddresses(
   tools: OperatorToolBinding,
@@ -92,7 +92,7 @@ export function followAddresses(
         (name === PUBLIC_WEB_FETCH_TOOL_NAME || (name === "watch_video" && url !== undefined)) &&
         // The next part of a page that is here already asks nobody for anything.
         offset === undefined &&
-        !addresses.isGiven(address, "") &&
+        !addresses.isGiven(address) &&
         !mayOpenUngiven(address, read, addresses)
       )
         return { kind: "denied", reason: HER_ADDRESS };
