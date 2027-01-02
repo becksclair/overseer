@@ -3466,40 +3466,23 @@ const bySource: NonNullable<LiveGatewayOptions["classify"]> = async ({
 };
 
 describe("Android assist screen offer", () => {
-  test.each(["clear", "reader failure", "replace"] as const)(
+  test.each(["clear", "replace"] as const)(
     "reconnect restores only the current screen instruction after %s",
     async (action) => {
       const capture = androidScreenOffer();
-      const reader = Promise.withResolvers<void>();
-      const started = Promise.withResolvers<void>();
       const { gateway, socket, sockets } = await setupCall({
         canInspectScreen: () => false,
         classify: async () => "visual",
-        onVisualQuestion: () => {
-          started.resolve();
-          return reader.promise;
-        },
       });
       const call = { voiceSessionId: "sess-vis", providerSessionId: "live_vis_1" };
       const offer = (screen: ReturnType<typeof androidScreenOffer>) =>
         gateway.offerAndroidScreen(call.voiceSessionId, call.providerSessionId, screen);
       try {
         offer(capture);
-        expect(socket.sent.at(-1)?.content).toContain("wait for the screen reader");
-        if (action === "reader failure") {
-          socket.emit({
-            type: "session.input_transcript.delta",
-            event_id: "ask",
-            delta: "Read this",
-          });
-          await started.promise;
-          socket.close();
-          reader.reject(new Error("reader unavailable"));
-        } else {
-          socket.close();
-          capture.finish();
-          if (action === "replace") offer(androidScreenOffer());
-        }
+        expect(socket.sent.at(-1)?.content).toContain("Hand over questions");
+        socket.close();
+        capture.finish();
+        if (action === "replace") offer(androidScreenOffer());
         await gateway.waitUntilConnected(call, 1_000);
         const notices = sockets[1]!.sent.filter(
           (frame) => frame.type === "session.thinking.append",
@@ -3508,8 +3491,7 @@ describe("Android assist screen offer", () => {
         expect(notices[0]?.content).toContain(
           {
             clear: "capture was cleared",
-            "reader failure": "inspection failed",
-            replace: "wait for the screen reader",
+            replace: "Hand over questions",
           }[action],
         );
         sockets[1]!.close();
@@ -3551,27 +3533,6 @@ describe("Android assist screen offer", () => {
       }
     },
   );
-  test("a failed phone reader releases a screen turn without a delegation", async () => {
-    const { gateway, socket } = await setupCall({
-      canInspectScreen: () => false,
-      classify: async () => "visual",
-      onVisualQuestion: () => {
-        throw new Error("reader unavailable");
-      },
-    });
-    try {
-      gateway.offerAndroidScreen("sess-vis", "live_vis_1", androidScreenOffer());
-      socket.emit({ type: "session.input_transcript.delta", event_id: "ask", delta: "Read this" });
-      await Bun.sleep(80);
-      expect(socket.sent.at(-1)).toMatchObject({
-        type: "session.thinking.append",
-        delegation_id: null,
-        content: expect.stringContaining("inspection failed"),
-      });
-    } finally {
-      gateway.closeAll();
-    }
-  });
   test.each([
     "What’s this?",
     "Okay, what does this mean?",
@@ -3580,7 +3541,7 @@ describe("Android assist screen offer", () => {
     "a blank turn preserves the offer and Clear releases the voice model after %s",
     async (question) => {
       const capture = androidScreenOffer();
-      const { gateway, socket, visualQuestions } = await setupCall({
+      const { gateway, socket, functionCalls } = await setupCall({
         canInspectScreen: () => false,
         classify: async () => "visual",
       });
@@ -3594,7 +3555,7 @@ describe("Android assist screen offer", () => {
           delta: question,
         });
         await Bun.sleep(80);
-        expect(visualQuestions[0]?.androidScreen).toBe(capture);
+        expect(functionCalls.at(-1)?.name).toBe("delegate_to_operator");
         capture.finish();
         expect(socket.sent.at(-1)).toMatchObject({
           type: "session.thinking.append",
@@ -3620,16 +3581,18 @@ describe("Android assist screen offer", () => {
         expect(gateway.offerAndroidScreen("sess-vis", "live_vis_1", capture)).toBeTrue();
         speakWithDelegation(socket, "What does this mean?", "screen1");
         await Bun.sleep(70);
-        expect(visualQuestions).toHaveLength(1);
-        expect(visualQuestions[0]?.androidScreen).toBe(capture);
-        expect(visualQuestions[0]?.connectionEpoch).toBe(9);
-        expect(functionCalls).toHaveLength(0);
+        expect(visualQuestions).toHaveLength(0);
+        expect(functionCalls).toHaveLength(1);
+        expect(functionCalls[0]).toMatchObject({
+          name: "delegate_to_operator",
+          instruction: "What does this mean?",
+        });
         capture.finish();
         expect(
           gateway.deliverVisualAnswer({
             voiceSessionId: "sess-vis",
             providerSessionId: "live_vis_1",
-            turnId: visualQuestions[0]!.turnId,
+            turnId: "no-visual-reader",
             summary: "late canary",
           }),
         ).toBeFalse();
@@ -3692,13 +3655,14 @@ describe("Android assist screen offer", () => {
 
       say(socket, "input", "Is the breakfast basket ticked?", 3000);
       await Bun.sleep(80);
-      expect(visualQuestions[0]?.androidScreen).toBe(capture);
+      expect(functionCalls.at(-1)?.name).toBe("delegate_to_operator");
 
-      // It answers one question. What she says next is not about it any more.
-      say(socket, "input", "Is the kettle on?", 5000);
-      await until(() => turns.some(({ text }) => text.startsWith("Is the kettle")));
+      // A follow-up uses the same capture.
+      say(socket, "input", "Is the late checkout ticked?", 5000);
+      await until(() => turns.some(({ text }) => text.startsWith("Is the late")));
       await Bun.sleep(80);
-      expect(visualQuestions).toHaveLength(1);
+      expect(visualQuestions).toHaveLength(0);
+      expect(functionCalls.filter(({ name }) => name === "delegate_to_operator")).toHaveLength(2);
     } finally {
       gateway.closeAll();
     }
@@ -3707,7 +3671,7 @@ describe("Android assist screen offer", () => {
   test("a question asked before the small talk is judged still has the shared screen", async () => {
     const capture = androidScreenOffer();
     const smallTalk = Promise.withResolvers<"none">();
-    const { gateway, socket, visualQuestions } = await setupCall({
+    const { gateway, socket, functionCalls } = await setupCall({
       canInspectScreen: () => false,
       classify: async ({ dialogue }) =>
         dialogue.at(-1)!.text === "Read this" ? "visual" : smallTalk.promise,
@@ -3720,7 +3684,7 @@ describe("Android assist screen offer", () => {
       await Bun.sleep(40);
       smallTalk.resolve("none");
       await Bun.sleep(80);
-      expect(visualQuestions[0]?.androidScreen).toBe(capture);
+      expect(functionCalls.at(-1)?.name).toBe("delegate_to_operator");
       expect(capture.signal.aborted).toBeFalse();
     } finally {
       gateway.closeAll();
@@ -3744,7 +3708,7 @@ describe("Android assist screen offer", () => {
 
   test("a screen shared as she begins to ask replaces the one nobody needed", async () => {
     const [unused, wanted] = [androidScreenOffer(), androidScreenOffer()];
-    const { gateway, socket, visualQuestions } = await setupCall({
+    const { gateway, socket, functionCalls } = await setupCall({
       canInspectScreen: () => false,
       classify: async () => "visual",
     });
@@ -3755,16 +3719,17 @@ describe("Android assist screen offer", () => {
       gateway.offerAndroidScreen("sess-vis", "live_vis_1", wanted);
       say(socket, "input", "thought it was cheaper, why is that?", 200);
       await Bun.sleep(80);
-      expect(visualQuestions[0]?.androidScreen).toBe(wanted);
+      expect(functionCalls.at(-1)?.name).toBe("delegate_to_operator");
+      expect(wanted.signal.aborted).toBeFalse();
     } finally {
       gateway.closeAll();
     }
   });
 
-  test("one shared screen answers the first of two questions asked at once", async () => {
+  test("one shared screen answers both questions asked at once", async () => {
     const capture = androidScreenOffer();
     const verdict = Promise.withResolvers<"visual">();
-    const { gateway, socket, visualQuestions } = await setupCall({
+    const { gateway, socket, visualQuestions, functionCalls } = await setupCall({
       canInspectScreen: () => false,
       classify: () => verdict.promise,
     });
@@ -3776,9 +3741,11 @@ describe("Android assist screen offer", () => {
       await Bun.sleep(40);
       verdict.resolve("visual");
       await Bun.sleep(80);
-      expect(visualQuestions.filter(({ androidScreen }) => androidScreen === capture)).toHaveLength(
-        1,
-      );
+      expect(visualQuestions).toHaveLength(0);
+      expect(functionCalls.map(({ instruction }) => instruction)).toEqual([
+        "Read this",
+        "And what does it cost?",
+      ]);
     } finally {
       gateway.closeAll();
     }
@@ -3853,9 +3820,9 @@ describe("Android assist screen offer", () => {
     }
   });
 
-  test("a new session is not told of a screen that was used or cleared before it", async () => {
+  test("a new session keeps the used screen and forgets the cleared one", async () => {
     const [used, cleared] = [androidScreenOffer(), androidScreenOffer()];
-    const { gateway, socket, sockets, visualQuestions } = await setupCall({
+    const { gateway, socket, sockets, functionCalls } = await setupCall({
       canInspectScreen: () => false,
       classify: async () => "visual",
     });
@@ -3864,7 +3831,7 @@ describe("Android assist screen offer", () => {
       cleared.finish();
       gateway.offerAndroidScreen("sess-vis", "live_vis_1", used);
       say(socket, "input", "Read this", 100);
-      await until(() => visualQuestions.length === 1);
+      await until(() => functionCalls.length === 1);
       gateway.setAnalysisMode("sess-vis", true);
       await gateway.createCall({
         voiceSessionId: "sess-vis",
@@ -3876,7 +3843,7 @@ describe("Android assist screen offer", () => {
       });
       await Bun.sleep(20);
       const notes = silentNotes(sockets.at(-1)!).join("\n");
-      expect(notes).not.toContain("offered her phone screen");
+      expect(notes).toContain("offered her phone screen");
       expect(notes).not.toContain("no longer active");
     } finally {
       gateway.closeAll();
@@ -3888,7 +3855,7 @@ describe("Android assist screen offer", () => {
     async (other) => {
       const capture = androidScreenOffer();
       const judged: Array<Parameters<NonNullable<LiveGatewayOptions["classify"]>>[0]> = [];
-      const { gateway, socket, visualQuestions } = await setupCall({
+      const { gateway, socket, visualQuestions, functionCalls } = await setupCall({
         canInspectScreen: () => other === "computer screen",
         cameraOn: () => other === "camera",
         classify: (request) => (judged.push(request), bySource(request)),
@@ -3898,14 +3865,13 @@ describe("Android assist screen offer", () => {
         say(socket, "input", "Where did I put the spoon?", 100);
         await Bun.sleep(80);
         expect(visualQuestions).toHaveLength(1);
-        expect(visualQuestions[0]?.androidScreen).toBeUndefined();
         expect(!!visualQuestions[0]?.camera).toBe(other === "camera");
         expect(capture.signal.aborted).toBeFalse();
 
         say(socket, "input", "What does the booking cost?", 3000);
         await Bun.sleep(80);
-        expect(visualQuestions[1]?.androidScreen).toBe(capture);
-        expect(visualQuestions[1]?.camera).toBeUndefined();
+        expect(visualQuestions).toHaveLength(1);
+        expect(functionCalls.at(-1)?.name).toBe("delegate_to_operator");
         expect(judged[0]).toMatchObject({ screenOffered: true, saidSinceOffer: 1 });
         expect(!!judged[0]?.cameraOn).toBe(other === "camera");
         expect(!!judged[0]?.computerShared).toBe(other === "computer screen");
@@ -3959,7 +3925,7 @@ describe("Android assist screen offer", () => {
   test("a second question about a used phone screen does not go to the camera", async () => {
     const capture = androidScreenOffer();
     const verdict = Promise.withResolvers<void>();
-    const { gateway, socket, visualQuestions } = await setupCall({
+    const { gateway, socket, visualQuestions, functionCalls } = await setupCall({
       canInspectScreen: () => false,
       cameraOn: () => true,
       classify: async (request) => (await verdict.promise, bySource(request)),
@@ -3972,8 +3938,8 @@ describe("Android assist screen offer", () => {
       await Bun.sleep(40);
       verdict.resolve();
       await Bun.sleep(80);
-      expect(visualQuestions.map(({ androidScreen }) => androidScreen)).toEqual([capture]);
-      expect(silentNotes(socket).at(-1)).toContain("no longer active");
+      expect(visualQuestions).toHaveLength(0);
+      expect(functionCalls).toHaveLength(2);
     } finally {
       gateway.closeAll();
     }
@@ -3981,14 +3947,16 @@ describe("Android assist screen offer", () => {
 
   test("an armed capture is used for its question, not the phone screen on offer", async () => {
     const capture = androidScreenOffer();
-    const { gateway, socket, visualQuestions } = await setupCall({ classify: bySource });
+    const { gateway, socket, visualQuestions, functionCalls } = await setupCall({
+      classify: bySource,
+    });
     try {
       gateway.offerAndroidScreen("sess-vis", "live_vis_1", capture);
       gateway.armVisualSnapshot({ voiceSessionId: "sess-vis", armedUntil: Date.now() + 10_000 });
       say(socket, "input", "What is wrong with this button?", 100);
       await Bun.sleep(80);
       expect(visualQuestions[0]?.trigger).toBe("armed");
-      expect(visualQuestions[0]?.androidScreen).toBeUndefined();
+      expect(functionCalls).toHaveLength(0);
       expect(capture.signal.aborted).toBeFalse();
     } finally {
       gateway.closeAll();
@@ -4037,7 +4005,7 @@ describe("Android assist screen offer", () => {
       expect(replacement.reads).toBe(0);
       speakWithDelegation(socket, "Read this", "screen2");
       await Bun.sleep(50);
-      expect(visualQuestions[0]?.androidScreen).toBe(replacement);
+      expect(functionCalls.at(-1)?.name).toBe("delegate_to_operator");
     } finally {
       gateway.closeAll();
     }

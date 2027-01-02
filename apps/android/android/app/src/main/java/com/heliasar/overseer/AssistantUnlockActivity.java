@@ -22,9 +22,8 @@ public final class AssistantUnlockActivity extends Activity {
     private boolean asked;
 
     static boolean prompt(Context context) {
-        boolean enabled = DefaultAssistantAccess.unlockToCall(context);
-        String id = state.begin(enabled, CallWindow.now());
-        if (id == null) return enabled;
+        String id = state.begin(CallWindow.now());
+        if (id == null) return true;
         try {
             context.startActivity(new Intent(context, AssistantUnlockActivity.class)
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK).putExtra(REQUEST, id)
@@ -37,8 +36,7 @@ public final class AssistantUnlockActivity extends Activity {
     }
 
     static boolean claim(Context context, String id) {
-        return state.claim(id, CallWindow.now()) && DefaultAssistantAccess.unlockToCall(context)
-            && AssistantVoice.unlocked(context);
+        return state.claim(id, CallWindow.now()) && AssistantVoice.unlocked(context);
     }
 
     @Override protected void onCreate(Bundle saved) {

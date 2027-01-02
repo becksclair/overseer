@@ -3553,9 +3553,7 @@ describe("control service", () => {
       const iPad = await chat("ipad");
       expect((await iPad("get")).snapshot.pendingDecisions).toEqual([card]);
       phoneLineControl.configureDevices({ fullLineDeviceId: deviceId });
-      const refused = await iPad("get");
-      expect(refused.ok).toBe(false);
-      expect(JSON.stringify(refused)).not.toContain("Private offer");
+      expect((await iPad("get")).snapshot.pendingDecisions).toEqual([card]);
       phoneLineControl.configureDevices({ fullLineDeviceId: null });
       const answered = await iPad("reply", {
         reply: {
@@ -3573,7 +3571,7 @@ describe("control service", () => {
       ledger.close();
     }
   });
-  test("private inbox socket requires the active enrolled companion in a current owner chat", async () => {
+  test("private inbox socket serves the companion and line in a current owner chat", async () => {
     const ledger = new Ledger(":memory:");
     const deviceId = "11111111-1111-4111-8111-111111111111";
     const credential = "a".repeat(43);
@@ -3631,7 +3629,7 @@ describe("control service", () => {
         fullLineDeviceId: deviceId,
         outboundCompanionDeviceId: null,
       });
-      await deny("get");
+      expect((await send("get")).snapshot.pendingDecisions).toEqual([card]);
       phoneLineControl.configureDevices({ fullLineDeviceId: null });
       const now = new Date().toISOString();
       ledger.phoneErrands.upsertInboxItem({
@@ -3768,7 +3766,7 @@ describe("control service", () => {
         expect(await inbox.next("phone_inbox.invalidated")).toEqual({
           type: "phone_inbox.invalidated",
         });
-        if (full) await deny("get");
+        if (full) expect((await send("get")).ok).toBe(true);
         else {
           expect((await send("get")).snapshot.items).toEqual([]);
           await deny("review", { itemId: "alert" });

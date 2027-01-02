@@ -37,6 +37,7 @@ final class AssistantPanel extends FrameLayout {
     final TextView label;
     final Button move;
     final Button end;
+    final Button clearScreen;
     private final Button hide;
     private final ImageButton stop;
     /** What stays of the window when the owner hides it during a call: a way back and a way to hang up. */
@@ -108,6 +109,9 @@ final class AssistantPanel extends FrameLayout {
         hide.setOnClickListener(v -> close.run());
         header.addView(hide);
         panel.addView(header);
+        clearScreen = button("Clear shared screen");
+        clearScreen.setVisibility(GONE);
+        panel.addView(clearScreen);
         items = new LinearLayout(context);
         panel.addView(items);
 

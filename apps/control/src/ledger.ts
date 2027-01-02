@@ -813,6 +813,7 @@ export type TaskDispatch = {
   /** Later questions may reach the conversation before the attachment they refer to. */
   uploading?: Extract<CommandEnvelope, { type: "TaskSteer" }>["payload"]["uploading"];
   followedBy?: string[];
+  watchDictation?: true;
   /** A snapshot handoff, with the separate untrusted diagnosis if supplied. */
   snapshotDiagnosis?: string;
   /** Events of connected apps started it, and not the owner. */
@@ -4881,7 +4882,11 @@ export class Ledger {
     desktop = false,
     needsOwner = false,
     /** What only the daemon reads of it again. */
-    extras?: { snapshotDiagnosis?: string | undefined; wake?: Wake | undefined },
+    extras?: {
+      snapshotDiagnosis?: string | undefined;
+      wake?: Wake | undefined;
+      watchDictation?: true;
+    },
     answer?: AnswerMarks | { asked: string; answer: string },
   ): void {
     const generation = this.database
@@ -5408,8 +5413,10 @@ export class Ledger {
           : undefined;
 
       const repeats = command.type === "TaskSteer" ? command.payload.repeats : undefined;
-      if (command.type === "TaskSteer" && repeats !== undefined)
-        this.assertCanSendAgainInside(repeats, command.payload, copies?.length ?? 0);
+      const original =
+        command.type === "TaskSteer" && repeats !== undefined
+          ? this.assertCanSendAgainInside(repeats, command.payload, copies?.length ?? 0)
+          : undefined;
       const taskAttachments =
         command.type === "TaskSteer"
           ? this.bindTaskAttachmentsInside(
@@ -5488,7 +5495,7 @@ export class Ledger {
         completedAt,
         desktop,
         needsOwner,
-        { snapshotDiagnosis, wake },
+        { snapshotDiagnosis, wake, ...(original?.watchDictation && { watchDictation: true }) },
         answer,
       );
       if (command.type === "TaskSteer") {
@@ -5930,8 +5937,12 @@ export class Ledger {
    */
   typedRequest(taskId: string) {
     const row = this.database
-      .query<{ sessionId: string; submission: string; canBeSentAgain: number }, [string]>(`
+      .query<
+        { sessionId: string; submission: string; canBeSentAgain: number; watchDictation: number },
+        [string]
+      >(`
         SELECT d.session_id AS sessionId,
+          r.envelope_json ->> '$.watchDictation' IS 1 AS watchDictation,
           json_extract(accepted.envelope_json, '$.payload.submission') AS submission,
           EXISTS (
             SELECT 1 FROM session_events failed INDEXED BY session_events_task_projection
@@ -5962,6 +5973,7 @@ export class Ledger {
       text,
       attachments,
       canBeSentAgain: row.canBeSentAgain === 1,
+      watchDictation: row.watchDictation === 1,
     };
   }
 
@@ -5969,7 +5981,7 @@ export class Ledger {
     taskId: string,
     payload: Extract<CommandEnvelope, { type: "TaskSteer" }>["payload"],
     copies: number,
-  ): void {
+  ) {
     const { instruction, attachmentIds, contactNamePrefix, driveLookup, windowLookup } = payload;
     const original = this.typedRequest(taskId);
     if (!original?.canBeSentAgain) throw new Error("This message cannot be sent again");
@@ -5989,6 +6001,7 @@ export class Ledger {
       windowLookup
     )
       throw new Error("A message sent again keeps its words and files");
+    return original;
   }
 
   /** Whether the owner sent this request from the chat, and did not say it on a call. */
@@ -8448,7 +8461,7 @@ export class Ledger {
     };
   }
 
-  private delegationSteer(steerId: string): DurableDelegationSteer | null {
+  delegationSteer(steerId: string): DurableDelegationSteer | null {
     const row = this.database
       .query<DelegationSteerRow, [string]>("SELECT * FROM delegation_steers WHERE steer_id = ?")
       .get(steerId);
@@ -8978,6 +8991,7 @@ export class Ledger {
           wake: string | null;
           uploading: string | null;
           followedBy: string | null;
+          watchDictation: number;
           lookup: TaskDispatch["requiredLookup"] | null;
         },
         [string]
@@ -8988,6 +9002,7 @@ export class Ledger {
                envelope_json -> '$.wake' AS wake,
                envelope_json -> '$.payload.uploading' AS uploading,
                envelope_json -> '$.payload.followedBy' AS followedBy,
+               envelope_json ->> '$.watchDictation' IS 1 AS watchDictation,
                CASE WHEN json_extract(envelope_json, '$.requiresContactSelection') IS 1 THEN 'contact'
                     WHEN json_extract(envelope_json, '$.requiresDriveSelection') IS 1 THEN 'drive'
                     WHEN json_extract(envelope_json, '$.requiresWindowSelection') IS 1 THEN 'window'
@@ -9014,6 +9029,7 @@ export class Ledger {
       ...(receipt?.uploading && {
         uploading: JSON.parse(receipt.uploading) as TaskDispatch["uploading"],
       }),
+      ...(receipt?.watchDictation && { watchDictation: true }),
       ...(receipt?.followedBy && { followedBy: JSON.parse(receipt.followedBy) as string[] }),
       ...(transcriptTail ? { transcriptTail } : {}),
       ...(picked?.afterHiddenQuestion && { afterHiddenQuestion: true }),

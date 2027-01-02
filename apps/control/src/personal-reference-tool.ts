@@ -5,16 +5,15 @@ import { z } from "zod";
 import { ContainedDirectory } from "./contained-directory.ts";
 import {
   applyAsyncScrubber,
-  DEFAULT_FORBIDDEN_MARKDOWN_SECTIONS,
   scrubPersonalDataDetailed,
   type AsyncPersonalDataScrubber,
   type PersonalDataScrubOptions,
 } from "./personal-data-scrubber.ts";
 
+export const CREDENTIAL_SECTIONS = ["Passwords", "Credentials", "Secrets", "Private Keys"];
 export const readPersonalReferenceToolName = "read_personal_reference";
 export const PERSONAL_REFERENCE_NOTE_PATH = "30 Areas/Personal/Agents - Personal Reference.md";
 
-const MAX_REFERENCE_BYTES = 64 * 1024;
 const inputSchema = z.strictObject({});
 
 const ADDRESS_POLICY_GUIDANCE =
@@ -36,7 +35,6 @@ export type PersonalReferenceReadOptions = Pick<
 
 class PersonalReferenceRead {
   #directory: ContainedDirectory | undefined;
-  readonly #forbiddenSections: readonly string[];
 
   constructor(
     private readonly configuredRoot: string,
@@ -46,11 +44,6 @@ class PersonalReferenceRead {
     private readonly options: PersonalReferenceReadOptions,
   ) {
     this.#directory = directory;
-    // Always retain the four baseline forbidden sections even when callers pass additional headings.
-    this.#forbiddenSections = [
-      ...DEFAULT_FORBIDDEN_MARKDOWN_SECTIONS,
-      ...(options.forbiddenSections ?? []),
-    ];
   }
 
   async #rootIsCurrent() {
@@ -92,12 +85,7 @@ class PersonalReferenceRead {
       await using file = await this.#directory.openFile(PERSONAL_REFERENCE_NOTE_PATH);
       if (!current()) return;
       const before = await file.stat({ bigint: true });
-      if (
-        !current() ||
-        !before.isFile() ||
-        before.nlink !== 1n ||
-        before.size > BigInt(MAX_REFERENCE_BYTES)
-      ) {
+      if (!current() || !before.isFile() || before.nlink !== 1n) {
         return;
       }
 
@@ -125,7 +113,8 @@ class PersonalReferenceRead {
       const detailed = scrubPersonalDataDetailed(rawText, {
         extraSecrets: this.options.extraSecrets,
         extraScrubber: this.options.extraScrubber,
-        forbiddenSections: this.#forbiddenSections,
+        matterCodes: [],
+        forbiddenSections: [...CREDENTIAL_SECTIONS, ...(this.options.forbiddenSections ?? [])],
         stripForbiddenSections: true,
       });
       if (!this.options.asyncScrubber) return detailed;
@@ -147,8 +136,7 @@ class PersonalReferenceRead {
         {
           name: readPersonalReferenceToolName,
           description:
-            "Read Bex's scrubbed Personal Reference note (contact details, preferences, delivery address, and logistics). " +
-            "Banking, Key Accounts, Vaultwarden info, Documents, and sensitive secrets are physically stripped server-side. " +
+            "Read the owner’s Personal Reference note, including contact details, identity documents, account numbers, preferences and logistics. Credentials and payment card details are removed. " +
             ADDRESS_POLICY_GUIDANCE,
           inputSchema,
           validateRawArguments: true as const,

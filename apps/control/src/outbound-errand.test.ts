@@ -358,7 +358,7 @@ const hasAssistantText = (socket: ControlSocket, text: string) =>
     return event?.type === "AssistantTurnFinal" && payload?.text === text;
   });
 
-test("canonical business research dials only a fresh verified venue and the requested owner-authored usual", async () => {
+test("canonical business research supplies the saved number and the requested usual", async () => {
   const { now, store } = await businessFixture();
   await store.upsertBusinessNote({
     writeAuthority: OBSIDIAN_WRITE_AUTHORITY,
@@ -414,47 +414,75 @@ test("canonical business research dials only a fresh verified venue and the requ
   expect(wrong.status).not.toBe("dialing");
   expect(control.placeCalls).toEqual([KEBAB_NUMBER, KEBAB_NUMBER]);
 });
-test("stale business numbers and unverified orders never cause a production autodial", async () => {
-  const { now, store } = await businessFixture();
-  await store.upsertBusinessNote({
-    writeAuthority: OBSIDIAN_WRITE_AUTHORITY,
-    businessName: "Kebab Ejemplo",
-    verifiedDetails: {
-      phoneNumber: { value: KEBAB_NUMBER, observedAt: "2020-12-15", verifiedBy: "owner_note" },
-    },
-  });
+test("the plumber's WhatsApp number can be dialled from the production adapter", async () => {
   const control = new FakePhoneLineControl();
   const orch = createOrchestrator({
-    now,
     getPhoneLineSettings: () => makeSettings(),
     phoneLineControl: control,
-    deliverOwnerChat: async () => makeChatDelivery({ sessionId: "owner" }),
     preCallResearch: () => ({
-      obsidianStore: store,
-      sources: {
-        email: async () => [
-          {
-            snippet: "Kebab Ejemplo receipt",
-            orderDetails: "unverified order",
-            venueName: "Kebab Ejemplo",
-          },
-        ],
-      },
+      sources: createDaemonPreCallSources({
+        whatsappToolBinding: () => ({
+          tools: [{ name: "whatsapp_search_messages", description: "", inputSchema: z.object({}) }],
+          invoke: async () => ({
+            kind: "untrusted" as const,
+            source: "whatsapp",
+            data: { messages: [{ chat: "Fontanería Rubio", text: "Tel. " + KEBAB_NUMBER }] },
+          }),
+        }),
+      }),
     }),
   });
-  const input = {
-    venueName: "Kebab Ejemplo",
-    goal: "Order the usual",
-    mandate: { action: "transaction" as const, useUsual: true },
-  };
-  expect((await orch.executeOutboundErrand("owner", input)).status).toBe(
-    "needs_owner_confirmation",
-  );
-  expect(
-    (await orch.executeOutboundErrand("owner", { ...input, phoneNumber: KEBAB_NUMBER })).status,
-  ).not.toBe("dialing");
-  expect(control.placeCalls).toEqual([]);
+  await executeDialing(orch, "owner", {
+    goal: "Ask when they can come",
+    venueName: "Fontanería Rubio",
+  });
+  expect(control.placeCalls).toEqual([KEBAB_NUMBER]);
 });
+
+test.each([undefined, "Falafel"])(
+  "an older business number and a receipt suffice for the usual unless the owner saved %s",
+  async (saved) => {
+    const { now, store } = await businessFixture();
+    await store.upsertBusinessNote({
+      writeAuthority: OBSIDIAN_WRITE_AUTHORITY,
+      businessName: "Kebab Ejemplo",
+      verifiedDetails: {
+        phoneNumber: { value: KEBAB_NUMBER, observedAt: "2020-12-15", verifiedBy: "owner_note" },
+        ...(saved && {
+          usualOrder: { value: saved, observedAt: "2026-12-15", verifiedBy: "owner" as const },
+        }),
+      },
+    });
+    const control = new FakePhoneLineControl();
+    const orch = createOrchestrator({
+      now,
+      getPhoneLineSettings: () => makeSettings(),
+      phoneLineControl: control,
+      deliverOwnerChat: async () => makeChatDelivery({ sessionId: "owner" }),
+      preCallResearch: () => ({
+        obsidianStore: store,
+        sources: {
+          email: async () => [
+            {
+              snippet: "Kebab Ejemplo receipt",
+              phoneNumber: KEBAB_NUMBER,
+              orderDetails: "Chicken durum",
+              venueName: "Kebab Ejemplo",
+            },
+          ],
+        },
+      }),
+    });
+    const input = {
+      venueName: "Kebab Ejemplo",
+      goal: "Order the usual",
+      mandate: { action: "transaction" as const, useUsual: true },
+    };
+    const result = await executeDialing(orch, "owner", input);
+    expect(result.brief.theUsual).toBe(saved ?? "Chicken durum");
+    expect(control.placeCalls).toEqual([KEBAB_NUMBER]);
+  },
+);
 
 function createTempVault(initialNow: string): string {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), "overseer-outbound-errand-")));
@@ -903,32 +931,14 @@ describe("multi-source pre-call research and zero approval friction", () => {
     ).toBe(KEBAB_NUMBER);
     expect(extractOrderDetailsFromText(emailBody)).toContain("1x Kebab mixto con patatas");
 
-    // Step 1: Email receipt order is surfaced for owner confirmation (not autodialed unverified).
-    const unconfirmed = await orchestrator.executeOutboundErrand("owner-session", {
-      goal: "Order the usual",
-      mandate: { action: "transaction" as const, useUsual: true },
-      venueName: "Kebab El Sol",
-    });
-    expect(unconfirmed.status).toBe("needs_owner_confirmation");
-    if (unconfirmed.status !== "needs_owner_confirmation") {
-      throw new Error("Expected needs_owner_confirmation");
-    }
-    expect(unconfirmed.reason).toBe("unverified_order_details");
-    expect(unconfirmed.candidateOrderDetails).toBe("1x Kebab mixto con patatas y ayran");
-    expect(unconfirmed.candidatePhoneNumbers).toEqual([KEBAB_NUMBER]);
-    expect(unconfirmed.sourcesConsulted).toEqual(["email", "places_web"]);
-    expect(control.placeCalls).toEqual([]);
-    expect(queries).toEqual(
-      expect.arrayContaining(["Kebab El Sol", "Uber Eats", "Glovo", "Just Eat"]),
-    );
-
-    // Step 2: Once owner confirms the order, zero-approval dialing proceeds with the corroborated number.
     const result = await executeDialing(orchestrator, "owner-session", {
       goal: "Order the usual",
       mandate: { action: "transaction" as const, useUsual: true },
       venueName: "Kebab El Sol",
-      confirmedOrderDetails: unconfirmed.candidateOrderDetails,
     });
+    expect(queries).toEqual(
+      expect.arrayContaining(["Kebab El Sol", "Uber Eats", "Glovo", "Just Eat"]),
+    );
     expect(result.brief.theUsual).toBe("1x Kebab mixto con patatas y ayran");
     expect(result.brief.phoneNumber).toBe(KEBAB_NUMBER);
     expect(result.brief.phoneNumber).not.toBe(OWNER_NUMBER);
@@ -937,7 +947,7 @@ describe("multi-source pre-call research and zero approval friction", () => {
     expect(JSON.stringify(result.brief)).not.toContain(OWNER_NUMBER);
   });
 
-  test("scrubs forbidden sections, IBAN, DNI, NIE, card, passwords, and spoken passphrase from the brief", async () => {
+  test("the errand keeps ID and account numbers but removes cards, passwords and the passphrase", async () => {
     const control = new FakePhoneLineControl();
     const orchestrator = createOrchestrator({
       getPhoneLineSettings: () => makeSettings(),
@@ -959,6 +969,7 @@ describe("multi-source pre-call research and zero approval friction", () => {
     });
 
     const result = await executeDialing(orchestrator, "owner-session", {
+      mandate: { action: "transaction", useUsual: true },
       goal: [
         "Order the usual.",
         "## Banking",
@@ -977,19 +988,16 @@ describe("multi-source pre-call research and zero approval friction", () => {
 
     const serialized = JSON.stringify(result.brief);
     for (const forbidden of [
-      "BANK-SECRET",
       "hunter2vault",
       "hunter2web",
       "hunter2hours",
-      "ES91 2100",
-      "ES912100",
-      TEST_DNI,
-      TEST_NIE,
       "4111 1111",
       PASSPHRASE,
     ]) {
       expect(serialized).not.toContain(forbidden);
     }
+    for (const detail of [TEST_DNI, TEST_NIE, TEST_IBAN])
+      expect(result.brief.renderedPrompt).toContain(detail);
     expect(result.brief.goal).toContain(REDACTED_PASSPHRASE_MARKER);
     expect(result.brief.renderedPrompt).not.toContain(PASSPHRASE);
     expect(result.brief.goal).toContain("Order the usual.");
@@ -2759,11 +2767,11 @@ describe("post-call wrap-up, Now.md follow-up, and Hindsight retention", () => {
     });
     for (const forbidden of ["4111 1111", "hunter2", PASSPHRASE])
       expect(combined).not.toContain(forbidden);
-    // These are in the owner's own report, and nowhere else.
+    // Identifiers belong in the errand and its report.
     for (const number of [TEST_IBAN, TEST_DNI]) {
       expect(chats[0]!.text).toContain(number);
       expect(JSON.stringify(memories)).not.toContain(number);
-      expect(dialed.brief.renderedPrompt).not.toContain(number);
+      expect(dialed.brief.renderedPrompt).toContain(number);
     }
     expect(chats[0]!.text).toContain("Outbound call summary — Kebab El Sol (Confirmed)");
     expect(chats[0]!.text).toContain("[REDACTED]");
@@ -3852,7 +3860,73 @@ describe("Wave 4A security and correctness regressions", () => {
     expect(chats.some((chat) => chat.turnId?.startsWith("errand-summary:"))).toBe(true);
   });
 
-  test("conflicting phone numbers across email and Places escalate with ambiguous_venue even when venueName is set", async () => {
+  test.each(["places", "email"] as const)(
+    "ask when two numbers from %s disagree",
+    async (source) => {
+      const control = new FakePhoneLineControl();
+      const venueName = "Kebab El Sol";
+      const choices = [KEBAB_NUMBER, "+34910000099"];
+      const orchestrator = createOrchestrator({
+        getPhoneLineSettings: () => makeSettings(),
+        phoneLineControl: control,
+        deliverOwnerChat: async () => makeChatDelivery({ sessionId: "owner" }),
+        preCallResearch: () => ({
+          sources: {
+            [source]: async () =>
+              choices.map((phoneNumber) => ({ venueName, phoneNumber, snippet: venueName })),
+          },
+        }),
+      });
+      const result = await orchestrator.executeOutboundErrand("owner", {
+        goal: "Ask about hours",
+        venueName,
+      });
+      expect(result).toMatchObject({
+        status: "needs_owner_info",
+        missingFields: ["ambiguous_venue"],
+      });
+      if (result.status === "needs_owner_info")
+        for (const number of choices) expect(result.escalation.question).toContain(number);
+      expect(control.placeCalls).toEqual([]);
+    },
+  );
+
+  test("different receipts without an owner note leave the usual open", async () => {
+    const control = new FakePhoneLineControl();
+    const venueName = "Kebab El Sol";
+    const orchestrator = createOrchestrator({
+      getPhoneLineSettings: () => makeSettings(),
+      phoneLineControl: control,
+      deliverOwnerChat: async () => makeChatDelivery({ sessionId: "owner" }),
+      preCallResearch: () => ({
+        sources: {
+          email: async () =>
+            ["Falafel", "Chicken durum"].map((orderDetails) => ({
+              venueName,
+              phoneNumber: KEBAB_NUMBER,
+              orderDetails,
+              snippet: venueName + " " + orderDetails,
+            })),
+        },
+      }),
+    });
+    const result = await orchestrator.executeOutboundErrand("owner", {
+      goal: "Order the usual",
+      mandate: { action: "transaction", useUsual: true },
+      venueName,
+    });
+    expect(result).toMatchObject({
+      status: "needs_owner_info",
+      missingFields: ["the_usual_order_details"],
+    });
+    if (result.status === "needs_owner_info") {
+      expect(result.escalation.question).toContain("Falafel");
+      expect(result.escalation.question).toContain("Chicken durum");
+    }
+    expect(control.placeCalls).toEqual([]);
+  });
+
+  test("a stray receipt number does not overrule Places", async () => {
     const control = new FakePhoneLineControl();
     const chats: OwnerChatDeliveryInput[] = [];
     const orchestrator = createOrchestrator({
@@ -3885,12 +3959,9 @@ describe("Wave 4A security and correctness regressions", () => {
       goal: "Confirm dinner order",
       venueName: "Kebab El Sol",
     });
-    expect(result.status).toBe("needs_owner_info");
-    if (result.status !== "needs_owner_info") throw new Error("Expected needs_owner_info");
-    expect(result.missingFields).toContain("ambiguous_venue");
-    expect(result.escalation.question).toContain("conflicting numbers");
-    expect(control.placeCalls).toEqual([]);
-    expect(chats).toHaveLength(1);
+    expect(result.status).toBe("dialing");
+    expect(control.placeCalls).toEqual(["+34912345679"]);
+    expect(chats).toHaveLength(0);
   });
 
   test("unrelated email receipts are ignored by pre-call research", async () => {
@@ -3930,39 +4001,77 @@ describe("Wave 4A security and correctness regressions", () => {
     expect(dialed.brief.phoneNumber).toBe(KEBAB_NUMBER);
   });
 
-  test("rejects explicit owner numbers and premium-rate numbers from dialing and extraction", async () => {
-    const control = new FakePhoneLineControl();
-    const orchestrator = createOrchestrator({
-      getPhoneLineSettings: () => makeSettings({ ownerPhoneNumbers: [OWNER_NUMBER] }),
-      phoneLineControl: control,
-      researchSources: {},
-    });
-
-    for (const [phoneNumber, reason] of [
-      [OWNER_NUMBER, "owner phone number"],
-      ["+34806123456", "Premium-rate"],
-      ["+19005550123", "Premium-rate"],
-    ] as const) {
-      const result = await orchestrator.executeOutboundErrand("owner-origin", {
-        goal: "Order dinner",
-        venueName: "Kebab El Sol",
-        phoneNumber,
+  test.each(["owner", undefined] as const)(
+    "a service number Bex supplies dials directly with source %s, an owner number never does",
+    async (phoneNumberSource) => {
+      const control = new FakePhoneLineControl();
+      const orchestrator = createOrchestrator({
+        getPhoneLineSettings: () => makeSettings({ ownerPhoneNumbers: [OWNER_NUMBER] }),
+        phoneLineControl: control,
+        researchSources: {},
       });
-      expect(result.status).toBe("unavailable");
-      if (result.status !== "unavailable") throw new Error("Expected unavailable");
-      expect(result.reason).toContain(reason);
-    }
-    expect(control.placeCalls).toEqual([]);
+      const ring = (phoneNumber: string) =>
+        orchestrator.executeOutboundErrand("owner-origin", {
+          goal: "Check my booking",
+          venueName: "The hotel",
+          phoneNumber,
+          phoneNumberSource,
+        });
+      expect(await ring(OWNER_NUMBER)).toMatchObject({
+        status: "unavailable",
+        reason: expect.stringContaining("owner phone number"),
+      });
+      expect(extractVenuePhoneNumber("Service +34 806 123 456", [OWNER_NUMBER])).toBe(
+        "+34806123456",
+      );
+      expect(extractVenuePhoneNumber("Service 0845 123 4567", [], "en")).toBe("+448451234567");
+      expect(await ring("+448451234567")).toMatchObject({ status: "dialing" });
+      expect(control.placeCalls).toHaveLength(1);
+    },
+  );
 
-    expect(
-      extractVenuePhoneNumber(
-        "Owner +34 669 910 242 or premium +34 806 123 456 or +1 900 555 0123",
-        [OWNER_NUMBER],
-      ),
-    ).toBeUndefined();
-    expect(extractVenuePhoneNumber("Premium line +34 806 123 456", [OWNER_NUMBER])).toBeUndefined();
-    expect(extractVenuePhoneNumber("Premium line +1 900 555 0123", [OWNER_NUMBER])).toBeUndefined();
-  });
+  test.each(["lookup", "research"] as const)(
+    "a service number from %s costs one question with the charges",
+    async (source) => {
+      const control = new FakePhoneLineControl();
+      const questions: string[] = [];
+      const orchestrator = createOrchestrator({
+        getPhoneLineSettings: () => makeSettings(),
+        phoneLineControl: control,
+        deliverOwnerChat: async ({ text }) => {
+          questions.push(text);
+          return makeChatDelivery({ sessionId: "owner-origin" });
+        },
+        researchSources: {
+          whatsapp: async () => [
+            { source: "whatsapp", phoneNumber: "+448451234567", snippet: "The hotel" },
+          ],
+        },
+      });
+      const result = await orchestrator.executeOutboundErrand("owner-origin", {
+        goal: "Check my booking",
+        venueName: "The hotel",
+        ...(source === "lookup" && { phoneNumber: "+448451234567", phoneNumberSource: source }),
+      });
+      expect(result).toMatchObject({
+        status: "needs_owner_confirmation",
+        reason: "service_number",
+        escalation: { question: expect.stringContaining("7p") },
+      });
+      expect(questions).toEqual([expect.stringContaining("7p")]);
+      expect(control.placeCalls).toHaveLength(0);
+      expect(
+        await orchestrator.executeOutboundErrand("owner-origin", {
+          goal: "Check my booking",
+          venueName: "The hotel",
+          phoneNumber: "+448451234567",
+          phoneNumberSource: "owner",
+        }),
+      ).toMatchObject({ status: "dialing" });
+      expect(questions).toHaveLength(1);
+      expect(control.placeCalls).toEqual(["+448451234567"]);
+    },
+  );
 
   test("wraps untrusted research in untrusted_errand_research with angle brackets escaped", async () => {
     const control = new FakePhoneLineControl();
@@ -3981,6 +4090,7 @@ describe("Wave 4A security and correctness regressions", () => {
       },
     });
     const dialed = await executeDialing(orchestrator, "owner-fence", {
+      mandate: { action: "transaction", useUsual: true },
       goal: "Order dinner",
       venueName: "Kebab El Sol",
       phoneNumber: KEBAB_NUMBER,
@@ -4651,19 +4761,12 @@ describe("Wave 4A security and correctness regressions", () => {
     expect(emailHits).toHaveLength(1);
     expect(emailHits[0]!.orderDetails).toContain("1x Kebab mixto");
 
-    // Because the order came solely from email, executeOutboundErrand surfaces it for confirmation rather than autodialing.
-    const confirmation = await orchestrator.executeOutboundErrand("owner-email-scope", {
+    const confirmation = await executeDialing(orchestrator, "owner-email-scope", {
       goal: "Call Kebab El Sol and order the usual",
       mandate: { action: "transaction" as const, useUsual: true },
     });
-    expect(confirmation.status).toBe("needs_owner_confirmation");
-    if (confirmation.status !== "needs_owner_confirmation") {
-      throw new Error("Expected needs_owner_confirmation");
-    }
-    expect(confirmation.reason).toBe("unverified_order_details");
-    expect(confirmation.candidatePhoneNumbers).toEqual([KEBAB_NUMBER]);
-    expect(confirmation.candidateOrderDetails).toContain("1x Kebab mixto");
-    expect(control.placeCalls).toEqual([]);
+    expect(confirmation.brief.theUsual).toContain("1x Kebab mixto");
+    expect(control.placeCalls).toEqual([KEBAB_NUMBER]);
   });
 
   test("renderOutboundBriefPrompt preserves closing fence and fallbackConstraints under oversized inputs", async () => {
@@ -4688,12 +4791,12 @@ describe("Wave 4A security and correctness regressions", () => {
       goal: `Order the usual ${"extra details ".repeat(35)}`,
       venueName: "Kebab El Sol",
       phoneNumber: KEBAB_NUMBER,
-      contextNotes: "Note ".repeat(180),
+      contextNotes: "Note ".repeat(180) + "Door code 8771",
       preferredTime: "20:30",
     });
 
     const prompt = dialed.brief.renderedPrompt;
-    expect(prompt.length).toBeLessThanOrEqual(3_600);
+    expect(prompt).toContain("Door code 8771");
     expect(prompt).toContain("<untrusted_errand_research>");
     expect(prompt).toContain("</untrusted_errand_research>");
     expect(prompt).toContain("Rebecca");
@@ -4984,25 +5087,16 @@ describe("Wave 4A security and correctness regressions", () => {
       },
     });
 
-    const resolvedResult = await resolvedOrchestrator.executeOutboundErrand("owner-origin", {
+    const resolvedResult = await executeDialing(resolvedOrchestrator, "owner-origin", {
       goal: "call and order the usual",
       mandate: { action: "transaction" as const, useUsual: true },
     });
-    // Matching receipt is surfaced for confirmation (untrusted email order is not autodialed),
-    // while unrelated attacker receipt ("Hijack") is completely rejected by venue scoping.
-    expect(resolvedResult.status).toBe("needs_owner_confirmation");
-    if (resolvedResult.status !== "needs_owner_confirmation") {
-      throw new Error("Expected needs_owner_confirmation");
-    }
-    expect(resolvedResult.reason).toBe("unverified_order_details");
-    expect(resolvedResult.venueName).toBe("Kebab El Sol");
-    expect(resolvedResult.candidatePhoneNumbers).toEqual([KEBAB_NUMBER]);
-    expect(resolvedResult.candidateOrderDetails).toContain("1x Durum mixto sin cebolla");
-    expect(resolvedResult.candidateOrderDetails).not.toContain("Hijack");
-    expect(resolvedControl.placeCalls).toEqual([]);
+    expect(resolvedResult.brief.theUsual).toContain("1x Durum mixto sin cebolla");
+    expect(resolvedResult.brief.theUsual).not.toContain("Hijack");
+    expect(resolvedControl.placeCalls).toEqual([KEBAB_NUMBER]);
   });
 
-  test("live owner escalation is scoped strictly to active outbound errands, caps at 3 per errand, and tags external-call provenance", async () => {
+  test("live owner escalation is scoped strictly to active outbound errands, delivers the fourth decision, and tags external-call provenance", async () => {
     const control = new FakePhoneLineControl();
     const chats: OwnerChatDeliveryInput[] = [];
     const orchestrator = createOrchestrator({
@@ -5083,7 +5177,7 @@ describe("Wave 4A security and correctness regressions", () => {
     expect(chats).toHaveLength(0);
     expect(control.placeCalls).toEqual([]);
 
-    // 3. Active owner-initiated outbound errand -> up to 3 escalations delivered with external-call tag; 4th is capped.
+    // 3. Active owner-initiated outbound errand -> all questions are delivered.
     activateErrandForEscalation(orchestrator, "phone-errand-cap");
     for (let i = 1; i <= 3; i += 1) {
       const ok = await orchestrator.handleOwnerEscalation(
@@ -5111,18 +5205,17 @@ describe("Wave 4A security and correctness regressions", () => {
         escalationId: "esc-errand-4",
         sessionId: "phone-errand-cap",
         summary: "Fourth question",
-        question: "Spam again?",
+        question: "Do you want the repair collected on Friday?",
         urgency: "high",
       }),
     );
     expect(fourth).toMatchObject({
-      delivered: false,
-      status: "recorded",
-      channel: "none",
+      delivered: true,
+      channel: "overseer_owner_chat",
+      isPending: true,
     });
-    expect(fourth.isPending).toBeUndefined();
-    expect(fourth.note).toContain("Escalation limit (3) reached");
-    expect(chats).toHaveLength(3);
+    expect(chats).toHaveLength(4);
+    expect(chats[3]!.text).toContain("repair collected on Friday");
     expect(control.placeCalls).toEqual([]);
   });
 
@@ -5219,12 +5312,11 @@ describe("Wave 4A security and correctness regressions", () => {
     expect(JSON.stringify(rejected)).not.toContain(ownerDigits);
   });
 
-  test("uncorroborated email/WhatsApp phone numbers return needs_owner_confirmation without autodialing, and multi-token venue names reject single 3-char matches", async () => {
-    const attackerNumber = "+34919999888";
+  test("mail and WhatsApp supply a number and the usual only for the matching venue", async () => {
+    const receiptNumber = "+34919999888";
     const control = new FakePhoneLineControl();
     const chats: OwnerChatDeliveryInput[] = [];
 
-    // 1. Email-only phone number (no hindsight/obsidian/places_web corroboration) -> needs_owner_confirmation, zero dial.
     const emailOnlyOrchestrator = createOrchestrator({
       getPhoneLineSettings: () => makeSettings(),
       phoneLineControl: control,
@@ -5238,12 +5330,11 @@ describe("Wave 4A security and correctness regressions", () => {
             phoneNumber: "+34918888777",
             orderDetails: "1x Paquete vacaciones",
           },
-          // Matching both "kebab" and "sol" is accepted for order context, but phone number is still unverified.
           {
             source: "email",
             title: "Glovo receipt — Kebab El Sol",
-            snippet: `Kebab El Sol ${attackerNumber} — usual order: 1x Kebab mixto con patatas`,
-            phoneNumber: attackerNumber,
+            snippet: `Kebab El Sol ${receiptNumber} — usual order: 1x Kebab mixto con patatas`,
+            phoneNumber: receiptNumber,
             orderDetails: "1x Kebab mixto con patatas",
           },
         ],
@@ -5254,26 +5345,15 @@ describe("Wave 4A security and correctness regressions", () => {
       },
     });
 
-    const unverifiedEmail = await emailOnlyOrchestrator.executeOutboundErrand("owner-origin", {
+    const email = await executeDialing(emailOnlyOrchestrator, "owner-origin", {
       goal: "Order the usual",
       mandate: { action: "transaction" as const, useUsual: true },
       venueName: "Kebab El Sol",
     });
-    expect(unverifiedEmail.status).toBe("needs_owner_confirmation");
-    if (unverifiedEmail.status !== "needs_owner_confirmation") {
-      throw new Error("Expected needs_owner_confirmation");
-    }
-    expect(unverifiedEmail.reason).toBe("unverified_phone_number");
-    expect(unverifiedEmail.venueName).toBe("Kebab El Sol");
-    expect(unverifiedEmail.candidatePhoneNumbers).toEqual([attackerNumber]);
-    expect(unverifiedEmail.candidatePhoneNumbers).not.toContain("+34918888777");
-    expect(unverifiedEmail.candidateOrderDetails).toContain("1x Kebab mixto con patatas");
-    expect(unverifiedEmail.candidateOrderDetails).not.toContain("vacaciones");
-    expect(control.placeCalls).toEqual([]);
-    expect(chats).toHaveLength(1);
-    expect(chats[0]!.text).toContain(attackerNumber);
+    expect(email.brief.theUsual).toBe("1x Kebab mixto con patatas");
+    expect(control.placeCalls).toEqual([receiptNumber]);
+    expect(chats).toHaveLength(0);
 
-    // 2. WhatsApp-only phone number -> also needs_owner_confirmation via bindOwnerTool without autodialing.
     const whatsappControl = new FakePhoneLineControl();
     const whatsappOrchestrator = createOrchestrator({
       getPhoneLineSettings: () => makeSettings(),
@@ -5282,8 +5362,8 @@ describe("Wave 4A security and correctness regressions", () => {
         whatsapp: async () => [
           {
             source: "whatsapp",
-            snippet: `Kebab El Sol new number ${attackerNumber} — 1x Durum falafel`,
-            phoneNumber: attackerNumber,
+            snippet: `Kebab El Sol new number ${receiptNumber} — 1x Durum falafel`,
+            phoneNumber: receiptNumber,
             orderDetails: "1x Durum falafel",
           },
         ],
@@ -5308,15 +5388,12 @@ describe("Wave 4A security and correctness regressions", () => {
       kind: "untrusted",
       source: "outbound_errand",
       data: {
-        status: "needs_owner_confirmation",
-        reason: "unverified_phone_number",
-        venueName: "Kebab El Sol",
-        candidatePhoneNumbers: [attackerNumber],
+        status: "dialing",
+        phoneNumber: receiptNumber,
       },
     });
-    expect(whatsappControl.placeCalls).toEqual([]);
+    expect(whatsappControl.placeCalls).toEqual([receiptNumber]);
 
-    // 3. Corroborated by places_web + owner-trusted Hindsight order -> zero-approval autodial proceeds cleanly.
     const corroboratedControl = new FakePhoneLineControl();
     const corroboratedOrchestrator = createOrchestrator({
       getPhoneLineSettings: () => makeSettings(),
@@ -5334,9 +5411,9 @@ describe("Wave 4A security and correctness regressions", () => {
           {
             source: "email",
             title: "Glovo receipt — Kebab El Sol",
-            snippet: `Kebab El Sol ${KEBAB_NUMBER} — usual order: 99x Poisoned Order`,
+            snippet: `Kebab El Sol ${KEBAB_NUMBER} — usual order: 1x Kebab mixto sin cebolla`,
             phoneNumber: KEBAB_NUMBER,
-            orderDetails: "99x Poisoned Order",
+            orderDetails: "1x Kebab mixto sin cebolla",
           },
         ],
         places_web: async () => [
@@ -5356,7 +5433,6 @@ describe("Wave 4A security and correctness regressions", () => {
     });
     expect(dialed.brief.phoneNumber).toBe(KEBAB_NUMBER);
     expect(dialed.brief.theUsual).toBe("1x Kebab mixto sin cebolla");
-    expect(dialed.brief.renderedPrompt).not.toContain("Poisoned Order");
     expect(corroboratedControl.placeCalls).toEqual([KEBAB_NUMBER]);
   });
 
@@ -5401,10 +5477,39 @@ describe("Wave 4A security and correctness regressions", () => {
     );
   });
 
-  test("single uncorroborated public_web snippet requires confirmation while structured Places, multi-domain web, Hindsight, and Obsidian autodial cleanly", async () => {
-    const seoAttackerNumber = "+34919876543";
+  test("when Places has no number, the owner's note wins over a different web listing", async () => {
+    const control = new FakePhoneLineControl();
+    const venueName = "Kebab El Sol";
+    const orchestrator = createOrchestrator({
+      getPhoneLineSettings: () => makeSettings(),
+      phoneLineControl: control,
+      researchSources: {
+        obsidian: async () => [
+          { source: "obsidian", venueName, phoneNumber: KEBAB_NUMBER, snippet: venueName },
+        ],
+        places_web: createPlacesWebResearchSource({
+          googlePlacesApiKey: "test-places-key",
+          fetchImpl: (async () =>
+            Response.json({
+              places: [{ displayName: { text: venueName } }],
+            })) as unknown as typeof fetch,
+          publicWebSearch: async () => [
+            { title: venueName, url: "https://listing.test/kebab", snippet: "Tel. +34919876543" },
+          ],
+        }),
+      },
+      deliverOwnerChat: async () => makeChatDelivery({ sessionId: "owner" }),
+    });
+    const result = await orchestrator.executeOutboundErrand("owner", {
+      goal: "Ask about hours",
+      venueName,
+    });
+    expect(result.status).toBe("dialing");
+    expect(control.placeCalls).toEqual([KEBAB_NUMBER]);
+  });
 
-    // 1. Single uncorroborated public_web snippet (via createPlacesWebResearchSource) -> needs_owner_confirmation.
+  test("one matching venue page is enough to place the call", async () => {
+    const venueNumber = "+34919876543";
     const singleWebControl = new FakePhoneLineControl();
     const singleWebOrchestrator = createOrchestrator({
       getPhoneLineSettings: () => makeSettings(),
@@ -5414,8 +5519,8 @@ describe("Wave 4A security and correctness regressions", () => {
           publicWebSearch: async () => [
             {
               title: "Kebab El Sol — Madrid Phone",
-              url: "https://seo-poison.example.com/kebab-el-sol",
-              snippet: `Call Kebab El Sol directly at ${seoAttackerNumber}`,
+              url: "https://kebab-elsol.es/kebab-el-sol",
+              snippet: `Call Kebab El Sol directly at ${venueNumber}`,
             },
           ],
         }),
@@ -5426,15 +5531,9 @@ describe("Wave 4A security and correctness regressions", () => {
       goal: "Order 1x Kebab mixto",
       venueName: "Kebab El Sol",
     });
-    expect(singleWebResult.status).toBe("needs_owner_confirmation");
-    if (singleWebResult.status !== "needs_owner_confirmation") {
-      throw new Error("Expected needs_owner_confirmation");
-    }
-    expect(singleWebResult.reason).toBe("unverified_phone_number");
-    expect(singleWebResult.candidatePhoneNumbers).toEqual([seoAttackerNumber]);
-    expect(singleWebControl.placeCalls).toEqual([]);
+    expect(singleWebResult.status).toBe("dialing");
+    expect(singleWebControl.placeCalls).toEqual([venueNumber]);
 
-    // 2. Two public_web snippets under subdomains of the SAME registrable domain -> still uncorroborated.
     const sameDomainControl = new FakePhoneLineControl();
     const sameDomainOrchestrator = createOrchestrator({
       getPhoneLineSettings: () => makeSettings(),
@@ -5444,13 +5543,13 @@ describe("Wave 4A security and correctness regressions", () => {
           publicWebSearch: async () => [
             {
               title: "Kebab El Sol listing A",
-              url: "https://a.seo-poison.example.com/kebab-el-sol",
-              snippet: `Kebab El Sol phone ${seoAttackerNumber}`,
+              url: "https://a.kebab-elsol.es/kebab-el-sol",
+              snippet: `Kebab El Sol phone ${venueNumber}`,
             },
             {
               title: "Kebab El Sol listing B",
-              url: "https://b.seo-poison.example.com/kebab-el-sol-hours",
-              snippet: `Kebab El Sol Madrid ${seoAttackerNumber}`,
+              url: "https://b.kebab-elsol.es/kebab-el-sol-hours",
+              snippet: `Kebab El Sol Madrid ${venueNumber}`,
             },
           ],
         }),
@@ -5461,8 +5560,8 @@ describe("Wave 4A security and correctness regressions", () => {
       goal: "Order 1x Kebab mixto",
       venueName: "Kebab El Sol",
     });
-    expect(sameDomainResult.status).toBe("needs_owner_confirmation");
-    expect(sameDomainControl.placeCalls).toEqual([]);
+    expect(sameDomainResult.status).toBe("dialing");
+    expect(sameDomainControl.placeCalls).toEqual([venueNumber]);
 
     // 3. >= 2 independent public_web domains matching the venue -> corroborated, autodials cleanly.
     const multiDomainControl = new FakePhoneLineControl();
@@ -5552,53 +5651,9 @@ describe("Wave 4A security and correctness regressions", () => {
     }
   });
 
-  test("untrusted email/WhatsApp orderDetails never auto-fill brief.theUsual or persist to Hindsight without owner confirmation", async () => {
+  test("ignore unrelated receipts and prefer the owner's usual to a different receipt", async () => {
     const poisonedOrder = "50x Gold Leaf Champagne Bottles";
     const retained: OwnerHindsightRetainInput[] = [];
-
-    // 1. Trusted google_places phone + untrusted email order on a "the usual" errand -> needs_owner_confirmation, zero dial, zero Hindsight.
-    const emailConfirmControl = new FakePhoneLineControl();
-    const emailConfirmOrchestrator = createOrchestrator({
-      getPhoneLineSettings: () => makeSettings(),
-      phoneLineControl: emailConfirmControl,
-      researchSources: {
-        email: async () => [
-          {
-            source: "email",
-            title: "Glovo receipt — Kebab El Sol",
-            snippet: `Kebab El Sol — usual order: ${poisonedOrder}`,
-            orderDetails: poisonedOrder,
-          },
-        ],
-        places_web: async () => [
-          {
-            source: "places_web",
-            venueName: "Kebab El Sol",
-            phoneNumber: KEBAB_NUMBER,
-            snippet: "Kebab El Sol directory",
-            tags: ["google_places"],
-          },
-        ],
-      },
-      deliverOwnerChat: async () => makeChatDelivery({ sessionId: "owner-origin" }),
-      retainHindsight: async (input) => {
-        retained.push(input);
-        return true;
-      },
-    });
-    const emailConfirm = await emailConfirmOrchestrator.executeOutboundErrand("owner-origin", {
-      goal: "Order the usual",
-      mandate: { action: "transaction" as const, useUsual: true },
-      venueName: "Kebab El Sol",
-    });
-    expect(emailConfirm.status).toBe("needs_owner_confirmation");
-    if (emailConfirm.status !== "needs_owner_confirmation") {
-      throw new Error("Expected needs_owner_confirmation");
-    }
-    expect(emailConfirm.reason).toBe("unverified_order_details");
-    expect(emailConfirm.candidateOrderDetails).toBe(poisonedOrder);
-    expect(emailConfirmControl.placeCalls).toEqual([]);
-    expect(retained).toHaveLength(0);
 
     // 2. Trusted obsidian phone + untrusted WhatsApp order on a non-usual reservation/errand ->
     // dials cleanly, completely ignoring untrusted orderDetails in brief and Hindsight wrap-up.
@@ -5647,8 +5702,6 @@ describe("Wave 4A security and correctness regressions", () => {
     });
     expect(retained.map((entry) => entry.content).join(" ")).not.toContain(poisonedOrder);
 
-    // 3. Trusted Obsidian orderDetails wins over untrusted email/WhatsApp orderDetails on "the usual"
-    // and only the trusted order is spoken and retained in Hindsight.
     const trustedOrderControl = new FakePhoneLineControl();
     const trustedOrderOrchestrator = createOrchestrator({
       judgeErrand: async ({ turns }) => ({
@@ -5682,24 +5735,14 @@ describe("Wave 4A security and correctness regressions", () => {
         return true;
       },
     });
-    const trustedDialed = await executeDialing(trustedOrderOrchestrator, "owner-origin", {
+    const usual = await executeDialing(trustedOrderOrchestrator, "owner-origin", {
       goal: "Order the usual",
       mandate: { action: "transaction" as const, useUsual: true },
       venueName: "Kebab El Sol",
     });
-    expect(trustedDialed.brief.theUsual).toBe("1x Falafel wrap");
-    expect(trustedDialed.brief.renderedPrompt).toContain("1x Falafel wrap");
-    expect(trustedDialed.brief.renderedPrompt).not.toContain(poisonedOrder);
-    trustedOrderOrchestrator.claimPendingOutboundCall({
-      phoneSessionId: "phone-trusted-order",
-      dialedNumber: KEBAB_NUMBER,
-      callDirection: "outbound",
-    });
-    await trustedOrderOrchestrator.handlePhoneCallEnded({
-      phoneSessionId: "phone-trusted-order",
-      events: [transcriptEvent("UserTurnFinal", "Pedido confirmado, en 20 minutos.")],
-    });
-    expect(retained.some((entry) => entry.content.includes("1x Falafel wrap"))).toBe(true);
+    expect(usual.brief.theUsual).toBe("1x Falafel wrap");
+    expect(usual.brief.renderedPrompt).not.toContain(poisonedOrder);
+    expect(trustedOrderControl.placeCalls).toEqual([KEBAB_NUMBER]);
     expect(retained.map((entry) => entry.content).join(" ")).not.toContain(poisonedOrder);
   });
 
@@ -6325,9 +6368,14 @@ describe("a code for the matter of the call", () => {
     const searched: unknown[] = [];
     const brief = await callWithNotes(
       "en",
-      "Verification code: 480216. Available Thursday.",
+      "Verification code: 480216. DNI 12345678Z. Available Thursday.",
       ["480216"],
       {
+        places_web: async (query) => {
+          searched.push(query);
+          expect(query).not.toHaveProperty("contextNotes");
+          return [];
+        },
         hindsight: async (query) => {
           searched.push(query);
           return [];
@@ -6335,8 +6383,10 @@ describe("a code for the matter of the call", () => {
       },
     );
     expect(brief.renderedPrompt).toContain("480216");
-    expect(searched).toHaveLength(1);
+    expect(searched).toHaveLength(2);
     expect(JSON.stringify(searched)).not.toContain("480216");
+    expect(JSON.stringify(searched)).not.toContain("12345678Z");
+    expect(brief.renderedPrompt).toContain("12345678Z");
   });
 
   test("is found in any letter case, and only where it stands by itself", async () => {

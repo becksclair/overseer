@@ -114,7 +114,7 @@ test("the owner hears once what a caller wanted, in the chat and as they write n
 
   const [notice, ...others] = notices();
   expect(others).toEqual([]);
-  expect(notice).toContain(`Somebody called. The call came from ${NUMBER}, but nobody checked`);
+  expect(notice).toContain(`Somebody called. The call came from ${NUMBER}.`);
   expect(notice).toContain(MESSAGE);
 
   await hangUp();
@@ -140,9 +140,7 @@ test("an owner who reads Spanish reads in it who called, around the words of the
   await leaveMessage();
   await leaveMessage("Also ask about the fig tree.");
   const [first, second] = notices();
-  expect(first).toStartWith(
-    `Ha llamado alguien. La llamada venía del ${NUMBER}, pero nadie ha comprobado quién era. Fue el `,
-  );
+  expect(first).toStartWith(`Ha llamado alguien. La llamada venía del ${NUMBER}. Fue el `);
   expect(first).toContain(
     "Nadie se ha ocupado de ello. Lo que quería, según se anotó en la llamada:",
   );
@@ -591,7 +589,7 @@ test.each([
   const messages = await line.chat();
   expect(messages).toHaveLength(1);
   const [message] = messages;
-  expect(message).toContain(`Somebody called. The call came from ${NUMBER}, but nobody checked`);
+  expect(message).toContain(`Somebody called. The call came from ${NUMBER}.`);
   expect(message).toContain(
     work === "untouched" ? "Nobody has worked on it." : "stopped before it was finished.",
   );

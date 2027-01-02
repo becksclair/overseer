@@ -222,6 +222,9 @@ export const SILENT_OWNER_RULES: ReadonlyMap<string, SilentOwnerRule> = new Map<
   [removeAppointment.name, "free"],
   // On the owner's own screen, or in this conversation alone.
   [showInConversation.name, "free"],
+  ["create_picture", "free"],
+  ["edit_pictures", "free"],
+  ["picture_settings", "free"],
   [sceneHostTool.name, "free"],
   ["walk_to_place", "free"],
   ["open_map", "free"],

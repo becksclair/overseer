@@ -13,6 +13,7 @@ import type {
   AppointmentReading,
   EarlierEntryMatch,
 } from "./booking-reader.ts";
+import { PhoneContacts } from "./phone-contacts.ts";
 import { connect, enrollPhone, onCleanup, useBrainDaemon } from "./brain-driver-daemon.ts";
 import { isInCallersReport } from "./caller-messages.ts";
 import {
@@ -211,6 +212,24 @@ test("the owner gets what a caller wanted, with the conversation below it, and h
   expect(line.told()).toHaveLength(1);
 });
 
+test("a report names the contact saved for the caller's number", async () => {
+  const line = await phoneLine(readsAs(REPORT));
+  new PhoneContacts(line.ledger.database).accept("phone", {
+    state: "on",
+    revision: 1,
+    version: "one",
+    readAt: new Date().toISOString(),
+    contacts: [{ name: "Bottega dei Limoni", numbers: ["+39 055 0000001"] }],
+  });
+  const call = await line.ring();
+  await call.say(...SAID);
+  await call.hangUp();
+  await isReported(line);
+  const from = `${NUMBER} (Bottega dei Limoni)`;
+  expect(line.items()[0]?.title).toBe(`Call from ${from}`);
+  expect(line.told()[0]).toContain(from);
+});
+
 test("the owner reads the code that a caller gave, with the rest of the line", async () => {
   const said = "PIN = 4471. OTP = 480216, valido fino a giovedì.";
   const line = await phoneLine(readsAs(REPORT));
@@ -310,9 +329,8 @@ test("a call from the number of an open errand says so and settles nothing", asy
   await isReported(line);
   expect(line.items()[0]!.summary).toContain("The number belongs to Bottega dei Limoni");
   expect(line.items()[0]!.summary).toContain("Ask when the lamp is ready.");
-  // The conversation is also on the phone that carries the line.
-  expect(line.told()[0]).toContain("You are still waiting for an answer from this number.");
-  expect(line.told()[0]).not.toContain("when the lamp is ready");
+  expect(line.told()[0]).toContain("The number belongs to Bottega dei Limoni");
+  expect(line.told()[0]).toContain("Ask when the lamp is ready.");
   expect(line.ledger.phoneErrands.getErrand("lamp")).toEqual(errand);
   // Whatever the reader made of it, they wait for this one.
   expect(line.items()).toMatchObject([{ priority: "high" }]);
@@ -650,7 +668,8 @@ test.each([
       isUnconfirmed,
     );
     expect(line.told()[0]!.includes("the calendar has not confirmed it")).toBe(isUnconfirmed);
-    expect(line.told()[0]).not.toContain("Quebrada");
+    expect(line.told()[0]!.includes("Quebrada")).toBe(report!.summary.includes("Quebrada"));
+    expect(line.told()[0]).not.toContain("Nobody checked");
     // It alerts them, also if the call itself was unwanted.
     expect(report!.priority === "high").toBe(isTried);
     expect(phoneErrands.getErrand("repair")?.state).toBe("awaiting_venue_callback");

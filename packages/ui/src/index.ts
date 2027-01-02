@@ -178,3 +178,4 @@ export {
 } from "./history-panel.tsx";
 export { WorkerProfilesPanel, type WorkerProfilesApi } from "./worker-profiles.tsx";
 export { lastPersona, rememberPersona } from "./last-persona.ts";
+export { PicturesPanel, type PicturesApi } from "./pictures.tsx";

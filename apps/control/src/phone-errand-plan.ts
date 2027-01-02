@@ -77,12 +77,7 @@ export function phoneProgress(errand: PhoneErrandRecord) {
 }
 
 /** Update only the errand's status. The operator owns the plan's text and ordering. */
-export function projectPhoneProgress(
-  store: SessionPlanStore,
-  errand: PhoneErrandRecord,
-  /** The plan is shown on the phone that makes the calls, so it only points to the inbox. */
-  inboxOnly = false,
-) {
+export function projectPhoneProgress(store: SessionPlanStore, errand: PhoneErrandRecord) {
   const threadGeneration = errand.brief?.originatingGeneration;
   if (!threadGeneration || !errand.brief?.mandate || errand.brief.rehearsal) return;
   const voiceSessionId = errand.originatingSessionId;
@@ -102,9 +97,7 @@ export function projectPhoneProgress(
   const ops: import("@overseer/protocol").SessionPlanToolOp[] = [];
   const text = errand.goal.length <= 500 ? errand.goal : errand.venueName;
   const progress =
-    notes.length <= 1000 && !inboxOnly
-      ? notes
-      : "See phone inbox for the full update · " + errand.state;
+    notes.length <= 1000 ? notes : "See phone inbox for the full update · " + errand.state;
   if (!item) {
     ops.push({ op: "add", id, text, status, notes: progress });
   } else if (
