@@ -340,6 +340,9 @@ describe("Vesper backup tooling", () => {
     );
     expect(profile.exitCode).toBe(0);
     const recordings = join(root, "Library/Application Support/Overseer/phone-recordings");
+    const checks = join(dirname(recordings), "overseer.sqlite.memory-checks");
+    mkdirSync(checks, { recursive: true });
+    writeFileSync(join(checks, "check.json"), "{}");
     mkdirSync(recordings, { recursive: true });
     writeFileSync(join(recordings, "call.mp3"), "both voices");
     const settings = join(root, "test settings");
@@ -370,6 +373,9 @@ describe("Vesper backup tooling", () => {
       expect(readdirSync(staged)).toEqual([id]);
       expect(readFileSync(join(staged, id), "utf8")).toBe("payload");
       expect(readFileSync(join(capture, "staged", "files", settings), "utf8")).toBe("fixture");
+      expect(readFileSync(join(capture, "staged", "files", checks, "check.json"), "utf8")).toBe(
+        "{}",
+      );
       expect(readFileSync(join(capture, "staged", "files", recordings, "call.mp3"), "utf8")).toBe(
         "both voices",
       );

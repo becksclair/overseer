@@ -3,7 +3,8 @@
  * desktop app is connected. The daemon runtime and the definitions of the tools are the real ones,
  * and each surface is asked something, so these are the tools that the model really got.
  */
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
+import { OperatorDrivers } from "./operator-drivers.ts";
 import { stoppedClock } from "@overseer/test-support/clock";
 import { until } from "@overseer/test-support";
 import { consumeComputerObservation } from "@overseer/operator-contract";
@@ -391,11 +392,15 @@ const ARGUMENTS: Record<string, Arguments> = {
   find_procedures: { task: "Look into it" },
   read_procedure: { name: "look-into-it" },
   change_procedure: { name: "look-into-it", action: "forget" },
-  save_procedure: { name: "look-into-it", description: "Look into it.", procedure: "Look." },
+  save_procedure: {
+    name: "look-into-it",
+    title: "looking into it",
+    description: "Look into it.",
+    procedure: "Look.",
+  },
   op_resolve_secret: { reference: "op://Vault/item/field" },
   search_pointers: { query: "Book" },
   peek_context: { pointerId: "none" },
-  look_at_phone_screen: { question: "Until when can they cancel?" },
   use_computer: { task: "Say what is open." },
 };
 
@@ -470,9 +475,8 @@ const NOTHING_TO_FIND: Record<string, string> = {
   // No other phone is paired, and no phone line is set up.
   send_walking_directions_to_phone: "unavailable",
   place_outbound_phone_errand: "unavailable",
-  read_procedure: "refused: Find it with find_procedures first",
+  read_procedure: "unavailable",
   peek_context: "refused: Context pointer not found or inaccessible in this session.",
-  look_at_phone_screen: "refused: The owner is not sharing their phone screen now.",
   change_request: "refused: Nothing was done. There is no such request",
   stop_request: "refused: Nothing was done. There is no such request",
   create_picture: "refused: Add the Google Gemini API key",
@@ -481,6 +485,13 @@ const NOTHING_TO_FIND: Record<string, string> = {
 };
 
 test("every tool works on every surface of the owner, or says why where it is bound", async () => {
+  const launch = spyOn(OperatorDrivers.prototype, "launchProblemReport").mockResolvedValue({
+    threadId: "check",
+    link: "https://t3.example/threads/local/check",
+  });
+  onCleanup(() => {
+    launch.mockRestore();
+  });
   const surfaces = {
     "typed on another computer": await onSurface("typed", { app: "computer" }, tryAll),
     "typed on the daemon's computer": await onSurface(
@@ -522,6 +533,7 @@ test("every tool works on every surface of the owner, or says why where it is bo
     "ask_owner", // Work that the owner typed asks in the chat itself.
     "end_phone_call",
     "end_voice_call",
+    "look_at_phone_screen", // A private call must have a shared screen.
     "mark_owner_correction", // Only a typed request is in the record that it corrects.
     "read_call_calendar", // What the app shares of its calendar for its own call.
     "send_dtmf",

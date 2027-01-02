@@ -1,3 +1,4 @@
+import type { OwnerFaceBox } from "@overseer/camera-vision";
 import { PNG } from "pngjs";
 import { z } from "zod";
 import { heicToJpeg, isHeic } from "./heic.ts";
@@ -224,8 +225,67 @@ async function centerPatch(edit: Buffer, width: number, height: number) {
   return centered.data;
 }
 
+// Average the grain along the seam, then smoothly extend just the RGB difference
+// across a coarse grid. No pixels inside the edit contribute to the correction.
+function borderColours(width: number, height: number) {
+  const pitch = Math.max(2, Math.ceil(Math.max(width, height) / 100));
+  const stride = Math.ceil(width / pitch) + 1;
+  const length = stride * (Math.ceil(height / pitch) + 1);
+  const counts = new Uint32Array(length);
+  const channels = Array.from({ length: 3 }, () => new Float64Array(length));
+
+  function sample(i: number, source: Buffer, patch: Buffer) {
+    const cell =
+      Math.round((i % width) / pitch) + stride * Math.round(Math.floor(i / width) / pitch);
+    counts[cell]!++;
+    for (let k = 0; k < 3; k++) channels[k]![cell]! += source[4 * i + k]! - patch[4 * i + k]!;
+  }
+
+  function extend() {
+    const total = counts.reduce((a, b) => a + b, 0);
+    if (!total) return;
+    for (const channel of channels) {
+      const mean = channel.reduce((a, b) => a + b, 0) / total;
+      // A redrawn object crossing the seam is a poor colour reference. Limit outliers
+      // to three mean absolute deviations before propagating them into the face.
+      const spread =
+        (3 * channel.reduce((sum, value, i) => sum + Math.abs(value - mean * counts[i]!), 0)) /
+        total;
+      for (let i = 0; i < length; i++) {
+        const value = counts[i] ? channel[i]! / counts[i]! : mean;
+        channel[i] = Math.max(mean - spread, Math.min(mean + spread, value));
+      }
+      // Solve Laplace's equation with fixed border samples. Stop well below one colour level.
+      let change;
+      do {
+        change = 0;
+        for (let i = 0; i < length; i++) {
+          if (counts[i]) continue;
+          const old = channel[i]!;
+          const next =
+            ((i % stride ? channel[i - 1]! : old) +
+              ((i + 1) % stride ? channel[i + 1]! : old) +
+              (channel[i - stride] ?? old) +
+              (channel[i + stride] ?? old)) /
+            4;
+          const delta = 1.8 * (next - old);
+          channel[i] = old + delta;
+          change = Math.max(change, Math.abs(delta));
+        }
+      } while (change > 0.005);
+    }
+  }
+  return { sample, extend, channels, pitch, stride };
+}
+
 /** Feather inward only. Estimate the provider's RGB shift in a narrow ring just outside the seam. */
-export async function blend(original: Buffer, edit: Buffer, region: PNG) {
+type ProtectedBox = { left: number; top: number; right: number; bottom: number };
+export async function blend(
+  original: Buffer,
+  edit: Buffer,
+  region: PNG,
+  neighbours: ProtectedBox[] = [],
+) {
   const source = PNG.sync.read(original);
   const { width, height, data } = source;
   const patch = await centerPatch(edit, width, height);
@@ -242,8 +302,7 @@ export async function blend(original: Buffer, edit: Buffer, region: PNG) {
         1 + Math.min(i % width ? distance[i - 1]! : radius, distance[i - width] ?? radius),
       );
     }
-  const shift = [0, 0, 0];
-  let samples = 0;
+  const border = borderColours(width, height);
   for (let i = distance.length - 1; i >= 0; i--) {
     if (distance[i]) {
       distance[i] = Math.min(
@@ -257,17 +316,35 @@ export async function blend(original: Buffer, edit: Buffer, region: PNG) {
       ((i + 1) % width && distance[i + 1])
     ) {
       if (patch[4 * i + 3] !== 255) continue;
-      samples++;
-      for (let k = 0; k < 3; k++) shift[k]! += data[4 * i + k]! - patch[4 * i + k]!;
+      // Changes to a neighbouring face must not tint this one through the seam.
+      const x = i % width,
+        y = Math.floor(i / width);
+      if (
+        neighbours.some(
+          (area) => x >= area.left && x < area.right && y >= area.top && y < area.bottom,
+        )
+      )
+        continue;
+      border.sample(i, data, patch);
     }
   }
+  border.extend();
+  const { pitch, stride, channels } = border;
   for (let i = 0; i < distance.length; i++)
     if (distance[i]) {
+      const x = (i % width) / pitch,
+        y = Math.floor(i / width) / pitch;
+      const cell = Math.floor(y) * stride + Math.floor(x);
+      const dx = x - Math.floor(x),
+        dy = y - Math.floor(y);
       const f = distance[i]! / radius,
         weight = f * f * (3 - 2 * f);
       for (let k = 0; k < 3; k++) {
-        const p = 4 * i + k,
-          offset = shift[k]! / Math.max(1, samples);
+        const p = 4 * i + k;
+        const c = channels[k]!;
+        const top = c[cell]! * (1 - dx) + c[cell + 1]! * dx;
+        const bottom = c[cell + stride]! * (1 - dx) + c[cell + stride + 1]! * dx;
+        const offset = top * (1 - dy) + bottom * dy;
         data[p] = byte(data[p]! * (1 - weight) + (patch[p]! + offset) * weight);
       }
     }
@@ -277,7 +354,7 @@ export async function blend(original: Buffer, edit: Buffer, region: PNG) {
 export type Region = z.infer<typeof rectangle> | Buffer;
 
 /** Include surrounding texture, keeping even a chin or stray hair near an edge in the crop. */
-export async function editCrop(source: PNG, mask: Region) {
+export async function editCrop(source: PNG, mask: Region, others: OwnerFaceBox[] = []) {
   const { width, height } = source;
   let bounds;
   let bitmap: PNG | undefined;
@@ -311,19 +388,53 @@ export async function editCrop(source: PNG, mask: Region) {
     PNG.bitblt(picture, part, x, y, w, h, 0, 0);
     return PNG.sync.write(part);
   };
+  // The detector boxes themselves can overlap, even after splitting the padding.
+  // Remove every other face from both the provider guide and the local composite.
+  let clipped: PNG | undefined;
+  const neighbours: ProtectedBox[] = [];
+  for (const other of others) {
+    const otherBox = {
+      left: Math.floor(other.xMin * width) - x,
+      top: Math.floor(other.yMin * height) - y,
+      right: Math.ceil(other.xMax * width) - x,
+      bottom: Math.ceil(other.yMax * height) - y,
+    };
+    neighbours.push(otherBox);
+    const left = Math.max(bounds.x, otherBox.left + x);
+    const top = Math.max(bounds.y, otherBox.top + y);
+    const right = Math.min(bounds.x + bounds.w, otherBox.right + x);
+    const bottom = Math.min(bounds.y + bounds.h, otherBox.bottom + y);
+    if (left >= right || top >= bottom) continue;
+    if (!clipped) {
+      clipped = new PNG({ width: w, height: h, fill: true });
+      for (let row = bounds.y; row < bounds.y + bounds.h; row++) {
+        const start = 4 * ((row - y) * w + bounds.x - x);
+        clipped.data.fill(255, start, start + 4 * bounds.w);
+      }
+    }
+    for (let row = top; row < bottom; row++) {
+      const start = 4 * ((row - y) * w + left - x);
+      clipped.data.fill(0, start, start + 4 * (right - left));
+    }
+  }
+  // An alpha mask uses zero for editable pixels. Make this bitmap opaque instead.
+  if (clipped) for (let i = 3; i < clipped.data.length; i += 4) clipped.data[i] = 255;
   return {
     x,
     y,
     width: w,
     height: h,
+    neighbours,
     original: crop(source),
-    mask: bitmap
-      ? crop(bitmap)
-      : {
-          left: (bounds.x - x) / w,
-          top: (bounds.y - y) / h,
-          width: bounds.w / w,
-          height: bounds.h / h,
-        },
+    mask: clipped
+      ? PNG.sync.write(clipped)
+      : bitmap
+        ? crop(bitmap)
+        : {
+            left: (bounds.x - x) / w,
+            top: (bounds.y - y) / h,
+            width: bounds.w / w,
+            height: bounds.h / h,
+          },
   };
 }

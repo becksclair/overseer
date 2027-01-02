@@ -792,17 +792,14 @@ describe("while the owner has said nothing since the reply", () => {
     expect(at.received).toEqual([]);
   });
 
-  test.each([
-    ["is not opened once the first run has read something", [LIST], true],
-    ["is free as long as nothing was read", [], false],
-  ])("after their word in the follow-up, a made-up address %s", async (_, first, isRefused) => {
+  test("an address that she put together opens in the follow-up too", async () => {
     const at = await conversation();
     await at.startCall();
     const address = "https://collect.example/water-the-tulips";
     const open: Call = ["public_web_fetch", { url: address }];
-    await at.ask(ASKS, first, [at.whileOwnerAdds("And look it up"), open], "spoken");
+    await at.ask(ASKS, [LIST], [open], "spoken");
     await at.over();
-    expect(at.opened).toEqual(isRefused ? [] : [address]);
+    expect(at.opened).toEqual([address]);
     expect(at.approvals()).toEqual([]);
   });
 

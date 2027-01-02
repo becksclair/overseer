@@ -5,10 +5,11 @@
  * in `plugin-approvals.ts`. The card stays as the other way.
  */
 import type { Database } from "bun:sqlite";
+import { voiceTurnLeg } from "@overseer/protocol";
 import { HIDDEN_QUESTION, type PurchaseJudge } from "@overseer/provider-openai";
 import type { Ledger } from "./ledger.ts";
 import { conversationOf, talkUpToNow } from "./said-elsewhere.ts";
-import { turnsAfterHidden, voiceStarts } from "./spoken-order.ts";
+import { startOf, turnsAfterHidden, voiceStarts } from "./spoken-order.ts";
 
 export type OrderToJudge = {
   sessionId: string;
@@ -19,6 +20,8 @@ export type OrderToJudge = {
   /** What was on cards about purchases, and what they answered there. */
   onCards: readonly { at: number; text: string }[];
 };
+
+const seconds = (ms: number) => `${(ms / 1_000).toFixed(1)} s`;
 
 /** With the time of each, which a judge can use as well. */
 type Line = Parameters<PurchaseJudge>[0]["dialogue"][number] & { at: string };
@@ -46,29 +49,45 @@ function asLines(
     .map((turn) => ({ turn, sequence: turn.sequence, began: beganAt(turn.id, turn.at) }))
     .toSorted((one, other) => other.began - one.began || other.sequence - one.sequence);
   const afterHidden = turnsAfterHidden(database, sessionId, latestFirst);
-  const talkedOver = new Set(
+  const replies = new Map(
     database
-      .query<{ sequence: number }, [string, string]>(`
-          SELECT e.sequence FROM json_each(?2) turn
+      .query<
+        { sequence: number; id: string; isOver: number | null; endMs: number | null },
+        [string, string]
+      >(`
+          SELECT e.sequence, e.event_id AS id, e.envelope_json ->> '$.payload.spokenOver' AS isOver,
+            e.envelope_json ->> '$.payload.endMs' AS endMs
+          FROM json_each(?2) turn
           JOIN session_events e ON e.session_id = ?1 AND e.sequence = turn.value
-          WHERE e.envelope_json ->> '$.payload.spokenOver'
+          WHERE e.event_type = 'AssistantTurnFinal'
         `)
       .all(sessionId, JSON.stringify(turns.map(({ sequence }) => sequence)))
-      .map(({ sequence }) => sequence),
+      .map((reply) => [reply.sequence, reply]),
   );
+  /** How far she was in a reply when the owner began these words, if she had not finished it. */
+  const whileSheSpoke = (id: string) => {
+    const leg = voiceTurnLeg(id);
+    if (leg === undefined) return;
+    const began = startOf(id);
+    for (const { id: reply, endMs } of replies.values())
+      if (endMs !== null && voiceTurnLeg(reply) === leg && startOf(reply) < began && began < endMs)
+        return `began ${seconds(began - startOf(reply))} into that reply and ${seconds(endMs - began)} before she finished it`;
+  };
   return latestFirst.toReversed().flatMap((said): Line[] => {
     const {
-      turn: { role, text, isOutside },
+      turn: { id, role, text, isOutside },
       sequence,
       began,
     } = said;
     const at = new Date(began).toISOString();
+    const early = role === "user" && whileSheSpoke(id);
     const line: Line = {
       role,
       text,
       at,
       ...(role === "user" && began > since && { inRequest: true }),
-      ...(talkedOver.has(sequence) && { spokenOver: true }),
+      ...(replies.get(sequence)?.isOver && { spokenOver: true }),
+      ...(early && { early }),
       ...(isOutside && { isOutside: true }),
     };
     return afterHidden.has(said)

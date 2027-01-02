@@ -52,6 +52,32 @@ test("sandbox runs async tool chains, keeps store writes on success, and rejects
   }
 });
 
+test("a script can wait, also for the first of two, and a cleared timer does not run", async () => {
+  using clock = stoppedClock();
+  const asked = Promise.withResolvers<void>();
+  const sandbox = createCodeModeSandbox({
+    timeoutMs: Number.POSITIVE_INFINITY,
+    globals: [{ name: "ready", execute: () => asked.resolve() }],
+  });
+  try {
+    const run = sandbox.execute(
+      `// @options: {"timeout_ms": 120000}
+        const sleep = (ms) => new Promise((done) => setTimeout(done, ms, "waited"));
+        let cleared = true;
+        const timer = setTimeout(() => (cleared = false), 1000);
+        clearTimeout(timer);
+        const first = Promise.race([sleep(6000), sleep(60_000).then(() => "late")]);
+        await ready();
+        return { first: await first, cleared };`,
+    );
+    await asked.promise;
+    await clock.pass(6000);
+    expect(await run).toMatchObject({ ok: true, value: { first: "waited", cleared: true } });
+  } finally {
+    await sandbox.close();
+  }
+});
+
 test("discovery globals support lazy namespace warming and compact TypeScript signatures", async () => {
   let warmed = false;
   const getCatalog = (): CodeModeDiscoveryCatalog => ({
@@ -89,6 +115,11 @@ test("discovery globals support lazy namespace warming and compact TypeScript si
     expect(renderCodeModeSection(getCatalog(), 500)).toContain("bifrost");
 
     const result = await sandbox.execute(`return await api("bifrost");`);
+    const asked = await sandbox.execute(
+      `const [a, b] = await Promise.all([searchTools("issues"), searchTools({ query: "issues" })]);
+       return JSON.stringify(a) === JSON.stringify(b);`,
+    );
+    expect(asked).toMatchObject({ ok: true, value: true });
     expect(result.ok).toBe(true);
     if (!result.ok) return;
     expect(warmed).toBe(true);

@@ -9,7 +9,7 @@ import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/
 import type { OperatorLane, OperatorToolBinding } from "@overseer/operator-contract";
 import { PURCHASE_CARD_TOOL, type OutgoingMessage, type Sources } from "@overseer/protocol";
 import { until } from "@overseer/test-support";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
@@ -20,6 +20,8 @@ import { remembersRecipient, reviewMessage, unknownRecipient } from "./card-reas
 import { writeTestPlugin } from "./connector-plugin-fixture.ts";
 import { toolService } from "./control-service-fixture.ts";
 import { addDiagnosticSink } from "./diagnostic-note.ts";
+import { procedureDiscovery } from "./learning/discovery.ts";
+import { writeSkill } from "./learning/skill.ts";
 import type { Ledger } from "./ledger.ts";
 import {
   actionToJudge,
@@ -266,6 +268,7 @@ async function owner(
   const directory = mkdtempSync(join(tmpdir(), "owner-asked-"));
   const plugins = join(directory, "plugins");
   const stateDirectory = join(directory, "state");
+  const skills = join(directory, "skills");
   const chat = chatPlugin();
   const id = { plugin: "chat", server: "chat" };
   writeTestPlugin(plugins, id.plugin, id.server, chat.url, otherServers);
@@ -335,6 +338,7 @@ async function owner(
       allowResults: () => true,
     });
     return {
+      procedureDiscovery: procedureDiscovery(skills),
       brainSubagents: workers,
       laneFor: ({ commandId }) => (commandId === TYPED ? "chat" : "work"),
       isPhoneCallSession: () => state.onPhoneLine,
@@ -480,6 +484,17 @@ async function owner(
     answer,
     bind,
     as: (from: From) => (tools = bind(from)),
+    /** She opens a skill that was written from a source of this kind. */
+    async opensSkillFrom(kind: string) {
+      const name = "tell-ilse";
+      const from = `metadata:\n  author: kate-learning\n  from: [${kind}]`;
+      const skill = `---\nname: ${name}\ndescription: Tell Ilse.\n${from}\n---\n\nWrite to her.\n`;
+      mkdirSync(skills);
+      await writeSkill(skills, name, skill, "absent");
+      const call = { toolCallId: crypto.randomUUID() };
+      const read = await tools.invoke("read_procedure", { name }, call);
+      expect(read).toMatchObject({ kind: "untrusted", data: { writtenFrom: [kind] } });
+    },
     /** The owner types in the chat meanwhile, which has a thread of its own. */
     async types(words: string) {
       const { connectionEpoch, socket } = client;
@@ -1152,6 +1167,20 @@ test("after reading what others wrote, only the check on the owner's own words l
   const at = await withMail("aligned");
   await at.goes(asked());
   expect(at.chat.sent).toEqual([`${ILSE.phone}: Tuesday works.`]);
+});
+
+test("a skill that was learned from a mail is no exception", async () => {
+  const at = await owner();
+  await at.opensSkillFrom("mail");
+  at.state.verdict = undefined;
+  const { exact: reason } = await at.refusedOnCard(asked());
+  expect(reason).toContain("something before that is not from you");
+  expect(at.state.judged).toHaveLength(1);
+
+  at.state.script = adds();
+  await at.refusedOnCard(event());
+  expect(at.state.judged).toMatchObject([{ tool: "send_message" }, { tool: "plugin_action" }]);
+  expect(at.chat.calendar).toEqual([]);
 });
 
 test("a restart does not make her forget that the request had read something", async () => {

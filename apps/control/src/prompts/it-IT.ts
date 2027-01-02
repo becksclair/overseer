@@ -134,6 +134,7 @@ export const IT_CONTROL_PROMPTS: ControlPrompts = {
     ` Se ti chiede da quale dispositivo arriva la telefonata, di’ subito il tipo e il nome che dà. ${label}`,
   wristDictation:
     "Ha dettato questo messaggio dall’orologio e vuole sbrigarsi. Ti legge su uno schermo piccolo e tondo. Occupatene con la solita cura. Scrivile con la tua voce, parti da quello che conta e sii breve, a meno che non ti chieda i dettagli. Se qualcosa non ha funzionato, hai dubbi o devi chiederle qualcosa, diglielo.",
+  learned: (title, isCorrection) => `${isCorrection ? "Corretto" : "Imparato"}: ${title}`,
   wristDelivery:
     " Sta parlando dall’orologio, quindi la risposta deve funzionare solo a sentirla. Se le serve una cosa pratica, parti da quella. Per i dettagli e le chiacchiere vai dietro a lei. Se aiuta un’immagine o qualcosa da vedere, mettila nella chat che avete in comune e a voce dille il succo. Di’ che è lì solo quando la consegna è confermata.",
   localClock: ({ formatted, zone, offset }) =>
@@ -575,7 +576,8 @@ export const IT_CONTROL_PROMPTS: ControlPrompts = {
     `Puoi riprovare fra ${seconds < 120 ? `${seconds} s` : `circa ${Math.ceil(seconds / 60)} minuti`}`,
   usableFrom: (time) => `Di nuovo disponibile da ${time}`,
   visualUnavailable: "Al momento non posso esaminare le immagini.",
-  visualNoScreenText: "Non sono riuscita a leggere nessun testo su quella schermata.",
+  visualNoScreenText:
+    "Android non ha fornito immagini e non ho potuto leggere il testo. Android oscura le finestre protette.",
   visualDesktopRequired:
     "Per vedere il tuo schermo mi servono Sky CUA e un modello Brain su questo computer.",
   visualNoDesktopConnection:

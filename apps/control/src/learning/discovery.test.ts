@@ -1,11 +1,12 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { linkSync, mkdirSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, readdirSync, symlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { BRAIN_PROVIDER } from "@overseer/brain-operator";
 import { OwnersManager } from "@overseer/brain-operator/testing/owners-manager";
 import { fixtureCredentials } from "@overseer/brain-operator/testing";
 import { reviewProvider } from "../learning-executor-fixture.ts";
+import { provisionMusicSkill } from "../t3-operator-manager.ts";
 import {
   findProceduresToolName,
   MAX_PROCEDURE_BYTES,
@@ -84,7 +85,7 @@ describe("finding procedures", () => {
     expect(readdirSync(workspace)).toEqual([]);
   });
 
-  test("leaves out the authoring skill, opted-out skills, archives and linked skills", async () => {
+  test("offers a linked skill, and leaves out the authoring skill, opted-out skills and archives", async () => {
     const workspace = project();
     const outside = project();
     save(workspace, "retry-playback", learnedSkill("Reselect the speaker."));
@@ -102,11 +103,20 @@ describe("finding procedures", () => {
       join(outside, ".agents", "skills", "shared"),
       join(workspace, ".agents", "skills", "shared"),
     );
-    expect(await bound(workspace).find()).toEqual(listing("retry-playback"));
+    expect(await bound(workspace).find()).toEqual(listing("retry-playback", "shared"));
+    expect(await bound(workspace).read("shared")).toMatchObject({ kind: "untrusted" });
+    for (const name of ["kate-learn", "owner-only", "old-way"])
+      expect(await bound(workspace).read(name)).toMatchObject({ kind: "unavailable" });
+  });
+
+  test("offers the music skill that comes with Overseer", async () => {
+    const workspace = project();
+    await provisionMusicSkill(workspace);
+    expect(procedureDiscovery(workspace).inView()).toContain("- music-playback: ");
+    expect(await bound(workspace).read("music-playback")).toMatchObject({ kind: "untrusted" });
   });
 
   test("reports an incomplete list for skills it cannot offer safely", async () => {
-    const outside = join(project(), "outside.md");
     const cases: Record<string, (workspace: string) => void> = {
       oversized: (w) => save(w, "bad", skill("bad", "Big.", "x".repeat(MAX_PROCEDURE_BYTES))),
       "other name": (w) => save(w, "bad", skill("other", "Mismatched.")),
@@ -114,15 +124,6 @@ describe("finding procedures", () => {
       "no frontmatter": (w) => save(w, "bad", "Text\n"),
       "invisible text": (w) => save(w, "bad", skill("bad", "Hidden.", "Step\u{e0041}")),
       "bidirectional description": (w) => save(w, "bad", skill("bad", "Hidden \u202e text")),
-      "linked file": (w) => {
-        rmSync(save(w, "bad", ""));
-        writeFileSync(outside, skill("bad", "Elsewhere."));
-        symlinkSync(outside, join(w, ".agents", "skills", "bad", "SKILL.md"));
-      },
-      "hard link": (w) => {
-        rmSync(save(w, "bad", ""));
-        linkSync(outside, join(w, ".agents", "skills", "bad", "SKILL.md"));
-      },
     };
     for (const [label, prepare] of Object.entries(cases)) {
       const workspace = project();
@@ -136,34 +137,31 @@ describe("finding procedures", () => {
     }
   });
 
-  test("bounds the list and each description, and searches as often as the task needs", async () => {
+  test("names every skill with its whole description", async () => {
     const workspace = project();
-    for (let i = 0; i < 14; i++) save(workspace, `task-${i}`, skill(`task-${i}`, "😀".repeat(600)));
-    const tools = bound(workspace);
-    const { data } = (await tools.find()) as {
-      data: { procedures: { description: string }[]; incomplete: boolean };
+    const description = "😀".repeat(600);
+    const names = Array.from({ length: 150 }, (_, i) => `task-${i}`);
+    for (const name of names) save(workspace, name, skill(name, description));
+    const { data } = (await bound(workspace).find()) as {
+      data: { procedures: { name: string; description: string }[]; incomplete: boolean };
     };
-    expect(data.procedures).toHaveLength(12);
-    expect(data.incomplete).toBe(true);
-    expect(data.procedures[0]!.description).toBe(`${"😀".repeat(500)}…`);
-    for (let i = 0; i < 5; i++) expect(await tools.find()).toMatchObject({ kind: "untrusted" });
+    expect(data.procedures.map(({ name }) => name).toSorted()).toEqual(names.toSorted());
+    expect(data.procedures.every((each) => each.description === description)).toBe(true);
+    expect(data.incomplete).toBe(false);
   });
 
-  test("refuses shared skills directories and the home directory without naming them", async () => {
+  test("refuses the home directory without naming it", async () => {
     const workspace = project();
-    const outside = project();
-    save(outside, "shared", skill("shared", "Linked from elsewhere."));
-    symlinkSync(join(outside, ".agents"), join(workspace, ".agents"));
     const refused = { kind: "unavailable", reason: "Saved procedures could not be read" };
-    expect(await bound(workspace).find()).toEqual(refused);
     expect(await bound(homedir()).find()).toEqual(refused);
+    expect(procedureDiscovery(homedir()).inView()).toBeUndefined();
     writeFileSync(join(workspace, "not-a-directory"), "unexpected");
     expect(await bound(join(workspace, "not-a-directory")).find()).toEqual(refused);
   });
 });
 
 describe("reading a procedure", () => {
-  test("returns only the body of the procedures found for this request", async () => {
+  test("returns only the body, also without a search", async () => {
     const workspace = project();
     save(
       workspace,
@@ -177,8 +175,6 @@ describe("reading a procedure", () => {
     );
     save(workspace, "dim-lights", skill("dim-lights", "Use for lights."));
     const tools = bound(workspace);
-    expect(await tools.read("retry-playback")).toMatchObject({ kind: "denied" });
-    await tools.find();
     const reads = await Promise.all([tools.read("retry-playback"), tools.read("dim-lights")]);
     expect(reads).toEqual([
       {
@@ -192,8 +188,6 @@ describe("reading a procedure", () => {
         data: { name: "dim-lights", procedure: expect.any(String) },
       },
     ]);
-    // A later request starts over.
-    expect(await bound(workspace).read("retry-playback")).toMatchObject({ kind: "denied" });
   });
 
   test("rechecks the file, and lets another be chosen when it is gone", async () => {
@@ -270,22 +264,20 @@ describe("reading a procedure", () => {
       expect(await tools.invoke(name, args)).toMatchObject({ kind: "denied" });
   });
 
-  test("discloses nothing once the request has ended, even mid-read", async () => {
+  test("discloses nothing once the request has ended", async () => {
     const workspace = project();
     save(workspace, "retry-playback", learnedSkill("Reselect."));
     const stale = { kind: "denied", reason: "Tool binding is no longer active" };
     let live = true;
     const tools = bound(workspace, () => live);
     await tools.find();
-    const reading = tools.read("retry-playback");
     live = false;
-    expect(await reading).toEqual(stale);
+    expect(await tools.read("retry-playback")).toEqual(stale);
     expect(await tools.find()).toEqual(stale);
 
     const controller = new AbortController();
-    const finding = bound(workspace).find("playback", controller.signal);
     controller.abort();
-    expect(await finding).toEqual(stale);
+    expect(await bound(workspace).find("playback", controller.signal)).toEqual(stale);
   });
 });
 

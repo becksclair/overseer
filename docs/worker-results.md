@@ -162,9 +162,8 @@ answered, found nothing, reported that the records were inconclusive or was stop
 keeps the original handle. A new instruction can start a fresh read. After a failure or expiry,
 even the same turn can try again.
 
-Between checks the read remains visible in open work and can be stopped. It takes no worker place
-and does not prevent a model change. A full session waits for a place. A plugin update lets the read
-resume after the swap. A temporary failure to open the worker, use the model or hold results in
+Between checks the read remains visible in open work and can be stopped. It does not prevent a model
+change. A plugin update lets the read resume after the swap. A temporary failure to open the worker, use the model or hold results in
 the session uses the last delay the worker chose. Delays shorter than a second round up to a second
 so they cannot start paid turns milliseconds apart. A disabled source or one now limited to a phone
 line ends the read with a reason the owner can hear. A worker with a plugin that works only during a
@@ -231,8 +230,7 @@ Code holds the limits, whatever access the plugin has:
   that it stands, but asks the owner again.
 - A look is one worker with one turn. It has ended once it filed its first result, answered, failed or
   was stopped. Then it takes no more instructions, none of its tools runs any more and nothing else can
-  be filed. From then on it takes no place among the workers of the conversation, also while its model
-  still talks, and its finding stays. To look again, she starts a new one in the same request, with its
+  be filed, also while its model still talks, and its finding stays. To look again, she starts a new one in the same request, with its
   own finding and its own notice. In a later request that approval is not known, so there she uses an
   ordinary worker.
 - A request has one look at a time. A second start, or an instruction to the look that runs, reaches it

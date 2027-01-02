@@ -11,6 +11,7 @@ public class ControlHeartbeatTest {
     private final TreeMap<Long, List<Runnable>> timers = new TreeMap<>();
     private final List<String> sent = new ArrayList<>();
     private boolean disconnected;
+    private long queued;
 
     private Runnable later(Runnable task, long delay) {
         List<Runnable> tasks = timers.computeIfAbsent(now + delay, ignored -> new ArrayList<>());
@@ -28,7 +29,7 @@ public class ControlHeartbeatTest {
     }
 
     private ControlHeartbeat start(boolean negotiated) {
-        return new ControlHeartbeat(negotiated, false, () -> now, this::later, sent::add, () -> disconnected = true);
+        return new ControlHeartbeat(negotiated, false, () -> now, this::later, sent::add, () -> queued, () -> disconnected = true);
     }
 
     @Test public void threeChecksPerIdleMinuteAndNoneAfterSuspend() {
@@ -95,7 +96,7 @@ public class ControlHeartbeatTest {
     }
 
     @Test public void callAndVisitChecksStayFastEvenWhenTheComposerIsIdle() {
-        var control = new ControlHeartbeat(false, true, () -> now, this::later, sent::add, () -> disconnected = true);
+        var control = new ControlHeartbeat(false, true, () -> now, this::later, sent::add, () -> queued, () -> disconnected = true);
         control.busy(false);
         control.uploading(true);
         // Upload receipts come back on the control socket while our checks are queued behind the body.
@@ -108,6 +109,22 @@ public class ControlHeartbeatTest {
         pass(9999);
         assertFalse(disconnected);
         pass(1);
+        assertTrue(disconnected);
+    }
+
+    @Test public void aScreenOnASlowUplinkDoesNotCostTheCallAndASilentPeerStillTimesOut() {
+        var control = new ControlHeartbeat(true, true, () -> now, this::later, sent::add,
+            () -> queued, () -> disconnected = true);
+        queued = 3_600_000;
+        pass(14_400);
+        assertFalse(disconnected);
+        queued = 0;
+        pass(600);
+        assertEquals(List.of(ControlHeartbeat.CHECK), sent);
+        pass(4_999);
+        assertFalse(disconnected);
+        assertTrue(control.received("control.alive", ""));
+        pass(10_000);
         assertTrue(disconnected);
     }
 

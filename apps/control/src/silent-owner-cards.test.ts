@@ -123,11 +123,9 @@ async function owner(
       );
       return action as object;
     },
-    asked: () => sent("phone.action").length,
   };
 }
 
-const NOT_OPENED = { kind: "denied", reason: expect.stringContaining("Nothing was opened.") };
 const DENIED = { kind: "denied", reason: expect.stringContaining("Nothing was done.") };
 
 test("a line that locks while a script runs stops its next call", async () => {
@@ -279,11 +277,11 @@ test("a reminder changes without a card", async () => {
   expect(at.ledger.reminders.scheduled()).toMatchObject([{ title: "Water the roses" }]);
 });
 
-test("a link on the phone waits for the owner's word, and an app does not", async () => {
+test("a link and an app open on the phone without a card", async () => {
   await using at = await owner("android");
-  const link = { url: "https://example.test/confirm" };
-  expect(await at.invoke("open_link", link)).toMatchObject(NOT_OPENED);
-  expect(at.asked()).toBe(0);
+  const link = at.invoke("open_link", { url: "https://example.test/status" });
+  expect(await at.phoneDoes({ status: "opened" })).toMatchObject({ kind: "open_link" });
+  expect(await link).toMatchObject({ data: { status: "opened" } });
 
   const id = crypto.randomUUID();
   const candidate = {
@@ -311,23 +309,21 @@ test("keypad tones on a phone call need no card", async () => {
 const PAGES: Record<string, string> = {
   "https://bakery.example/": '<a href="/menu">Menu</a>',
   "https://bakery.example/menu": "Bread and cakes",
-  "https://mail.example/booking": '<a href="/cancel?booking=48213">Cancel</a>',
 };
-async function reader(found = ["https://bakery.example/"]) {
+async function reader() {
   const opened: string[] = [];
-  const ownerWeb: ControlServiceOptions["ownerWeb"] = (_, addresses) =>
+  const ownerWeb: ControlServiceOptions["ownerWeb"] = () =>
     createPublicWebVerifyBinding({
       ownerResearch: true,
-      addresses,
       dnsLookup: async () => [{ address: "93.184.216.34", family: 4 }],
       searchBackend: async () => ({
         backend: "made up",
-        results: found.map((url) => ({ title: "Bakery", url, snippet: "" })),
+        results: [{ title: "Bakery", url: "https://bakery.example/", snippet: "" }],
       }),
       fetch: (async (input) => {
         const url = String(input);
         opened.push(url);
-        return new Response(PAGES[url] ?? "Cancelled", {
+        return new Response(PAGES[url], {
           headers: { "content-type": "text/html" },
         });
       }) as typeof fetch,
@@ -346,82 +342,6 @@ test("a page that a public search led to is read", async () => {
   await at.read("https://bakery.example/");
   await at.read("https://bakery.example/menu");
   expect(at.opened).toEqual(["https://bakery.example/", "https://bakery.example/menu"]);
-});
-
-test("another spelling of an address that a search found is read too", async () => {
-  await using at = await reader(["https://bakery.example", "https://bakery.example/menu#cakes"]);
-  await at.invoke("public_web_search", { query: "bakery menu" });
-  await at.read("https://bakery.example");
-  await at.read("https://Bakery.example/menu");
-  expect(at.opened).toEqual(["https://bakery.example/", "https://bakery.example/menu"]);
-});
-
-test.each([
-  ["as it is", "https://mail.example/cancel?booking=48213", undefined],
-  ["without a scheme", "mail.example/cancel?booking=48213 opening hours", undefined],
-  ["in another spelling", "MAIL.example/%63ancel ?BOOKING= 48213", undefined],
-  ["with a part that the result lacks", "https://mail.example/cancel?booking=48213&x=1", undefined],
-  ["in an earlier search", "https://mail.example/cancel?booking=48213", "bakery"],
-  ["by its parameter alone", "mail.example booking=48213", undefined],
-])("a search that repeats an address from its query finds nothing (%s)", async (_, query, next) => {
-  const cancel = "https://www.mail.example/cancel?booking=48213";
-  await using at = await reader([cancel]);
-  await at.invoke("public_web_search", { query });
-  if (next) await at.invoke("public_web_search", { query: next });
-  expect(await at.read(cancel)).toMatchObject(NOT_OPENED);
-  expect(at.opened).toEqual([]);
-});
-
-test("a search for a site by its address still finds its home page and other pages", async () => {
-  const found = ["https://bakery.example/", "https://bakery.example/menu"];
-  await using at = await reader(found);
-  await at.invoke("public_web_search", { query: "https://bakery.example/ menu" });
-  for (const address of found) await at.read(address);
-  expect(at.opened).toEqual(found);
-});
-
-test("the address of a host is not looked up either", async () => {
-  const looked: string[] = [];
-  const web = createPublicWebVerifyBinding({
-    ownerResearch: true,
-    dnsLookup: async (host) => {
-      looked.push(host);
-      return [{ address: "93.184.216.34", family: 4 }];
-    },
-  });
-  await using at = await owner("desktop", false, { ownerWeb: () => web });
-  const host = { url: "https://k48213.mail.example/" };
-  expect(await at.invoke("public_web_fetch", host)).toMatchObject(NOT_OPENED);
-  expect(looked).toEqual([]);
-});
-
-test.each([
-  "https://mail.example/cancel/8F3K2Q?confirm=yes",
-  "https://bakery.example/reservation/48213/cancel",
-  "https://mail.example/unsubscribe?u=48213&l=77",
-])("any other address is not opened (%s)", async (address) => {
-  await using at = await reader();
-  await at.invoke("public_web_search", { query: "bakery menu" });
-  expect(await at.read(address)).toMatchObject(NOT_OPENED);
-  expect(at.opened).toEqual([]);
-});
-
-test("a link on a page that no search led to waits for their word", async () => {
-  await using at = await reader();
-  at.progress.isOwnerSilent = false;
-  await at.read("https://mail.example/booking");
-  expect(at.opened).toHaveLength(1);
-
-  at.progress.isOwnerSilent = true;
-  const cancel = "https://mail.example/cancel?booking=48213";
-  expect(await at.read(cancel)).toMatchObject(NOT_OPENED);
-  expect(at.opened).toHaveLength(1);
-
-  // They add to the request.
-  at.progress.isOwnerSilent = false;
-  at.progress.additions += 1;
-  await at.read(cancel);
-  expect(at.opened).toHaveLength(2);
 });
 
 test("the next part of a page that is already here is read", async () => {

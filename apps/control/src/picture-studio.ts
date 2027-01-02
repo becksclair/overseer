@@ -1,5 +1,5 @@
 import { pictureDefaults, pictureProvider, type DisplayAsset } from "@overseer/protocol";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { readdir, readFile, rm, mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { z } from "zod";
@@ -10,8 +10,10 @@ import modelGuide from "../plugins/picture-studio/skills/models/SKILL.md" with {
 import type { AttachmentStore } from "./attachments.ts";
 import { isHeic, heicPixels } from "./heic.ts";
 import { isPhoneFile, type PhoneFiles } from "./phone-files.ts";
-import { picturePath, pictureAsset, picturePreview } from "./picture-files.ts";
-import { corrections, rectangle } from "./picture-pixels.ts";
+import { pictureFile, picturePath, pictureAsset, picturePreview } from "./picture-files.ts";
+import { sharedFace } from "./paired-owner-profile.ts";
+import { locateOwner } from "./picture-faces.ts";
+import { corrections, rectangle, upright } from "./picture-pixels.ts";
 import { pictureModels, renderOptions } from "./picture-provider.ts";
 import type { makePicture, PictureInput } from "./picture-render.ts";
 import type { PictureSettingsStore } from "./picture-settings.ts";
@@ -45,6 +47,16 @@ const editing = z
   .strictObject({
     ...common,
     files: z.array(fileReference).min(1),
+    save_to_gallery: z
+      .boolean()
+      .optional()
+      .describe(
+        "Only when the owner asks to save. Save each finished copy as well as showing it in chat.",
+      ),
+    phone: z
+      .string()
+      .optional()
+      .describe("Destination phone name from find_phone_files when saving."),
     prompt: z.string().trim().min(1).optional().describe("Omit for local corrections only."),
     adjustments: corrections.optional(),
     mask: z
@@ -66,6 +78,22 @@ const settings = z.strictObject({
   defaults: pictureDefaults.partial().optional(),
   guide: z.enum(["create", "retouch", "batches", "models"]).optional(),
   job: z.uuid().optional(),
+  identify_owner: fileReference
+    .optional()
+    .describe(
+      "Find the owner in this portrait using the shared camera profile. Returns a face number from the left or null.",
+    ),
+  recent: z
+    .boolean()
+    .optional()
+    .describe("List earlier picture jobs in this conversation, newest first."),
+  save_to_gallery: z
+    .union([z.literal("all"), z.array(z.int().positive()).min(1)])
+    .optional()
+    .describe(
+      "With a finished job, save all successful copies or these picture numbers. Only when the owner asks.",
+    ),
+  phone: z.string().optional().describe("Destination phone name when saving."),
   stop: z.boolean().optional(),
   open: z
     .array(z.int().positive())
@@ -83,14 +111,14 @@ export const pictureTools = [
   {
     name: "edit_pictures",
     description:
-      "Edit or retouch photos in the background. One independent copy per file, shown in chat. Without a mask a model redraws the whole picture and can change faces or reduce resolution. Choose a face mask to retouch people. Use references for compositing. See picture_settings guides for portraits and batches.",
+      "Edit photos in the background. For portrait retouching read picture_settings with guide retouch first and use OpenAI unless the owner requested Google. For today's photos find camera originals by folder and capture time in the owner's time zone with find_phone_files. Show every copy in chat. Save only if asked, using save_to_gallery. Otherwise mention they are unsaved and offer all or selected numbers. On calls keep talking while the job runs. Without a mask a model redraws the whole picture and can change faces or reduce resolution. Choose a face mask to retouch people. Use references for compositing. See picture_settings guides for portraits and batches.",
     validateRawArguments: true,
     inputSchema: editing,
   },
   {
     name: "picture_settings",
     description:
-      "Read picture defaults, model IDs, a Picture Studio guide or a job's progress and overseer-file: results. Set defaults only for lasting changes. Use open with job to see finished pictures and compare them. stop with job cancels remaining work.",
+      "Read or change defaults including retouchStyle. Read model IDs, a Picture Studio guide or a job's progress and overseer-file: results. Set defaults only for lasting changes. Use recent to recover a job. With job, open shows numbered pictures. When asked to save, save_to_gallery takes all or selected numbers and handles large groups. stop with job cancels remaining work.",
     validateRawArguments: true,
     inputSchema: settings,
   },
@@ -98,9 +126,10 @@ export const pictureTools = [
 
 type Scope = { sessionId: string; taskId: string; generation: number; retryOf?: string };
 type Done = Awaited<ReturnType<typeof makePicture>>;
+type Gallery = { saved: boolean | "unknown"; phone?: string; file?: string; why?: string };
 type Result = { number: number; source?: string } & (
   | { error: string }
-  | (Done & { file: string; name: string })
+  | (Done & { file: string; name: string; gallery?: Gallery })
 );
 export type PictureReport = {
   sessionId: string;
@@ -108,6 +137,7 @@ export type PictureReport = {
   job: string;
   results: Result[];
   prompt?: string;
+  saveToGallery?: boolean;
 };
 type Job = Scope & {
   id: string;
@@ -115,6 +145,7 @@ type Job = Scope & {
   total: number;
   results: Result[];
   pending: number[];
+  createdAt?: string;
   notify?: boolean;
   stopped?: boolean;
 };
@@ -150,9 +181,10 @@ export class PictureStudio {
   constructor(
     private options: {
       store: PictureSettingsStore;
-      attachments: Pick<AttachmentStore, "root" | "submitted">;
+      attachments: Pick<AttachmentStore, "root" | "submitted"> &
+        Partial<Pick<AttachmentStore, "sharesPictures">>;
       ledger: string;
-      phone?: Pick<PhoneFiles, "saveForWatch">;
+      phone?: Pick<PhoneFiles, "saveForWatch"> & Partial<Pick<PhoneFiles, "save">>;
       models: string[];
       current: (scope: Scope) => boolean;
       publish: (scope: Scope, text: string, asset?: DisplayAsset) => void;
@@ -186,16 +218,95 @@ export class PictureStudio {
     await atomicWriteFile0600(this.#path(job.id), JSON.stringify(job));
   }
 
+  #visible(viewer: string, job: Job) {
+    return (
+      job.sessionId === viewer || this.options.attachments.sharesPictures?.(viewer, job.sessionId)
+    );
+  }
+
+  async #gallery(job: Job, items: Result[], phone?: string, signal?: AbortSignal) {
+    const device = this.options.phone;
+    const ready = items.filter((item) => "file" in item);
+    // The phone handles ten at a time. Release each group before reading the next.
+    for (let i = 0; i < ready.length; i += 10) {
+      const group = ready.slice(i, i + 10);
+      const files = [];
+      const pending = [];
+      for (const item of group) {
+        try {
+          const file = await pictureFile(
+            this.options.attachments.root,
+            job.sessionId,
+            "picture-" + job.id + "-" + item.number,
+            true,
+          );
+          if (!file) throw new Error("Missing gallery copy.");
+          files.push({ name: file.filename, mime: file.mime, bytes: file.bytes });
+          pending.push(item);
+        } catch (error) {
+          item.gallery = {
+            saved: false,
+            why: error instanceof Error ? error.message : "Missing copy.",
+          };
+        }
+      }
+      if (!pending.length) continue;
+      try {
+        if (!device?.save) throw new Error("No phone connected.");
+        const receipt = await device.save(files, { to: "gallery", phone }, job.sessionId, signal);
+        pending.forEach((item, index) => {
+          const result = receipt.files[index]!;
+          item.gallery =
+            "file" in result
+              ? { saved: true, phone: receipt.phone, file: result.file }
+              : { saved: result.saved, why: result.why };
+        });
+      } catch (error) {
+        for (const item of pending)
+          item.gallery = {
+            saved: "unknown",
+            why: error instanceof Error ? error.message : "The phone did not confirm the save.",
+          };
+      }
+    }
+  }
+
   async invoke(scope: Scope, name: string, args: unknown) {
     const { store } = this.options;
     if (name === "picture_settings") {
-      const { defaults, guide, job, stop, open } = settings.parse(args);
+      const { defaults, guide, job, stop, open, recent, save_to_gallery, phone, identify_owner } =
+        settings.parse(args);
+      if (identify_owner) {
+        const profile = await sharedFace(dirname(this.options.ledger));
+        if (!profile) return { owner: null, reason: "No shared camera profile." };
+        const { bytes } = await this.#read(
+          scope.sessionId,
+          identify_owner,
+          new AbortController().signal,
+        );
+        return locateOwner(await upright(bytes), this.options.models, profile.profile.vector);
+      }
+      if (save_to_gallery && !job) throw new Error("Choose a job to save. Use recent to find it.");
       const current = await store.settings();
       if (job) {
         const saved: Job = await Bun.file(this.#path(job)).json();
-        if (saved.sessionId !== scope.sessionId)
+        if (!this.#visible(scope.sessionId, saved))
           throw new Error("No such job in this conversation.");
         if (stop) this.#running.get(job)?.abort();
+        if (save_to_gallery) {
+          if (this.#running.has(job))
+            throw new Error("Still editing. Save after the job finishes.");
+          const requested =
+            save_to_gallery === "all"
+              ? saved.results
+              : [...new Set(save_to_gallery)].map((number) => {
+                  const item = saved.results.find((r) => r.number === number);
+                  if (!item) throw new Error("No result for picture " + number);
+                  return item;
+                });
+          await this.#gallery(saved, requested, phone);
+          await this.#save(saved);
+        }
         const images =
           open &&
           (await Promise.all(
@@ -205,7 +316,7 @@ export class PictureStudio {
                 throw new Error("No picture saved for item " + number);
               const path = picturePath(
                 this.options.attachments.root,
-                scope.sessionId,
+                saved.sessionId,
                 "picture-" + job + "-" + number,
               )!;
               return picturePreview(path);
@@ -218,6 +329,21 @@ export class PictureStudio {
           stopped: stop || saved.stopped,
           running: this.#running.has(job),
         };
+      }
+      if (recent) {
+        const jobs = [];
+        for (const filename of await this.#jobFiles()) {
+          const saved: Job = await Bun.file(join(this.#jobs, filename)).json();
+          if (this.#visible(scope.sessionId, saved))
+            jobs.push({
+              job: saved.id,
+              at: saved.createdAt,
+              total: saved.total,
+              prompt: saved.request.prompt,
+              first: saved.results[0]?.source,
+            });
+        }
+        return { jobs: jobs.toSorted((a, b) => (b.at ?? "").localeCompare(a.at ?? "")) };
       }
       return {
         settings: defaults
@@ -241,6 +367,7 @@ export class PictureStudio {
     const job: Job = {
       ...scope,
       id: crypto.randomUUID(),
+      createdAt: new Date().toISOString(),
       request,
       total,
       results: [],
@@ -258,16 +385,18 @@ export class PictureStudio {
     };
   }
 
-  async resume() {
+  async #jobFiles() {
     const files = await readdir(this.#jobs).catch((error) => {
       if (error.code === "ENOENT") return [];
       throw error;
     });
-    for (const file of files)
-      if (file.endsWith(".json")) {
-        const job: Job = await Bun.file(join(this.#jobs, file)).json();
-        if (!job.stopped && (job.notify || job.results.length < job.total)) this.#start(job);
-      }
+    return files.filter((file) => file.endsWith(".json"));
+  }
+  async resume() {
+    for (const file of await this.#jobFiles()) {
+      const job: Job = await Bun.file(join(this.#jobs, file)).json();
+      if (!job.stopped && (job.notify || job.results.length < job.total)) this.#start(job);
+    }
   }
 
   close() {
@@ -372,7 +501,7 @@ export class PictureStudio {
           const { filename, mime } = await pictureAsset(path);
           asset = { id, title: filename, kind: "image", mime };
           const { width, height, notes } = done;
-          job.results.push({
+          const item: Result = {
             number,
             source,
             width,
@@ -380,8 +509,17 @@ export class PictureStudio {
             notes,
             file: uploadReference(id),
             name: filename,
-          });
+          };
           text.push(width + " × " + height, ...notes);
+          if ("files" in request && request.save_to_gallery && active()) {
+            await this.#gallery(job, [item], request.phone, signal);
+            text.push(
+              item.gallery?.saved === true
+                ? "Saved to gallery"
+                : "Gallery save unconfirmed: " + item.gallery?.why,
+            );
+          }
+          job.results.push(item);
         } catch (error) {
           if (this.#closing) return;
           const message = error instanceof Error ? error.message : "Picture failed.";
@@ -408,6 +546,7 @@ export class PictureStudio {
         sessionId,
         retryOf: job.retryOf,
         prompt: request.prompt,
+        saveToGallery: "files" in request && request.save_to_gallery === true,
         results: job.results,
       });
     job.notify = false;
