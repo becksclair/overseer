@@ -96,7 +96,7 @@ export function configureDaemonLearning(
     library,
     paths,
     offersProcedures: true,
-    procedureDiscovery: procedureDiscovery(paths.workspace),
+    procedureDiscovery: procedureDiscovery(paths.workspace, { countsUses: true }),
   };
 }
 

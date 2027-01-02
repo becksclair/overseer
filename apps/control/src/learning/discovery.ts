@@ -6,6 +6,7 @@ import { SOURCE_KINDS, type Sources } from "@overseer/protocol";
 import { z } from "zod";
 import { parseSkillModelEffort, type SkillModelEffortOverride } from "../skill-model-effort.ts";
 import { LEARNED_AUTHOR, parseSkillFrontmatter, sha256 } from "./skill.ts";
+import { skillUses } from "./skill-uses.ts";
 
 export const findProceduresToolName = "find_procedures";
 export const readProcedureToolName = "read_procedure";
@@ -202,8 +203,16 @@ export type ProcedureDiscovery = ReturnType<typeof procedureDiscovery>;
 /** Read-only access to the operator project's own skills. */
 export function procedureDiscovery(
   workspace: string,
-  options: { onWarning?: (warning: string) => void } = {},
+  options: {
+    onWarning?: (warning: string) => void;
+    /** Counts each skill that is opened for a request. */
+    countsUses?: boolean;
+  } = {},
 ) {
+  const uses = options.countsUses
+    ? skillUses(workspace, () => options.onWarning?.("A use of a skill could not be counted"))
+    : undefined;
+
   /** The name and description of each skill, as they are now. */
   function list(): { name: string; description: string }[] {
     try {
@@ -246,7 +255,7 @@ export function procedureDiscovery(
     bind(isCurrent: () => boolean, known?: KnownProcedures): OperatorToolBinding {
       let activeOverride: SkillModelEffortOverride | undefined;
 
-      function read(name: string) {
+      async function read(name: string) {
         const procedure = isOffered(name)
           ? load(skillsDirectory(workspace), name, options.onWarning)
           : undefined;
@@ -257,6 +266,7 @@ export function procedureDiscovery(
         // The one that was asked for last decides, also if it asks for nothing.
         activeOverride = procedure.executionOverride;
         known?.set(name, procedure.sha256);
+        await uses?.add(name);
         const { body, from } = procedure;
         return {
           ...untrusted({ name, procedure: body, writtenFrom: from }),
@@ -276,7 +286,7 @@ export function procedureDiscovery(
             }
             if (name === readProcedureToolName) {
               const input = readInput.safeParse(args);
-              return input.success ? read(input.data.name) : denied("Invalid procedure name");
+              return input.success ? await read(input.data.name) : denied("Invalid procedure name");
             }
             return denied("Unknown procedure tool");
           } catch {

@@ -339,6 +339,8 @@ type NativeBridge = {
   /** Android only. */
   readAloud(options: ReadAloudRequest): Promise<unknown>;
   memoryCheck(request?: { requestId: string; focus: string }): Promise<unknown>;
+  getLearnedSkills(): Promise<unknown>;
+  changeLearnedSkill(options: import("@overseer/protocol").LearnedSkillChange): Promise<unknown>;
   openExternalUrl(options: { url: string }): Promise<void>;
   getOwnWriting(): Promise<unknown>;
   putOwnWriting(options: import("@overseer/protocol").OwnWritingUpdate): Promise<unknown>;
@@ -1860,6 +1862,8 @@ if (isAndroid) {
 mountSettingsWorkspace(settingsPanel, () => voiceCall.phase === "active", {
   language: () => ownCards.language(),
   memoryCheck: (body) => Native.memoryCheck(body),
+  learnedSkills: () => Native.getLearnedSkills(),
+  changeLearnedSkill: (body) => Native.changeLearnedSkill(body),
   openThread: (url) => Native.openExternalUrl({ url }),
 });
 const pausedReminders = mountPausedReminders($("#paused-reminders-root"), {

@@ -194,6 +194,10 @@ interface Window {
       camera(): Promise<SettingsResponse>;
       updateCamera(body: unknown): Promise<SettingsResponse>;
       memoryCheck(request?: { requestId: string; focus: string }): Promise<SettingsResponse>;
+      learnedSkills(): Promise<SettingsResponse>;
+      changeLearnedSkill(
+        body: import("@overseer/protocol").LearnedSkillChange,
+      ): Promise<SettingsResponse>;
       ownWriting(): Promise<SettingsResponse>;
       updateOwnWriting(
         body: import("@overseer/protocol").OwnWritingUpdate,

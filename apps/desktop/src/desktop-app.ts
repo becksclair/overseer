@@ -1958,6 +1958,8 @@ mountChatPreferences(element("#chat-preferences"), {
 mountSettingsWorkspace(settingsPanel, () => running, {
   language: () => ownCards.language(),
   memoryCheck: (body) => settingBody(window.overseer.settings.memoryCheck(body)),
+  learnedSkills: () => settingBody(window.overseer.settings.learnedSkills()),
+  changeLearnedSkill: (body) => settingBody(window.overseer.settings.changeLearnedSkill(body)),
   openThread: (link) => window.overseer.openLink(link),
 });
 async function readOperatorCapabilities(search?: string) {

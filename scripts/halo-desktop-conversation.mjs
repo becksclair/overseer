@@ -13,6 +13,8 @@ export function installDesktop(data) {
     "settings.capabilities": data.getSettingsCapabilities,
     "settings.defaults": data.getDefaultSettings,
     "settings.ownWriting": data.getOwnWriting,
+    "settings.memoryCheck": data.memoryCheck,
+    "settings.learnedSkills": data.getLearnedSkills,
     "settings.phoneLine": data.getPhoneLineSettings,
     "history.status": data.getSessionCatalogStatus,
   };
