@@ -1,18 +1,25 @@
 package com.heliasar.overseer;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assume.assumeTrue;
 
 import android.os.Bundle;
+import androidx.camera.view.PreviewView;
+import androidx.lifecycle.Lifecycle;
 import androidx.test.core.app.ActivityScenario;
 import androidx.test.ext.junit.runners.AndroidJUnit4;
 import androidx.test.platform.app.InstrumentationRegistry;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
+import org.json.JSONObject;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 
@@ -23,6 +30,76 @@ import org.junit.runner.RunWith;
  */
 @RunWith(AndroidJUnit4.class)
 public class LiveCameraEmulatorTest {
+    @Test public void theAssistantCanCancelAnInterruptedViewWhileTheAppIsAway() throws Exception {
+        assumeTrue("1".equals(InstrumentationRegistry.getArguments().getString("overseerLiveCameraTest")));
+        var answer = new CompletableFuture<JSONObject>();
+        var off = PhoneAction.parse(UUID.randomUUID().toString(), new JSONObject()
+            .put("kind", "use_camera").put("upload", "off").put("camera", "off"));
+        try (var screen = ActivityScenario.launch(MainActivity.class)) {
+            screen.moveToState(Lifecycle.State.CREATED);
+            screen.onActivity(activity -> activity.phoneActions.run("live", "call", 1, off, () -> true, answer::complete));
+            var result = answer.get(30, TimeUnit.SECONDS);
+            assertEquals("camera", result.getString("status"));
+            assertFalse(result.getBoolean("on"));
+            screen.moveToState(Lifecycle.State.RESUMED);
+        }
+    }
+
+    /** Hold back CameraX frames for a whole photo request, as when another app has the lens. */
+    @Test public void theLiveViewReturnsAfterThePhotoCouldNotStart() throws Exception {
+        assumeTrue("1".equals(InstrumentationRegistry.getArguments().getString("overseerLiveCameraTest")));
+        var started = new CompletableFuture<LiveCameraSession>();
+        var overlay = new AtomicReference<LiveCameraOverlay>();
+        var answer = new CompletableFuture<JSONObject>();
+        var view = new CompletableFuture<Void>();
+        var request = PhoneAction.parse(UUID.randomUUID().toString(), new JSONObject()
+            .put("kind", "use_camera").put("upload", "setup").put("setUp", true));
+
+        try (var screen = ActivityScenario.launch(MainActivity.class)) {
+            screen.onActivity(activity -> {
+                overlay.set(LiveCameraOverlay.attach(activity, "environment", new LiveCameraOverlay.Callbacks() {
+                    @Override public void onFlipRequested() {}
+                    @Override public void onStopRequested() {}
+                    @Override public void onDetached() {}
+                }));
+                var session = new LiveCameraSession(activity, activity, overlay.get().previewView(),
+                    new SecureCredentialPlugin.DeviceConfig("http://127.0.0.1:9", "test", "QA", "test"),
+                    "live", 1, "live", "environment", false, new LiveCameraSession.Callbacks() {
+                        @Override public void onStoppedByServer(String reason) {}
+                        @Override public void onError(String message) {
+                            started.completeExceptionally(new AssertionError(message));
+                        }
+                    });
+                session.start(() -> started.complete(session));
+            });
+            var camera = started.get(30, TimeUnit.SECONDS);
+            screen.moveToState(Lifecycle.State.CREATED);
+            screen.onActivity(activity -> {
+                var booth = new PhotoBooth(activity, new PhotoBooth.Camera() {
+                    @Override public void on(String id, int epoch, String facing, BooleanSupplier wanted,
+                            Consumer<String> done) { done.accept(null); }
+                    @Override public void off() {
+                        camera.stop(false);
+                        view.completeExceptionally(new AssertionError("The live camera was turned off"));
+                    }
+                    @Override public LiveCameraSession session() { return camera; }
+                    @Override public LiveCameraOverlay overlay() { return overlay.get(); }
+                    @Override public void lensChanged() {}
+                });
+                booth.run("live", 1, request, () -> true, answer::complete);
+            });
+            assertTrue(answer.get(30, TimeUnit.SECONDS).getString("message").contains("no picture"));
+            screen.moveToState(Lifecycle.State.RESUMED);
+            screen.onActivity(activity -> overlay.get().previewView().getPreviewStreamState().observe(activity,
+                state -> { if (state == PreviewView.StreamState.STREAMING) view.complete(null); }));
+            view.get(30, TimeUnit.SECONDS);
+            screen.onActivity(activity -> {
+                camera.stop(false);
+                overlay.get().detach();
+            });
+        }
+    }
+
     @Test
     public void capturesAndUploadsFramesWithPoseAndStopsCleanly() throws Exception {
         Bundle args = InstrumentationRegistry.getArguments();

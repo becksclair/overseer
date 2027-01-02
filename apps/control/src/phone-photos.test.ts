@@ -247,6 +247,14 @@ async function onCall(answer: (action: PhotoAction, send: Upload) => Promise<obj
 const uploadOf = (action: PhotoAction) => ("upload" in action ? action.upload : "");
 type Upload = (id: string, name: string, headers?: Record<string, string>) => Promise<number>;
 
+test("the assistant can turn on the live view for the owner without taking a photo", async () => {
+  const call = await onCall(async () => ({ status: "camera", on: true, camera: "front" }));
+  expect(call.service.conversationDeviceContext("owner")).toContain("use_phone_camera");
+  const live = await call.use("use_phone_camera", { camera: "front" });
+  expect(live.data).toMatchObject({ on: true, camera: "front" });
+  expect(call.asked).toEqual([expect.objectContaining({ kind: "use_camera", camera: "front" })]);
+});
+
 test("a photo on a call comes back with its small copies, and its final version is shown", async () => {
   const uploads: number[] = [];
   const call = await onCall(async (action, upload) => {
@@ -329,7 +337,7 @@ test("the voice hears how they stand from the request to the picture, and not af
 });
 
 test("a phone that refuses says why", async () => {
-  const why = "The phone locked, which turns the camera off. No picture was taken.";
+  const why = "The phone locked, pausing the camera. No picture was taken.";
   const call = await onCall(() => ({ status: "unavailable", message: why }) satisfies PhotoAnswer);
   expect(await call.use("take_photo", {})).toEqual({ kind: "denied", reason: why });
   expect(await call.use("use_phone_camera", { forPhoto: true })).toEqual({

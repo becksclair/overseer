@@ -2300,6 +2300,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
       const isLine = phoneLineControl.deviceRole(deviceId) === "full_line";
       return token && !isLine ? { deviceId, token, onlyCards: true } : [];
     });
+  const receivesInboxNotifications = (recipientId: string) =>
+    alertedPhones().some(({ deviceId }) => deviceId === recipientId);
   const inboxRows = new InboxRows({
     ledger,
     timeZone: () => ownerClock.timeZone,
@@ -5954,8 +5956,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
       }
       const inboxNotifications = "/v1/android/devices/self/inbox-notifications";
       if (url.pathname === `${inboxNotifications}/reply` && request.method === "POST") {
-        if (authenticated.kind !== "device" || !receivesErrands(authenticated.deviceId))
-          return errorResponse("forbidden", "Companion phone required", 403);
+        if (authenticated.kind !== "device" || !receivesInboxNotifications(authenticated.deviceId))
+          return errorResponse("forbidden", "This device does not receive phone errands", 403);
         const body = await readBoundedRequestBody(request, 8192)
           .then(JSON.parse)
           .catch(() => null);
@@ -5982,7 +5984,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             selectedOptionId: option.id,
             singleUseNonce: card.singleUseNonce,
           },
-          () => receivesErrands(authenticated.deviceId),
+          () => receivesInboxNotifications(authenticated.deviceId),
         );
         const winner = result.card?.options.find(({ id }) => id === result.card?.selectedOptionId);
         return privateJson({ status: result.status, answer: winner?.kind });
@@ -6001,7 +6003,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             alertPath === alerts
               ? handoffs.active(recipientId) &&
                 phoneLineControl.deviceRole(recipientId) !== "full_line"
-              : alertedPhones().some(({ deviceId }) => deviceId === recipientId);
+              : receivesInboxNotifications(recipientId);
           if (!receives)
             return errorResponse("forbidden", "This device does not receive phone errands", 403);
         } else {

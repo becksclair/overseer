@@ -84,9 +84,10 @@ final class PhotoBooth implements LiveCameraSession.PhotoWatch {
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
     private final Runnable tick = this::tick;
     private final Runnable rest = this::rest;
-    private final Runnable blind = () -> dead("The camera shows no picture. Another app may be using it.");
+    // A missing frame cancels this photo. Leave CameraX bound so it can recover the live view.
+    private final Runnable blind = () -> fail("The camera shows no picture. Another app may be using it.");
     private final Runnable lost =
-        () -> dead("The camera stopped showing a picture, so none was taken. Another app may be using it.");
+        () -> fail("The camera stopped showing a picture, so none was taken. Another app may be using it.");
     private PhotoSounds sounds;
     private Ask active, last;
     private PhotoFraming latest, told;
@@ -314,13 +315,6 @@ final class PhotoBooth implements LiveCameraSession.PhotoWatch {
         if (active != null && !active.shot) end(active, failed(why));
     }
 
-    /** The next request then opens the camera anew. */
-    private void dead(String why) {
-        if (active == null || active.shot) return;
-        fail(why);
-        camera.off();
-    }
-
     private void end(Ask ask, JSObject result) {
         ask.answer(result);
         if (active != ask) return;
@@ -365,8 +359,8 @@ final class PhotoBooth implements LiveCameraSession.PhotoWatch {
     void cameraStopped(String reason) {
         main.removeCallbacks(rest);
         fail(switch (reason) {
-            case "backgrounded" -> "Overseer left the screen, which turns the camera off. No picture was taken.";
-            case "screen_locked" -> "The phone locked, which turns the camera off. No picture was taken.";
+            case "backgrounded" -> "Overseer left the screen, pausing the camera. No picture was taken.";
+            case "screen_locked" -> "The phone locked, pausing the camera. No picture was taken.";
             case "user" -> "The owner turned the camera off. No picture was taken.";
             case "call_ended" -> "The call ended. No picture was taken.";
             default -> "The camera stopped. No picture was taken.";
