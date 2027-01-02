@@ -21,7 +21,7 @@ Prop up the phone, ask on a call for a photo of yourself, of two or of a group, 
 
 The work is divided by how fast it has to be:
 
-- **The phone** finds the faces, sees who is cut off at which edge, how far the picture leans and how light faces and background are. It starts the countdown once as many people as she asked for are whole in the picture and hold still, or at once if she named no number. Numbers, ticks and the lamp count down, and the shutter sounds on the phone itself. Then it takes a burst (5 unless she says otherwise) at the largest 4:3 size that its camera offers.
+- **The phone** finds the faces, sees who is cut off at which edge, how far the picture leans and how light faces and background are. It starts the countdown once as many people as she asked for are whole in the picture and have stood still for a moment, or at once if she named no number. Somebody who never stands still delays it by 10 seconds at most. Numbers, ticks and the lamp count down, and the shutter sounds on the phone itself. Then it takes a burst (5 unless she says otherwise) at the largest 4:3 size that its camera offers.
 - **The voice** sees the live view and hears those measurements when they change. What she says about them, or about a collar or the background, is hers. She gets nothing to say during the countdown.
 - **Her work behind the call** gets a small copy of each picture and a sheet with all faces side by side, judges them, and has the phone finish the best one. The phone's own pick goes with them as a hint.
 
@@ -33,7 +33,7 @@ If you leave the app, lock the phone, hang up, take the request back or open ano
 
 What she learns about the photos you like goes into her ordinary memory. Nothing stores who is in a picture.
 
-The daemon's part is the same for any device: [`photo-wire.ts`](../apps/control/src/photo-wire.ts) has what it asks and what it gets back, `phone-photos.ts` the tools, and `camera-framing.ts` what the voice hears. **The iPad app cannot do this yet.** It has to answer the same requests and announce `photoActions: 1` when it connects.
+The daemon's part is the same for any device: [`photo-wire.ts`](../apps/control/src/photo-wire.ts) has what it asks and what it gets back, `phone-photos.ts` the tools, and `camera-framing.ts` what the voice hears. **The iPad app cannot do this yet.** It has to answer the same requests and announce `phoneActions: 1` and `photoActions: 1` when it connects.
 
 ## Earlier camera experiments
 

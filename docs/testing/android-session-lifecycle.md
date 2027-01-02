@@ -73,7 +73,9 @@ Go through these after a change to how photos are taken. No picture may appear i
 
 1. Take one with each camera, upright and lying, from the call view, from another app, and in a call from the assistant button with Overseer closed. Look at the countdown, and that the live view goes on afterwards.
 2. During a long countdown go Home, lock the phone, break off the request, open the camera app, and take the camera away with `adb shell cmd media.camera set-uid-state com.heliasar.overseer.dev idle` (`reset-uid-state` gives it back). Each answers within seconds why there is no picture. The next request works.
-3. Finish one with `finish_photo`, pull it and its original, and compare `exiv2 -pa` of both. They differ in orientation, size and the small preview only.
+3. Ask for more people than there are, with `"waitSeconds":5`. Once she is told that it did not work, the view is small again, the screen may go dark, and `/told` gets no more about how people stand. The next request starts it again.
+4. Take the camera away in a running call with `adb shell pm revoke com.heliasar.overseer.dev android.permission.CAMERA`, which ends the app, call again and ask for a photo. Allow it in the dialog. The photo is taken without asking again. The lab itself allows the camera when it starts.
+5. Finish one with `finish_photo`, pull it and its original, and compare `exiv2 -pa` of both. They differ in orientation, size and the small preview only.
 
 Go through these after a change to the window, the notification or who runs the call:
 
