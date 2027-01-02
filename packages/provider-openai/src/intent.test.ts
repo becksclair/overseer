@@ -2448,6 +2448,36 @@ test("purchase permission is judged against the owner's turn and terms, and stay
   ).toBeUndefined();
 });
 
+test("a yes to one order is judged against just that order, and is none without an answer", async () => {
+  const question = {
+    dialogue: [
+      { role: "card" as const, text: "A card with this order was shown:\nTotal: EUR 23.40" },
+      { role: "assistant" as const, text: "Two notebooks for 23.40 at Paper & Twine?" },
+      { role: "user" as const, text: "Sí, cómpralos.", inRequest: true as const },
+    ],
+    turn: "Sí, cómpralos.",
+    order: "Shop: Paper & Twine\nItems: 2 × Blue notebook\nTotal: EUR 23.40",
+    timeZone: "UTC",
+    at: "2099-01-01T10:00:00Z",
+  };
+  for (const [choice, confidence, expected] of [
+    ["yes", 1, true],
+    // She asks once more rather than buy on a yes that the judge itself doubts.
+    ["yes", 0.4, false],
+    ["no", 1, false],
+    ["bad answer", 1, undefined],
+  ] as const) {
+    const mock = answering([{ choice, confidence }]);
+    const judge = createPurchaseJudge({ apiKey: "dummy-key", fetch: mock.fetcher });
+    expect(await judge(question)).toBe(expected);
+    const input = JSON.stringify(mock.bodies);
+    for (const part of ["Paper & Twine", "2 × Blue notebook", "inRequest", "order was shown"])
+      expect(input).toContain(part);
+  }
+  const failing = { apiKey: "dummy-key", fetch: answering([], 503).fetcher };
+  expect(await createPurchaseJudge(failing)(question)).toBeUndefined();
+});
+
 test("a call request stays in the dialogue before a later withdrawal", async () => {
   const mock = answering([{ choice: "unclear", confidence: 1 }]);
   const condition = "Solo si la tienen para recoger mañana";

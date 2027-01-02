@@ -2013,7 +2013,45 @@ export function talkThrough(
   });
   const isEnd = ({ sessionId, event }: (typeof newest)[number]) =>
     sessionId === end.sessionId && event.sequence === end.sequence;
-  if (!newest.some(isEnd)) return [];
+  return newest.some(isEnd) ? asSaid(database, newest) : [];
+}
+
+/**
+ * The talk in the owner's conversation up to now, as it was recorded, and which words of theirs are
+ * the last. Nothing if those may not be shown, as they can have taken back what stands before them.
+ */
+export function talkUpToNow(database: Database, conversationId: string) {
+  const last = database
+    .query<{ sessionId: string; sequence: number; at: string }, [string]>(`
+      SELECT e.session_id AS sessionId, e.sequence, e.created_at AS at FROM session_events e
+      JOIN conversation_legs leg ON leg.session_id = e.session_id
+      WHERE leg.conversation_id = ? AND leg.kind <> 'objective'
+        AND e.sequence > leg.cleared_through_sequence
+        AND (e.event_type = 'UserTurnFinal' OR (e.event_type = 'TaskAccepted'
+          AND trim(json_extract(e.envelope_json, '$.payload.submission.text')) <> ''))
+      ORDER BY e.created_at DESC, e.session_id DESC, e.sequence DESC LIMIT 1
+    `)
+    .get(conversationId);
+  if (!last) return;
+  const { newest, shown } = recentDialogue(database, conversationId);
+  if (!shown.has(`${last.sessionId}:${last.sequence}`)) return;
+  const said = newest.map(({ sessionId, event, role, text, at }) => ({
+    sessionId,
+    id: event.eventId,
+    sequence: event.sequence,
+    role,
+    text,
+    at,
+    isOutside:
+      role === "assistant" && !areOnly(eventSources(database, sessionId, [event]), OWNERS_OWN),
+  }));
+  return { last, said };
+}
+
+function asSaid(
+  database: Database,
+  newest: ReturnType<typeof recentDialogue>["newest"],
+): EarlierSaid[] {
   // Words of a call that were recorded late go back to their place in it, and take its time.
   const latestFirst = newest.toReversed();
   const spoken = new Map(

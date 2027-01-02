@@ -239,6 +239,7 @@ import {
 import { currentOwner, type RoutineOwner } from "./routine-transcripts.ts";
 import { aboutCall, type ActionDetails } from "./action-review.ts";
 import { askToBuy, askToBuyTool } from "./purchase.ts";
+import { saidYesTo } from "./purchase-yes.ts";
 import {
   createDeviceActions,
   deviceTools,
@@ -2076,6 +2077,17 @@ export function createControlService(options: ControlServiceOptions = {}) {
       isStopping: () => options.isClosing?.() === true,
       onChanged: cardsChanged,
       onApproved: repeatApproved,
+      saidYes: (order, signal) =>
+        saidYesTo(
+          ledger,
+          order,
+          {
+            judge: options.judgePurchase,
+            isSpeaking: () => options.ownerSpeechPending?.(order.sessionId) === true,
+            timeZone: ownerClock.timeZone,
+          },
+          signal,
+        ),
     },
   );
   const drafts = new DaemonDrafts(ledger, options.draftTransport);
@@ -3934,6 +3946,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
       }
     }
     conversationFeed?.event(event);
+    if (event.type === "UserTurnFinal" || event.type === "TaskAccepted")
+      pluginApprovals.ownerSpoke();
     if (MOVES_CARDS.has(event.type)) cardsMoved(event.sessionId);
     if (ENDS_TASK.has(event.type)) pluginApprovals.reviewOpen();
     try {
@@ -11486,6 +11500,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
     },
     cardsSeen: (sessionId: string, throughSequence: number) =>
       cardAlerts.seen(sessionId, throughSequence),
+    /** Words of theirs that waited for a check, as of whether they were about a screen, can be read now. */
+    ownerWordsSettled: () => pluginApprovals.ownerSpoke(),
     /** The result of a job, which nobody is known to have seen, was saved just now. */
     resultSaved: (sessionId: string, dedupeKey: string) => cardAlerts.result(sessionId, dedupeKey),
     /** Follows the alerts that an earlier run of the daemon left. */

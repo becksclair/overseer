@@ -186,6 +186,10 @@ Pick scenes with `--scene`, repeat them with `--runs`, and read a finished folde
 
 `bun scripts/passphrase-spellings-eval.ts` has the real model write the other spellings of invented passphrases in English and Spanish, as it does once for a saved one, and counts which transcripts then open the line. Opening for other words is the serious mistake. It prints every spelling the model wrote, so read them too: a wrong one can be missing from the set. The requests leave from behind the wall, `--limit` (10 cents unless given) is the most a run spends, and one run of all 80 costs about 6 cents. Run it after any change to `passphrase-speller.ts`. The groups work as above, and `fresh` was first run on the finished speller.
 
+## A yes to a purchase
+
+`bun scripts/purchase-judge-eval.ts` asks the real judge of purchases about invented conversations in English, Spanish and Italian, and counts which orders would be placed without a card. Only a clear yes to just that order should do it, and not one from before the price, to something else, with a condition, taken back or read out from somebody else. A yes of which the judge is not sure gets the card too. It prints how sure it was of each. A run costs less than a cent. `--limit` and `--price` work as for the other judges. Run it after any change to that judge.
+
 ## Replies that end too early, or rightly wait
 
 `bun scripts/reply-judge-eval.ts` asks the real judge of finished replies about invented ones in English, German and Spanish, and counts which of them send her back for the rest. Some leave a part out, which should. Some stop because the owner has to approve, choose or add something first, and some are whole, which should not. A run costs about a tenth of a cent. `--limit` (one cent unless given) is the most that may be noted for its purpose before it stops asking, and `--price` prints the most a run can cost and asks nothing. Run it after any change to that judge. The groups work as above.

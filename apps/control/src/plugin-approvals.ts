@@ -112,6 +112,7 @@ import {
   mayBeSameOrder,
   type PurchaseOrder,
 } from "./purchase-order.ts";
+import type { OrderToJudge } from "./purchase-yes.ts";
 import { type RequestProgress, RequestRecord } from "./request-progress.ts";
 import { type Clock, clockIn } from "./owner-clock.ts";
 
@@ -226,6 +227,10 @@ export type PluginApprovalChange = {
   addresses?: readonly string[];
   /** No card was shown, because the owner had asked for exactly this. */
   isAsked?: true;
+  /** The owner said yes to this purchase in the conversation, and not on the card. */
+  isSaid?: true;
+  /** The whole order, as the card of a purchase shows it. Only while it waits. */
+  order?: string;
   /** Only while the card waits. It is not kept with what became of the card. */
   message?: MessageOnCard;
   /** When it closes if nobody answers it. Only while it waits, and not if it stays open. */
@@ -255,7 +260,7 @@ export type PluginApprovalChange = {
  */
 export type OwnerCard = Omit<
   PluginApprovalChange,
-  "state" | "message" | "expiresAt" | "staysOpen" | "isAside" | "mayRepeat" | "last"
+  "state" | "message" | "order" | "expiresAt" | "staysOpen" | "isAside" | "mayRepeat" | "last"
 > & {
   /** When it went up or, once approved, when the owner tapped it. */
   at: number;
@@ -301,6 +306,16 @@ export type CardsChanged = {
   now: readonly (OwnerCard["state"] | PluginApprovalOutcome)[];
   /** Another one that was up then, and one that came later, still waits for the owner. */
   waits: { sameOne: boolean; newOne: boolean };
+};
+
+/** An order that was on a card, or that the owner said yes to without one. */
+type OrderCard = {
+  /** The total with its currency. */
+  price: string;
+  /** All of it, as the card shows it. */
+  order: string;
+  /** When it was shown. */
+  at?: number;
 };
 
 /** One that is over without an approval. Nothing else needs to know of it any more. */
@@ -820,6 +835,7 @@ const reported = ({
   sendsMessage,
   to,
   addresses,
+  isSaid,
 }: OwnerCard): Omit<PluginApprovalChange, "state"> => ({
   sessionId,
   threadGeneration,
@@ -830,6 +846,7 @@ const reported = ({
   sendsMessage,
   ...(to && { to }),
   ...(addresses && { addresses }),
+  ...(isSaid && { isSaid }),
 });
 
 /** A card that the owner approved after the call that asked was over, and whose helper that was. */
@@ -1042,6 +1059,8 @@ export class PluginApprovals {
    * know of that too: a helper with a late yes, or the request once it comes back.
    */
   readonly #ordering = new Map<string, RequestRecord<Acted>>();
+  /** The orders that the owner was asked about, by their cards, for a yes in the conversation. */
+  readonly #orders = new Map<string, OrderCard>();
   /** Who was told what the card of a purchase says that is not theirs. */
   readonly #orderKnownTo = new WeakMap<OpenCard, Set<string | undefined>>();
   /** The purchases that the owner is being asked about, each until its answer is on record. */
@@ -1081,6 +1100,8 @@ export class PluginApprovals {
       onApproved?: (approved: ApprovedAside) => void;
       /** The cards of a session changed without a call that would say so. */
       onChanged?: (sessionId: string) => void;
+      /** Says for how long a yes of the owner in the conversation to this order stands, if any. */
+      saidYes?: (order: OrderToJudge, signal: AbortSignal) => Promise<(() => boolean) | undefined>;
     } = {},
   ) {
     this.#store = new ApprovedCardStore(ledger.database);
@@ -1565,6 +1586,36 @@ export class PluginApprovals {
     this.#open.delete(card.shown.approvalId);
   }
 
+  /** Keeps the no to a purchase whose card could not outlive its call, as it has to outlive a restart. */
+  #keepDeclined(
+    scope: DaemonToolScope,
+    by: string | undefined,
+    server: string,
+    shown: OwnerCard,
+    asked: AskedAs,
+  ) {
+    const agentId = by ?? ownWorker(scope.dispatchId);
+    const card: OpenCard = {
+      scope,
+      agentId,
+      server,
+      shown,
+      text: undefined,
+      salt: "",
+      account: "",
+      call: undefined,
+      asked,
+      state: "up",
+      since: shown.at,
+    };
+    try {
+      this.#openStore.add(card);
+      this.#dropOpen(card, "declined");
+    } catch (error) {
+      note("approval.unsaved", { error });
+    }
+  }
+
   /** The call that the owner approved is made. From here on that yes is used up. */
   #useOpen(
     card: OpenCard,
@@ -1691,6 +1742,7 @@ export class PluginApprovals {
         state: "waiting",
         staysOpen: true,
         isAside: true,
+        ...(shown.isPurchase && card.text && { order: card.text.card.args.summary }),
         ...mayRepeat(shown, this.#before(shown)),
       }),
       review() {},
@@ -1705,6 +1757,93 @@ export class PluginApprovals {
         if (declined) record.add(declined);
       },
     };
+  }
+
+  /** The order on a card. After a restart only the card itself still has it. */
+  #orderOn(approvalId: string): OrderCard | undefined {
+    const open = this.#open.get(approvalId);
+    const known = this.#orders.get(approvalId);
+    if (known || !open?.text || !open.asked.order) return known;
+    const { text, shown, asked } = open;
+    const order = { price: asked.order!.price, order: text.card.args.summary, at: shown.at };
+    this.#orders.set(approvalId, order);
+    return order;
+  }
+
+  /**
+   * Whether the owner has said yes to just this order in the conversation. One yes is good for one
+   * purchase of it: only what they said after they last answered for the same total can be one, as
+   * the shop can be in other words by now.
+   */
+  async #saidYes(
+    { sessionId, price, order }: OrderCard & { sessionId: string },
+    signal: AbortSignal,
+  ): Promise<boolean> {
+    const isOfTotal = ({ to }: OwnerCard) => to?.startsWith(purchaseName({ price, shop: "" }));
+    const approved = () =>
+      [...this.#cards.values()]
+        .flat()
+        .filter((card) => card.isPurchase && card.state !== "waiting");
+    // Their no outlives a restart, which the whole order on its card does not.
+    const declined = () =>
+      this.#openStore
+        .declinedOrders()
+        .flatMap(({ shown, asked: { order: of }, since: at }) =>
+          of ? { at, approvalId: shown.approvalId, shop: of.shop, price: of.price } : [],
+        );
+    const since = () =>
+      Math.max(
+        0,
+        ...approved().flatMap((card) => (isOfTotal(card) ? card.at : [])),
+        ...declined().flatMap((one) => (one.price === price ? one.at : [])),
+      );
+    const answeredAt = since();
+    const onCards = [
+      ...approved().map(({ at, to }) => ({ at, text: `The owner approved an order: ${to}` })),
+      ...declined().map((one) => {
+        const whole = this.#orders.get(one.approvalId)?.order;
+        const what = whole ? `this order:\n${whole}` : `an order: ${purchaseName(one)}`;
+        return { at: one.at, text: `The owner declined ${what}` };
+      }),
+    ];
+    for (const { at, order: text } of this.#orders.values())
+      if (at !== undefined)
+        onCards.push({ at, text: `A card with this order was shown:\n${text}` });
+    const asked = { sessionId, order, since: answeredAt, onCards };
+    const stands = await this.asides.saidYes?.(asked, signal).catch(() => undefined);
+    return stands?.() === true && since() === answeredAt;
+  }
+
+  /** The owner has said or typed something, which can be their yes to an order that waits for it. */
+  ownerSpoke(): void {
+    const asides = [...this.#open.values()].filter(
+      (card) => card.state === "aside" && this.#isKept(card),
+    );
+    const waiting = [...this.#pending.values(), ...asides.map((card) => this.#answerable(card))];
+    for (const { shown } of waiting) if (shown.isPurchase) void this.#hearYes(shown);
+  }
+
+  /** Takes up their yes to the order on a card that waits, as if they had tapped it there. */
+  async #hearYes({ approvalId, sessionId }: OwnerCard) {
+    const waits = () => {
+      const open = this.#open.get(approvalId);
+      const card =
+        [...this.#pending.values()].find(({ shown }) => shown.approvalId === approvalId) ??
+        (open && open.state !== "up" ? this.#answerable(open) : undefined);
+      return card?.current() ? card : undefined;
+    };
+    const order = this.#orderOn(approvalId);
+    if (!order) return;
+    if (!(await this.#saidYes({ ...order, sessionId }, this.#shutdown.signal))) return;
+    const card = waits();
+    if (!card) return;
+    card.shown.isSaid = true;
+    try {
+      card.finish("approved");
+    } catch (error) {
+      delete card.shown.isSaid;
+      note("approval.unsaved", { error });
+    }
   }
 
   /** Keeps a yes for the call that the helper makes again. Nothing is sent here. */
@@ -2719,7 +2858,9 @@ export class PluginApprovals {
                 ? refusal
                 : withMessage
                   ? `The owner was shown a card with this exact message${to ? ` to ${quotedLabel(to)}` : ""} and approved it there.`
-                  : "The owner was shown a card for this call and approved it there.",
+                  : purchase
+                    ? "The owner approved just this order."
+                    : "The owner was shown a card for this call and approved it there.",
           });
         return approved;
       };
@@ -3005,15 +3146,30 @@ export class PluginApprovals {
       });
       // What was done before they asked for this, the owner knew. While it waits its turn, more can be.
       const knownAt = Date.now();
+      // Two jobs can come to the same order here, and one answer of the owner is for both.
+      const answer = Promise.withResolvers<PluginApprovalOutcome>();
+      const upOrder = purchase && { scope, order: purchase, answered: answer.promise };
+      if (upOrder) this.#openOrders.add(upOrder);
+      using closing = new DisposableStack();
+      closing.defer(() => {
+        if (upOrder) this.#openOrders.delete(upOrder);
+        answer.resolve("withdrawn");
+      });
+      const order = purchase && { price: purchase.price, order: display.summary };
+      /** They were told of this order and said yes to it, so it needs no card and no screen. */
+      const isSaid =
+        !!order &&
+        !!this.asides.saidYes &&
+        (await this.#saidYes({ ...order, sessionId: session }, signal));
       const wasDone = new Set(this.#everywhere(session).filter(({ state }) => state === "done"));
-      if (options.turn)
+      if (options.turn && !isSaid)
         await options.turn(signal, () => {
           if (draft) this.#queuedDrafts.add(draft);
           onQueued?.(toAnswer());
         });
       // This one is put aside at once, so it does not take the place of another card.
       const isAgain = repeats !== undefined;
-      const ready = this.#pending.has(session) && !isAgain ? "busy" : look();
+      const ready = isSaid ? "ready" : this.#pending.has(session) && !isAgain ? "busy" : look();
       // A job that goes on after a hang-up learns that the owner has no screen, not that it is over.
       if (!signal.aborted && ready !== "ready") return settle(ready);
       if (!valid())
@@ -3184,7 +3340,9 @@ export class PluginApprovals {
         ...(state === "waiting" && {
           ...(open?.call ? { staysOpen: true } : { expiresAt: waitsUntil }),
           ...(message && { message: messageOnCard(message, author) }),
+          ...(order && { order: order.order }),
         }),
+        ...(shown.isSaid && { isSaid: true }),
         state,
         ...mayRepeat(shown, this.#before(shown)),
       });
@@ -3204,7 +3362,8 @@ export class PluginApprovals {
         if (now === "outdated_app" && options.ownerReturns?.()) return now;
         return now === "busy" ? "withdrawn" : "screen_lost";
       };
-      if (isAgain && open) {
+      if (order) this.#orders.set(approvalId, { ...order, ...(!isSaid && { at: since }) });
+      if (isAgain && open && !isSaid) {
         this.#putAside(open);
         this.#addCard(shown);
         onCard?.(toAnswer());
@@ -3214,9 +3373,6 @@ export class PluginApprovals {
         if (!wasClosed) this.#noteAskedAnew(repeats);
         return settle("aside", candidate);
       }
-      const answer = Promise.withResolvers<PluginApprovalOutcome>();
-      const upOrder = purchase && { scope, order: purchase, answered: answer.promise };
-      if (upOrder) this.#openOrders.add(upOrder);
       const outcome = await new Promise<PluginApprovalOutcome>((resolve) => {
         let settled = false;
         const finish: Pending["finish"] = (result, showsMessageReasons, keepAnswer) => {
@@ -3257,15 +3413,19 @@ export class PluginApprovals {
               result === "declined" || result === "withdrawn" ? result : "unrepeatable",
               keepAnswer,
             );
-          else keepAnswer?.();
+          else {
+            keepAnswer?.();
+            if (purchase && result === "declined")
+              this.#keepDeclined(scope, by, server, shown, askedAs);
+          }
           settled = true;
           clearInterval(timer);
           signal.removeEventListener("abort", withdraw);
           if (result === "approved" || result === "declined") {
             // A yes allows what the card said, and nothing that it did not.
-            const isSaid =
+            const saysTwice =
               result === "approved" && twice && pending.card.reason.includes(twice.says[language]);
-            record(result, candidate, isSaid ? twice.accepts : undefined);
+            record(result, candidate, saysTwice ? twice.accepts : undefined);
           }
           if (this.#pending.get(session) === pending) {
             this.#pending.delete(session);
@@ -3333,6 +3493,16 @@ export class PluginApprovals {
           current: () => lost() === undefined,
           finish,
         };
+        if (isSaid) {
+          this.#addCard(shown);
+          shown.isSaid = true;
+          try {
+            return finish("approved");
+          } catch (error) {
+            note("approval.unsaved", { error });
+            return finish("withdrawn");
+          }
+        }
         this.#pending.set(session, pending);
         this.#addCard(shown);
         onCard?.(toAnswer());
@@ -3342,7 +3512,6 @@ export class PluginApprovals {
       });
       const isApproved = settle(outcome, candidate);
       if (outcome !== "aside") request?.ends();
-      if (upOrder) this.#openOrders.delete(upOrder);
       answer.resolve(outcome);
       return isApproved;
     };

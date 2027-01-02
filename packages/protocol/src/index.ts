@@ -2429,6 +2429,8 @@ const eventPayloadSchemas = {
     analysis: z.literal(true).optional(),
     /** The owner spoke over it, so they may not have heard it. */
     spokenOver: z.literal(true).optional(),
+    /** When it was over, on the clock that the ID of the turn has its start from. */
+    endMs: z.number().nonnegative().optional(),
   }),
   TaskDisplay: z.strictObject({ text: z.string(), assets: z.array(displayAssetSchema) }),
   TaskAccepted: z.object({
