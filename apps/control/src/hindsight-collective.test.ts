@@ -1655,16 +1655,25 @@ test("every independently recalled part keeps the session voices and the outside
   }
 });
 
-test("identical words from two different personas stay distinct on a call", () => {
-  const items = ["Kate", "Marta"].map((speaker) => ({
-    speaker,
-    listener: "Bex",
+test("on a call, the same fact told to two personas is heard once with the latest listener", () => {
+  const items = ["Kate", "Marta"].map((listener, index) => ({
+    sourceRole: "user" as const,
+    speaker: "Bex",
+    listener,
+    eventTime: `2026-03-05T10:00:0${index}Z`,
     text: "The studio is open.",
   }));
-  expect(formatHindsightMemories(items).map((i) => i.text)).toEqual([
-    "(memory; Kate → Bex) The studio is open.",
-    "(memory; Marta → Bex) The studio is open.",
-  ]);
+  const lines = formatHindsightMemories(items);
+  expect(lines.map((line) => line.text)).toEqual([expect.stringContaining("Bex → Marta")]);
+});
+
+test("a named memory is not repeated on the second lookup in a call", () => {
+  const items = [{ speaker: "Kate", listener: "Bex", text: "The studio is open." }];
+  const exclude: ToldTimes = new Map();
+  const lines = formatHindsightMemories(items, { exclude });
+  expect(lines.map((line) => line.text)).toEqual(["(memory; Kate → Bex) The studio is open."]);
+  noteTold(exclude, lines);
+  expect(formatHindsightMemories(items, { exclude })).toEqual([]);
 });
 
 describe("a reply with outside sources", () => {

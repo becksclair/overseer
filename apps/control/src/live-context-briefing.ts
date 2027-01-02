@@ -919,9 +919,7 @@ export function formatHindsightMemories(
   const close = new Map<string, Close>();
   const add = (item: HindsightBackgroundItem, linked = false) => {
     const body = clean(item.text, item.text.length);
-    const fp = memoryFingerprint(
-      item.speaker && item.listener ? `${item.speaker} → ${item.listener} ${body}` : body,
-    );
+    const fp = memoryFingerprint(body);
     const same = close.get(fp);
     // What the owner said again holds from the last time.
     if (fp && (same ? saidLater(item, same) : linked || close.size < maxItems))
@@ -956,8 +954,7 @@ export function formatHindsightMemories(
   for (const item of cutBefore) {
     const parts = statements(item.body, MEMORY_PART_BYTES, true);
     // In other words or signs the parts can end elsewhere, so they start again.
-    const partAs = (index: number) =>
-      `${CUT}${index} ${item.speaker ?? ""} ${item.listener ?? ""} ${item.body}`;
+    const partAs = (index: number) => `${CUT}${index} ${item.body}`;
     const next = parts.findIndex((_, index) => !exclude.has(partAs(index)));
     const words = parts[next]!.text.trim();
     const size = Buffer.byteLength(words);
