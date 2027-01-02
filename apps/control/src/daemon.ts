@@ -1018,6 +1018,7 @@ async function startDaemon(
   const brainSubagents = new BrainSubagentCoordinator({
     ...(helperRepl.available && { nodeRepl: helperRepl }),
     brain: brain.manager,
+    ...(daemonLearning.enabled && { procedures: daemonLearning.procedureDiscovery }),
     ...(!phoneToolsFixture && { placeSearch: configuredPlaceSearch() }),
     store: ledger.subagents,
     stateStore: ledger.plugins,

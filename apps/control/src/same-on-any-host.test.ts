@@ -391,7 +391,12 @@ const ARGUMENTS: Record<string, Arguments> = {
   find_procedures: { task: "Look into it" },
   read_procedure: { name: "look-into-it" },
   change_procedure: { name: "look-into-it", action: "forget" },
-  save_procedure: { name: "look-into-it", description: "Look into it.", procedure: "Look." },
+  save_procedure: {
+    name: "look-into-it",
+    title: "looking into it",
+    description: "Look into it.",
+    procedure: "Look.",
+  },
   op_resolve_secret: { reference: "op://Vault/item/field" },
   search_pointers: { query: "Book" },
   peek_context: { pointerId: "none" },

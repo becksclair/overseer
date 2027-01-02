@@ -256,6 +256,7 @@ export async function startTypedWork(
     coordinator = new BrainSubagentCoordinator({
       brain: hasRealWorkers ? manager : brain,
       store: ledger.subagents,
+      ...(extra.procedureDiscovery && { procedures: extra.procedureDiscovery }),
       ...workersOf,
       resolveModel: () =>
         hasRealWorkers

@@ -21,6 +21,7 @@ const call = { toolCallId: "call" };
 const invoice = {
   name: "file-an-invoice",
   description: "File an invoice: read the amount and the date, and put it in the accounts sheet.",
+  title: "filing an invoice",
   procedure:
     "1. Find the mail with `search_mail`.\n2. Take the amount with VAT, not the net one.\n3. Add a row.",
 };
