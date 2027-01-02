@@ -8,9 +8,8 @@ ExecStart=%h/.local/share/overseer-reranker/venv/bin/python -IB reranker.py mode
 Environment=HF_HUB_OFFLINE=1 TOKENIZERS_PARALLELISM=false
 Restart=on-failure
 RestartSec=5
-Nice=15
-CPUWeight=10
-IOWeight=10
+Nice=0
+CPUWeight=500
 OOMScoreAdjust=500
 
 [Install]
