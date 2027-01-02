@@ -38,16 +38,27 @@ function setup(answer: () => "cued" | "noted" | false = () => "cued") {
 test("a camera without a photo to come tells nothing", () => {
   const { notes, told, report } = setup();
   report(cut);
-  notes.expect("call", true);
-  notes.expect("call", false);
+  notes.expect("call")();
   report(cut);
   expect(told).toEqual([]);
+});
+
+test("a request that another one replaced does not end the directions", () => {
+  const { notes, told, report } = setup();
+  const first = notes.expect("call");
+  const second = notes.expect("call");
+  first();
+  report(cut);
+  expect(told).toHaveLength(1);
+  second();
+  report(whole, 60_000);
+  expect(told).toHaveLength(1);
 });
 
 test("what the numbers mean is said once, when it really got there", () => {
   let arrives = false;
   const { notes, told, report } = setup(() => arrives && "cued");
-  notes.expect("call", true);
+  notes.expect("call");
   report(whole);
   arrives = true;
   report(whole);
@@ -58,7 +69,7 @@ test("what the numbers mean is said once, when it really got there", () => {
 
 test("the same picture is not told again", () => {
   const { notes, told, report } = setup();
-  notes.expect("call", true);
+  notes.expect("call");
   report(whole);
   report(whole, 4_000);
   report(whole, 4_000);
@@ -69,7 +80,7 @@ test("the same picture is not told again", () => {
 
 test("she gets the floor for news, and for the same only while somebody is cut off", () => {
   const { notes, told, report } = setup();
-  notes.expect("call", true);
+  notes.expect("call");
   expect(report(cut)).toBe(true);
   expect(report(whole, 1_000)).toBe(false);
   expect(report(whole, 3_000)).toBe(true);
@@ -89,7 +100,7 @@ test("she gets the floor for news, and for the same only while somebody is cut o
 test("a cue that found no pause is given again", () => {
   let said: "cued" | "noted" = "noted";
   const { notes, told, report } = setup(() => said);
-  notes.expect("call", true);
+  notes.expect("call");
   expect(report(whole)).toBe(true);
   expect(report(whole, 700)).toBe(true);
   said = "cued";

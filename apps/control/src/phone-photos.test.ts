@@ -5,6 +5,7 @@ import { PhotoFramingNotes } from "./camera-framing.ts";
 import { toolService } from "./control-service-fixture.ts";
 import type { PhoneResult } from "./device-tools.ts";
 import { phoneResult } from "./phone-actions.ts";
+import { phoneFileReference } from "./phone-files.ts";
 import { PhotoProofs, takePhoto, type PhotoLink } from "./phone-photos.ts";
 import type { PhotoAction, PhotoAnswer } from "./photo-wire.ts";
 
@@ -316,4 +317,30 @@ test("a phone that refuses says why", async () => {
     kind: "denied",
     reason: why,
   });
+});
+
+test("without a picture to come she hears no more, until another request", async () => {
+  const why = "The camera stopped. No picture was taken.";
+  let result: object = { status: "not_ready", framing };
+  const call = await onCall(() => result);
+  /** What the phone still tells arrives before the answer to a request after it. */
+  const tellsInVain = async () => {
+    call.tell("camera.framing", framing);
+    const asked = call.asked.length;
+    await call.use("finish_photo", { photo: phoneFileReference(call.device, file(1)) });
+    expect(call.asked).toHaveLength(asked + 1);
+    expect(call.notes).toEqual([]);
+  };
+  await call.use("take_photo", { people: 2 });
+  await tellsInVain();
+  result = { status: "unavailable", message: why };
+  await call.use("take_photo", { people: 2 });
+  await tellsInVain();
+  await call.use("use_phone_camera", { forPhoto: true });
+  await tellsInVain();
+
+  result = { status: "camera", on: true };
+  await call.use("use_phone_camera", { forPhoto: true });
+  call.tell("camera.framing", framing);
+  await until(() => call.notes.length === 1);
 });

@@ -3724,7 +3724,6 @@ export function createControlService(options: ControlServiceOptions = {}) {
   ) {
     const { sessionId, signal, onLine } = asker;
     const step = { link: () => photoLink(sessionId), ...(signal && { signal }) };
-    const expects = (isWanted: boolean) => options.photoFraming?.expect(sessionId, isWanted);
     const read = <Input>(tool: { inputSchema: z.ZodType<Input> }) => {
       const input = tool.inputSchema.safeParse(args);
       if (!input.success) throw new Refused(z.prettifyError(input.error));
@@ -3733,13 +3732,24 @@ export function createControlService(options: ControlServiceOptions = {}) {
     try {
       if (name === usePhoneCameraTool.name) {
         const input = read(usePhoneCameraTool);
-        expects(input.forPhoto === true && input.camera !== "off");
-        return seenByPhone(await usePhoneCamera(input, step));
+        const over = options.photoFraming?.expect(sessionId);
+        let isComing = false;
+        try {
+          const state = await usePhoneCamera(input, step);
+          isComing = state.on && input.forPhoto === true;
+          return seenByPhone(state);
+        } finally {
+          if (!isComing) over?.();
+        }
       }
       if (name === takePhotoTool.name) {
         const input = read(takePhotoTool);
-        expects(true);
-        return seenByPhone(await takePhoto(input, photoProofs, step));
+        const over = options.photoFraming?.expect(sessionId);
+        try {
+          return seenByPhone(await takePhoto(input, photoProofs, step));
+        } finally {
+          over?.();
+        }
       }
       const input = read(finishPhotoTool);
       const device = deviceOf(input.photo);
@@ -3762,10 +3772,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
         ...(shown?.kind === "untrusted" && { onScreen: shown.data.onScreen }),
       });
     } catch (error) {
-      if (signal?.aborted) {
-        expects(false);
-        return { kind: "denied", reason: REQUEST_OVER.reason };
-      }
+      if (signal?.aborted) return { kind: "denied", reason: REQUEST_OVER.reason };
       if (error instanceof Refused) return { kind: "denied", reason: error.message };
       throw error;
     }

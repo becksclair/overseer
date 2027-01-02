@@ -70,7 +70,13 @@ function differs(now: PhotoFraming, then: PhotoFraming) {
   );
 }
 
-type Setup = { isExplained: boolean; heard?: string; cuedAt: number; cued?: PhotoFraming };
+type Setup = {
+  asked: object;
+  isExplained: boolean;
+  heard?: string;
+  cuedAt: number;
+  cued?: PhotoFraming;
+};
 
 /**
  * Tells the voice how people stand while a photo is set up. It hears everything silently. Now and
@@ -89,11 +95,18 @@ export class PhotoFramingNotes {
     },
   ) {}
 
-  /** From here on a photo is wanted, or not any more. */
-  expect(sessionId: string, isWanted: boolean) {
-    if (!isWanted) this.#setups.delete(sessionId);
-    else if (!this.#setups.has(sessionId))
-      this.#setups.set(sessionId, { isExplained: false, cuedAt: -Infinity });
+  /**
+   * From here on a photo is wanted, until what this returns is called. That does nothing once a newer
+   * request has taken over.
+   */
+  expect(sessionId: string): () => void {
+    const asked = {};
+    const setup = this.#setups.get(sessionId);
+    if (setup) setup.asked = asked;
+    else this.#setups.set(sessionId, { asked, isExplained: false, cuedAt: -Infinity });
+    return () => {
+      if (this.#setups.get(sessionId)?.asked === asked) this.#setups.delete(sessionId);
+    };
   }
 
   report(sessionId: string, { type, measured }: CameraReport) {
@@ -105,7 +118,8 @@ export class PhotoFramingNotes {
     if (type === "camera.taken") {
       tell(texts.taken(measured.shots), true);
       // People come to look at the screen now, which needs no directions.
-      return this.expect(sessionId, false);
+      this.#setups.delete(sessionId);
+      return;
     }
 
     const now = (this.options.now ?? Date.now)();
