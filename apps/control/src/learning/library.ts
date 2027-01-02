@@ -4,7 +4,6 @@ import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 
 export const PRODUCTION_LEARNING_PROFILE = "production";
 export const DEFAULT_ISOLATED_PROFILE = "dev";
-export const PHONE_CALL_LEARNING_FILENAME = "phone-call-learning.sqlite";
 
 const PROFILE_NAME = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 const MAX_PROFILE_LENGTH = 64;
@@ -61,13 +60,6 @@ type LearningLibraryBase = {
 export type LearningLibrary =
   | (LearningLibraryBase & { enabled: true; ledgerPath: string })
   | (LearningLibraryBase & { enabled: false; ledgerPath: null; disabledReason: string });
-
-/** Resolve the per-profile SQLite store path for phone-call learning state. */
-export function resolvePhoneCallLearningPath(
-  library: Pick<LearningLibraryBase, "learningDirectory">,
-): string {
-  return join(library.learningDirectory, PHONE_CALL_LEARNING_FILENAME);
-}
 
 /** Resolve an existing path or its nearest existing ancestor so symlinked roots are caught too. */
 function canonicalPath(target: string): string {
@@ -273,7 +265,6 @@ export function resolveLearningLibrary(options: LearningLibraryOptions = {}): Le
       overlapsAny(candidateLedger, [
         paths.statePath,
         paths.lockPath,
-        resolvePhoneCallLearningPath(paths),
         paths.skillsDirectory,
         paths.archiveDirectory,
         paths.revisionsDirectory,
@@ -327,7 +318,6 @@ function assertProfileRootIsolation(
     paths.learningDirectory,
     paths.revisionsDirectory,
     paths.lockPath,
-    resolvePhoneCallLearningPath(paths),
   ];
   for (const target of isolatedTargets) {
     if (

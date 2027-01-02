@@ -32,14 +32,12 @@ export function savedOnCall(
 ) {
   const lines = keptForOwner(ledger, timeZone);
   const clock = clockIn(timeZone);
-  const routines = ledger.reminders.foregroundRoutines();
-  for (const routine of routines.entries)
+  for (const routine of ledger.reminders.foregroundRoutines())
     lines.push(
       routine.state === "active"
-        ? `Routine, next run ${clock.full(routine.nextDueAt)}`
-        : "Routine, paused",
+        ? `Routine ${JSON.stringify(routine.title)}, next run ${clock.full(routine.nextDueAt)}`
+        : `Routine ${JSON.stringify(routine.title)}, paused`,
     );
-  if (routines.hasMore) lines.push("Other routines not shown");
   const thread = new ThreadObjectives(ledger, { sessionId, lane: "work" });
   // Ending an objective withdraws permission. An earlier order can still owe a receipt.
   const pending = new Set(

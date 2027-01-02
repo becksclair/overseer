@@ -112,10 +112,12 @@ describe("Mac operator actions", () => {
       expect(Object.fromEntries(url.searchParams)).toEqual({ daddr: destination, dirflg: "w" });
     },
   );
-  test("opens HTTPS links and obtains location from the current Mac", async () => {
-    const link = fixture({ kind: "open_link", url: "https://example.com" });
-    await link.run();
-    expect(link.browser).toEqual(["https://example.com/"]);
+  test("opens web links, also on the home network, and obtains location from the current Mac", async () => {
+    for (const url of ["https://example.com/", "http://192.168.1.20/scan"]) {
+      const link = fixture({ kind: "open_link", url });
+      await link.run();
+      expect(link.browser).toEqual([url]);
+    }
     const fix = fixture({ kind: "location" });
     await fix.run();
     expect(fix.replies[0]?.result).toEqual({

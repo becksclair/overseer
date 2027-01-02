@@ -4,7 +4,6 @@ import path from "node:path";
 import {
   DEFAULT_BROWSER_DESKTOP_BUNDLES,
   DEFAULT_DENIED_DESKTOP_BUNDLES,
-  DEFAULT_MESSAGING_DESKTOP_BUNDLES,
   DEFAULT_SYSTEM_CHROME_DESKTOP_BUNDLES,
   matchesDesktopBundle,
   OVERSEER_DESKTOP_BUNDLES,
@@ -54,15 +53,12 @@ export interface MacSnapshotEligibilityInput {
   bundleId?: string;
   ownerName: string;
   title: string;
-  allowMessaging: boolean;
   preCaptureOriginHost?: string | null;
   postCaptureOriginHost?: string | null;
   policy?: MacSnapshotPolicy;
 }
 
 export const DEFAULT_DENIED_BUNDLES = DEFAULT_DENIED_DESKTOP_BUNDLES;
-
-export const MESSAGING_BUNDLES = DEFAULT_MESSAGING_DESKTOP_BUNDLES;
 
 export const BROWSER_BUNDLES = DEFAULT_BROWSER_DESKTOP_BUNDLES;
 
@@ -182,13 +178,6 @@ export function evaluateWindowListEligibility(
       message: `Observation is blocked for ${ownerName}.`,
     };
   }
-  if (matchesBundleOrSubBundle(bundleLower, MESSAGING_BUNDLES)) {
-    return {
-      allowed: false,
-      reason: "denied_messaging",
-      message: `Observation is blocked for messaging app ${ownerName}.`,
-    };
-  }
   const deniedDomains = (options.policy?.deniedDomains ?? [])
     .map((d) => d.trim().toLowerCase())
     .filter(Boolean);
@@ -297,7 +286,7 @@ export function domainMatchesDenied(host: string, deniedDomains: readonly string
 
 /**
  * Pure policy evaluation mirroring `SnapShot.swift` so unit tests can exhaustively prove
- * bundle, messaging-gesture, browser-origin fail-closed, and TOCTOU tab-switch invariants.
+ * bundle, browser-origin fail-closed, and TOCTOU tab-switch invariants.
  */
 export function evaluateSnapshotEligibility(
   input: MacSnapshotEligibilityInput,
@@ -315,17 +304,6 @@ export function evaluateSnapshotEligibility(
       allowed: false,
       reason: "denied_app",
       message: `Capture is blocked for ${input.ownerName}.`,
-    };
-  }
-  if (
-    !input.allowMessaging &&
-    bundleLower &&
-    matchesBundleOrSubBundle(bundleLower, MESSAGING_BUNDLES)
-  ) {
-    return {
-      allowed: false,
-      reason: "denied_messaging",
-      message: `Capture for ${input.ownerName} requires an explicit capture gesture.`,
     };
   }
   const titleLower = input.title.trim().toLowerCase();
@@ -412,15 +390,15 @@ export function rectsIntersect(a: MacRegionRect, b: MacRegionRect): boolean {
 /**
  * Pure region-capture policy evaluation mirroring `SnapShot.swift capture-region`:
  * EVERY on-screen window overlapping the selected rectangle must satisfy denylist,
- * messaging-gesture, browser-origin, and TOCTOU invariants (fail closed).
+ * browser-origin, and TOCTOU invariants (fail closed).
  */
 export function evaluateRegionEligibility(
   rect: MacRegionRect,
-  windows: readonly (Omit<MacSnapshotEligibilityInput, "allowMessaging" | "policy"> & {
+  windows: readonly (Omit<MacSnapshotEligibilityInput, "policy"> & {
     pid: number;
     bounds: MacRegionRect;
   })[],
-  options: { excludePid: number; allowMessaging: boolean; policy?: MacSnapshotPolicy },
+  options: { excludePid: number; policy?: MacSnapshotPolicy },
 ): { allowed: true } | { allowed: false; reason: string; message: string } {
   if (rect.width < 8 || rect.height < 8) {
     return {
@@ -436,7 +414,6 @@ export function evaluateRegionEligibility(
       bundleId: win.bundleId,
       ownerName: win.ownerName,
       title: win.title,
-      allowMessaging: options.allowMessaging,
       preCaptureOriginHost: win.preCaptureOriginHost,
       postCaptureOriginHost: win.postCaptureOriginHost,
       policy: options.policy,
@@ -597,7 +574,6 @@ export function captureMacWindowSnapshot(options: {
   bundleRoot: string;
   excludePid: number;
   preferredPid?: number;
-  allowMessaging: boolean;
   policy?: MacSnapshotPolicy;
   timeoutMs?: number;
 }): Promise<MacSnapshotCaptureResult> {
@@ -619,7 +595,6 @@ export function captureMacWindowSnapshot(options: {
   const args = ["capture-window", "--exclude-pid", String(options.excludePid)];
   if (options.preferredPid !== undefined)
     args.push("--preferred-pid", String(options.preferredPid));
-  if (options.allowMessaging) args.push("--allow-messaging");
   if (options.policy?.deniedBundles?.length)
     args.push("--denied-bundles", options.policy.deniedBundles.join(","));
   if (options.policy?.deniedTitles?.length)
@@ -638,7 +613,6 @@ export function captureMacRegionSnapshot(options: {
   bundleRoot: string;
   excludePid: number;
   rect?: MacRegionRect;
-  allowMessaging: boolean;
   policy?: MacSnapshotPolicy;
   timeoutMs?: number;
 }): Promise<MacSnapshotCaptureResult> {
@@ -664,7 +638,6 @@ export function captureMacRegionSnapshot(options: {
       `${Math.round(options.rect.x)},${Math.round(options.rect.y)},${Math.round(options.rect.width)},${Math.round(options.rect.height)}`,
     );
   }
-  if (options.allowMessaging) args.push("--allow-messaging");
   if (options.policy?.deniedBundles?.length)
     args.push("--denied-bundles", options.policy.deniedBundles.join(","));
   if (options.policy?.deniedTitles?.length)

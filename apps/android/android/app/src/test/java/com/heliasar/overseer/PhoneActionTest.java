@@ -4,6 +4,7 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
+import java.net.URI;
 import java.util.List;
 import java.util.UUID;
 import org.json.JSONObject;
@@ -56,17 +57,19 @@ public class PhoneActionTest {
     }
 
     @Test
-    public void openLinkPreservesExactHttpsDestination() throws Exception {
-        String url = "https://example.org/a%2Fb?x=a%26b#anchor";
-        PhoneAction action = parse(new JSONObject().put("kind", "open_link").put("url", url));
-        assertEquals(url, action.webUri());
-        assertEquals("example.org", action.label());
+    public void openLinkPreservesExactDestination() throws Exception {
+        for (String host : List.of("https://example.org", "http://192.168.1.20")) {
+            String url = host + "/a%2Fb?x=a%26b#anchor";
+            PhoneAction action = parse(new JSONObject().put("kind", "open_link").put("url", url));
+            assertEquals(url, action.webUri());
+            assertEquals(URI.create(host).getHost(), action.label());
+        }
     }
 
     @Test
-    public void refusesArbitraryIntentsAndNonHttpsLinks() {
+    public void refusesArbitraryIntentsAndNonWebLinks() {
         for (String url : List.of("intent://foo", "file:///data/local/tmp/x", "https:example.org",
-                "http://example.org", "https://user:pass@example.org/")) {
+                "https://user:pass@example.org/")) {
             assertThrows(IllegalArgumentException.class,
                 () -> parse(new JSONObject().put("kind", "open_link").put("url", url)));
         }

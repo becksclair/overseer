@@ -1,6 +1,6 @@
 {
   "name": "overseer",
-  "version": "19.67.0",
+  "version": "19.68.0",
   "private": true,
   "workspaces": [
     "apps/*",
@@ -28,7 +28,6 @@
     "lint:fix": "node_modules/.bin/oxlint -c .oxlintrc.json --fix .",
     "typecheck": "node_modules/.bin/tsc -b && node_modules/.bin/tsc -p scripts/tsconfig.json",
     "t3:sign-in": "bun run apps/control/src/t3-sign-in.ts",
-    "learning:install": "bun run scripts/operator-learning-install.ts",
     "eval:farewell": "bun run scripts/voice-farewell-eval.ts",
     "eval:voice-web": "bun run scripts/voice-web-eval.ts",
     "voice:awareness": "bun scripts/live-awareness-eval.ts",

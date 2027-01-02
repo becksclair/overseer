@@ -39,12 +39,10 @@ import { googleDriveRead, googleDriveReadToolName } from "./google-drive-read.ts
 import { skyCuaObserveToolName } from "./sky-cua-observation.ts";
 import { configureGoogleContactsRead, configureGoogleDriveRead } from "./personal-read-startup.ts";
 import { HindsightReceipts } from "./hindsight-receipts.ts";
+import { readStatement } from "./hindsight-collective.ts";
 import { configureHindsight, startLedgerCapture } from "./hindsight-daemon.ts";
 import { HindsightSpeech } from "./hindsight-live.ts";
 import { FakePhoneRealtime, openCall, toolDefinition } from "./phone-runtime-fixture.ts";
-import { scriptedExplorers } from "./explorers-fixture.ts";
-import { markCorrectionToolName } from "./learning/brain-learning-tools.ts";
-import { procedureDiscovery } from "./learning/discovery.ts";
 import { spokenWithOwner } from "./card-language.ts";
 import { Ledger } from "./ledger.ts";
 import { excludeTask } from "./main-conversation-fixture.ts";
@@ -505,7 +503,7 @@ describe("brain driver", () => {
       try {
         await until(() => cursor() === last || errors.length > 0);
         expect(errors).toEqual([]);
-        expect(bank.records.map(({ text }) => text)).toEqual(
+        expect(bank.records.map((r) => readStatement(r.text, r).text)).toEqual(
           when === "never" ? turns : turns.slice(0, 2),
         );
       } finally {
@@ -2748,9 +2746,7 @@ describe("brain driver", () => {
           expect(status).toBe(200);
           const replies = captured(ledger, id).filter((t) => t.role === "assistant");
           await timers.until(() => bank.records.length >= 2 + replies.length);
-          expect(
-            bank.records.map((r) => r.text!.replace(/^OVERSEER SOURCES .*\n/u, "")).toSorted(),
-          ).toEqual(
+          expect(bank.records.map((r) => readStatement(r.text, r).text).toSorted()).toEqual(
             [
               ...replies.map((t) => t.text),
               [
@@ -3145,11 +3141,9 @@ describe("brain driver", () => {
         ]);
         await until(() => bank.records.length === turns.length || errors.length > 0);
         expect(errors).toEqual([]);
-        const saved = bank.records.flatMap(({ author, text }) =>
-          author === "kate-dev" ? [text] : [],
-        );
-        expect(saved.map((text) => text.split("\n").slice(1).join("\n"))).toEqual(replies);
-        for (const text of saved) expect(text).toContain('{"kind":"mail"');
+        const saved = bank.records.filter((r) => r.author === "kate-dev");
+        expect(saved.map((r) => readStatement(r.text, r).text)).toEqual(replies);
+        for (const { text } of saved) expect(text).toContain('{"kind":"mail"');
 
         // Every answer names the request, so the owner can still keep all of it out of memory.
         excludeTask(ledger, sessionId, taskId!);
@@ -3348,7 +3342,7 @@ describe("brain driver", () => {
       };
       const say = (role: "input" | "output", start_ms: number, delta: string) =>
         push({ type: `session.${role}_transcript.delta`, start_ms, end_ms: start_ms + 30, delta });
-      const texts = () => bank.records.map((r) => r.text);
+      const texts = () => bank.records.map((r) => readStatement(r.text, r).text);
       try {
         await signal("POST");
         say("input", 100, "Synthetic question");
@@ -3415,12 +3409,8 @@ describe("brain driver", () => {
           await timers.until(() => pending().length === 0);
           // The request and its result are saved from the call and from the operator's own record.
           if (scenario === "named")
-            expect(texts().filter((t) => t.includes('"kind":"shown"'))).toHaveLength(2);
-          expect(
-            texts()
-              .map((t) => t.replace(/^OVERSEER SOURCES .*\n/u, ""))
-              .toSorted(),
-          ).toEqual(
+            expect(bank.records.filter((r) => r.text.includes('"kind":"shown"'))).toHaveLength(2);
+          expect(texts().toSorted()).toEqual(
             [
               ...captured(ledger, sessionId).map((row) => row.text),
               scenario === "named"
@@ -3455,7 +3445,9 @@ describe("brain driver", () => {
       try {
         await timers.until(() => completed().length >= 2);
         if (scenario === "t3")
-          expect(bank.records).toMatchObject([
+          expect(
+            bank.records.map((r) => ({ author: r.author, text: readStatement(r.text, r).text })),
+          ).toMatchObject([
             { author: "bex", text: "Synthetic question" },
             { author: "kate-dev", text: "Synthetic answer" },
           ]);
@@ -4214,66 +4206,17 @@ describe("brain driver", () => {
     }
   });
 
-  test("automatic evidence does not stop the owner correcting a previous read", async () => {
-    const { directory, fixture, openLedger, start } = await daemonParts(() => ({
-      kind: "admin",
-      ownedDesktop: true,
-    }));
-    const ledger = openLedger("brain");
-    const paths = {
-      workspace: join(directory, "procedures"),
-      ledgerPath: join(directory, "ledger.sqlite"),
-      statePath: join(directory, "learning.sqlite"),
-    };
-    let look = false;
-    const explorers = scriptedExplorers([["read_open_matters", {}]], () => look);
-    const { runtime } = await start(ledger, undefined, true, undefined, undefined, {
-      explorers,
-      procedureDiscovery: procedureDiscovery(paths.workspace),
-      nativeLearning: { paths, signal: new AbortController().signal },
-    });
-    const socket = await connect(runtime.port!, "typed", { type: "start", owner: "desktop" });
-    try {
-      socket.send(task("typed", socket.epoch, "voice", "call:get_session_voice {}"));
-      await until(() => outcomes(ledger, "typed").length === 1);
-      look = true;
-      socket.send(
-        task(
-          "typed",
-          socket.epoch,
-          "correction",
-          `call:${markCorrectionToolName} {"previousRead":"get_session_voice"}`,
-        ),
-      );
-      await until(() => outcomes(ledger, "typed").length === 2);
-      const last = fixture.requests.at(-1)!;
-      expect(last.userBlocks.join("\n")).toMatch(/goals\W+:\[\],\W+errands\W+:\[\]/u);
-      expect(last.toolOutputs.at(-1)).toContain("correction-recorded");
-    } finally {
-      socket.close();
-      await runtime.close();
-      ledger.close();
-    }
-  });
-
   test("a request typed during a call has the choices of any typed one, also with what was said there", async () => {
-    const { directory, fixture, openLedger, start } = await daemonParts(() => ({
+    const { fixture, openLedger, start } = await daemonParts(() => ({
       kind: "admin",
       ownedDesktop: true,
     }));
     const ledger = openLedger("brain");
     const low = tandem("low");
     const picked: string[] = [];
-    const paths = {
-      workspace: join(directory, "procedures"),
-      ledgerPath: join(directory, "brain.sqlite"),
-      statePath: join(directory, "learning.sqlite"),
-    };
     const { runtime } = await start(ledger, undefined, true, undefined, undefined, {
       // Something private was said last.
       openAiRealtime: Object.assign(new FakePhoneRealtime(), { lastHiddenReply: () => ({}) }),
-      procedureDiscovery: procedureDiscovery(paths.workspace),
-      nativeLearning: { paths, signal: new AbortController().signal },
       taskEffort: {
         selection: { static: low, candidates: [low, tandem("high")] },
         probe: async () => {},
@@ -4290,7 +4233,6 @@ describe("brain driver", () => {
       expect(ledger.taskDispatchForCommand("yes")!.transcriptTail).toBeDefined();
       expect(picked).toEqual(["Yes, please."]);
       expect(fixture.requests[0]!.reasoningEffort).toBe("high");
-      expect(fixture.requests[0]!.tools).toContain(markCorrectionToolName);
     } finally {
       socket.close();
       await runtime.close();

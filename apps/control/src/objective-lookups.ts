@@ -4,6 +4,7 @@ import { paCalendarCreateEventToolName } from "./phone-calendar-tools.ts";
 import type { ObjectiveGrants } from "./objective-grants.ts";
 import { goalCalendar, removeAppointment } from "./objective-calendar.ts";
 import type { Browse } from "./objective-browse.ts";
+import type { SavedLogins } from "./saved-logins.ts";
 import { BOOKING_RESULT, type ObjectiveBookings } from "./objective-bookings.ts";
 import { GOAL_CALL, WITHDRAW_GOAL_CALL } from "./phone-errand-goal.ts";
 import type { OutboundErrandOrchestrator } from "./outbound-errand.ts";
@@ -22,6 +23,7 @@ import {
   placeSource,
 } from "./phone-places.ts";
 import { PUBLIC_WEB_TOOL_NAMES } from "./public-web-verify.ts";
+import { OWNERS_THINGS } from "./owners-things.ts";
 import { nodeReplToolNames, type NodeReplSessions } from "./node-repl-worker.ts";
 
 export const OBJECTIVE_LOOKUPS = 24;
@@ -78,6 +80,7 @@ const reserved = new Set<string>([
   ...OBJECTIVE_MESSAGE_TOOLS,
   paCalendarCreateEventToolName,
   removeAppointment,
+  ...OWNERS_THINGS,
   "find_nearby_place",
   ...nodeReplToolNames,
   "open_evidence",
@@ -144,6 +147,7 @@ export function objectiveLookups(options: {
   /** Gives the run a JavaScript session under its ID. Who runs it closes the session afterwards. */
   nodeRepl?: NodeReplSessions;
   browse?: Browse | undefined;
+  savedLogins?: (() => SavedLogins | undefined) | undefined;
   coding?: ReturnType<typeof goalCoding> | undefined;
   bookings?: ObjectiveBookings;
   phone?: () => OutboundErrandOrchestrator | undefined;
@@ -153,6 +157,11 @@ export function objectiveLookups(options: {
   timeZone?: () => string | undefined;
   calendar?: (id: string, current: () => boolean) => OperatorToolBinding | undefined;
   reads?: (id: string, signal: AbortSignal) => OperatorToolBinding;
+  /** What she keeps right of the owner's, as in their chat: calendar, reminders and phone. */
+  ownersThings?: (
+    goal: Pick<Objective, "origin">,
+    signal: AbortSignal,
+  ) => OperatorToolBinding | undefined;
 }) {
   return (
     objective: Pick<Objective, "id" | "limits" | "revision" | "origin"> | Pick<Objective, "id">,
@@ -194,6 +203,7 @@ export function objectiveLookups(options: {
           undefined,
           onSeen,
           options.bookings,
+          options.savedLogins,
         ),
       );
     if ("limits" in objective && options.messages) offers.push(options.messages.offer(objective));
@@ -203,6 +213,12 @@ export function objectiveLookups(options: {
       if (calendar && options.grants)
         offers.push(goalCalendar(id, calendar, current, options.timeZone?.(), options.grants));
     }
+    const things = "limits" in objective && options.ownersThings?.(objective, signal);
+    if (things)
+      offers.push({
+        binding: things,
+        effectOf: (name) => (OWNERS_THINGS.has(name) ? "owners-own" : undefined),
+      });
     if (options.reads) {
       const binding = options.reads(id, signal);
       offers.push({

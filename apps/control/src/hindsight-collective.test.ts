@@ -7,7 +7,7 @@ import { type SourceLabel } from "@overseer/protocol";
 import { stoppedClock } from "@overseer/test-support/clock";
 import { until } from "@overseer/test-support";
 import { brainThreadId } from "./brain-transcript-store.ts";
-import { collectiveSettings, type CollectiveFetch } from "./hindsight-collective.ts";
+import { collectiveSettings, readStatement, type CollectiveFetch } from "./hindsight-collective.ts";
 import { SAVED_BY_ITSELF } from "./hindsight-capture.ts";
 import { configureHindsight, startHindsightCapture } from "./hindsight-daemon.ts";
 import { HindsightMemory } from "./hindsight-memory.ts";
@@ -1622,6 +1622,59 @@ async function saveAndRecall(
     background,
   };
 }
+
+test("every independently recalled part keeps the session voices and the outside source", async () => {
+  using source = setup();
+  const { open, capture, batches } = batchCapture(source);
+  const text = "They fixed the date. ".repeat(480);
+  const memory = open();
+  source.commit(text, "assistant", [{ kind: "web" }]);
+  memory.personaName = (id) => source.ledger.personaSnapshot(id).displayName;
+  try {
+    await capture(memory);
+    const parts = batches[0]!.items;
+    expect(parts.length).toBeGreaterThan(1);
+    const words = parts.map(({ content, metadata }) => {
+      const { text: original, ...record } = JSON.parse(metadata.record);
+      expect(content).toBe(original);
+      expect(envelope(content, record).length).toBeLessThan(3_000);
+      expect(record).toMatchObject({
+        speaker: "Kate",
+        listener: "Bex",
+        owner: "kate-dev",
+        author: "kate-dev",
+        recipient: "bex",
+      });
+      const part = readStatement(content, record);
+      expect(part).toMatchObject({ speaker: "Kate", listener: "Bex", sources: [{ kind: "web" }] });
+      return part.text;
+    });
+    expect(words.join("")).toBe(text);
+  } finally {
+    await memory.close();
+  }
+});
+
+test("on a call, the same fact told to two personas is heard once with the latest listener", () => {
+  const items = ["Kate", "Marta"].map((listener, index) => ({
+    sourceRole: "user" as const,
+    speaker: "Bex",
+    listener,
+    eventTime: `2026-03-05T10:00:0${index}Z`,
+    text: "The studio is open.",
+  }));
+  const lines = formatHindsightMemories(items);
+  expect(lines.map((line) => line.text)).toEqual([expect.stringContaining("Bex → Marta")]);
+});
+
+test("a named memory is not repeated on the second lookup in a call", () => {
+  const items = [{ speaker: "Kate", listener: "Bex", text: "The studio is open." }];
+  const exclude: ToldTimes = new Map();
+  const lines = formatHindsightMemories(items, { exclude });
+  expect(lines.map((line) => line.text)).toEqual(["(memory; Kate → Bex) The studio is open."]);
+  noteTold(exclude, lines);
+  expect(formatHindsightMemories(items, { exclude })).toEqual([]);
+});
 
 describe("a reply with outside sources", () => {
   const club: SourceLabel = { kind: "whatsapp", ref: "34600111222@chat", name: "Climbing club" };

@@ -23,6 +23,7 @@ import { captureSkyCuaWindow } from "./sky-cua-client.ts";
 import { skyNative, type MacOperation, type SkyEffect } from "./sky-desktop-native.ts";
 import { skyDesktop } from "./sky-desktop.ts";
 import { webp } from "./sky-desktop-fixture.ts";
+import type { SavedLogin } from "./saved-logins.ts";
 
 type Json = Record<string, any>;
 
@@ -123,6 +124,9 @@ async function startService(serviceSocket: string, copiesDir: string, runtimeDir
         semantic_actions: ["click"],
       },
     ] as Json[],
+    address: undefined as string | undefined,
+    /** What an input changes, before it is answered. */
+    onAction: (_request: Json) => {},
     onLinuxAction: undefined as ((request: Json) => Json) | undefined,
     onLinuxSequence: undefined as ((request: Json) => Json) | undefined,
     stop: () => void server.close(),
@@ -173,7 +177,17 @@ async function startService(serviceSocket: string, copiesDir: string, runtimeDir
           },
         };
       }
+      case "get_app_state_for_window":
+        return {
+          type: request.type,
+          snapshot: {
+            focused_app: { window_handle: request.target.window_id },
+            browser_url: fake.address ?? null,
+          },
+        };
       case "execute_action":
+        fake.onAction(request.request);
+      // falls through
       case "activate_window":
         return {
           type: request.type,
@@ -1417,3 +1431,147 @@ it.each(["popup menu", "alert", "file chooser"] as const)(
     }
   },
 );
+
+const loginField = (index: number, role: string, name: string) => ({
+  element_index: index,
+  role,
+  name,
+  state_flags: ["enabled", "showing"],
+  semantic_actions: ["focus"],
+  bounds: { x: 10, y: 10 + index * 40, width: 200, height: 30, space: "desktop_logical" },
+});
+
+/** A login page in the browser, and what the service did to it. */
+async function onLoginPage(saved: SavedLogin[], values: Record<string, string>) {
+  service.address = "https://library.example.com/login";
+  service.elements = [
+    loginField(0, "entry", "Card number"),
+    loginField(1, "password text", "PIN"),
+    loginField(2, "entry", "Code"),
+  ];
+  const fields: Record<number, string> = {};
+  let focus = -1;
+  service.onAction = ({ action, element_index, arguments: args }) => {
+    if (action === "focus_element") focus = element_index;
+    if (action === "type_text") fields[focus] = args.text;
+    for (const element of service.elements)
+      element.state_flags = [
+        "enabled",
+        "showing",
+        ...(element.element_index === focus ? ["focused"] : []),
+      ];
+  };
+  const reads: string[] = [];
+  const desktop = skyDesktop(native, {
+    settleAgainMs: 0,
+    menus: false,
+    logins: {
+      list: async () => saved,
+      async read({ id }, field) {
+        reads.push(`${id} ${field}`);
+        return values[field];
+      },
+    },
+  });
+  const call = { isCurrent: () => true };
+  const look = async () => {
+    const seen = await desktop.invoke("desktop_observe", { app: "brave-browser" }, call);
+    if (seen.kind !== "observation") throw new Error(JSON.stringify(seen));
+    return seen.observation.id;
+  };
+  const fill = (observation: string, element: number, field: string, login?: string) =>
+    desktop.invoke("desktop_fill_login", { observation, element, field, login }, call);
+  return { desktop, fields, reads, look, fill };
+}
+const library: SavedLogin = {
+  id: "library-item",
+  title: "Library",
+  vault: "Home",
+  websites: [{ url: "https://library.example.com" }],
+};
+const secrets = { username: "reader-7", password: "Invented-Pin-7731", one_time_code: "481516" };
+
+it("logs in with the saved name, password and code, and shows no password", async () => {
+  const { desktop, fields, look, fill } = await onLoginPage([library], secrets);
+  try {
+    let observation = await look();
+    const results: unknown[] = [];
+    for (const [element, field] of ["username", "password", "one_time_code"].entries()) {
+      const result = await fill(observation, element, field);
+      expect(result).toMatchObject({
+        kind: "action",
+        completed: true,
+        login: { id: "library-item", title: "Library", vault: "Home" },
+      });
+      results.push(result);
+      if (result.kind === "action") observation = result.observation!.id;
+    }
+    expect(fields).toEqual({ 0: "reader-7", 1: "Invented-Pin-7731", 2: "481516" });
+    expect(JSON.stringify(results)).not.toContain(secrets.password);
+    expect(JSON.stringify(results)).not.toContain(secrets.one_time_code);
+    // Each text goes to its own field, over whatever was in there.
+    const sent = service.requests.flatMap(({ request }) =>
+      request ? [[request.action, request.element_index, request.arguments.key]] : [],
+    );
+    expect(sent.slice(3, 6)).toEqual([
+      ["focus_element", 1, undefined],
+      ["press_key", 1, "Ctrl+A"],
+      ["type_text", 1, undefined],
+    ]);
+  } finally {
+    desktop.dispose();
+  }
+});
+
+it("reads and sends nothing for a page that the login does not belong to", async () => {
+  const { desktop, fields, reads, look, fill } = await onLoginPage([library], secrets);
+  try {
+    const observation = await look();
+    for (const address of ["https://library-example.test/login", undefined]) {
+      service.address = address;
+      const result = await fill(observation, 1, "password");
+      expect(result).toMatchObject({
+        kind: "refused",
+        code: address ? "NoSavedLogin" : "PageAddressUnknown",
+      });
+    }
+    expect(reads).toEqual([]);
+    expect(fields).toEqual({});
+    // The page she looked at is still good for the next step.
+    service.address = "https://library.example.com/login";
+    expect(await fill(observation, 1, "password")).toMatchObject({ completed: true });
+  } finally {
+    desktop.dispose();
+  }
+});
+
+it("sends no password once the page or the field is another one", async () => {
+  const { desktop, fields, look, fill } = await onLoginPage([library], secrets);
+  try {
+    const change = service.onAction;
+    service.onAction = (request) => {
+      change(request);
+      service.address = "https://elsewhere.test/login";
+    };
+    expect(await fill(await look(), 1, "password")).toMatchObject({ code: "SnapshotStale" });
+
+    service.address = "https://library.example.com/login";
+    service.onAction = (request) => change({ ...request, element_index: 2 });
+    expect(await fill(await look(), 1, "password")).toMatchObject({ code: "SnapshotStale" });
+    expect(await fill(await look(), 0, "password")).toMatchObject({ code: "NotAPasswordField" });
+    expect(fields).toEqual({});
+  } finally {
+    desktop.dispose();
+  }
+});
+
+it("offers saved logins only where there are any", () => {
+  const logins = { list: async () => [], read: async () => undefined };
+  for (const options of [{}, { logins }]) {
+    const desktop = skyDesktop(native, options);
+    desktop.dispose();
+    expect(desktop.tools.some(({ name }) => name === "desktop_fill_login")).toBe(
+      "logins" in options,
+    );
+  }
+});

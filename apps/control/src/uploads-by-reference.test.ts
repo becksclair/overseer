@@ -9,6 +9,7 @@ import { join } from "node:path";
 import { AndroidHandoffs } from "./android-handoffs.ts";
 import { enrollPhone, outcomes, useBrainDaemon } from "./brain-driver-daemon.ts";
 import { command, developmentCollective, task } from "./brain-driver-fixture.ts";
+import { readStatement } from "./hindsight-collective.ts";
 import { configureHindsight, startLedgerCapture } from "./hindsight-daemon.ts";
 import { HindsightReceipts } from "./hindsight-receipts.ts";
 import { excludeTask } from "./main-conversation-fixture.ts";
@@ -310,7 +311,7 @@ test.each([
       await stop();
     }
     expect(errors).toEqual([]);
-    expect(bank.records.map(({ text }) => text.split("\n").at(-1))).toEqual([...saved]);
+    expect(bank.records.map((r) => readStatement(r.text, r).text)).toEqual([...saved]);
     if (saved.length) expect(bank.records[1]!.text).toContain('"kind":"files"');
   },
 );

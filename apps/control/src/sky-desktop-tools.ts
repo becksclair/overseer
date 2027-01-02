@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { loginFields } from "./saved-logins.ts";
 
 const observation = z
   .string()
@@ -39,10 +40,10 @@ const optionalText = (max: number) =>
 
 const textUnits = z.int().min(0).max(1_000_000).nullish();
 
-const bundleId = z
+const appId = z
   .string()
   .max(255)
-  .regex(/^[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)+$/);
+  .regex(/^[A-Za-z0-9_][A-Za-z0-9._-]*$/);
 
 // Distinct intent for a control that stayed visible after a delivered input.
 // Local to the operator and host. Never forwarded to the input service.
@@ -150,7 +151,7 @@ const schemas = {
     pid: z.int32().positive(),
     window_id: z.uint32().positive(),
   }),
-  desktop_launch_app: z.strictObject({ bundle_id: bundleId }),
+  desktop_launch_app: z.strictObject({ bundle_id: appId }),
   desktop_click: z
     .strictObject({
       observation,
@@ -199,6 +200,14 @@ const schemas = {
   }),
   desktop_type_text: z.strictObject({ observation, text: z.string().min(1).max(4000) }),
   desktop_set_value: z.strictObject({ observation, element, value: z.string().max(20_000) }),
+  desktop_fill_login: z.strictObject({
+    observation,
+    element: element.describe("The id of the field to fill in."),
+    field: z.enum(loginFields).describe("What belongs in that field."),
+    login: optionalText(200).describe(
+      "Omit it first. If several saved logins belong to the page, the id of the one to use.",
+    ),
+  }),
   desktop_element: z
     .strictObject({
       observation,
@@ -291,7 +300,8 @@ const descriptions: Record<SkyDesktopToolName, string> = {
     "usually asks for more in a dialog.",
   desktop_activate_window: "Bring one listed window to the front, select it and observe it.",
   desktop_launch_app:
-    "Open an installed app by bundle ID, or reuse it if running. The owner may have this off.",
+    "Open an installed app, or reuse it if running. Its bundle_id is the bundle ID on a Mac and the " +
+    "name of its desktop entry on Linux, such as org.kde.kcalc. The owner may have this off.",
   desktop_click: "Click a point or an element. Returns a new observation and what visibly changed.",
   desktop_move: "Move the pointer to a point or an element, for hover effects.",
   desktop_drag:
@@ -308,6 +318,12 @@ const descriptions: Record<SkyDesktopToolName, string> = {
     "a whole value. It writes plain text, so in a formatted document or a rich text box it removes " +
     "all formatting. To change part of one, select only that part and type. A double click selects " +
     "a word.",
+  desktop_fill_login:
+    "Fill in one field of a login form from the owner's 1Password, when what they asked for needs them " +
+    "logged in. It finds the saved login by the address of the page, replaces what the field holds and " +
+    "shows you only that it was filled in, never the password. Use it for each field, then press the " +
+    "page's own button. Ask the owner only if no saved login belongs to the page, or for a code that " +
+    "1Password does not have.",
   desktop_element:
     "Operate a labelled control through Accessibility, as its actions list allows. Prefer it to " +
     "clicking when the element offers the operation. select_text selects part of the text in a " +

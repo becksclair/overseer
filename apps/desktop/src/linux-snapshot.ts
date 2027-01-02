@@ -814,14 +814,13 @@ function evaluateLinuxWindowListEligibility(
 
 function evaluateLinuxSnapshotEligibility(
   win: LinuxSkyCuaWindow,
-  options: { allowMessaging: boolean; policy?: MacSnapshotPolicy },
+  options: { policy?: MacSnapshotPolicy },
 ) {
   for (const bundleId of win.candidateBundleIds) {
     const verdict = evaluateSnapshotEligibility({
       bundleId,
       ownerName: win.ownerName,
       title: win.title,
-      allowMessaging: options.allowMessaging,
       policy: options.policy,
     });
     if (!verdict.allowed) return verdict;
@@ -1278,9 +1277,8 @@ function isOwnOrChromeWindow(
       matchesBundleOrSubBundle(id.toLowerCase(), SYSTEM_CHROME_BUNDLES),
     ) || SYSTEM_CHROME_OWNERS.has(win.ownerName);
   if (!looksLikeChrome) return false;
-  // Never let a denied/messaging/browser `wm_class` hide behind a system-chrome `app_id`.
+  // Never let a denied/browser `wm_class` hide behind a system-chrome `app_id`.
   const restrictionCheck = evaluateLinuxSnapshotEligibility(win, {
-    allowMessaging: false,
     policy: {
       deniedBundles: policy?.deniedBundles,
       deniedDomains: policy?.deniedDomains,
@@ -1414,7 +1412,6 @@ export async function listEligibleLinuxWindows(options: {
 export async function captureLinuxWindowSnapshot(options: {
   excludePid: number;
   preferredPid?: number;
-  allowMessaging: boolean;
   policy?: MacSnapshotPolicy;
   timeoutMs?: number;
   runtime?: LinuxSnapshotRuntime;
@@ -1475,7 +1472,6 @@ export async function captureLinuxWindowSnapshot(options: {
   );
 
   const verdict = evaluateLinuxSnapshotEligibility(target, {
-    allowMessaging: options.allowMessaging,
     policy: basePolicy,
   });
   if (!verdict.allowed) {
@@ -1604,7 +1600,6 @@ export async function captureLinuxWindowSnapshot(options: {
     );
     const afterVerdict = after
       ? evaluateLinuxSnapshotEligibility(after, {
-          allowMessaging: options.allowMessaging,
           policy: basePolicy,
         })
       : undefined;
@@ -1691,7 +1686,6 @@ export async function captureLinuxRegionSnapshot(options: {
   bundleRoot?: string;
   excludePid: number;
   rect?: MacRegionRect;
-  allowMessaging: boolean;
   policy?: MacSnapshotPolicy;
   timeoutMs?: number;
   runtime?: LinuxSnapshotRuntime;
@@ -1758,7 +1752,6 @@ export async function captureLinuxRegionSnapshot(options: {
         };
       }
       const verdict = evaluateLinuxSnapshotEligibility(win, {
-        allowMessaging: options.allowMessaging,
         policy: basePolicy,
       });
       if (!verdict.allowed) return verdict;
@@ -1808,7 +1801,6 @@ export async function captureLinuxRegionSnapshot(options: {
       })),
       {
         excludePid: options.excludePid,
-        allowMessaging: options.allowMessaging,
         policy: basePolicy,
       },
     );
@@ -1856,7 +1848,6 @@ export async function captureLinuxRegionSnapshot(options: {
         };
       }
       const verdict = evaluateLinuxSnapshotEligibility(win, {
-        allowMessaging: options.allowMessaging,
         policy: basePolicy,
       });
       if (!verdict.allowed) return verdict;
@@ -2381,7 +2372,6 @@ export async function readLinuxSelectedText(
   const deniedPolicy = parseLinuxDeniedDomains(options.policy?.deniedDomains);
 
   const preVerdict = evaluateLinuxSnapshotEligibility(before, {
-    allowMessaging: false,
     policy: basePolicy,
   });
   if (!preVerdict.allowed) {
@@ -2572,7 +2562,6 @@ export async function readLinuxSelectedText(
   const after = afterQuery?.window;
   const afterVerdict = after
     ? evaluateLinuxSnapshotEligibility(after, {
-        allowMessaging: false,
         policy: basePolicy,
       })
     : undefined;
