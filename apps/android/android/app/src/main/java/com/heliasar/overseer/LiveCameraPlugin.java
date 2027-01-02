@@ -68,8 +68,9 @@ public final class LiveCameraPlugin extends Plugin {
     }
 
     private final PhotoBooth.Camera photoCamera = new PhotoBooth.Camera() {
-        @Override public void on(String sessionId, int epoch, String facing, Consumer<String> done) {
-            turnOn(sessionId, epoch, facing, done);
+        @Override public void on(String sessionId, int epoch, String facing, BooleanSupplier wanted,
+                Consumer<String> done) {
+            turnOn(sessionId, epoch, facing, wanted, done);
         }
         @Override public void off() { stopInternal("assistant", true); }
         @Override public LiveCameraSession session() { return activeSession; }
@@ -93,7 +94,7 @@ public final class LiveCameraPlugin extends Plugin {
         plugin.booth.run(sessionId, epoch, action, isCurrent, reply);
     }
 
-    private void turnOn(String sessionId, int epoch, String facing, Consumer<String> done) {
+    private void turnOn(String sessionId, int epoch, String facing, BooleanSupplier wanted, Consumer<String> done) {
         // A camera that is already opening belongs to a tap a moment ago.
         if (activeSession != null && activeSession.sessionId().equals(sessionId) && pendingReadyStart == null) {
             done.accept(null);
@@ -105,7 +106,8 @@ public final class LiveCameraPlugin extends Plugin {
         }
         if (getContext().checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
             ((MainActivity) getActivity()).requestCamera(granted -> {
-                if (granted) turnOn(sessionId, epoch, facing, done);
+                if (!wanted.getAsBoolean()) return;
+                if (granted) turnOn(sessionId, epoch, facing, wanted, done);
                 else done.accept("The owner has not allowed Overseer to use the camera.");
             });
             return;

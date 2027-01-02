@@ -65,7 +65,8 @@ public class MainActivity extends BridgeActivity {
         new ActivityResultContracts.RequestPermission(), granted -> {
             Consumer<Boolean> answer = cameraAnswer;
             cameraAnswer = null;
-            if (answer != null) answer.accept(granted);
+            // Android tells it just before the app is in front again, where a camera does not open yet.
+            if (answer != null) Foreground.whenResumed(getLifecycle(), () -> answer.accept(granted));
         });
 
     /** For a camera that the assistant turns on. The button in the app asks through its plugin. */

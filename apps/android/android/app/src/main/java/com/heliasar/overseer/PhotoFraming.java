@@ -59,7 +59,14 @@ record PhotoFraming(String camera, double zoom, boolean portrait, List<Normalize
         return edges;
     }
 
-    int whole() { return (int) faces.stream().filter(face -> cutOff(face).isEmpty()).count(); }
+    /** Those whose whole head is in the picture. */
+    List<NormalizedBox> whole() { return faces.stream().filter(face -> cutOff(face).isEmpty()).toList(); }
+
+    /** More than someone does who tries to stand still. */
+    static boolean moved(NormalizedBox now, NormalizedBox then) {
+        double grew = height(now) / height(then);
+        return grew > GREW || grew < 1 / GREW || Math.hypot(x(now) - x(then), y(now) - y(then)) > MOVED;
+    }
 
     /** Whether someone who hears about it would have something new to say. */
     boolean differs(PhotoFraming other) {
@@ -67,9 +74,7 @@ record PhotoFraming(String camera, double zoom, boolean portrait, List<Normalize
                 || faces.size() != other.faces.size() || (level == null) != (other.level == null)) return true;
         for (int i = 0; i < faces.size(); i++) {
             NormalizedBox now = faces.get(i), then = other.faces.get(i);
-            double grew = height(now) / height(then);
-            if (!cutOff(now).equals(cutOff(then)) || grew > GREW || grew < 1 / GREW
-                    || Math.hypot(x(now) - x(then), y(now) - y(then)) > MOVED) return true;
+            if (!cutOff(now).equals(cutOff(then)) || moved(now, then)) return true;
         }
         return level != null && Math.abs(level.leanDegrees() - other.level.leanDegrees()) > LEANED
             || changed(faceLight, other.faceLight) || changed(restLight, other.restLight);

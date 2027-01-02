@@ -24,8 +24,8 @@ public class PhotoFramingTest {
         var right = face(0.96, 0.4, 0.14);
         assertEquals(List.of("left"), PhotoFraming.cutOff(left));
         assertEquals(List.of("right"), PhotoFraming.cutOff(right));
-        assertEquals(0, framing(left, right).whole());
-        assertEquals(1, framing(left, face(0.6, 0.4, 0.14)).whole());
+        assertEquals(0, framing(left, right).whole().size());
+        assertEquals(1, framing(left, face(0.6, 0.4, 0.14)).whole().size());
     }
 
     @Test public void aWholeFaceWithoutItsHairIsCutAtTheTop() {

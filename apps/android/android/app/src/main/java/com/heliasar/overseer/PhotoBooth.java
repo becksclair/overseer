@@ -27,8 +27,11 @@ import org.json.JSONObject;
  */
 final class PhotoBooth implements LiveCameraSession.PhotoWatch {
     interface Camera {
-        /** Has the camera on for this call. Tells why it cannot, or null. */
-        void on(String sessionId, int connectionEpoch, String facing, Consumer<String> done);
+        /**
+         * Has the camera on for this call. Tells why it cannot, or null. The owner may have to allow it first,
+         * and `wanted` says whether it still matters then.
+         */
+        void on(String sessionId, int connectionEpoch, String facing, BooleanSupplier wanted, Consumer<String> done);
         void off();
         /** Null while the camera is off. */
         LiveCameraSession session();
@@ -117,7 +120,7 @@ final class PhotoBooth implements LiveCameraSession.PhotoWatch {
         stop();
         var ask = new Ask(action, there);
         active = last = ask;
-        camera.on(sessionId, epoch, request.facing(), refusal -> {
+        camera.on(sessionId, epoch, request.facing(), () -> active == ask, refusal -> {
             if (active != ask) return;
             if (refusal != null) fail(refusal);
             else prepare(ask);
@@ -336,8 +339,10 @@ final class PhotoBooth implements LiveCameraSession.PhotoWatch {
             // The finished picture appears in the conversation below.
             if (ask.shot) camera.overlay().shrink();
         }
+        // Without a picture to come nobody needs directions. A request that replaces this one comes first.
+        boolean goesOn = "photos".equals(result.optString("status")) || "camera".equals(result.optString("status"));
         main.removeCallbacks(rest);
-        main.postDelayed(rest, READY_MS);
+        main.postDelayed(rest, goesOn ? READY_MS : 0);
     }
 
     /** Whether a picture was still to come. Once the shutter went, it is taken. */
