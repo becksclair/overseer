@@ -368,6 +368,7 @@ const onEitherCall = [
   "read_phone_contacts",
   "find_phone_files",
   "open_phone_file",
+  "watch_video",
   "list_connected_reads",
   "read_connected_app",
   "find_files",

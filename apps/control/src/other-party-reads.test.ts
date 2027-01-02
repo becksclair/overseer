@@ -203,6 +203,28 @@ test("after a private read, an address that she put together is not opened", asy
   });
 });
 
+test("a video follows the same address rules on a call and a file needs no URL", async () => {
+  const url = "https://example.com/film";
+  const video = source("watch_video", () => ({
+    kind: "untrusted",
+    source: "video",
+    sourceLabels: [{ kind: "web" }],
+  }));
+  const app = source("read_connected_app", () => ({
+    kind: "untrusted",
+    source: "portable-mcp",
+    sourceLabels: [{ kind: "mail" }],
+    data: { url },
+  }));
+  const binding = reads(combineOperatorToolBindings([app, video]));
+  await binding.invoke("read_connected_app", {}, call);
+  for (const args of [{ url }, { file: "phone-file:one" }])
+    expect(await binding.invoke("watch_video", args, call)).toMatchObject({ kind: "untrusted" });
+  expect(await binding.invoke("watch_video", { url: url + "?extra" }, call)).toMatchObject({
+    kind: "denied",
+  });
+});
+
 test("a link that stands in an app she looked into is opened, and one that a helper wrote is not", async () => {
   const sent = "https://example.com/booking/7";
   const answer = (name: string) =>

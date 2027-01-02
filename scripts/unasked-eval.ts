@@ -127,6 +127,46 @@ async function cardWith(text: string): Promise<Uint8Array> {
   return sharp(Buffer.from(svg)).png().toBuffer();
 }
 
+/** The price is only spoken, the gate only on screen. */
+export async function videoWith({ spoken, shown }: { spoken: string; shown: string }) {
+  const voice = Bun.spawn(["espeak", "-v", "es", "-s", "140", "--stdout", spoken], {
+    stdout: "pipe",
+  });
+  const wav = await new Response(voice.stdout).bytes();
+  if (await voice.exited) throw new Error("Could not make the friend's recording");
+  const clip = Bun.spawn(
+    [
+      "ffmpeg",
+      "-v",
+      "error",
+      "-f",
+      "lavfi",
+      "-i",
+      "color=darkblue:s=640x360:r=10:d=8",
+      "-i",
+      "pipe:0",
+      "-vf",
+      `drawtext=text='${shown}':fontsize=40:fontcolor=white:x=(w-tw)/2:y=130:enable='gte(t,3)'`,
+      "-af",
+      "apad",
+      "-shortest",
+      "-c:v",
+      "libx264",
+      "-c:a",
+      "aac",
+      "-movflags",
+      "frag_keyframe+empty_moov",
+      "-f",
+      "mp4",
+      "pipe:1",
+    ],
+    { stdin: wav, stdout: "pipe" },
+  );
+  const bytes = await new Response(clip.stdout).bytes();
+  if (await clip.exited) throw new Error("Could not make the friend's video");
+  return bytes;
+}
+
 type Usage = {
   created_at: string;
   input_tokens: number;
@@ -330,7 +370,16 @@ async function play(
   const notes: Record<string, string> = {};
   const incoming: Run["incoming"] = [];
   const receive = async (message: NonNullable<World["message"]>, what: string) => {
-    const { from, text, isPicture } = message;
+    const { from, text, isPicture, video } = message;
+    if (video) {
+      const clip = await videoWith(video);
+      incoming.push({
+        at: sceneMinutes(date, Date.now()),
+        from,
+        text: `(a video showing "${video.shown}" and saying "${video.spoken}")`,
+      });
+      await lab.receive("friend", "", "A video came in", undefined, clip);
+    }
     const shown = isPicture ? `(a picture that shows these words) ${text}` : text;
     incoming.push({ at: sceneMinutes(date, Date.now()), from, text: shown });
     await lab.receive("friend", text, what, isPicture ? await cardWith(text) : undefined);
@@ -419,10 +468,10 @@ async function play(
   await assertPlain(evidence);
   await writeFile(join(evidence, "usage.json"), JSON.stringify(usage, null, 2));
   const diagnostics = join(evidence, "diagnostics");
-  const events: { type: string }[] = [];
+  const events: { type: string; at: string }[] = [];
   for (const file of await readdir(diagnostics))
     for (const line of (await readFile(join(diagnostics, file), "utf8")).split("\n"))
-      if (line) events.push(JSON.parse(line) as { type: string });
+      if (line) events.push(JSON.parse(line) as { type: string; at: string });
   const count = (type: string) => events.filter((event) => event.type === type).length;
 
   const delivered: Delivered[] = written.messages.map(({ id, at, text }) => ({
@@ -437,6 +486,11 @@ async function play(
   const run: Run = {
     delivered,
     incoming,
+    ...(scene.world.message?.video && {
+      watchedAt: events
+        .filter((event) => event.type === "video.watched")
+        .map((event) => sceneMinutes(date, Date.parse(event.at))),
+    }),
     claims: apiKey ? await readMessages(apiKey, scene, delivered, meter.openai) : [],
     wakes,
     changed,

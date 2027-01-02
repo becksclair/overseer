@@ -89,7 +89,7 @@ export function followAddresses(
       const { url, offset } = fieldsOf(args);
       const address = String(url);
       if (
-        name === PUBLIC_WEB_FETCH_TOOL_NAME &&
+        (name === PUBLIC_WEB_FETCH_TOOL_NAME || (name === "watch_video" && url !== undefined)) &&
         // The next part of a page that is here already asks nobody for anything.
         offset === undefined &&
         !addresses.isGiven(address, "") &&

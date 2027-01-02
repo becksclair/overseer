@@ -112,8 +112,9 @@ export function syntheticWhatsApp(
     onSent,
     proposalContract,
     pictureOf,
+    videoOf,
   }: {
-    /** The PNG of an attachment, for a caller whose chats hold pictures. */
+    videoOf?: (attachmentId: string) => Uint8Array | undefined;
     pictureOf?: (attachmentId: string) => Uint8Array | undefined;
     /** Exercise the native draft states and direct-history API instead of the legacy voice fixture. */
     proposalContract?: "accepted" | "failed" | "unknown";
@@ -304,14 +305,18 @@ export function syntheticWhatsApp(
                   },
                 ]
               : []),
-            ...(pictureOf
+            ...(pictureOf || videoOf
               ? [
                   {
                     ...readTool("get_attachment"),
-                    description: "Get WhatsApp media. View images directly.",
+                    description:
+                      "Get WhatsApp media. View images directly. Use format original for a video.",
                     inputSchema: {
                       type: "object",
-                      properties: { attachment_id: { type: "string" } },
+                      properties: {
+                        attachment_id: { type: "string" },
+                        format: { type: "string", enum: ["original"] },
+                      },
                       required: ["attachment_id"],
                     },
                   },
@@ -380,8 +385,23 @@ export function syntheticWhatsApp(
           ].some((key) => key in params.arguments)
         )
           return ok({ isError: true, content: [{ type: "text", text: "invalid_argument" }] });
-        if (pictureOf && params.name === "get_attachment") {
-          const png = pictureOf(String(params.arguments.attachment_id));
+        if ((pictureOf || videoOf) && params.name === "get_attachment") {
+          const attachmentId = String(params.arguments.attachment_id);
+          const video = videoOf?.(attachmentId);
+          if (video)
+            return ok({
+              content: [
+                {
+                  type: "resource",
+                  resource: {
+                    uri: "attachment://whatsapp/video.mp4",
+                    mimeType: "video/mp4",
+                    blob: Buffer.from(video).toString("base64"),
+                  },
+                },
+              ],
+            });
+          const png = pictureOf?.(attachmentId);
           return ok(
             png
               ? {

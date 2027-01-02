@@ -20751,7 +20751,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     !!options.operators.isChatLaneOn &&
     lineOf.chat.slot.free &&
     workSlot.task &&
-    workSlot.task.sessionId !== sessionId &&
+    (workSlot.task.sessionId !== sessionId || !!workSlot.task.wake) &&
     isOwnersPart(workSlot.task.sessionId) &&
     canLendChat(sessionId);
 
@@ -21478,8 +21478,19 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         includeTranscriptTail: !externalPhoneSession,
       },
     };
-    const lane = ownerLine && canUseChatBesideWork(voiceSessionId) ? "chat" : "work";
-    if (lane === "chat")
+    // Keep spoken requests in order even if the event ends or the owner calls back.
+    // A request waiting for the owner's answer leaves the lane free.
+    const spokenHere = (task: TaskDispatch) =>
+      task.sessionId === voiceSessionId && ledger.isFromCall(task) && !parked(task);
+    const ahead = externalPhoneSession
+      ? undefined
+      : (runningIn(voiceSessionId).find(spokenHere) ??
+        ledger.queuedTaskDispatches().find(spokenHere));
+    const besideEvent = workSlot.task?.wake && isOwnerThere(voiceSessionId);
+    const lane =
+      ahead?.lane ??
+      ((ownerLine || besideEvent) && canUseChatBesideWork(voiceSessionId) ? "chat" : "work");
+    if (lane === "chat" && !ahead)
       service.followSettings(voiceSessionId, { trustTier: "owner", personaId }, [lane], true);
     const line = lineOf[lane];
     // What they stopped can still be ending, for example while an approved message goes out.
@@ -21500,6 +21511,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     // is asked for along with an answer takes its turn after the work that gets the answer.
     const isHeld =
       answers !== undefined ||
+      (!holder && ahead?.lane === "chat") ||
       isAtEvent ||
       (closing && !externalPhoneSession) ||
       (!line.slot.free && !isBehindEarlierCall && (comesAfter || isEndingStopped || isAfterCard));

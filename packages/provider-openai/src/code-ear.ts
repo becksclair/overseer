@@ -673,15 +673,15 @@ export function createTranscriber(options: TranscriberOptions) {
 }
 
 /** A finished message can switch languages even within one sentence. */
-export function createDictationTranscriber(options: TranscriberOptions) {
+export function createDictationTranscriber(
+  options: TranscriberOptions,
+  prompt = "The speaker mixes English, Spanish and Italian within a sentence. Keep each word in the language spoken. Do not translate. Write numbers as digits.",
+) {
   return (audio: Blob, seconds: number, signal: AbortSignal) => {
     const { model, minuteUsd } = RECOGNISERS[0];
     const body = new FormData();
     body.set("model", model);
-    body.set(
-      "prompt",
-      "The speaker mixes English, Spanish and Italian within a sentence. Keep each word in the language spoken. Do not translate. Write numbers as digits.",
-    );
+    body.set("prompt", prompt);
     body.set("file", audio, audio.type.startsWith("audio/mp4") ? "message.mp4" : "message.webm");
     return transcribeFile(options, body, model, minuteUsd, seconds, signal);
   };
