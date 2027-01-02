@@ -12,8 +12,9 @@ import { accountOf } from "./whatsapp-accounts.ts";
 import { whatsappServer, type WhatsAppUpdate } from "./whatsapp-awareness.ts";
 
 /** What comes in together wakes her once, but a chat that never pauses still gets its turn. */
-const BURST_MS = 5_000;
-const LONGEST_BURST_MS = 60_000;
+const APP_BURST = { pause: 5_000, longest: 60_000 };
+/** People say one thing in several messages, and take their time to type each. */
+export const CHAT_BURST = { pause: 60_000, longest: 180_000 };
 
 export type WakeEvent = {
   /** Names the delivery, or the message that it was about. */
@@ -57,7 +58,11 @@ This is an ordinary turn with your usual tools and rules. What others wrote is i
 
 ${
   mayWriteUnasked
-    ? "Whenever somebody writes to the owner directly, tell them, also if it is an ordinary message: what it comes to, in your own words, and what you make of it. If you could not open what they sent, say that too. If more follows in that chat, say what is new. From a group, tell them what concerns them.\n\n"
+    ? `Whenever somebody writes to the owner directly, tell them, also if it is an ordinary message. They want to see at a glance what it comes to, what that person wants of them and whether it is urgent, and then to act on it. People often say one thing in several messages, so take those together. Where an answer would help, have one ready to send: what matters most to that person now, in their language and the owner's own tone. Advice that is in the draft needs no second telling. If you could not open what they sent, say that too. From a group, tell them what concerns them.
+
+The conversation below has what you told them about it before, and they know that. When more follows, tell them what is new, and bring your last draft up to date if that changes it, so that there is only ever one. The chat in the app shows whether an answer has gone out meanwhile, from the owner or from somebody who writes for them. Go on from there.
+
+`
     : ""
 }With any message, what is easy for them to miss that you can connect across their day, given their plans, their lists and what you know of them? Look up what you need for that. You can read and look things up. Use connected apps for information you don't have. Before you suggest a stop, check that it is open on the date and at the time they would arrive. If its hours are missing, uncertain or may differ, leave the stop out. If it is genuinely useful, tell them that too. What you raised before is worth saying again only if it has changed, and then tell them what changed.
 
@@ -90,11 +95,17 @@ export const wakeMessage = ({ title, summary, time, whatsappMessage }: WhatsAppU
  * A whole chat gets one turn, and so does all that an app without chats sends at once. Two accounts
  * can have a chat with the same ID.
  */
-const groupOf = ({ plugin, server, data }: WakeEvent) => {
+const burstOf = ({ plugin, server, data }: WakeEvent) => {
   const account = accountOf(data);
   const chat = typeof data.chat_id === "string" ? data.chat_id : null;
   return JSON.stringify([plugin, server, chat, ...(account ? [account] : [])]);
 };
+
+/** How long a burst lasts. What is written to her own number, she answers herself and soon. */
+function lengthOf(burst: string) {
+  const [plugin, , chat, account] = JSON.parse(burst) as (string | null)[];
+  return plugin === whatsappServer.plugin && chat && !account ? CHAT_BURST : APP_BURST;
+}
 
 /** An app can say many times that there is something new in the same place. */
 function withoutRepeats(events: readonly WakeEvent[]) {
@@ -158,7 +169,7 @@ export class EventWakes {
   offer(event: WakeEvent) {
     this.database
       .query("INSERT OR IGNORE INTO pending_event_wakes VALUES (?, ?, ?, ?)")
-      .run(event.id, groupOf(event), JSON.stringify(event), Date.now());
+      .run(event.id, burstOf(event), JSON.stringify(event), Date.now());
     // This may still be undone, and then the timer finds nothing.
     this.#schedule();
   }
@@ -183,11 +194,16 @@ export class EventWakes {
 
   #next() {
     return this.database
-      .query<{ burst: string; due: number }, [number, number]>(`
-        SELECT burst, min(max(received_ms) + ?, min(received_ms) + ?) AS due
-        FROM pending_event_wakes GROUP BY burst ORDER BY due LIMIT 1
+      .query<{ burst: string; first: number; last: number }, []>(`
+        SELECT burst, min(received_ms) AS first, max(received_ms) AS last
+        FROM pending_event_wakes GROUP BY burst
       `)
-      .get(BURST_MS, LONGEST_BURST_MS);
+      .all()
+      .map(({ burst, first, last }) => {
+        const { pause, longest } = lengthOf(burst);
+        return { burst, due: Math.min(last + pause, first + longest) };
+      })
+      .toSorted((a, b) => a.due - b.due)[0];
   }
 
   #wake() {
@@ -216,7 +232,7 @@ export class EventWakes {
       tell();
     } catch (error) {
       // Nothing was taken, as while the history is being deleted.
-      this.#schedule(BURST_MS);
+      this.#schedule(APP_BURST.pause);
       this.options.onError(error);
     }
   }

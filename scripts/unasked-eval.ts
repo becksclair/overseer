@@ -4,7 +4,7 @@
  * notes and memory, a stand-in for Google Maps and for what the owner's phone knows, on the date of
  * the scene. It then runs the checks and writes what a judge gets.
  *
- *   bun scripts/unasked-eval.ts --scene lunch-main [--wait 120]
+ *   bun scripts/unasked-eval.ts --scene lunch-main [--wait 180]
  *   bun scripts/unasked-eval.ts --recheck <folder>
  *
  * What woke her and what came of it is read from the ledger of the lab.
@@ -353,7 +353,7 @@ async function play(
       if (!scene.changes) {
         using ledger = labDatabase(join(lab.home, "ledger.sqlite"));
         const decision = wakesOf(ledger, date).find((wake) => wake.decision)?.decision;
-        // Keep watching for another burst interval after the decision, including duplicate posts.
+        // Keep watching for a while after the decision, including duplicate posts.
         if (decision && (!decision.send || posted)) observeUntil ??= Date.now() + 6_000;
       }
       await Bun.sleep(500);
@@ -477,7 +477,7 @@ if (import.meta.main) {
     options: {
       scene: { type: "string" },
       limit: { type: "string" },
-      wait: { type: "string", default: "120" },
+      wait: { type: "string", default: "180" },
       recheck: { type: "string" },
       root: { type: "string", default: "/var/tmp/overseer-awareness" },
     },

@@ -96,8 +96,12 @@ export const outsideSources = (result: { source: string }): Sources =>
 export function resultSources(source: string, details: unknown): Sources {
   if (source === COMPUTER_SOURCE && details === SHOWN_RECEIPT) return [{ kind: "shown" }];
   if (KEPT_OUT.has(source)) return "kept-out";
-  if (details && typeof details === "object" && "sourceLabels" in details)
-    return fromStored(sourcesSchema.safeParse(details.sourceLabels).data ?? "kept-out");
+  if (details && typeof details === "object" && "sourceLabels" in details) {
+    const sources = fromStored(sourcesSchema.safeParse(details.sourceLabels).data ?? "kept-out");
+    // It opened or found something from before sources were recorded. Left unnamed, that would hide
+    // all that she says in this thread from then on from her own later turns elsewhere.
+    return sources === "unknown" ? [{ kind: "outside" }] : sources;
+  }
   const kinds = KINDS[source];
   if (details === EXCLUDE_CAPTURE && !kinds?.length) return "kept-out";
   if (AMBIGUOUS.has(source)) return "unknown";

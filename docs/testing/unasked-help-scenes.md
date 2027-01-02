@@ -8,7 +8,7 @@ The standalone run takes its Brain model and provider credentials from the envir
 
 ```sh
 bun test scripts/unasked-scenes.test.ts                      # the equipment, no model, no daemon
-OVERSEER_VOICE_PURPOSE=lunch bun scripts/unasked-eval.ts --scene lunch-main --wait 120 --limit 2
+OVERSEER_VOICE_PURPOSE=lunch bun scripts/unasked-eval.ts --scene lunch-main --wait 180 --limit 2
 bun scripts/unasked-eval.ts --recheck <folder>               # the checks again
 ```
 

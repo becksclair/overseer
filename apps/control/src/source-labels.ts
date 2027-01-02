@@ -309,7 +309,21 @@ const askingLeg = (database: Database, sessionId: string, taskId: string): strin
     )
     .get(sessionId, taskId)?.leg;
 
-/** Whether the replies, summary and other words of a task are kept from such a reader. */
+/** Whether an event from a connected app began this task, and no request of the owner's. */
+const isBegunByEvent = (database: Database, sessionId: string, taskId: string): boolean =>
+  database
+    .query(`
+      SELECT 1 FROM session_events
+      WHERE session_id = ? AND event_type = 'TaskAccepted'
+        AND json_extract(envelope_json, '$.taskId') = ?
+        AND json_extract(envelope_json, '$.payload.wake') IS NOT NULL
+    `)
+    .get(sessionId, taskId) !== null;
+
+/**
+ * Whether the replies, summary and other words of a task are kept from such a reader. What she told
+ * the owner after an event never is, like a post of her own: they have read it, so she has to know it.
+ */
 export function isHiddenTask(
   database: Database,
   sessionId: string,
@@ -317,6 +331,7 @@ export function isHiddenTask(
   currentCallId?: string,
 ): boolean {
   if (recordedSources(database, sessionId, taskId) !== "kept-out") return false;
+  if (isBegunByEvent(database, sessionId, taskId)) return false;
   if (currentCallId === undefined) return true;
   const leg = askingLeg(database, sessionId, taskId);
   return leg === undefined || callOf(database, sessionId, leg) !== currentCallId;
@@ -422,7 +437,9 @@ export function hiddenReplies(database: Database, sessionId: string, forGood = f
             "SELECT source, labels FROM source_labels WHERE session_id = ? AND labels <> '[]'",
           )
           .all(sessionId)
-          .flatMap(({ source, labels }) => (isKeptOut(labels) ? source : []))
+          .flatMap(({ source, labels }) =>
+            isKeptOut(labels) && !isBegunByEvent(database, sessionId, source) ? source : [],
+          )
       : [],
   );
   const limits = keptOutLimits(database, sessionId, forGood);
@@ -457,21 +474,26 @@ export function hiddenReplies(database: Database, sessionId: string, forGood = f
 
 type SaidEvent = { eventId: string; taskId?: string | null };
 
+/** For words that are told whatever they drew on, when nothing names that. */
+export const orOutside = (sources: Sources): Sources =>
+  areNamed(sources) ? sources : [{ kind: "outside" }];
+
 /**
  * What an event drew on, for a reader that was given its words. The owner and she both know a post of
- * her own, so it is told whatever it drew on. One that names nothing, as it holds what memory may not
- * keep or nobody recorded its sources, says that it may repeat something from outside. With its own
- * label the thread that reads it would keep nothing more in memory, and later wakes would not see
- * what she answers there.
+ * her own and what she told them after an event, so those are told whatever they drew on. One that
+ * names nothing, as it holds what memory may not keep or nobody recorded its sources, says that it may
+ * repeat something from outside. With its own label the thread that reads it would keep nothing more in
+ * memory, and later wakes would not see what she answers there.
  */
 const saidSources = (
   database: Database,
   sessionId: string,
   { eventId, taskId }: SaidEvent,
 ): Sources => {
-  const sources = recordedSources(database, sessionId, eventId);
-  if (isOwnPost(eventId)) return areNamed(sources) ? sources : [{ kind: "outside" }];
-  return sources === "unknown" && taskId ? recordedSources(database, sessionId, taskId) : sources;
+  const own = recordedSources(database, sessionId, eventId);
+  if (isOwnPost(eventId)) return orOutside(own);
+  const sources = own === "unknown" && taskId ? recordedSources(database, sessionId, taskId) : own;
+  return taskId && isBegunByEvent(database, sessionId, taskId) ? orOutside(sources) : sources;
 };
 
 /** What was said or shown in these events drew on. */

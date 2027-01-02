@@ -21,10 +21,12 @@ import { allCardWaits } from "./card-waits.ts";
 import { DeferredToolRegistry } from "./brain-tool-search.ts";
 import { count, MAC, working } from "./chat-lane-fixture.ts";
 import { BURST, dm, friendWrites, now, owner } from "./event-wakes-fixture.ts";
-import { wakePrompt } from "./event-wakes.ts";
+import { CHAT_BURST, wakePrompt } from "./event-wakes.ts";
+import { saveCall } from "./main-conversation-fixture.ts";
 import { googleCalendarRead } from "./google-calendar-read.ts";
 import { configureObsidianRead } from "./obsidian-read.ts";
 import { everyTool } from "./every-tool-fixture.ts";
+import { recordedSources, recordSources, REPLY_NOT_SHOWN } from "./source-labels.ts";
 import { CARDS, type Step, waitsAgain, write } from "./typed-work-fixture.ts";
 import { createPublicWebVerifyBinding } from "./public-web-verify.ts";
 import { NOTHING_TO_ADD } from "./voice-note.ts";
@@ -377,6 +379,57 @@ test("an event's turn has what an earlier one told the owner, also after a resta
   const [event] = work.requests.slice(asked);
   for (const words of [tip, "window table"]) expect(event!.text).toContain(words);
   expect(event!.text).not.toContain("Lunch at one?");
+});
+
+test("what she told the owner after an event is known to her next turns, whatever it drew on", async () => {
+  using clock = stoppedClock();
+  const { work, wakes, typed, onCall, subscribe, deliver, settle } = await owner(clock);
+  const { database } = work.ledger;
+  await clock.through(typed("My bike is in the shed", "Noted."));
+  // As a reply from before its sources were recorded.
+  database.run("DELETE FROM source_labels");
+  const mailbox = subscribe();
+  const drafts = ["Try: hold the pump upright.", "Try: hold it upright, then turn the valve."];
+  work.follow([{ says: drafts[0]! }]);
+  await deliver(mailbox, "one", { from: "Ilo", text: "The pump leaks" });
+  await settle(1);
+  // The old reply does not keep this one out of memory.
+  const [first] = wakes();
+  expect(recordedSources(database, MAC, first!.taskId)).toBeArray();
+
+  recordSources(database, MAC, first!.taskId, "unknown");
+  work.follow([{ says: drafts[1]! }]);
+  await deliver(mailbox, "two", { from: "Ilo", text: "And the valve is stuck" });
+  await settle(2);
+  expect(work.requests.at(-1)!.text).toContain(drafts[0]!);
+
+  recordSources(database, MAC, wakes()[1]!.taskId, "unknown");
+  const chat = await clock.through(typed("Send it", "Sent."));
+  const call = await clock.through(onCall("What did you send?", "How to hold the pump."));
+  for (const text of [chat, call]) {
+    for (const draft of drafts) expect(text).toContain(draft);
+    expect(text).not.toContain(REPLY_NOT_SHOWN);
+  }
+});
+
+test("her answer after a look into an old conversation is known to an event's turn", async () => {
+  using clock = stoppedClock();
+  const { work, typed, subscribe, deliver, settle } = await owner(clock);
+  // Without sources, as from before they were recorded.
+  saveCall(work.ledger, MAC, "bicycle pump", {
+    summary: "It hangs in the shed.",
+    trusted: false,
+  });
+  const look: Step = ["search_pointers", { query: "bicycle pump" }];
+  await clock.through(typed("Where is the pump?", "Ada's pump hangs behind the door.", [look]));
+  expect(work.requests.at(-1)!.text).toContain("It hangs in the shed.");
+
+  work.follow([NOTHING]);
+  await deliver(subscribe(), "one", { from: "Ilo", text: "Can I borrow your pump?" });
+  await settle(1);
+  const { text } = work.requests.at(-1)!;
+  expect(text).toContain("Ada's pump hangs behind the door.");
+  expect(text).not.toContain(REPLY_NOT_SHOWN);
 });
 
 /** A helper that posts something in the app, with no card. */
@@ -800,13 +853,42 @@ test("a WhatsApp message wakes her with its words, once however often its chat i
   expect(wakes()[0]).toMatchObject({ from: "whatsapp mcp", text: "Ilo" });
   // The same message again is no news.
   await deliver(chats, "three", dm);
-  await clock.pass(BURST * 2);
+  await clock.pass(CHAT_BURST.longest);
   expect(wakes()).toHaveLength(1);
 
   // A group only says that there is something, and she can look.
   await deliver(chats, "four", { chat_id: "choir", chat_kind: "group", kinds: ["message"] });
   await settle(2);
   expect(work.requests.at(-1)!.text).toContain("choir");
+});
+
+test("what somebody says in several messages is one turn, and it comes even if they never pause", async () => {
+  using clock = stoppedClock();
+  const friend = friendWrites();
+  const { work, wakes, ends, subscribe, deliver, settle } = await owner(clock, {
+    whatsappRead: friend.whatsappRead,
+  });
+  const chats = subscribe({ plugin: "whatsapp-mcp", eventName: "whatsapp.chat_activity" });
+  const friendSays = async (message: string) => {
+    friend.next(message);
+    await deliver(chats, message, dm);
+  };
+  work.follow([NOTHING, NOTHING]);
+  const gap = CHAT_BURST.pause / 2;
+  for (const message of ["pump", "valve", "help"]) {
+    await friendSays(message);
+    await clock.pass(gap);
+  }
+  expect(wakes()).toHaveLength(0);
+  await settle(1);
+  for (const message of ["pump", "valve", "help"])
+    expect(work.requests[0]!.text).toContain(`Lunch? ${message}`);
+
+  for (let at = 0; at < CHAT_BURST.longest; at += gap) {
+    await friendSays(`again ${at}`);
+    await clock.pass(gap);
+  }
+  await clock.until(() => ends().length === 2);
 });
 
 test("she opens a link that a message brought along, and none that she made up", async () => {
