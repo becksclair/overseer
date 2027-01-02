@@ -216,6 +216,71 @@ test.each([true, false])(
   },
 );
 
+test.each(["call request", "event"])(
+  "requests from one call keep their order when the %s ends first",
+  async (first) => {
+    using clock = stoppedClock();
+    const { work, begin, subscribe, deliver, ends } = await owner(clock);
+    const finishEvent = work.holdWorkers();
+    work.follow([working("Mail"), { says: reply }]);
+    await deliver(subscribe(), "one", { mailbox: "kate" });
+    await clock.pass(BURST);
+    await clock.until(() => work.workers.length === 1);
+    await clock.through(begin());
+
+    const finishRequest = work.holdWorkers();
+    const providerSessionId = `rtc_${MAC}`;
+    const order: string[] = [];
+    const ask = async (instruction: string) => {
+      const providerCallId = crypto.randomUUID();
+      await clock.through(
+        work.runtime.handleOpenAiFunctionCall({
+          voiceSessionId: MAC,
+          providerSessionId,
+          providerCallId,
+          name: "delegate_to_operator",
+          instruction,
+        }),
+      );
+      order.push(
+        work.ledger.delegationForProviderCall(MAC, providerSessionId, providerCallId)!.taskId,
+      );
+    };
+    const completed = () =>
+      outcomes(work.ledger, MAC).filter(({ taskId }) => order.includes(taskId!));
+    work.followInChat([
+      working("Reservation"),
+      { says: "Booked for eight." },
+      { says: "Done." },
+      { says: "Corrected." },
+    ]);
+    try {
+      await ask("Book a table");
+      await clock.until(() => work.workers.length === 2);
+      if (first === "call request") {
+        await ask("Tell Ilo I am late");
+        finishRequest();
+        await clock.until(() => completed().length > 0);
+        await ask("No, tell Ilo I am on time");
+      } else {
+        finishEvent();
+        await clock.until(() => ends().length === 1);
+        await ask("Text Ilo the time of the table");
+        expect(work.ledger.queuedTaskDispatches().map(({ taskId }) => taskId)).toEqual([order[1]!]);
+        finishRequest();
+      }
+      await clock.until(() => completed().some(({ taskId }) => taskId === order.at(-1)));
+      expect(completed().map(({ type, taskId }) => [type, taskId])).toEqual(
+        order.map((id) => ["TaskCompleted", id]),
+      );
+    } finally {
+      finishRequest();
+      finishEvent();
+    }
+    await clock.until(() => ends().length === 1);
+  },
+);
+
 test("events wait for the end of a call, and then come with all that arrived meanwhile", async () => {
   using clock = stoppedClock();
   const { work, begin, wakes, subscribe, deliver, settle } = await owner(clock);

@@ -21478,11 +21478,23 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         includeTranscriptTail: !externalPhoneSession,
       },
     };
-    // An event can still be reading a long attachment when the owner starts a call.
+    // Keep the call on one lane until its last request finishes, even if the event ends first.
+    const fromThisCall = (task: TaskDispatch) => {
+      if (task.sessionId !== voiceSessionId) return false;
+      const leg = ledger.delegationForTask(voiceSessionId, task.taskId)?.providerSessionId;
+      return (
+        leg !== undefined && (leg === providerSessionId || connection.providerSessionIds?.has(leg))
+      );
+    };
+    const ahead = externalPhoneSession
+      ? undefined
+      : (runningIn(voiceSessionId).find(fromThisCall) ??
+        ledger.queuedTaskDispatches().find(fromThisCall));
     const besideEvent = workSlot.task?.wake && isOwnerThere(voiceSessionId);
     const lane =
-      (ownerLine || besideEvent) && canUseChatBesideWork(voiceSessionId) ? "chat" : "work";
-    if (lane === "chat")
+      ahead?.lane ??
+      ((ownerLine || besideEvent) && canUseChatBesideWork(voiceSessionId) ? "chat" : "work");
+    if (lane === "chat" && !ahead)
       service.followSettings(voiceSessionId, { trustTier: "owner", personaId }, [lane], true);
     const line = lineOf[lane];
     // What they stopped can still be ending, for example while an approved message goes out.
@@ -21503,6 +21515,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     // is asked for along with an answer takes its turn after the work that gets the answer.
     const isHeld =
       answers !== undefined ||
+      (!holder && (ahead?.lane === "chat" || ahead?.state === "queued")) ||
       isAtEvent ||
       (closing && !externalPhoneSession) ||
       (!line.slot.free && !isBehindEarlierCall && (comesAfter || isEndingStopped || isAfterCard));
