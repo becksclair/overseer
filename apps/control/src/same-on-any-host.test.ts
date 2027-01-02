@@ -371,6 +371,9 @@ const ARGUMENTS: Record<string, Arguments> = {
     decision: "cancel",
     answer: "Leave it.",
   },
+  create_picture: { prompt: "A boat", provider: "google" },
+  edit_pictures: { files: ["overseer-file:none"], adjustments: { exposure: 0.1 } },
+  picture_settings: {},
   show_in_conversation: { files: ["overseer-file:none"] },
   open_phone_file: { file: "phone-file:00000000-0000-4000-8000-000000000000/1/AAAAAAAAAAAA" },
   finish_photo: { photo: "phone-file:00000000-0000-4000-8000-000000000000/1/AAAAAAAAAAAA" },
@@ -389,11 +392,15 @@ const ARGUMENTS: Record<string, Arguments> = {
   find_procedures: { task: "Look into it" },
   read_procedure: { name: "look-into-it" },
   change_procedure: { name: "look-into-it", action: "forget" },
-  save_procedure: { name: "look-into-it", description: "Look into it.", procedure: "Look." },
+  save_procedure: {
+    name: "look-into-it",
+    title: "looking into it",
+    description: "Look into it.",
+    procedure: "Look.",
+  },
   op_resolve_secret: { reference: "op://Vault/item/field" },
   search_pointers: { query: "Book" },
   peek_context: { pointerId: "none" },
-  look_at_phone_screen: { question: "Until when can they cancel?" },
   use_computer: { task: "Say what is open." },
 };
 
@@ -468,11 +475,11 @@ const NOTHING_TO_FIND: Record<string, string> = {
   // No other phone is paired, and no phone line is set up.
   send_walking_directions_to_phone: "unavailable",
   place_outbound_phone_errand: "unavailable",
-  read_procedure: "refused: Find it with find_procedures first",
+  read_procedure: "unavailable",
   peek_context: "refused: Context pointer not found or inaccessible in this session.",
-  look_at_phone_screen: "refused: The owner is not sharing their phone screen now.",
   change_request: "refused: Nothing was done. There is no such request",
   stop_request: "refused: Nothing was done. There is no such request",
+  create_picture: "refused: Add the Google Gemini API key",
   show_in_conversation: 'refused: "overseer-file:none" could not be handed over.',
   finish_photo: "refused: The phone could not.",
   save_to_phone: 'refused: Nothing was saved. "overseer-file:none" could not be handed over.',
@@ -520,6 +527,7 @@ test("every tool works on every surface of the owner, or says why where it is bo
     "ask_owner", // Work that the owner typed asks in the chat itself.
     "end_phone_call",
     "end_voice_call",
+    "look_at_phone_screen", // A private call must have a shared screen.
     "mark_owner_correction", // Only a typed request is in the record that it corrects.
     "read_call_calendar", // What the app shares of its calendar for its own call.
     "send_dtmf",
@@ -536,9 +544,11 @@ const PUBLIC = [
   "coding_cancel",
   "coding_status",
   "coding_steer",
+  "create_picture",
   "decide_phone_errand",
   "delegate_coding",
   "delete_standing_instruction",
+  "edit_pictures",
   "find_nearby_place",
   "js",
   "js_add_node_module_dir",
@@ -553,6 +563,7 @@ const PUBLIC = [
   "open_link",
   "open_map",
   "phones_for_calls", // Goes with the next one, and answers only the owner like it.
+  "picture_settings",
   "place_outbound_phone_errand",
   "public_web_fetch",
   "public_web_search",

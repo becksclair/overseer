@@ -1,6 +1,7 @@
-import { createCipheriv, createDecipheriv, randomBytes, randomUUID } from "node:crypto";
-import { chmod, lstat, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { atomicWriteFile0600 } from "./private-file.ts";
+import { createCipheriv, createDecipheriv, randomBytes } from "node:crypto";
+import { chmod, lstat, readFile, rm } from "node:fs/promises";
+import { join } from "node:path";
 import {
   PHONE_LINE_PASSPHRASE_MAX_LENGTH,
   PHONE_LINE_PASSPHRASE_MIN_LENGTH,
@@ -81,19 +82,6 @@ export function validatePhoneLinePassphrase(passphrase: string): string {
     );
   }
   return trimmed;
-}
-
-async function atomicWriteFile0600(targetPath: string, data: Uint8Array | string): Promise<void> {
-  await mkdir(dirname(targetPath), { recursive: true, mode: 0o700 });
-  const tempPath = `${targetPath}.${process.pid}.${randomUUID()}.tmp`;
-  try {
-    await writeFile(tempPath, data, { mode: 0o600, flag: "wx" });
-    await chmod(tempPath, 0o600);
-    await rename(tempPath, targetPath);
-  } catch (error) {
-    await rm(tempPath, { force: true }).catch(() => undefined);
-    throw error;
-  }
 }
 
 /** What `work` gives, or an error that says `late` if it takes longer. */

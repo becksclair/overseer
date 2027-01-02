@@ -360,7 +360,7 @@ profile>>>`,
     }
   });
 
-  test("scrubs forbidden sections from Personal Reference and parses only open Now.md bullets", () => {
+  test("keeps reference and open Now.md account details without credentials", () => {
     const refLines = summarizePersonalReference(`---
 title: Reference
 documents: private
@@ -372,7 +372,7 @@ documents: private
 ## Banking
 - IBAN: ES9121000418450200051332
 ## Vaultwarden
-- Master password hint: never share
+- Password: hidden123. Card PIN: 4815. Card 4111111111111111.
 ## Preferences
 - Prefers direct pushback over polite hedging.
 `);
@@ -380,8 +380,9 @@ documents: private
     expect(joinedRef).toContain("Brave and Overseer");
     expect(joinedRef).not.toContain("title");
     expect(joinedRef).toContain("Prefers direct pushback");
-    expect(joinedRef).not.toContain("ES9121000418450200051332");
-    expect(joinedRef).not.toContain("Master password");
+    expect(joinedRef).toContain("ES9121000418450200051332");
+    for (const secret of ["hidden123", "4815", "4111111111111111"])
+      expect(joinedRef).not.toContain(secret);
 
     const nowLines = summarizeNowFollowups(`
 # Now
@@ -392,6 +393,7 @@ documents: private
 - Prepare Mary-as-Bex voice eval scene
 ## Waiting
 - Waiting on Vesper backup verification
+- Transfer to ES9121000418450200051332
 ## Random Archive
 - Should not be included
 `);
@@ -399,6 +401,7 @@ documents: private
     expect(joinedNow).toContain("[Needs review] Review PR #291");
     expect(joinedNow).toContain("[Assistant Tasks] Prepare Mary-as-Bex");
     expect(joinedNow).toContain("[Waiting] Waiting on Vesper backup");
+    expect(joinedNow).toContain("ES9121000418450200051332");
     expect(joinedNow).not.toContain("Already finished item");
     expect(joinedNow).not.toContain("Should not be included");
   });

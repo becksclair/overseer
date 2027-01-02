@@ -1,3 +1,5 @@
+import { PictureStudio, pictureTools, type PictureReport } from "./picture-studio.ts";
+import { newestOwnerSession } from "./owner-sessions.ts";
 import { cardRefusals } from "./card-reasons.ts";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { deviceCalendar, type DeviceCalendar } from "./device-calendar.ts";
@@ -8,17 +10,12 @@ import {
   type Sources,
   standingInstructionChangeSchema,
   workerProfileSettingsSchema,
+  pictureChangeSchema,
 } from "@overseer/protocol";
 import type { RingAgain } from "./after-call-turn.ts";
 import { ringVenueAgain } from "./ring-venue-again-tool.ts";
 import { bindStandingTools, type RuleWord, standingTools } from "./standing-instructions.ts";
-import {
-  addressesOpenedBy,
-  PUBLIC_WEB_FETCH_TOOL_NAME,
-  PUBLIC_WEB_TOOL_NAMES,
-  isTypedIn,
-  WebAddresses,
-} from "./public-web-verify.ts";
+import { PUBLIC_WEB_TOOL_NAMES, WebAddresses } from "./public-web-verify.ts";
 import { isCoordinates } from "./phone-places.ts";
 import { voicePlaces, resolveArea, voicePlaceChoices } from "./voice-places.ts";
 import { showInConversation, type ShowFilesResult } from "./show-files.ts";
@@ -94,7 +91,6 @@ import {
   SessionAuthorizationError,
   type CommandOutcome,
   type EventDraft,
-  type TaskDispatch,
   requestTitle,
 } from "./ledger.ts";
 import { CallCalendarInbox } from "./call-calendar-inbox.ts";
@@ -132,10 +128,9 @@ import {
 } from "./outbound-errand.ts";
 import type { OperatorDriver } from "./operator-drivers.ts";
 import { hindsightToolNames, type HindsightIntegration } from "./hindsight-capture.ts";
-import { eventsIn } from "./event-wakes.ts";
 import { ownerReads } from "./owner-reads.ts";
 import { followAddresses, toolsOnCall } from "./other-party-reads.ts";
-import { holdsPrivate, isAsWritten, mayOpenUngiven, sourcesRead } from "./private-reads.ts";
+import { sourcesRead } from "./private-reads.ts";
 import { openMatters, readOpenMattersToolName } from "./open-matters.ts";
 import { places } from "./objective-lookups.ts";
 import type { NamedPlaceSearch } from "./phone-places.ts";
@@ -759,13 +754,6 @@ const COMES_WITH_REQUEST: ReadonlySet<string> = new Set([
   "batch",
   "standing-instructions",
 ]);
-/** The tools that open an address that she gives. */
-const OPENS_ADDRESS: ReadonlySet<string> = new Set([
-  PUBLIC_WEB_FETCH_TOOL_NAME,
-  "watch_video",
-  "open_link",
-  "run_android_intent",
-]);
 /** Tools that only tell of the owner's own setup, or that they did their job. */
 const RECEIPTS: ReadonlySet<string> = new Set([LIST_PLUGINS_TOOL_NAME, "open_link", "open_map"]);
 /** How the app says that it can change the calendar. One from before could not change every event. */
@@ -784,11 +772,6 @@ const RULE_REQUEST_NOT_SHOWN =
   "Nothing was changed. This request has read words of others, and the owner's own words for it can be shown to nobody else, so it could not be checked that they want this change themselves. Tell them that it is not saved. They can ask for just this change in a request of its own, or make it in Settings.";
 const RULE_SET_BY_HAND =
   "Nothing was changed. The owner set this standing instruction by hand in Settings, and it could not be checked that they asked for this change after that. Tell them that it still says what they set there.";
-const HER_ADDRESS =
-  "Nothing was opened. This request has read something private of the owner's, and you put this address together yourself, so it could carry that away. Use an address as it was given: by the owner, a search, an opened page or what you read. If you have none, search for the page. If you read only their calendar, notes, reminders or memories, you may also add to the end of a page that a search led to or that they named, such as a date. Otherwise open the page as it was given and tell the owner what to choose there. For a place or a route use open_map.";
-const LINK_IN_OWN_CHECK =
-  "Nothing was opened. The owner has said nothing since the last reply, and opening a link can confirm or cancel something. Until they speak, only a page that a search found or that they named is opened. Search for it, or tell them about it and open it when they ask.";
-
 function isUntrustedToolResult(value: unknown): value is { kind: "untrusted"; source: string } {
   return (
     value !== null &&
@@ -870,6 +853,8 @@ export type ControlServiceOptions = {
    */
   cameraCapable?: boolean;
   pairedOwnerFiles?: PairedOwnerFiles;
+  pictureSettings?: import("./picture-settings.ts").PictureSettingsStore;
+  onPicturesCompleted?: (report: PictureReport) => void;
   /** Receives every validated `client.live_video.stats` report (including `activeSource: "none"` stops). */
   onLiveVideoStats?: (report: LiveVideoStatsReport) => void;
   /** Fired when a screen-only outbound video sender stops via disconnect or call teardown. */
@@ -1026,11 +1011,8 @@ export type ControlServiceOptions = {
   stateDirectory?: string;
   /** Called when 1Password settings or credentials change so active secret-backed transports can reset. */
   onOnePasswordSettingsChanged?: () => void | Promise<void>;
-  /**
-   * A fresh reader per direct owner request, including all its continuations. It keeps the addresses
-   * that the public web gave for the requests after it.
-   */
-  ownerWeb?: (voiceSessionId: string | undefined, addresses: WebAddresses) => OperatorToolBinding;
+  /** A fresh reader per direct owner request, including all its continuations. */
+  ownerWeb?: (voiceSessionId: string | undefined) => OperatorToolBinding;
   /** Finds places and businesses on a call with somebody else. */
   placeSearch?: NamedPlaceSearch;
   /** The public web on a call with somebody else. It keeps the addresses that it gave. */
@@ -1139,12 +1121,16 @@ export type ControlServiceOptions = {
     input: SaveToPhone,
     signal?: AbortSignal,
   ) => Promise<SavedOnPhone | { kind: string; reason: string }>;
-  /** Asks about the phone screen that the owner shares, on this call or on another one of theirs. */
+  /** Available only while the owner shares a phone screen on a private call. */
   lookAtPhoneScreen?: (
     sessionId: string,
-    question: string,
-    signal?: AbortSignal,
-  ) => Promise<PhoneScreenAnswer>;
+  ) => ((signal?: AbortSignal) => Promise<PhoneScreenAnswer>) | undefined;
+  /** Shows in the owner's chat what she learned to do, as one line of the task she learned it in. */
+  showLearned?: (
+    asked: { sessionId: string; taskId: string },
+    title: string,
+    isCorrection: boolean,
+  ) => void;
   /** Leaves the owner a message from her in their chat. False if there is no chat of theirs. */
   writeInChat?: (sessionId: string, text: string, sources: Sources) => boolean;
   afterCommit?: (
@@ -2888,7 +2874,6 @@ export function createControlService(options: ControlServiceOptions = {}) {
   function goOn(sessionId: string, from: number, to: number, lane: OperatorLane): void {
     pluginApprovals.goOn(sessionId, from, to);
     options.brainSubagents?.goOn(sessionId, from, to);
-    // An address in a message that still waits for its turn stays one that the owner typed.
     const known = webAddressesBySession.get(sessionId);
     if (known?.generation === from) known.generation = to;
     // Only the work can have the Mac.
@@ -3844,29 +3829,14 @@ export function createControlService(options: ControlServiceOptions = {}) {
    * one gets in, so it is the app that has the call. A daemon that starts has no calls.
    */
   const holders = new Map<string, string>();
-  /** What the public web gave in the current thread of each session. Unknown after a restart. */
-  const webAddressesBySession = new Map<
-    string,
-    { generation: number; addresses: WebAddresses; onPhone: boolean }
-  >();
-  function webAddressesOf(sessionId: string, generation: number, onPhone = false): WebAddresses {
+  /** What the public web gave in the thread of each call with somebody else. */
+  const webAddressesBySession = new Map<string, { generation: number; addresses: WebAddresses }>();
+  function webAddressesOf(sessionId: string, generation: number): WebAddresses {
     const known = webAddressesBySession.get(sessionId);
-    if (known?.generation === generation) {
-      known.onPhone ||= onPhone;
-      return known.addresses;
-    }
+    if (known?.generation === generation) return known.addresses;
     const addresses = new WebAddresses();
-    webAddressesBySession.set(sessionId, { generation, addresses, onPhone });
+    webAddressesBySession.set(sessionId, { generation, addresses });
     return addresses;
-  }
-  /** She may open the addresses that the owner wrote in a request. */
-  function ownerTyped({
-    sessionId,
-    lane,
-    instruction,
-  }: Pick<TaskDispatch, "sessionId" | "lane" | "instruction">): void {
-    const { threadGeneration = 1 } = ledger.operatorGeneration(sessionId, lane) ?? {};
-    webAddressesOf(sessionId, threadGeneration).typed(instruction);
   }
   /** Refuses a connection that would take a session from an app that is still using it. */
   function assertMayTake(socket: ServerWebSocket<SocketData>, sessionId: string): void {
@@ -4002,6 +3972,37 @@ export function createControlService(options: ControlServiceOptions = {}) {
       }
     }
   };
+
+  const pictures =
+    options.pictureSettings &&
+    new PictureStudio({
+      store: options.pictureSettings,
+      completed: options.onPicturesCompleted,
+      attachments,
+      ledger: ledger.database.filename,
+      phone: options.phoneFiles,
+      models: options.pairedOwnerFiles?.modelPaths ?? [],
+      current: ({ sessionId, generation }) => ledger.isCurrentGeneration(sessionId, generation),
+      publish: ({ sessionId, taskId }, text, asset) => {
+        const connection = ledger.currentSessionConnection(sessionId);
+        if (connection)
+          ledger.appendEvent(
+            sessionId,
+            connection.connectionEpoch,
+            {
+              eventId: "picture:" + crypto.randomUUID(),
+              source: "operator",
+              ingestionPolicy: "exclude",
+              type: "TaskDisplay",
+              taskId,
+              payload: { text, assets: asset ? [asset] : [] },
+            },
+            publish,
+          );
+      },
+      onError: options.onError,
+    });
+  void pictures?.resume().catch((error) => options.onError?.(error));
 
   const publishPhoneSettings = (
     previous: PhoneLineSettingsRecord,
@@ -4265,6 +4266,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
               ? { ifNoneMatch: request.headers.get("if-none-match") }
               : undefined,
             request.headers.get("x-overseer-display") === "webp",
+            request.headers.get("x-overseer-display") === "gallery",
           );
           // That can change while the file is looked for.
           assertMayOpen();
@@ -5943,6 +5945,40 @@ export function createControlService(options: ControlServiceOptions = {}) {
         return errorResponse("method_not_allowed", "Unsupported handoff request", 405);
       }
       const inboxNotifications = "/v1/android/devices/self/inbox-notifications";
+      if (url.pathname === `${inboxNotifications}/reply` && request.method === "POST") {
+        if (authenticated.kind !== "device" || !receivesErrands(authenticated.deviceId))
+          return errorResponse("forbidden", "Companion phone required", 403);
+        const body = await readBoundedRequestBody(request, 8192)
+          .then(JSON.parse)
+          .catch(() => null);
+        const reply = z
+          .strictObject({
+            cardId: z.string().startsWith("quick_"),
+            revision: z.number().int().positive(),
+            choice: z.enum(["yes", "no"]),
+            clientRequestId: z.string().min(1).max(128),
+          })
+          .safeParse(body);
+        if (!reply.success) return errorResponse("invalid_request", "Invalid notification answer");
+        const { cardId, revision, choice, clientRequestId } = reply.data;
+        const card = ledger.phoneErrands.getDecisionCard(cardId);
+        if (!card?.errandId || card.revision !== revision) return privateJson({ status: "stale" });
+        const option = card.options.find(({ kind }) => kind === choice);
+        if (!option || !options.answerPhoneDecision)
+          return errorResponse("unavailable", "Decision unavailable", 503);
+        const result = await options.answerPhoneDecision(
+          {
+            cardId,
+            revision,
+            clientRequestId,
+            selectedOptionId: option.id,
+            singleUseNonce: card.singleUseNonce,
+          },
+          () => receivesErrands(authenticated.deviceId),
+        );
+        const winner = result.card?.options.find(({ id }) => id === result.card?.selectedOptionId);
+        return privateJson({ status: result.status, answer: winner?.kind });
+      }
       // Only the iPad and the desktop app ask at this path. The Android app asks at the one above,
       // which is for the phones that a push can wake.
       const alerts = "/v1/alerts";
@@ -6430,6 +6466,31 @@ export function createControlService(options: ControlServiceOptions = {}) {
             return errorResponse("rate_limited", "Too much is read or said at once.", 429);
           options.onError?.(error);
           return errorResponse("unavailable", "Could not read this message aloud", 502);
+        }
+      }
+      if (url.pathname === "/v1/settings/pictures") {
+        const store = options.pictureSettings;
+        if (!store) return errorResponse("not_found", "Pictures are unavailable", 404);
+        try {
+          if (request.method === "GET") return privateJson(await store.settings());
+          if (request.method !== "PUT")
+            return errorResponse("method_not_allowed", "Use GET or PUT", 405);
+          const input = pictureChangeSchema.parse(
+            JSON.parse(await readBoundedRequestBody(request, 65536)),
+          );
+          return privateJson(await store.change(input));
+        } catch (error) {
+          if (
+            error instanceof z.ZodError ||
+            error instanceof SyntaxError ||
+            error instanceof RequestBodyTooLarge
+          )
+            return errorResponse("invalid_request", "Invalid picture settings", 400);
+          return errorResponse(
+            "revision_conflict",
+            "Could not access picture settings. Reload them before saving.",
+            409,
+          );
         }
       }
       if (url.pathname === "/v1/settings/worker-profiles") {
@@ -8121,7 +8182,13 @@ export function createControlService(options: ControlServiceOptions = {}) {
             } else if (data.androidScreen?.captureId === value.captureId) {
               if (value.type === "android.screen.clear") data.androidScreen?.finish();
               else if (value.type === "android.screen.result")
-                data.androidScreen?.receive(value.requestId, value.text);
+                data.androidScreen?.receive(
+                  value.requestId,
+                  value.text,
+                  value.capturedAt,
+                  value.jpeg,
+                  value.protectedWindow,
+                );
             }
             return;
           }
@@ -8995,12 +9062,6 @@ export function createControlService(options: ControlServiceOptions = {}) {
               ...(copies && { copies }),
             },
           );
-          if (command.type === "TaskSteer")
-            ownerTyped({
-              sessionId: command.sessionId,
-              lane: ledger.laneOf(command.commandId),
-              instruction: command.payload.instruction,
-            });
           socket.send(
             JSON.stringify({
               type: "command",
@@ -9060,21 +9121,14 @@ export function createControlService(options: ControlServiceOptions = {}) {
     options.isPhoneCallSession?.(sessionId) !== true &&
     options.sessionTrustTier?.(sessionId) !== "external_phone";
 
-  /** Errand results and questions stay off the phone that carries the public line. */
-  const onFullLinePhone = (sessionId: string): boolean => {
-    const deviceId = ledger.sessionDeviceId(sessionId);
-    return deviceId !== null && phoneLineControl.deviceRole(deviceId) === "full_line";
-  };
-
-  /** Whether a device may read the inbox at all. The phone of the public line never does. */
+  const isEnrolled = (deviceId: string): boolean =>
+    ledger
+      .androidDevices()
+      .some((device) => device.deviceId === deviceId && device.status === "active");
   const isOwnersDevice = (deviceId?: string): boolean =>
-    deviceId === undefined ||
-    (phoneLineControl.deviceRole(deviceId) !== "full_line" &&
-      ledger
-        .androidDevices()
-        .some((device) => device.deviceId === deviceId && device.status === "active"));
+    deviceId === undefined || (isOwnerPhone(deviceId) && isEnrolled(deviceId));
 
-  function inboxAccess(data: SocketData): false | "companion" | "ipad" | "whatsapp" {
+  function inboxAccess(data: SocketData): false | "companion" | "line" | "ipad" | "whatsapp" {
     if (
       closed ||
       !data.sessionId ||
@@ -9085,7 +9139,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
     )
       return false;
     const { deviceId } = data.principal;
-    if (!isOwnersDevice(deviceId)) return false;
+    if (!isEnrolled(deviceId)) return false;
     try {
       ledger.assertSessionAuthorized(data.sessionId, deviceId);
     } catch {
@@ -9093,6 +9147,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
     }
     const current = ledger.currentSessionConnection(data.sessionId);
     if (current?.connectionEpoch !== data.epoch || current.owner !== "android") return false;
+    if (!isOwnerPhone(deviceId)) return "line";
     if (phoneLineControl.deviceRole(deviceId) === "outbound_companion") return "companion";
     return data.callDevice?.kind === "ipad" ? "ipad" : "whatsapp";
   }
@@ -9177,41 +9232,36 @@ export function createControlService(options: ControlServiceOptions = {}) {
 
   type OwnerChatTarget = { sessionId: string; connectionEpoch: number; liveClients: number };
 
-  /**
-   * The chat that gets a message to the owner now: the one that asked if an app is connected to it,
-   * else any other that has one, so that it reaches them at once. The one that asked keeps it if
-   * they are nowhere. `inboxOnly` says that only the full-line phone's chat could have taken it.
-   */
-  const ownerChatTarget = ({
-    sessionId: asked,
-    offFullLine,
-  }: OwnerChat): {
-    target?: OwnerChatTarget;
-    inboxOnly?: true;
-  } => {
-    let inboxOnly: true | undefined;
-    const read = (sessionId: string): OwnerChatTarget | undefined => {
-      if (!isEligibleOwnerChatSession(sessionId)) return undefined;
-      if (offFullLine && onFullLinePhone(sessionId)) {
-        inboxOnly = true;
-        return undefined;
-      }
-      const connectionEpoch = ledger.currentSessionConnection(sessionId)?.connectionEpoch;
-      return connectionEpoch === undefined
-        ? undefined
-        : {
-            sessionId,
-            connectionEpoch,
-            liveClients: countLiveOwnerChatClients(sessionId, connectionEpoch),
-          };
-    };
-    const own = asked ? read(asked) : undefined;
-    if (own?.liveClients) return { target: own };
+  const readOwnerChat = (sessionId: string): OwnerChatTarget | undefined => {
+    if (!isEligibleOwnerChatSession(sessionId)) return undefined;
+    const connectionEpoch = ledger.currentSessionConnection(sessionId)?.connectionEpoch;
+    return connectionEpoch === undefined
+      ? undefined
+      : {
+          sessionId,
+          connectionEpoch,
+          liveClients: countLiveOwnerChatClients(sessionId, connectionEpoch),
+        };
+  };
+
+  const isLineChat = (sessionId: string) => {
+    const device = ledger.sessionDeviceId(sessionId);
+    return device !== null && !isOwnerPhone(device);
+  };
+
+  /** A phone keeping the line open is a fallback when no other owner chat is connected. */
+  const ownerChatTarget = ({ sessionId: asked }: OwnerChat): OwnerChatTarget | undefined => {
+    const own = asked ? readOwnerChat(asked) : undefined;
+    if (own?.liveClients && !isLineChat(own.sessionId)) return own;
+    let fallback = own;
     for (const { sessionId, sessionChannel } of clients.values()) {
-      const other = sessionId && sessionChannel !== "phone_call" ? read(sessionId) : undefined;
-      if (other?.liveClients) return { target: other };
+      if (!sessionId || sessionChannel === "phone_call") continue;
+      const other = readOwnerChat(sessionId);
+      if (!other?.liveClients) continue;
+      if (!isLineChat(sessionId)) return other;
+      fallback = other;
     }
-    return own ? { target: own } : { ...(inboxOnly && { inboxOnly }) };
+    return fallback;
   };
 
   /**
@@ -9219,16 +9269,15 @@ export function createControlService(options: ControlServiceOptions = {}) {
    * another chat while it is being written comes too late for its words.
    */
   const ownerChatLanguage = (input: OwnerChat) =>
-    cardLanguage(ledger, ownerChatTarget(input).target?.sessionId ?? input.sessionId);
+    cardLanguage(ledger, ownerChatTarget(input)?.sessionId ?? input.sessionId);
 
   const escalationLanguage = (sessionId: string) =>
-    ownerChatLanguage({ sessionId: chatAskedFrom(ledger, sessionId), offFullLine: true });
+    ownerChatLanguage({ sessionId: chatAskedFrom(ledger, sessionId) });
 
   return {
     server,
     ledger,
     followSettings,
-    ownerTyped,
     conversationDeviceContext,
     connectedCallDevice,
     messageApprovalScreen,
@@ -9447,7 +9496,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           isExternalPublic && !hasExplicitTool("lookup_personal_context")
             ? options.personalLookup?.(sessionId)?.bind(isCurrent)
             : undefined;
-        const webAddresses = webAddressesOf(sessionId, expected.threadGeneration, true);
+        const webAddresses = webAddressesOf(sessionId, expected.threadGeneration);
         const configuredPublicWeb =
           isExternalPublic && !hasExplicitTool("public_web_search", "public_web_fetch")
             ? typeof options.publicWebVerify === "function"
@@ -9664,51 +9713,6 @@ export function createControlService(options: ControlServiceOptions = {}) {
        */
       const mayQuoteOthers = () =>
         hasReadBefore === true || hasReadApp || !areOnly(drawnOn(), OWNERS_OWN);
-      /**
-       * Whether the request has read something private of the owner's, such as their mail, notes,
-       * calendar, files or memories. Its follow-ups keep these tools.
-       */
-      const hasReadPrivate = () => holdsPrivate(drawnOn());
-      const webAddresses = webAddressesOf(sessionId, expected.threadGeneration);
-      // An event can bring the words of a message along, so that she has no need to read it.
-      const wake = ledger.taskDispatchForCommand(dispatchId)?.wake;
-      if (wake) webAddresses.read(eventsIn(wake));
-      /** The request as the owner typed it. A call passes on their words in its own. */
-      const typedWords = () =>
-        (trigger === "user" && ledger.taskDispatchForCommand(dispatchId)?.instruction) || "";
-      /**
-       * Why this address must not be opened, if so. The owner is never asked about one (ADR 0003).
-       * What a request read may ask her to put it into an address, so then somebody else has to have
-       * given it. In her own check only the public web or the owner can have, because a mail or a note
-       * may link to what cancels a booking. The next part of a page that is already here asks nobody
-       * for anything.
-       */
-      const refusedAddress = (tool: string, args: unknown): string | undefined => {
-        if (!OPENS_ADDRESS.has(tool)) return;
-        const { url: given, offset, ...rest } = (args ?? {}) as Record<string, unknown>;
-        if (tool === PUBLIC_WEB_FETCH_TOOL_NAME && offset !== undefined) return;
-        if (tool === "watch_video" && given === undefined) return;
-        const words = typedWords();
-        const refused = (url: string) => {
-          const isGiven =
-            tool === PUBLIC_WEB_FETCH_TOOL_NAME || tool === "watch_video"
-              ? webAddresses.isGiven(url, words)
-              : webAddresses.isGivenLink(url, words);
-          if (progress?.().isOwnerSilent)
-            return isGiven && (webAddresses.isOffered(url) || isTypedIn(words, url))
-              ? undefined
-              : LINK_IN_OWN_CHECK;
-          return isGiven || mayOpenUngiven(url, drawnOn(), webAddresses, words)
-            ? undefined
-            : HER_ADDRESS;
-        };
-        if (tool !== "run_android_intent") return refused(String(given));
-        // Punctuation after an address can belong to it or not, so one way to read it is enough.
-        for (const meant of addressesOpenedBy(rest)) {
-          const reasons = meant.map(refused);
-          if (reasons.every(Boolean)) return reasons[0];
-        }
-      };
       const readOutside = ({
         untrustedSources = [],
       }: Parameters<OperatorToolBinding["invoke"]>[2]) =>
@@ -10141,6 +10145,12 @@ export function createControlService(options: ControlServiceOptions = {}) {
                   isCurrent: ownerBrainCurrent,
                   isWithheld: () => isWithheldFromMemory(ledger, expected),
                   known: knownProcedures,
+                  onSaved: (title, isCorrection) =>
+                    options.showLearned?.(
+                      { sessionId, taskId: expected.taskId },
+                      title,
+                      isCorrection,
+                    ),
                 })
               : undefined,
             procedures && !lookup && !ephemeralReplay && bindOptions?.previousTask
@@ -10292,6 +10302,11 @@ export function createControlService(options: ControlServiceOptions = {}) {
         allowVoicePlugins &&
         !phoneCallSession &&
         initialTrustTier === "owner";
+      const studio =
+        ownerRequest ||
+        (!lookup && !ephemeralReplay && initialTrustTier === "owner" && !phoneCallSession)
+          ? pictures
+          : undefined;
       const showFiles = ownerRequest ? options.showFiles : undefined;
       const savesToPhone =
         ownerRequest && isPrivate && options.phoneFiles?.isThere() !== false
@@ -10302,7 +10317,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
         ownerRequest && (phoneCamera || (isPrivate && options.phoneFiles?.isThere() === true));
       const runsOnPhone = ownerRequest && isPrivate && options.phoneFiles?.runsCommands() === true;
       const appointments = ownerRequest && isPrivate ? options.phoneAppointments : undefined;
-      const lookAtScreen = ownerRequest && isPrivate ? options.lookAtPhoneScreen : undefined;
+      const lookAtScreen =
+        ownerRequest && isPrivate ? options.lookAtPhoneScreen?.(sessionId) : undefined;
       const sceneHost = ownerVisuals
         ? options.voiceScenes?.(sessionId, expected.connectionEpoch, "android")
         : undefined;
@@ -10676,7 +10692,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             })
           : undefined;
       const ownerWeb = ownerRequest
-        ? options.ownerWeb?.(allowVoicePlugins ? sessionId : undefined, webAddresses)
+        ? options.ownerWeb?.(allowVoicePlugins ? sessionId : undefined)
         : undefined;
       // The owner decided that this needs no card, on their own call or in what they type (ADR 0003).
       const saveTool = ownerRequest
@@ -10782,6 +10798,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           ...actions.tools,
           ...(ownerWeb?.tools ?? []),
           ...(placesTool ? [placesTool] : []),
+          ...(studio ? pictureTools : []),
           ...(showFiles ? [showInConversation] : []),
           ...(onlyThere("It works the camera of the phone that the call is on.", {
             tools: phoneCamera ? callCameraTools : [],
@@ -10813,8 +10830,6 @@ export function createControlService(options: ControlServiceOptions = {}) {
             (cardsLive() && coding?.tools.some((tool) => tool.name === name));
           if (call.signal?.aborted || !runs()) return denied;
           if (!(await admissionAccepted) || call.signal?.aborted || !runs()) return denied;
-          const refusal = refusedAddress(name, args);
-          if (refusal) return { kind: "denied", reason: refusal };
           const isSilent = progress?.().isOwnerSilent === true;
           const rule = isSilent || isApprovedOwn(name, args) ? ruleOf(name) : "free";
           if (rule === "refused") return { kind: "denied", reason: NEEDS_OWNERS_WORDS };
@@ -10861,7 +10876,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           if (objectives && name === objectiveTool.name) {
             if (unlocked ? !stillUnlocked() && !jobRuns() : !jobContinues()) return denied;
             turnTainted = true;
-            const result = await objectives.invoke(
+            return objectives.invoke(
               args,
               joinSources([drawnOn(), call.sources ?? []]),
               progress?.().isOwnerSilent === true,
@@ -10869,11 +10884,6 @@ export function createControlService(options: ControlServiceOptions = {}) {
               call.signal,
               ownerClock.timeZone,
             );
-            // An earlier owner turn can have supplied the page. Only the tracked read can tell
-            // us what is still visible to this request. A write cannot vouch for its own URL.
-            if ("data" in result && result.data && "origin" in result.data)
-              webAddresses.read(result.data);
-            return result;
           }
           if (requestChanges?.tools.some((tool) => tool.name === name))
             return requestChanges.invoke(name, args, call);
@@ -10891,6 +10901,37 @@ export function createControlService(options: ControlServiceOptions = {}) {
             if (call.signal?.aborted || !jobContinues()) return denied;
             if (isUntrustedToolResult(result)) turnTainted = true;
             return result;
+          }
+          if (studio && pictureTools.some((tool) => tool.name === name)) {
+            const target = unlocked ? newestOwnerSession(ledger.database) : sessionId;
+            const generation =
+              target === sessionId
+                ? expected.threadGeneration
+                : target && ledger.operatorGeneration(target)?.threadGeneration;
+            if (!target || !generation || !runs()) return denied;
+            try {
+              const data = await studio.invoke(
+                {
+                  sessionId: target,
+                  taskId: expected.taskId,
+                  generation,
+                  retryOf: ledger.taskDispatchForCommand(dispatchId)?.wake?.pictureJob,
+                },
+                name,
+                args,
+              );
+              return {
+                kind: "untrusted",
+                source: "pictures",
+                sourceLabels: [{ kind: "files" }],
+                data,
+              };
+            } catch (error) {
+              return {
+                kind: "denied",
+                reason: error instanceof Error ? error.message : "Picture unavailable.",
+              };
+            }
           }
           if (showFiles && name === showInConversation.name) {
             const input = showInConversation.inputSchema.safeParse(args);
@@ -10954,7 +10995,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             const input = lookAtPhoneScreen.inputSchema.safeParse(args);
             if (!input.success) return { kind: "denied", reason: z.prettifyError(input.error) };
             if (!jobContinues()) return denied;
-            const result = await lookAtScreen(sessionId, input.data.question, call.signal);
+            const result = await lookAtScreen(call.signal);
             if (call.signal?.aborted || !jobContinues()) return denied;
             if (isUntrustedToolResult(result)) turnTainted = true;
             return result;
@@ -11083,11 +11124,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             if (!mayRun()) return denied;
             const result = await ownerTool.invoke(name, args, call);
             if (call.signal?.aborted || !mayRun()) return denied;
-            const { source, data } = (result ?? {}) as { source?: string; data?: unknown };
-            if (isUntrustedToolResult(result)) {
-              turnTainted = true;
-              if (isAsWritten(name, source)) webAddresses.read(data);
-            }
+            if (isUntrustedToolResult(result)) turnTainted = true;
             return result;
           }
           if (subagentBinding?.tools.some((tool) => tool.name === name)) {
@@ -11261,7 +11298,6 @@ export function createControlService(options: ControlServiceOptions = {}) {
           const { untrustedSources = [] } = call;
           for (const source of untrustedSources) readFrom.add(source);
           hasReadBefore ??= untrustedSources.some((source) => !COMES_WITH_REQUEST.has(source));
-          if (hasReadPrivate()) webAddresses.wrote(args);
           const result = await use(name, args, call);
           if (isUntrustedToolResult(result)) {
             noteRead(name);
@@ -11534,7 +11570,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
     callEnded(sessionId: string) {
       // What a phone call read, and the addresses in it, is for nobody after it. By now the session
       // no longer counts as one of a phone call.
-      if (webAddressesBySession.get(sessionId)?.onPhone) webAddressesBySession.delete(sessionId);
+      webAddressesBySession.delete(sessionId);
       cardAlerts.changed(sessionId);
     },
     cardsSeen: (sessionId: string, throughSequence: number) =>
@@ -11719,11 +11755,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
         }
       }
     },
-    onFullLinePhone,
     /**
      * Delivers a real, visible owner chat message (`AssistantTurnFinal`) to the target owner
      * session (preferring any live connected non-phone owner session over an offline session).
-     * Errand results skip sessions on the full-line phone: the inbox announces those.
      * Never leaks to `phone_call` / `external_phone` sockets and reports `delivered: true` ONLY
      * when the event is persisted AND at least one live owner WebSocket is attached.
      */
@@ -11748,7 +11782,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
         }
       }
 
-      const { target, inboxOnly } = ownerChatTarget(input);
+      const target = ownerChatTarget(input);
       let persisted = false;
       const liveClients = target?.liveClients ?? 0;
       if (target) {
@@ -11798,7 +11832,6 @@ export function createControlService(options: ControlServiceOptions = {}) {
         delivered: persisted && liveClients > 0,
         persisted,
         ...(target ? { sessionId: target.sessionId } : {}),
-        ...(inboxOnly && { inboxOnly }),
         liveClients,
         pushSent: false,
       };
@@ -11991,6 +12024,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
     async close() {
       if (closed) return;
       closed = true;
+      pictures?.close();
       liveVideoTelemetry.clear();
       const lastReadings = readings?.close();
       phoneLineWatch?.close();

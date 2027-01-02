@@ -609,6 +609,9 @@ export type LiveCallStateSnapshot = {
 };
 
 export type AndroidScreenOffer = {
+  capturedAt?: string;
+  jpeg?: string;
+  protectedWindow?: boolean;
   connectionEpoch: number;
   signal: AbortSignal;
   read(): Promise<string>;
@@ -659,7 +662,6 @@ export type VisualQuestion = {
   onDesktopStep?: (step: DesktopStep) => void;
   /** Desktop actions only. Called when a step has shown where it is working. Never proof of a result. */
   onDesktopPlace?: (place: DesktopPlace) => void;
-  androidScreen?: AndroidScreenOffer;
   /** Judged to be about what the user's camera shows, even if it has gone off since. */
   camera?: true;
   delegationId?: string;
@@ -1447,7 +1449,6 @@ type VisualTurnState = {
   pendingFailDelegations?: Set<string>;
   pendingSummary?: string;
   pendingHostLabel?: DesktopHostLabel;
-  androidScreen?: AndroidScreenOffer;
 };
 type VisualArm = {
   armedUntil: number;
@@ -9114,7 +9115,7 @@ export class OpenAiLiveGateway {
         ) {
           speech.judgment?.verdict.resolve("cancel");
           if (previous === "cancel" && work?.turnId === workId && speech === call.desktopSpeech) {
-            this.routeScreenIntent(call, request.turn, "cancel", delegationId, folded);
+            this.routeScreenIntent(call, request, "cancel", delegationId, folded);
             return;
           }
           if (speech === call.desktopSpeech) this.endDesktopSpeech(call, "cancel");
@@ -9144,7 +9145,7 @@ export class OpenAiLiveGateway {
           );
       }
       if (speech?.unconfirmed) {
-        this.routeScreenIntent(call, request.turn, "desktop_unclear", delegationId, folded);
+        this.routeScreenIntent(call, request, "desktop_unclear", delegationId, folded);
         return;
       }
       // Work that is still starting counts as running once its start returns.
@@ -9215,7 +9216,7 @@ export class OpenAiLiveGateway {
           inspection.desktopActive || this.opts.activeTask?.(call.voiceSessionId) !== undefined;
         // Her stop is dealt with, so only the rest of the words is left, whatever has ended since.
         if (running || inspection.desktopMode === "on" || hasStop(request.turn)) {
-          if (this.routeScreenIntent(call, request.turn, intent, delegationId, folded)) return;
+          if (this.routeScreenIntent(call, request, intent, delegationId, folded)) return;
           if (intent === "none") {
             const note = this.answerYourself(call, request.turn, request);
             // Should she still hand these words over, they are judged again with that known.
@@ -9281,7 +9282,7 @@ export class OpenAiLiveGateway {
         this.passOffer(call, request.turn, intent, waiting);
         if (this.routeCallControl(call, request.turn, intent, delegationId, folded)) return;
         if (await this.routeStop(call, request.turn, intent, delegationId, folded)) return;
-        if (this.routeScreenIntent(call, request.turn, intent, delegationId, folded)) return;
+        if (this.routeScreenIntent(call, request, intent, delegationId, folded)) return;
         if (await this.routeWaiting(call, request.turn, intent, waiting, delegationId, folded))
           return;
         // Held back only if the hand-off can be closed now; otherwise the voice model would wait
@@ -9600,7 +9601,7 @@ export class OpenAiLiveGateway {
       this.passOffer(call, request.turn, intent, waiting);
       if (this.routeCallControl(call, request.turn, intent, delegationId, folded)) return;
       if (await this.routeStop(call, request.turn, intent, delegationId, folded)) return;
-      if (this.routeScreenIntent(call, request.turn, intent, delegationId, folded)) return;
+      if (this.routeScreenIntent(call, request, intent, delegationId, folded)) return;
       if (await this.routeWaiting(call, request.turn, intent, waiting, delegationId, folded))
         return;
       if (intent !== "delegate") {
@@ -9807,21 +9808,27 @@ export class OpenAiLiveGateway {
 
   private routeScreenIntent(
     call: ActiveCall,
-    turn: DialogueTurn,
+    request: Request,
     intent: TurnIntent,
     delegationId?: string,
-    folded?: string[],
+    folded: string[] = [],
   ): boolean {
+    const { turn } = request;
     if (!turn.provisionalVisual) return false;
-    if (intent === "visual" && turn.offeredScreen === "yes") {
+    const screen = this.offeredTo(turn);
+    if (intent === "visual" && screen) {
       if (turn.desktopSpeech && call.desktopSpeech === turn.desktopSpeech)
         this.endDesktopSpeech(call, "resume");
       turn.desktopSpeech = undefined;
-      // An earlier question can have used the screen meanwhile. Nothing else shows what she means.
-      const gone = !turn.screenOffer;
-      this.claimVisualTurn(call, turn, "voice", delegationId, folded, undefined, gone);
-      if (gone && !delegationId)
-        this.append(call, "thinking", undefined, openAiPrompts(call.locale).visualClearedNote, []);
+      if (screen.signal.aborted || screen !== call.androidScreenOffer) {
+        this.claimVisualTurn(call, turn, "voice", delegationId, folded, undefined, true);
+        return true;
+      }
+      // The owner's Brain sees the capture through look_at_phone_screen, also on follow-ups.
+      turn.offeredScreen = "yes";
+      void this.handOver(call, request, delegationId, folded).catch((error) =>
+        this.opts.onError?.(error),
+      );
       return true;
     }
     const speech = turn.desktopSpeech;
@@ -10000,7 +10007,7 @@ export class OpenAiLiveGateway {
     turn.provisionalVisual = false;
     this.settleEligibility(turn);
     const signal = turn.screenOffer?.signal;
-    if (signal && !signal.aborted) {
+    if (signal && !signal.aborted && turn.offeredScreen !== "yes") {
       const { androidScreenNotNeeded, androidScreenUnclear } = openAiPrompts(call.locale);
       this.sendAndroidScreenNotice(
         call,
@@ -10030,16 +10037,8 @@ export class OpenAiLiveGateway {
     references?: readonly string[],
   ): void {
     this.resolveLook(call, turn);
-    const androidScreen = route === "voice" ? this.offeredTo(turn) : undefined;
-    if (androidScreen) {
-      // The phone gives its text once. Words heard since then were not said to another screen.
-      if (call.androidScreenOffer === androidScreen) call.androidScreenOffer = undefined;
-      for (const other of [...call.dialogue, call.open.user])
-        if (other !== turn && other?.screenOffer === androidScreen) other.screenOffer = undefined;
-    }
     const snapshotGeneration = armedCapture?.generation;
-    const connectionEpoch =
-      androidScreen?.connectionEpoch ?? armedCapture?.connectionEpoch ?? turn.screenConnectionEpoch;
+    const connectionEpoch = armedCapture?.connectionEpoch ?? turn.screenConnectionEpoch;
     turn.provisionalVisual = false;
     this.settleEligibility(turn);
     turn.visual = true;
@@ -10062,19 +10061,18 @@ export class OpenAiLiveGateway {
     const delegationIds = new Set<string>();
     if (delegationId) delegationIds.add(delegationId);
     for (const id of folded ?? []) delegationIds.add(id);
-    const camera = route === "voice" && !androidScreen && turn.camera;
+    const camera = route === "voice" && turn.camera;
     const state: VisualTurnState = {
       turnId,
       ...(camera && { camera }),
       delegationIds,
       answered: false,
-      androidScreen,
       desktopMode,
       desktopAction: route === "desktop",
       ...(desktopMode && { request: turn.text }),
       askedUntilMs: turn.endMs,
       question: turn.text,
-      ...(!desktopMode && !camera && !androidScreen && { asked: turn }),
+      ...(!desktopMode && !camera && { asked: turn }),
       connectionEpoch,
       references,
       ...(snapshotGeneration !== undefined ? { snapshotGeneration } : {}),
@@ -10096,19 +10094,10 @@ export class OpenAiLiveGateway {
         }
       }
     }
-    if (cleared || androidScreen?.signal.aborted) {
-      androidScreen?.finish();
+    if (cleared) {
       this.invalidateVisualTurn(call, state);
       return;
     }
-    androidScreen?.signal.addEventListener(
-      "abort",
-      () => {
-        if (!state.answered && !state.failed && !state.cleared)
-          this.invalidateVisualTurn(call, state);
-      },
-      { once: true },
-    );
     const failVisualTurn = () => {
       if (state.answered || state.cleared || state.failed) return;
       if (call.desktopWork === state) {
@@ -10167,7 +10156,6 @@ export class OpenAiLiveGateway {
                 state.desktopPlace = place;
             },
           }),
-          ...(androidScreen && { androidScreen }),
           ...(camera && {
             camera,
             transcriptAnchors: call.dialogue.flatMap((entry) =>
@@ -10535,12 +10523,6 @@ export class OpenAiLiveGateway {
     }
     state.cleared = true;
     this.clearVisualData(state);
-    if (state.androidScreen && state.delegationIds.size === 0)
-      this.sendAndroidScreenNotice(
-        call,
-        state.androidScreen.signal,
-        openAiPrompts(call.locale).visualClearedNote,
-      );
     for (const id of state.delegationIds) {
       if (state.desktopMode) this.tell(call, id, openAiPrompts(call.locale).desktopRetired);
       else if (
@@ -10713,14 +10695,7 @@ export class OpenAiLiveGateway {
   /** Give up a look, and close the handoffs that waited for it. */
   private dropVisualTurn(call: ActiveCall, state: VisualTurnState): void {
     state.failed = true;
-    state.androidScreen?.finish();
     this.clearVisualData(state);
-    if (state.androidScreen && state.delegationIds.size === 0)
-      this.sendAndroidScreenNotice(
-        call,
-        state.androidScreen.signal,
-        openAiPrompts(call.locale).visualFailedNote,
-      );
     for (const id of state.delegationIds) {
       if (state.desktopMode) this.tell(call, id, openAiPrompts(call.locale).desktopRetired);
       else if (!this.append(call, "conclude", id, this.failedNote(call, state), [])) {
@@ -10802,7 +10777,6 @@ export class OpenAiLiveGateway {
       // The result itself replaces it. A second note could cut that result short.
       call.desktopNote = undefined;
     }
-    state.androidScreen?.finish();
     this.clearVisualData(state);
     for (const extraId of ids.slice(isAnswered ? 0 : 1)) {
       if (isAnswered) this.tell(call, extraId, prompts.desktopRetired);

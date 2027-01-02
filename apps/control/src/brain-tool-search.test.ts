@@ -390,7 +390,6 @@ test("tool_search discovers deferred tools by natural language queries through B
     { query: "git branch", expected: "coding_start_job" },
     { query: "shell command", expected: "coding_start_job" },
     { query: "email draft", expected: "draft_message" },
-    { query: "procedures", expected: "find_procedures" },
     { query: "daemon health", expected: "daemon_health" },
     { query: "voice session", expected: "session_voice_status" },
     { query: "current model", expected: "get_current_model" },
@@ -413,7 +412,7 @@ test("tool_search discovers deferred tools by natural language queries through B
     // The definition comes with the tool itself, so the result only names it.
     expect(result.loaded).toContainEqual({ name: expected });
     expect(wrapped.tools.map((tool) => tool.name)).toContain(expected);
-    expect(result.totalDeferredRemaining).toBe(17 - result.loaded.length);
+    expect(result.totalDeferredRemaining).toBe(16 - result.loaded.length);
     expect(registry.loadedTools("session-q", 1)).toEqual(result.loaded.map((tool) => tool.name));
   }
 });

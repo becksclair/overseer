@@ -110,7 +110,9 @@ export type CourierDeliveryMatchResult = Readonly<{
   matchedCarrier?: string;
   matchedMerchant?: string;
   matchedWindow?: string;
+  /** Candidate matches, independent of how many delivery records the lookup returned. */
   candidateCount: number;
+  findings: readonly (NormalizedCandidate & { notStatedByCaller: string[] })[];
   sourcesChecked: readonly CourierDeliverySourceKind[];
   /** True when an underlying source (e.g. Fastmail subject search) returned truncated/incomplete pages. */
   incomplete?: true;
@@ -132,7 +134,7 @@ export type CourierEmailReceiptCandidate = Readonly<{
   merchant?: string;
   /** Machine-format window only: an ISO date and/or a 24-hour HH:MM slot. */
   deliveryWindow?: string;
-  /** Last digits/suffix of order reference ONLY (never returned to the assistant). */
+  /** Last digits/suffix of order reference. */
   orderRefSuffix?: string;
   recipientHint?: string;
   /** One of `COURIER_PARCEL_CATEGORIES` ONLY — never sensitive item details. */
@@ -545,7 +547,8 @@ function windowsAlign(
         caller.startMinutes <= cand.endMinutes! && cand.startMinutes! <= caller.endMinutes;
       if (!overlaps) return rejected;
       matchedDimension = true;
-      clockMatched = true;
+      clockMatched =
+        caller.startMinutes === cand.startMinutes && caller.endMinutes === cand.endMinutes;
     } else if (!matchedDimension) {
       return rejected;
     }
@@ -560,7 +563,7 @@ function windowsAlign(
     }
   }
 
-  // Precision check: never disclose a narrower unstated date or clock slot when uncorroborated.
+  // An overlap supports a match but doesn't mean the caller gave the whole slot.
   const dateCovered = cand.isoDate === undefined || dateMatched;
   const clockCovered = !candHasClock || clockMatched;
   return {
@@ -983,8 +986,39 @@ export function createCourierDeliveryMatcher(options: CourierDeliveryMatcherOpti
     nowMs: number,
     incomplete: boolean,
   ): CourierDeliveryMatchResult {
-    // Uncued query protection: if the caller supplied zero parcel/courier cues (empty query,
-    // location-only, or generic non-corroborating hints), never score or leak candidateCount!
+    const callerWindow =
+      input.deliveryWindow && callerWindowDescriptor(input.deliveryWindow, nowMs);
+    // The operator sees even contradictory records. A finding is not corroboration.
+    const findings = candidates.map((candidate) => {
+      const notStatedByCaller: string[] = [];
+      for (const field of ["carrier", "merchant"] as const) {
+        const found = candidate[field],
+          said = input[field];
+        if (found && (!said || normalizeForMatch(found) !== normalizeForMatch(said)))
+          notStatedByCaller.push(field);
+      }
+      if (
+        candidate.coarseWindow &&
+        (!callerWindow ||
+          !windowsAlign(callerWindow, candidate.coarseWindow, candidate.windowDate)
+            .precisionMatched)
+      )
+        notStatedByCaller.push("coarseWindow");
+      if (candidate.windowDate && candidate.windowDate !== callerWindow?.isoDate)
+        notStatedByCaller.push("windowDate");
+      if (candidate.orderRefSuffix && !input.orderRefSuffix?.endsWith(candidate.orderRefSuffix))
+        notStatedByCaller.push("orderRefSuffix");
+      if (
+        candidate.recipientHint &&
+        (!input.recipientName ||
+          normalizeForMatch(candidate.recipientHint) !== normalizeForMatch(input.recipientName))
+      )
+        notStatedByCaller.push("recipientHint");
+      if (candidate.categoryHint && candidate.categoryHint !== input.itemCategory)
+        notStatedByCaller.push("categoryHint");
+      return { ...candidate, notStatedByCaller };
+    });
+
     const callerProvidedParcelCue = Boolean(
       input.carrier ||
       input.merchant ||
@@ -1001,6 +1035,7 @@ export function createCourierDeliveryMatcher(options: CourierDeliveryMatcherOpti
       return {
         matchStatus,
         confidence: "low",
+        findings,
         candidateCount: 0,
         sourcesChecked,
         ...(incomplete ? { incomplete: true as const } : {}),
@@ -1017,9 +1052,6 @@ export function createCourierDeliveryMatcher(options: CourierDeliveryMatcherOpti
       };
     }
 
-    const callerWindow =
-      input.deliveryWindow && callerWindowDescriptor(input.deliveryWindow, nowMs);
-
     type ScoredCandidate = {
       candidate: NormalizedCandidate;
       score: number;
@@ -1028,8 +1060,6 @@ export function createCourierDeliveryMatcher(options: CourierDeliveryMatcherOpti
       hasParcelOrCourierAnchor: boolean;
       carrierMatched: boolean;
       merchantMatched: boolean;
-      windowMatched: boolean;
-      windowPrecisionMatched: boolean;
     };
 
     const scored: ScoredCandidate[] = [];
@@ -1060,7 +1090,6 @@ export function createCourierDeliveryMatcher(options: CourierDeliveryMatcherOpti
       let merchantMatched = false;
       let orderRefMatched = false;
       let windowMatched = false;
-      let windowPrecisionMatched = false;
 
       if (
         input.carrier &&
@@ -1112,7 +1141,6 @@ export function createCourierDeliveryMatcher(options: CourierDeliveryMatcherOpti
         score += 1;
         matchedCues += 1;
         windowMatched = true;
-        windowPrecisionMatched = alignment.precisionMatched;
       }
 
       if (
@@ -1152,8 +1180,6 @@ export function createCourierDeliveryMatcher(options: CourierDeliveryMatcherOpti
         hasParcelOrCourierAnchor,
         carrierMatched,
         merchantMatched,
-        windowMatched,
-        windowPrecisionMatched,
       });
     }
 
@@ -1168,6 +1194,7 @@ export function createCourierDeliveryMatcher(options: CourierDeliveryMatcherOpti
       return {
         matchStatus,
         confidence: "low",
+        findings,
         candidateCount: 0,
         sourcesChecked,
         ...(incomplete ? { incomplete: true as const } : {}),
@@ -1216,6 +1243,7 @@ export function createCourierDeliveryMatcher(options: CourierDeliveryMatcherOpti
         confidence,
         ...(sharedCarrier ? { matchedCarrier: sharedCarrier } : {}),
         ...(sharedMerchant ? { matchedMerchant: sharedMerchant } : {}),
+        findings,
         candidateCount: tied.length,
         sourcesChecked,
         ...(incomplete ? { incomplete: true as const } : {}),
@@ -1240,21 +1268,11 @@ export function createCourierDeliveryMatcher(options: CourierDeliveryMatcherOpti
         ? "medium"
         : "low";
 
-    // Anti-fishing gate: only reveal carrier/merchant when already stated or corroborated, and
-    // withhold narrower clock slots when only a coarse day aligned without corroboration.
-    const matchedCarrier =
-      top.candidate.carrier && (corroborated || top.carrierMatched)
-        ? top.candidate.carrier
-        : undefined;
-    const matchedMerchant =
-      top.candidate.merchant && (corroborated || top.merchantMatched)
-        ? top.candidate.merchant
-        : undefined;
-    const matchedWindow =
-      top.candidate.coarseWindow &&
-      (corroborated || (top.windowMatched && top.windowPrecisionMatched))
-        ? top.candidate.coarseWindow
-        : undefined;
+    const {
+      carrier: matchedCarrier,
+      merchant: matchedMerchant,
+      coarseWindow: matchedWindow,
+    } = top.candidate;
 
     return {
       matchStatus: "matched_expected",
@@ -1262,6 +1280,7 @@ export function createCourierDeliveryMatcher(options: CourierDeliveryMatcherOpti
       ...(matchedCarrier ? { matchedCarrier } : {}),
       ...(matchedMerchant ? { matchedMerchant } : {}),
       ...(matchedWindow ? { matchedWindow } : {}),
+      findings,
       candidateCount: 1,
       sourcesChecked,
       ...(incomplete ? { incomplete: true as const } : {}),
@@ -1295,7 +1314,7 @@ export function createCourierDeliveryMatcher(options: CourierDeliveryMatcherOpti
             description:
               "Read-only check of what an inbound courier says of a parcel against the subjects of the owner's shipping emails. " +
               "It has no email bodies and does not look in her calendar, notes or messages. " +
-              "Returns what fits and what is still open. An incomplete search may have missed records. An unavailable check returned no result. Neither rules out a parcel. A delivery that fits no order can still be real.",
+              "Findings include even records that did not match. notStatedByCaller marks details the caller has not given. Those are not evidence of who is calling. An incomplete search may have missed records. An unavailable check returned no result. Neither rules out a parcel. A delivery that fits no order can still be real.",
             inputSchema: verifyExpectedDeliveryInputSchema,
             validateRawArguments: true as const,
           },

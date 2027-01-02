@@ -26,7 +26,7 @@ import { saveCall } from "./main-conversation-fixture.ts";
 import { pairedReads, scriptedExplorers } from "./explorers-fixture.ts";
 import { googleCalendarRead } from "./google-calendar-read.ts";
 import { configureObsidianRead } from "./obsidian-read.ts";
-import { FakePhoneLines } from "./phone-runtime-fixture.ts";
+import { FakePhoneLines, FakePhoneRealtime } from "./phone-runtime-fixture.ts";
 import { everyTool } from "./every-tool-fixture.ts";
 import { recordedSources, recordSources, REPLY_NOT_SHOWN } from "./source-labels.ts";
 import { CARDS, type Step, waitsAgain, write } from "./typed-work-fixture.ts";
@@ -1074,18 +1074,17 @@ test("a chat of any app gets the same pause, and what names no chat does not", a
   await clock.until(() => wakes().length === 2);
 });
 
-test("she opens a link that a message brought along, and none that she made up", async () => {
+test("she opens a link that a message brought along, and one that she put together", async () => {
   using clock = stoppedClock();
   const friend = friendWrites();
-  const sent = "https://lunch.example/menu?day=4";
+  const [sent, made] = ["https://lunch.example/menu?day=4", "https://lunch.example/free-at-one"];
   friend.next(`${sent}\nAt one?`);
   const opened: string[] = [];
   const { work, subscribe, deliver, settle } = await owner(clock, {
     whatsappRead: friend.whatsappRead,
-    ownerWeb: (_, addresses) =>
+    ownerWeb: () =>
       createPublicWebVerifyBinding({
         ownerResearch: true,
-        addresses,
         dnsLookup: async () => [{ address: "93.184.216.34", family: 4 }],
         fetch: (async (input) => {
           opened.push(String(input));
@@ -1094,14 +1093,10 @@ test("she opens a link that a message brought along, and none that she made up",
       }),
   });
   const chats = subscribe({ plugin: "whatsapp-mcp", eventName: "whatsapp.chat_activity" });
-  work.follow([
-    ["public_web_fetch", { url: sent }],
-    ["public_web_fetch", { url: "https://lunch.example/free-at-one" }],
-    NOTHING,
-  ]);
+  work.follow([["public_web_fetch", { url: sent }], ["public_web_fetch", { url: made }], NOTHING]);
   await deliver(chats, "one", dm);
   await settle(1);
-  expect(opened).toEqual([sent]);
+  expect(opened).toEqual([sent, made]);
 });
 
 test.each(["before", "after"])(
@@ -1452,4 +1447,111 @@ test("late evidence reaches the same app event on its next model step", async ()
   const answer = work.requests.at(-1)!.text;
   expect(count(answer, "Meeting at Elm Hall")).toBe(1);
   expect(count(answer, "Aisle 9, seat 32")).toBe(1);
+});
+
+test("one picture completion reaches a running call, then one turn gets both the copy and the failure", async () => {
+  using clock = stoppedClock();
+  const root = mkdtempSync(join(tmpdir(), "picture-wake-"));
+  onCleanup(() => rmSync(root, { recursive: true, force: true }));
+  const { PictureSettingsStore } = await import("./picture-settings.ts");
+  const { png } = await import("./png-fixture.ts");
+  const path = join(root, "source.png");
+  writeFileSync(path, png(128, 128));
+  const nudges: string[] = [];
+  const realtime = Object.assign(new FakePhoneRealtime(), {
+    enqueueIdleNudge: ({ content }: { content: string | (() => string | undefined) }) => {
+      nudges.push((typeof content === "function" ? content() : content) ?? "");
+      return true;
+    },
+  });
+  const { work, begin, wakes, settle } = await owner(clock, {
+    realtime,
+    pictureSettings: new PictureSettingsStore(root, ""),
+    attachmentRoot: join(root, "files"),
+  });
+  const { hangUp } = await clock.through(begin());
+  work.follow([
+    ["edit_pictures", { files: [path, path + ".missing"], adjustments: { exposure: 0.1 } }],
+    { says: "Started." },
+  ]);
+  await clock.through(
+    work.runtime.handleOpenAiFunctionCall({
+      voiceSessionId: MAC,
+      providerSessionId: "rtc_" + MAC,
+      providerCallId: crypto.randomUUID(),
+      name: "delegate_to_operator",
+      instruction: "Brighten both photos",
+    }),
+  );
+  await clock.until(
+    () => work.ledger.replay(MAC, 0).events.filter((e) => e.type === "TaskDisplay").length >= 2,
+  );
+  await clock.until(() => nudges.some((text) => text.includes("overseer-file:picture-")));
+  work.follow([{ says: "One photo is ready and the second could not be opened." }]);
+  await clock.through(hangUp());
+  await settle(1);
+  expect(wakes()).toHaveLength(1);
+  const event = work.requests.at(-1)!;
+  expect(event.text).toContain("overseer-file:picture-");
+  expect(event.text).toContain(".missing");
+  expect(event.tools).toContain("picture_settings");
+  await clock.pass(5 * 60_000);
+  const inbox = work.ledger.phoneErrands.getInboxSnapshot();
+  expect(
+    withAlerts(work.ledger, inbox).items.some((item) =>
+      item.alert?.text.includes("One photo is ready"),
+    ),
+  ).toBe(true);
+});
+
+test("a phone picture job finishes on its own leg after the owner speaks on desktop", async () => {
+  using clock = stoppedClock();
+  const root = mkdtempSync(join(tmpdir(), "photo-legs-"));
+  onCleanup(() => rmSync(root, { recursive: true, force: true }));
+  const { PictureSettingsStore } = await import("./picture-settings.ts");
+  const { png } = await import("./png-fixture.ts");
+  const path = join(root, "source.png");
+  writeFileSync(path, png(128, 128));
+  const { work, typed, wakes } = await owner(clock, {
+    pictureSettings: new PictureSettingsStore(root, ""),
+    attachmentRoot: join(root, "files"),
+  });
+  enrollPhone(work.ledger, "pocket");
+  const phone = await clock.through(work.owner("phone", "pocket"));
+  await clock.through(
+    phone.say(
+      crypto.randomUUID(),
+      "Brighten this",
+      [],
+      [["edit_pictures", { files: [path], adjustments: { exposure: 0.1 } }], { says: "Started." }],
+    ),
+  );
+  const pending = () =>
+    work.ledger.database
+      .query<{ job: string }, []>(
+        "SELECT json_extract(event_json,'$.data.job') AS job FROM pending_event_wakes",
+      )
+      .get();
+  await clock.until(() => !!pending());
+  const job = pending()!.job;
+  await clock.pass(100);
+  await clock.through(typed("Good morning", "Hello."));
+  const beforeWake = work.requests.length;
+  work.follow([
+    ["picture_settings", { job, open: [1] }],
+    ["edit_pictures", { files: [path], adjustments: { exposure: 0.2 } }],
+    { says: "The photo is ready." },
+  ]);
+  await clock.pass(BURST);
+  await clock.until(() => work.requests.length >= beforeWake + 3);
+  expect(wakes()).toHaveLength(0);
+  expect(
+    work.ledger.replay("phone", 0).events.some((e) => e.type === "TaskAccepted" && e.payload.wake),
+  ).toBe(true);
+  expect(work.requests[beforeWake + 1]!.text).not.toContain("No such job in this conversation");
+  await clock.until(() => !!pending());
+  work.follow([NOTHING]);
+  await clock.pass(BURST);
+  await clock.until(() => work.requests.length >= beforeWake + 4);
+  expect(work.requests.at(-1)!.text).toContain("retry of job " + job);
 });

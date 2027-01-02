@@ -107,7 +107,7 @@ const FENCE_TAG_RE =
   /<\/?(?:untrusted_data_[0-9a-f]{8,64}|untrusted_pointer_[0-9a-f]{8,64})[^>]*>/gi;
 
 /** Leaves out keys and tokens, and nothing else. The layout stays. */
-export const withoutTokens = (text: string) =>
+const withoutTokens = (text: string) =>
   text
     .replaceAll(REDACTED_PASSPHRASE_MARKER, REDACTED_PLACEHOLDER)
     .replaceAll(TOKEN_SECRET_RE, REDACTED_PLACEHOLDER);

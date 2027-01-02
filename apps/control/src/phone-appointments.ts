@@ -588,7 +588,7 @@ export class PhoneAppointments {
           name: paCalendarCreateEventToolName,
           description:
             "Save a confirmed booking or appointment in the owner's own calendar, through their phone. " +
-            "Include confirmation references or the venue's phone number in notes (up to 500 characters). " +
+            "Include confirmation references or the venue's phone number in notes. " +
             "It is saved only if the answer says so. If the phone cannot be reached now, it is kept and saved later, which the answer says too.",
           // Asking for it with the rest spares whoever is on the line a second try.
           inputSchema: appointment.extend({

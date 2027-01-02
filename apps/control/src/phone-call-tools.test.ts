@@ -419,19 +419,20 @@ test("a line that drops while the last words are read is not reported as still o
   expect(events.map(({ outcome }) => outcome)).toEqual(["denied"]);
 });
 
-test("the log shows a key only where it was stated to be the choice from a menu", async () => {
+test("the log shows menu keys and customer numbers and hides secrets and payment cards", async () => {
   const { binding, events } = fixture();
   const press = (args: object) => binding.invoke(sendDtmfToolName, args, { toolCallId: "key" });
   await press({ digits: "2", purpose: "menu" });
   await press({ digits: "4711", purpose: "number" });
   await press({ digits: "0815" });
-  await press({ digits: "9182", purpose: "menu" });
+  await press({ digits: "9182", purpose: "secret" });
+  await press({ digits: "4111111111111111#", purpose: "number" });
 
   const logged = events.map((event) => JSON.stringify(sanitize(event)));
   expect(logged[0]).toContain('"menuKeys":"2"');
-  expect(logged[1]).not.toContain("4711");
+  expect(logged[1]).toContain("4711");
   expect(logged[2]).not.toContain("0815");
-  // More than one key can be a code, whatever it was stated to be.
+  expect(logged[4]).not.toContain("4111111111111111");
   expect(logged[3]).not.toContain("9182");
 });
 

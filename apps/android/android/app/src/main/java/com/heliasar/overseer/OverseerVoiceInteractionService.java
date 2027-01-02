@@ -19,9 +19,8 @@ public final class OverseerVoiceInteractionService extends VoiceInteractionServi
     }
 
     private void updateDisabledContext() {
-        int flags = VoiceInteractionSession.SHOW_WITH_SCREENSHOT;
-        if (!AssistantScreenPlugin.enabled(this)) flags |= VoiceInteractionSession.SHOW_WITH_ASSIST;
-        setDisabledShowContext(flags);
+        setDisabledShowContext(AssistantScreenPlugin.enabled(this) ? 0
+            : VoiceInteractionSession.SHOW_WITH_ASSIST | VoiceInteractionSession.SHOW_WITH_SCREENSHOT);
     }
 
     @Override public void onLaunchVoiceAssistFromKeyguard() {

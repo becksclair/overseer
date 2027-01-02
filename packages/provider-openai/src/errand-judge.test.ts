@@ -703,7 +703,8 @@ test("an offer the owner accepted is judged as part of the goal", async () => {
   expect(accepted!.rules).toContain("service charge");
   expect(accepted!.rules).toContain("not include a deposit, payment in advance");
   expect(plain!.rules).not.toContain("service charge");
-  expect(limited!.rules).not.toContain("service charge");
+  expect(limited!.rules).toContain("service charge");
+  expect(limited!.rules).toContain("no-show");
 });
 
 test("a call that may follow an earlier booking is asked what stands, not only what is new", async () => {

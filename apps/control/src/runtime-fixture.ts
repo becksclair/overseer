@@ -753,6 +753,7 @@ export function androidCallTransport(
 export async function localCallFixture(
   options: Pick<
     Parameters<typeof createOperatorRuntime>[0],
+    | "liveForksEnabled"
     | "fetchLocalWeather"
     | "backgroundReads"
     | "quietPrep"
@@ -793,7 +794,9 @@ export async function localCallFixture(
   const operator = new FakeOperator();
   if (driver === "brain") operator.target.projectId = BRAIN_PROJECT_ID;
   const manager = managerFor(operator);
-  const gateway = new FakeOpenAiRealtime();
+  const gateway = Object.assign(new FakeOpenAiRealtime(), {
+    recordCallsEnabled: options.liveForksEnabled === true,
+  });
   const runtime = await createOperatorRuntime({
     ledger,
     operators: manager,

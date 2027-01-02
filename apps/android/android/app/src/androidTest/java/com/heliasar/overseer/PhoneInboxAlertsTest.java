@@ -130,6 +130,56 @@ public class PhoneInboxAlertsTest {
             .count());
     }
 
+    @Test public void answersWithoutOpeningAndKeepsActionsAfterLostReply() throws Exception {
+        String id = "quick_booking";
+        var options = new JSONArray();
+        for (String kind : List.of("yes", "no", "other")) options.put(new JSONObject().put("kind", kind));
+        var card = new JSONObject().put("cardId", id).put("revision", 2).put("state", "pending")
+            .put("expiresAt", Instant.now().plusSeconds(120).toString()).put("options", options);
+        var snapshot = new JSONObject().put("pendingDecisions", new JSONArray().put(card));
+        PhoneInboxNotifications.sync(context, snapshot, PhoneInboxNotifications.beginRead());
+        var actions = awaitTitle(null).actions;
+        assertTrue(actions[0].actionIntent.isBroadcast());
+        assertTrue(actions[1].actionIntent.isBroadcast());
+        assertTrue(actions[2].actionIntent.isActivity());
+        PhoneInboxNotifications.answer(context, yesToken(), body -> { throw new java.io.IOException(); }, () -> true);
+        assertEquals(3, awaitTitle("Answer not confirmed. Tap again.").actions.length);
+        PhoneInboxNotifications.answer(context, yesToken(), body -> {
+            assertEquals(id, body.getString("cardId"));
+            assertEquals(2, body.getInt("revision"));
+            assertEquals("yes", body.getString("choice"));
+            return new JSONObject().put("status", "already_answered").put("answer", "no");
+        }, () -> true);
+        assertEquals(null, awaitTitle("Answered No").actions);
+        context.getSystemService(NotificationManager.class).cancelAll();
+        card.put("cardId", "card_purchase");
+        PhoneInboxNotifications.sync(context, snapshot, PhoneInboxNotifications.beginRead());
+        assertTrue(awaitTitle(null).actions[0].actionIntent.isActivity());
+    }
+
+    private Notification awaitTitle(String title) {
+        long deadline = SystemClock.elapsedRealtime() + 10_000;
+        do {
+            for (var entry : alerts()) {
+                Notification n = entry.getNotification();
+                if (title == null ? n.actions != null : title.equals(n.extras.getString(Notification.EXTRA_TITLE))) return n;
+            }
+            SystemClock.sleep(50);
+        } while (SystemClock.elapsedRealtime() < deadline);
+        throw new AssertionError("Missing notification: " + title);
+    }
+
+    private String yesToken() throws Exception {
+        var entries = new JSONArray(context.getSharedPreferences("phone-inbox-notifications", Context.MODE_PRIVATE)
+            .getString("entries", "[]"));
+        JSONObject tokens = entries.getJSONObject(0).getJSONObject("tokens");
+        for (var keys = tokens.keys(); keys.hasNext();) {
+            String key = keys.next();
+            if ("YES".equals(tokens.getString(key))) return key;
+        }
+        throw new AssertionError("Missing Yes");
+    }
+
     private String openToken(String id) throws Exception {
         JSONArray entries = new JSONArray(context
             .getSharedPreferences("phone-inbox-notifications", Context.MODE_PRIVATE)

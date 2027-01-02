@@ -43,12 +43,14 @@ import { saidLater, WHOLE_MEMORY_CHARS } from "./hindsight-recall.ts";
 import { NOW_FOLLOWUP_NOTE_PATH, NOW_FOLLOWUP_SECTIONS } from "./now-followup-tool.ts";
 import { obsidianReadNoteToolName, type ObsidianReadBinding } from "./obsidian-read.ts";
 import {
-  DEFAULT_FORBIDDEN_MARKDOWN_SECTIONS,
+  applyAsyncScrubber,
+  type AsyncPersonalDataScrubber,
   countFrontMatterLines,
   findClosedFenceLineIndices,
   scrubPersonalData,
 } from "./personal-data-scrubber.ts";
 import {
+  CREDENTIAL_SECTIONS,
   readPersonalReferenceToolName,
   type PersonalReferenceReadBinding,
 } from "./personal-reference-tool.ts";
@@ -507,6 +509,7 @@ export type OwnerBriefingSources = {
   recallRevision?: () => string;
   /** Changes when the memory service turns this daemon away, which withdraws what it had recalled. */
   recallGrant?: () => number;
+  phoneDataScrubber?: AsyncPersonalDataScrubber;
   personalReference?: () => PersonalReferenceReadBinding | undefined;
   obsidianRead?: () => ObsidianReadBinding | undefined;
   dashboardRead?: () => ObsidianReadBinding | undefined;
@@ -654,20 +657,6 @@ const asItems = (lines: readonly string[]): AmbientItem[] =>
     return { key: text, text };
   });
 
-function takeWithinBytes(lines: readonly string[], maxBytes: number): string[] {
-  const kept: string[] = [];
-  let bytes = 0;
-  for (const line of lines) {
-    const trimmed = line.trim();
-    if (!trimmed) continue;
-    const cost = Buffer.byteLength(trimmed, "utf8") + (kept.length > 0 ? 1 : 0);
-    if (bytes + cost > maxBytes) break;
-    kept.push(trimmed);
-    bytes += cost;
-  }
-  return kept;
-}
-
 function takeEntriesWithinBytes(
   entries: readonly BriefingLine[],
   maxBytes: number,
@@ -687,24 +676,16 @@ function takeEntriesWithinBytes(
   return kept.slice(0, kept.findLastIndex(({ source }) => source) + 1);
 }
 
-/**
- * Extracts concise, scrubbed profile bullets from `Agents - Personal Reference.md`,
- * dropping forbidden secret/banking sections and raw boilerplate.
- */
-const EXTRA_FORBIDDEN_BRIEFING_SECTIONS = [
-  ...DEFAULT_FORBIDDEN_MARKDOWN_SECTIONS,
-  "Vaultwarden",
-  "Passwords",
-  "Credentials",
-  "Secrets",
-  "Private Keys",
-] as const;
-
-export function summarizePersonalReference(rawMarkdown: string, maxBytes = 1_400): string[] {
-  const scrubbed = scrubPersonalData(rawMarkdown, {
-    forbiddenSections: EXTRA_FORBIDDEN_BRIEFING_SECTIONS,
+function standingText(markdown: string) {
+  return scrubPersonalData(markdown, {
+    matterCodes: [],
+    forbiddenSections: CREDENTIAL_SECTIONS,
     stripForbiddenSections: true,
   });
+}
+
+export function summarizePersonalReference(rawMarkdown: string): string[] {
+  const scrubbed = standingText(rawMarkdown);
   const lines: string[] = [];
   let heading = "";
   const noteLines = scrubbed.split(/\r?\n/u);
@@ -713,24 +694,22 @@ export function summarizePersonalReference(rawMarkdown: string, maxBytes = 1_400
     if (!line || /^---+$/.test(line) || line.startsWith("<!--")) continue;
     const hMatch = /^#{1,4}\s+(.+)$/u.exec(line);
     if (hMatch) {
-      heading = clean(hMatch[1]!, 48);
+      heading = clean(hMatch[1]!, hMatch[1]!.length);
       continue;
     }
     if (/^(?:```|\|[-: |]+\|$)/.test(line)) continue;
     const bullet = line.replace(/^[-*•]\s+/u, "").trim();
-    if (bullet.length < 4) continue;
-    const formatted = heading ? `- [${heading}] ${clean(bullet, 160)}` : `- ${clean(bullet, 160)}`;
+    if (!bullet) continue;
+    const formatted = heading
+      ? `- [${heading}] ${clean(bullet, bullet.length)}`
+      : `- ${clean(bullet, bullet.length)}`;
     lines.push(formatted);
-    if (lines.length >= 16) break;
   }
-  return takeWithinBytes(lines, maxBytes);
+  return lines;
 }
 
 function dashboardLines(markdown: string) {
-  const lines = scrubPersonalData(markdown, {
-    forbiddenSections: EXTRA_FORBIDDEN_BRIEFING_SECTIONS,
-    stripForbiddenSections: true,
-  })
+  const lines = standingText(markdown)
     .replace(/<!--[\s\S]*?(?:-->|$)/gu, "")
     .split(/\r?\n/u);
   const fenced = findClosedFenceLineIndices(lines);
@@ -1962,7 +1941,7 @@ export class LiveContextBriefingBuilder {
     signal.throwIfAborted();
     const { text } = extractUntrustedObject(result);
     if (typeof text !== "string") throw new Error("The note has no text");
-    const items = summarize(text);
+    const items = summarize(await applyAsyncScrubber(text, this.sources.phoneDataScrubber));
     if (revision)
       this.#localNotes.set(
         kind,

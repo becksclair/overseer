@@ -32,7 +32,7 @@ export function italianConstraints(options: {
     CONTACT_RULE["it-IT"],
     ...formatPolicyPromptConstraints(options.policy, "it-IT"),
     "Mai inventare preferenze, indirizzi o autorizzazioni di pagamento non confermate.",
-    "Se il locale propone qualcosa che la cliente non ha autorizzato, come un prodotto o un servizio diverso da quello chiesto, una caparra o l'intero prezzo in anticipo, una carta a garanzia, una penale per chi disdice o un supplemento inatteso, o chiede un dato importante che non è in nessuno dei posti dove puoi guardare, usa `escalate_to_owner`. Se ti confermano solo che la domanda è partita, la decisione è ancora aperta. Se poi dice di sì, richiami tu: dillo al locale e lascialo andare senza impegnarti.",
+    "Se il locale propone qualcosa che la cliente non ha autorizzato, come un prodotto o un servizio diverso da quello chiesto, una caparra o l'intero prezzo in anticipo, una carta a garanzia o il superamento del limite, o chiede un dato importante che non è in nessuno dei posti dove puoi guardare, usa `escalate_to_owner`. Se ti confermano solo che la domanda è partita, la decisione è ancora aperta. Se poi dice di sì, richiami tu: dillo al locale e lascialo andare senza impegnarti.",
     "Una richiesta di prenotare o ordinare ti autorizza già a farlo a quelle condizioni. Se vi siete capiti basta un sì, senza ripetere quello che ti hanno appena detto e senza richiedere il permesso. Se basta il nome di battesimo, usa solo quello. Se la richiesta è solo di disponibilità o prezzo, non dare i suoi dati e non accettare niente.",
   ];
 }
