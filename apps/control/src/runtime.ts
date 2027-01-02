@@ -44,7 +44,6 @@ import {
 import { NO_PHONE_SCREEN, PHONE_SCREEN_SHARED, type PhoneScreenAnswer } from "./phone-screen.ts";
 import { Refused } from "./closed-places.ts";
 import type { SaveToPhone } from "./phone-files.ts";
-import { pictureFile } from "./picture-files.ts";
 import { handFiles, handOverFailure, readOriginal } from "./worker-files.ts";
 import { chooseLeg } from "./conversation-leg.ts";
 import { ConversationReader } from "./conversation-reader.ts";
@@ -1177,7 +1176,7 @@ const ATTEMPT_ENDED = "Your last attempt at this ended before it finished.";
 /** Only for a run in which it is so: they may have answered the reply before the attempt ended. */
 const nobodyAnswered = ({ isOwnerSilent }: Pick<ActiveTask, "isOwnerSilent">) =>
   isOwnerSilent
-    ? "This check brings no new answer or approval from the owner. Anything you asked is still open. "
+    ? "This check brings no new answer or approval from the owner. Anything you asked is still open. Do not open a link here that confirms, cancels or buys something. "
     : "";
 const restPrompt = ({ canAsk }: Pick<ActiveTask, "canAsk">) =>
   `You may have only part of the conversation. A detail missing from your record does not show that the owner never gave it. If something is missing, check what you have already done, then do or answer only that part. If it cannot be done, say which part and why. ${
@@ -5630,7 +5629,6 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const reader = driver === "brain" && ledger.isFromCall(task) && REPLY_IS_FOR_VOICE;
     const screen =
       driver === "brain" &&
-      options.visionLane &&
       taskTrustTier(task) === "owner" &&
       mayUsePrivateMemory(ledger, sessionId) &&
       callWithScreen(sessionId) !== undefined &&
@@ -5655,43 +5653,34 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       const voice = isPrivateConversation(id) && openAiConnections.get(id);
       return voice && sharesScreen(id, voice);
     });
-  /**
-   * What the reader makes of the phone screen that this call shares. It has no tools, and nobody
-   * else is given the text of the screen. Nothing comes back once the phone has taken it back.
-   */
-  async function readPhoneScreen(sessionId: string, question: string, stop?: AbortSignal) {
-    const { visionLane } = options;
-    const voice = openAiConnections.get(sessionId);
-    const screen = voice?.screen;
-    if (!visionLane || !voice || !screen) return;
-    const isShared = () => voice.screen === screen && sharesScreen(sessionId, voice);
-    if (!isShared()) return;
-    const locale = sessionLocale(sessionId);
-    const screenText = await screen.read();
-    if (!isShared()) return;
-    if (!screenText) return { ok: false, text: controlPrompts(locale).visualNoScreenText };
-    const result = await visionLane.inspect({
-      usageOwner: { voiceSessionId: sessionId, providerSessionId: voice.providerSessionId },
-      question,
-      snapshots: [],
-      screenText,
-      locale,
-      signal: stop ? AbortSignal.any([screen.signal, stop]) : screen.signal,
-    });
-    if (isShared()) return { ok: result.ok, text: result.ok ? result.summary : result.message };
-  }
-  /** The same for work that finds that it needs the screen, whatever was made of the words before. */
   async function lookAtPhoneScreen(
     sessionId: string,
-    question: string,
     signal?: AbortSignal,
   ): Promise<PhoneScreenAnswer> {
     const call = callWithScreen(sessionId);
-    const answer = call !== undefined && (await readPhoneScreen(call, question, signal));
-    if (!answer) return NO_PHONE_SCREEN;
-    return answer.ok
-      ? { kind: "untrusted", source: "phone-screen", data: { answer: answer.text } }
-      : { kind: "denied", reason: answer.text };
+    if (!call) return NO_PHONE_SCREEN;
+    const voice = openAiConnections.get(call);
+    const screen = voice?.screen;
+    if (!voice || !screen || signal?.aborted) return NO_PHONE_SCREEN;
+    const text = await screen.read();
+    if (signal?.aborted || voice.screen !== screen || !sharesScreen(call, voice))
+      return NO_PHONE_SCREEN;
+    if (!text && !screen.jpeg && !screen.protectedWindow)
+      return { kind: "denied", reason: controlPrompts(sessionLocale(call)).visualNoScreenText };
+    const lines = text.split("\n").map((line) => {
+      const [label, box] = line.split("\t");
+      return { label: label!, box };
+    });
+    return {
+      kind: "untrusted",
+      source: "phone-screen",
+      data: {
+        capturedAt: screen.capturedAt,
+        lines: text ? lines : [],
+        ...(screen.jpeg && { images: [{ mimeType: "image/jpeg", data: screen.jpeg }] }),
+        ...(screen.protectedWindow && { protectedWindow: true }),
+      },
+    };
   }
 
   /** By session, whether the last turn of its Brain thread had no tools. Lost with the daemon. */
@@ -11251,7 +11240,6 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       !desktopAccess ||
       !options.desktop ||
       desktopAccess.mode(owner) !== "on" ||
-      q.androidScreen ||
       !q.question.trim()
     ) {
       deliver("I can't reach that computer from this call just now, so I haven't started.");
@@ -12379,9 +12367,12 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   try {
     service = createControlService({
       ...options,
-      onPicturesCompleted({ job, sessionId, results, prompt, retryOf }) {
+      onPicturesCompleted({ job, sessionId, results, prompt, retryOf, saveToGallery }) {
         const id = "pictures:" + job;
-        const data = { job, results, prompt, ...(retryOf && { retryOf }) };
+        const data = { job, results, prompt, ...(retryOf && { retryOf }), saveToGallery };
+        const finish = saveToGallery
+          ? "Report which gallery saves the phone confirmed and any failures."
+          : "These copies are in chat only. For edits, let the owner know they can save all or selected numbers. Save only on request.";
         eventWakes.offer({
           id,
           sessionId,
@@ -12393,7 +12384,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             ? "Picture job finished (retry of job " + retryOf + ")"
             : "Picture job finished",
           description:
-            "The pictures are in chat. Inspect with picture_settings using job and open, check failures and finish the owner's request.",
+            "The pictures are in chat. Check failures and finish the owner's request. " + finish,
           data,
         });
         // Event turns wait until the owner hangs up. Give the live conversation the outcome now.
@@ -12409,7 +12400,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             key: id,
             sources: from("files"),
             content:
-              "Picture job finished in chat. Results and any failures: " + JSON.stringify(data),
+              "Tell the owner the pictures are ready in chat. " +
+              finish +
+              " Results: " +
+              JSON.stringify(data),
           });
         }
       },
@@ -12462,7 +12456,12 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       },
       showFiles,
       ...(options.phoneFiles && { saveToPhone }),
-      ...(options.visionLane && { lookAtPhoneScreen }),
+      lookAtPhoneScreen(sessionId) {
+        if (callWithScreen(sessionId) === undefined) return;
+        // A share may be cleared or replaced after the model receives its tools.
+        return (signal) => lookAtPhoneScreen(sessionId, signal);
+      },
+      showLearned,
       writeInChat(askedIn, text, sources) {
         const sessionId = ownerSession(askedIn);
         if (sessionId) postToOwner(sessionId, text, sources, undefined)();
@@ -16233,6 +16232,29 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     completeTask(task, base);
   }
 
+  function showLearned(
+    asked: { sessionId: string; taskId: string },
+    title: string,
+    isCorrected: boolean,
+  ) {
+    // The phone line is no part of the chat.
+    const sessionId = ownerSession(asked.sessionId);
+    if (!sessionId) return;
+    const { connectionEpoch } = ledger.currentSessionConnection(sessionId)!;
+    const event = ledger.appendEvent(sessionId, connectionEpoch, {
+      eventId: `learned:${crypto.randomUUID()}`,
+      source: "operator",
+      ingestionPolicy: "exclude",
+      type: "TaskDisplay",
+      taskId: asked.taskId,
+      payload: {
+        text: controlPrompts(sessionLocale(sessionId)).learned(title, isCorrected),
+        assets: [],
+      },
+    });
+    service.publish(event);
+  }
+
   /** Shows the owner files in the conversation, for the task they asked it in. */
   async function showFiles(
     asked: { sessionId: string; taskId: string; onLine: boolean },
@@ -16316,7 +16338,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             if (!uploads) return;
             const gallery =
               where.to !== "downloads"
-                ? await pictureFile(service.attachments.root, uploads, id, true)
+                ? await service.attachments.picture(uploads, id, true)
                 : undefined;
             return (
               gallery ?? service.attachments.submitted(uploads, id, true, Number.MAX_SAFE_INTEGER)
@@ -20594,7 +20616,6 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     if (!saved?.task) return;
     const { events, task } = saved;
     for (const event of events) service.publish(event);
-    service.ownerTyped(task);
     followRequest(task);
     // The next event need not wait for what is being stopped.
     makeWay(lineOf[task.lane], sessionId)
@@ -22858,8 +22879,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         });
         return;
       }
-      if (question.desktopMode && !question.androidScreen)
-        return spokenDesktopRequest(question, true);
+      if (question.desktopMode) return spokenDesktopRequest(question, true);
       const usageOwner = {
         voiceSessionId: question.voiceSessionId,
         providerSessionId: question.providerSessionId,
@@ -22898,12 +22918,6 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         const voice = openAiConnections.get(question.voiceSessionId);
         if (voice?.state !== "ready" || voice.providerSessionId !== question.providerSessionId)
           return;
-        if (question.androidScreen) {
-          if (voice.screen !== question.androidScreen) return;
-          const answer = await readPhoneScreen(question.voiceSessionId, question.question);
-          if (answer) deliver(answer.text);
-          return;
-        }
         if (
           voice.owner === "desktop" &&
           options.desktop &&

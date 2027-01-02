@@ -11,6 +11,7 @@ export function labPhone(
   calendarAnswered?: () => void,
 ) {
   const calendar = labPhoneCalendar(plans, timeZone, () => {}, calendarAnswered);
+  const receipts: string[] = [];
   let report: (() => Promise<void>) | undefined;
   /** A push wakes the phone, which then looks for everything it is asked. */
   const pushes = Bun.serve({
@@ -25,11 +26,12 @@ export function labPhone(
   return {
     calendar,
     files,
+    receipts,
     pushes: { url: pushes.url.href, port: pushes.port! },
     /** The owner turned sharing on, so the phone answers from now on. */
     async share(lab: Pick<Lab, "phone" | "fromPhone">) {
       await calendar.share(lab.phone);
-      report = pretendedPhone(lab, files);
+      report = pretendedPhone(lab, files, undefined, (path) => receipts.push(path));
       await report();
     },
     close: () => Promise.all([calendar.close(), pushes.stop(true)]),

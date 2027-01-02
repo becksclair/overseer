@@ -255,8 +255,7 @@ type NativeBridge = {
   musicPlaybackAccess(options: { settings?: boolean }): Promise<{ enabled: boolean }>;
   defaultAssistantAccess(options: {
     settings?: boolean;
-    unlockToCall?: boolean;
-  }): Promise<{ available: boolean; enabled: boolean; unlockToCall: boolean }>;
+  }): Promise<{ available: boolean; enabled: boolean }>;
   consumeAssistantLaunch(options?: { expectedId?: number }): Promise<AssistantLaunchConsumption>;
   beginPhoneInboxRead(): Promise<{ read: number }>;
   syncPhoneInboxNotifications(options: {
@@ -471,7 +470,7 @@ const ChatMedia = registerPlugin<{
 const Screen = registerPlugin<{
   status(): Promise<AssistantScreenStatus>;
   setEnabled(options: { enabled: boolean }): Promise<void>;
-  requestAccess(): Promise<void>;
+  requestAccess(options?: { offer: boolean }): Promise<void>;
   clear(options: { captureId: string }): Promise<void>;
   addListener(event: "changed", listener: () => void): Promise<PluginListenerHandle>;
 }>("AssistantScreen");
@@ -1149,12 +1148,13 @@ function currentScreenCall() {
 const discardScreen = (captureId: string) => {
   void Screen.clear({ captureId }).catch(showError);
 };
+let sharedCapture: string | undefined;
 const screenShare = new AssistantScreenShare({
   current: currentScreenCall,
   discard: discardScreen,
   render(app) {
     $("#screen-chip").hidden = app === undefined;
-    $("#screen-source").textContent = app ? `Screen text · ${app}` : "";
+    $("#screen-source").textContent = app ? `Screen · ${app}` : "";
   },
   send: (frame) => Native.sendScreenControl(frame).then(({ sent }) => sent),
 });
@@ -2963,7 +2963,6 @@ function onConnected(session: OwningClientSession) {
   // An answer names its own part, so any connection will do.
   objectives.connected(session.objectiveWatch);
   ownCards.connected(session);
-  renderAssistantUnlockLabel();
   ownerCards.connected(session.sessionId, session.cardLanguage);
   attention.connected();
   if (visiting) return;
@@ -3777,6 +3776,13 @@ async function refreshScreen() {
       ? "Android screen context settings"
       : `Android screen access · ${status.systemAllowed ? "allowed" : "off"}`;
   screenShare.status(status);
+  sharedCapture = status.captureId;
+  $("#screen-chip").hidden = !sharedCapture;
+  if (status.capturedAt)
+    $("#screen-source").textContent = [
+      status.protectedWindow ? "Android hid protected content" : status.appName,
+      new Date(status.capturedAt).toLocaleTimeString(),
+    ].join(" · ");
 }
 screenEnabled.addEventListener("change", () => {
   const enabled = screenEnabled.checked;
@@ -3786,7 +3792,10 @@ screenEnabled.addEventListener("change", () => {
 screenAccess.addEventListener("click", () => {
   void Screen.requestAccess().then(refreshScreen).catch(showError);
 });
-$("#clear-screen").addEventListener("click", () => screenShare.clear());
+$("#clear-screen").addEventListener("click", () => {
+  if (sharedCapture) discardScreen(sharedCapture);
+  screenShare.clear();
+});
 if (Capacitor.getPlatform() === "android")
   void Screen.addListener("changed", () => {
     void refreshScreen().catch(showError);
@@ -3794,34 +3803,13 @@ if (Capacitor.getPlatform() === "android")
 
 const defaultAssistantSetting = $("#default-assistant-setting");
 const defaultAssistantAccess = $<HTMLButtonElement>("#default-assistant-access");
-const assistantUnlock = $<HTMLInputElement>("#assistant-unlock");
-function renderAssistantUnlockLabel() {
-  $("#assistant-unlock-label").textContent = {
-    en: "Hold the assistant button, then unlock to start a voice call.",
-    "es-ES":
-      "Mantén pulsado el botón del asistente y desbloquea el móvil para iniciar una llamada de voz.",
-    "it-IT":
-      "Tieni premuto il tasto dell’assistente e sblocca il telefono per avviare una chiamata vocale.",
-  }[ownCards.language() ?? "en"];
-}
-async function refreshDefaultAssistantAccess(unlockToCall?: boolean) {
-  const status = await Native.defaultAssistantAccess({ unlockToCall });
-  const { available, enabled } = status;
-  assistantUnlock.checked = status.unlockToCall;
-  renderAssistantUnlockLabel();
-  $("#assistant-unlock-setting").hidden = !available || Capacitor.getPlatform() !== "android";
+async function refreshDefaultAssistantAccess() {
+  const { available, enabled } = await Native.defaultAssistantAccess({});
   defaultAssistantSetting.hidden = !available;
   defaultAssistantAccess.textContent = available
     ? `Default digital assistant · ${enabled ? "on" : "off"}`
     : "Default digital assistant";
 }
-assistantUnlock.addEventListener("change", () => {
-  const enabled = assistantUnlock.checked;
-  void refreshDefaultAssistantAccess(enabled).catch((error) => {
-    assistantUnlock.checked = !enabled;
-    showError(error);
-  });
-});
 defaultAssistantAccess.addEventListener("click", () => {
   void Native.defaultAssistantAccess({ settings: true }).catch(showError);
 });
@@ -4082,6 +4070,7 @@ async function displayApp(status: EnrollmentStatus | { pending: true }, paired =
       await callAudio.offerNotifications();
       await configureMessages({ offer: true }).catch(showError);
       await configureFiles({ offer: true }).catch(showError);
+      await Screen.requestAccess({ offer: true }).catch(showError);
     },
     startAssistantVoice: assistantStarter(),
     discardCapture: discardScreen,

@@ -46,7 +46,7 @@
 
       <div id="screen-chip" hidden>
         <span id="screen-source" role="status"></span>
-        <button id="clear-screen" type="button" aria-label="Clear shared screen text">Clear</button>
+        <button id="clear-screen" type="button" aria-label="Clear shared screen">Clear</button>
       </div>
 
       <section id="enrollment" class="panel enrollment" hidden>
@@ -525,19 +525,13 @@
               to Digital assistant.</small
             >
           </div>
-          <div class="call-location-setting" id="assistant-unlock-setting" hidden>
-            <label for="assistant-unlock">
-              <input id="assistant-unlock" type="checkbox" role="switch" />
-              <span id="assistant-unlock-label"></span>
-            </label>
-          </div>
           <div class="call-location-setting">
             <label for="screen-enabled"
-              ><input id="screen-enabled" type="checkbox" /> Share screen text when I invoke
-              Overseer</label
+              ><input id="screen-enabled" type="checkbox" /> Share screen picture and text when I
+              invoke Overseer</label
             >
             <small id="screen-help"
-              >Shares text from the current app for a single OpenAI voice turn.</small
+              >Keeps the last shared screen for this call until you replace it or tap Clear.</small
             >
             <small id="screen-reselect-help" hidden
               >Android kept your previous assistant selection. Choose None, then choose Overseer

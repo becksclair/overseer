@@ -11,6 +11,7 @@ final class ControlHeartbeat {
     static final String LEGACY = "{\"type\":\"phone_line.active_call.get\",\"requestId\":\"native-heartbeat\"}";
     private final BiFunction<Runnable, Long, Runnable> schedule;
     private final Predicate<String> send;
+    private final LongSupplier queueSize;
     private final Runnable disconnect;
     private final boolean negotiated;
     private final boolean interactive;
@@ -22,13 +23,14 @@ final class ControlHeartbeat {
     private boolean busy;
     private boolean uploading;
 
-    ControlHeartbeat(boolean negotiated, boolean interactive, LongSupplier now, BiFunction<Runnable, Long, Runnable> schedule, Predicate<String> send,
-                     Runnable disconnect) {
+    ControlHeartbeat(boolean negotiated, boolean interactive, LongSupplier now, BiFunction<Runnable, Long, Runnable> schedule,
+                     Predicate<String> send, LongSupplier queueSize, Runnable disconnect) {
         this.negotiated = negotiated || interactive;
         this.interactive = interactive;
         this.now = now;
         this.schedule = schedule;
         this.send = send;
+        this.queueSize = queueSize;
         this.disconnect = disconnect;
         idle();
     }
@@ -72,6 +74,12 @@ final class ControlHeartbeat {
     }
 
     private void check() {
+        // A check behind a screen picture cannot reach the daemon yet. OkHttp's write timeout
+        // still fails a stalled socket. Start the reply deadline only once the queue drains.
+        if (queueSize.getAsLong() > 0) {
+            after(5_000, this::check);
+            return;
+        }
         if (!send.test(negotiated ? CHECK : LEGACY)) {
             stop();
             disconnect.run();
