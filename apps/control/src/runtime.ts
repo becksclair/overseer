@@ -2244,6 +2244,7 @@ const PUBLIC_CALL: ExternalPhoneBindOptions = {
 };
 /** The result for a dispatch whose operator could not be resolved, so nothing was sent. */
 const NOT_SENT = { kind: "rejected", reason: "The operator could not be reached" } as const;
+const NOT_BEGUN = "It did not begin, because of a fault in Overseer. The log has the error.";
 const CALL_TOOLS_GONE =
   "It did not begin. It was asked for on a call, and the conversation is no longer held as it was then, so it could not get the tools of that call";
 /** A reply such as "Yes, do that" means nothing without the question it answers, so the question always travels with it. */
@@ -2297,6 +2298,7 @@ function safeFailure(result: Exclude<OperatorResult, { kind: "accepted" }>): str
     return "Operator dispatch is indeterminate and requires reconciliation";
   if (
     result.reason === CALL_TOOLS_GONE ||
+    result.reason === NOT_BEGUN ||
     Object.values(desktopLookups).some(({ error }) => result.reason === error)
   )
     return result.reason;
@@ -9419,6 +9421,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     }
     let answered: (() => void) | undefined;
     let accepted = false;
+    let isSent = false;
     const admission = foregroundTools && Promise.withResolvers<boolean>();
     try {
       const effectiveTrustTier = taskTrustTier(claimed);
@@ -9896,6 +9899,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                 currentTrustTier === "owner" ? (background?.sources ?? []) : [],
                 sent?.deviceContext ? deviceSources(claimed.sessionId) : [],
               ]);
+              isSent = true;
               result = await operator.dispatch(action, {
                 ...taskContext(claimed, operator, currentTrustTier),
                 ...((objectives || readSaid || readFailed || readNews) && {
@@ -9957,6 +9961,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
               }
             }
           } catch (error) {
+            if (!isSent) throw error;
             note("dispatch.failed", { task: claimed.commandId, error });
             result = {
               kind: "indeterminate",
@@ -9983,6 +9988,14 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         // What came too late for its first prompt, or an operator that is not told it there.
         if (accepted) sendHeld(claimed).catch((error: unknown) => options.onError?.(error));
       }
+    } catch (error) {
+      // Otherwise the next start settles it, as after a crash. With a result, only saving that failed.
+      if (result || isSent || closing || !isActive(claimed)) throw error;
+      // It ends with its failure, and holds up nothing that comes after it.
+      note("dispatch.failed", { task: claimed.commandId, error });
+      options.onError?.(error);
+      const failed = { kind: "rejected", commandId: claimed.commandId, reason: NOT_BEGUN } as const;
+      recordDispatch(claimed, failed, false, operator, sentId);
     } finally {
       // The answer is recorded, so a Cancel that waited on it sees what T3 did with the prompt.
       admission?.resolve(accepted);

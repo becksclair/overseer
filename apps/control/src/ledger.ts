@@ -217,6 +217,7 @@ import { migratePortableMcpGrants } from "./portable-mcp-grants.ts";
 import { BrainSubagentStore, migrateBrainSubagents } from "./brain-subagent-store.ts";
 import { migrateUsageLedger, UsageStore } from "./usage-store.ts";
 import {
+  createPluginRecipients,
   migratePluginStateStore,
   migratePluginUpdates,
   PluginStateStore,
@@ -1327,6 +1328,9 @@ export class Ledger {
     createT3Watches(this.database);
     createCardWaits(this.database);
     createPhoneAppointments(this.database);
+    // Ledgers of this schema exist that lack what these got after their version was released.
+    migratePhoneFiles(this.database);
+    createPluginRecipients(this.database);
     this.addSteerColumn();
     addQuestionColumns(this.database);
     migrateOwnWriting(this.database);
@@ -1955,11 +1959,7 @@ export class Ledger {
         migrateRequests(this.database);
         this.database.exec("PRAGMA user_version = 100");
       });
-    if (version < 101)
-      this.transaction(() => {
-        migratePhoneFiles(this.database);
-        this.database.exec("PRAGMA user_version = 101");
-      });
+    if (version < 101) this.database.exec("PRAGMA user_version = 101");
     if (version < 102)
       this.transaction(() => {
         this.rebuildAttachments(MAX_ATTACHMENT_BYTES);

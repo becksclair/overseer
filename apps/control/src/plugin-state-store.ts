@@ -129,16 +129,9 @@ export function migratePluginStateStore(database: Database): void {
     .run(DEFAULT_MARKETPLACE_ID, DEFAULT_MARKETPLACE_NAME, DEFAULT_MARKETPLACE_URL);
 }
 
-/** Schema 75: what automatic updates did, what they are waiting for, and when they last looked. */
-export function migratePluginUpdates(database: Database): void {
+/** To whom a name goes in a plugin, as the owner approved it on a card. */
+export function createPluginRecipients(database: Database): void {
   database.exec(`
-    CREATE TABLE IF NOT EXISTS plugin_updates (
-      plugin TEXT PRIMARY KEY,
-      applied_json TEXT CHECK (applied_json IS NULL OR json_valid(applied_json)),
-      pending_json TEXT CHECK (pending_json IS NULL OR json_valid(pending_json))
-    ) STRICT;
-
-    -- To whom a name goes in a plugin, as the owner approved it on a card.
     CREATE TABLE IF NOT EXISTS plugin_recipients (
       plugin TEXT NOT NULL,
       name TEXT NOT NULL,
@@ -147,6 +140,17 @@ export function migratePluginUpdates(database: Database): void {
       shown_name TEXT,
       approved_at TEXT NOT NULL,
       PRIMARY KEY (plugin, name, address)
+    ) STRICT;
+  `);
+}
+
+/** Schema 75: what automatic updates did, what they are waiting for, and when they last looked. */
+export function migratePluginUpdates(database: Database): void {
+  database.exec(`
+    CREATE TABLE IF NOT EXISTS plugin_updates (
+      plugin TEXT PRIMARY KEY,
+      applied_json TEXT CHECK (applied_json IS NULL OR json_valid(applied_json)),
+      pending_json TEXT CHECK (pending_json IS NULL OR json_valid(pending_json))
     ) STRICT;
 
     CREATE TABLE IF NOT EXISTS plugin_replacements (
