@@ -37,11 +37,15 @@ export function moved({ left, away }: Place, { leftCm, closerCm }: Move): Place 
   return { left: left + leftCm, away: Math.max(50, away - closerCm) };
 }
 
+/** Twice the zoom shows them as half the distance would. */
+export const zoomed = ({ left, away }: Place, zoom: number): Place => ({ left, away: away / zoom });
+
 const two = (value: number) => Math.round(value * 100) / 100;
 
-export function framingOf(places: readonly Place[]): PhotoFraming {
+export function framingOf(places: readonly Place[], zoom = 1): PhotoFraming {
   const faces = places
-    .map((place) => {
+    .map((from) => {
+      const place = zoomed(from, zoom);
       const [x, height] = [xOf(place), faceHeight(place)];
       const halfHead = height * 0.32;
       const cutOff = [
@@ -55,7 +59,7 @@ export function framingOf(places: readonly Place[]): PhotoFraming {
     .toSorted((a, b) => a.x - b.x);
   return {
     camera: "rear",
-    zoom: 1,
+    zoom,
     picture: "landscape",
     faces,
     leanDegrees: LEAN,
@@ -153,31 +157,40 @@ async function burst({ owner, friend }: Record<keyof Moves, Place>) {
   return { pictures, faces };
 }
 
+/** The originals count from 1, and the finished pictures from here. */
+const FIRST_FINISHED = 100;
+const nameOf = (id: number) => `IMG_${id}.jpg`;
+
 type Job = { isOver: boolean; readonly takes: boolean };
 
 /** They as the phone sees them, and the phone. `note` hears of everything that happens there. */
 export function photoScene({ evidence, note }: { evidence: string; note: (what: string) => void }) {
   const places = { ...START };
+  let zoom = 1;
   let movedAt = Date.now();
   let frame: Promise<LiveFrame> | undefined;
   let taken: Buffer<ArrayBuffer>[] = [];
-  let finished = 100;
+  let finished = FIRST_FINISHED;
   /** What the phone is at. A newer request or a stop ends it. */
   let current: Job = { isOver: true, takes: false };
-  const framing = () => framingOf([places.owner, places.friend]);
+  const framing = () => framingOf([places.owner, places.friend], zoom);
+  const seen = () => ({ owner: zoomed(places.owner, zoom), friend: zoomed(places.friend, zoom) });
   const isTaking = () => current.takes && !current.isOver;
-  const draw = async () => ({
-    jpeg: await jpeg(drawing([{ place: places.owner }, { place: places.friend, isFriend: true }])),
-    width: WIDTH,
-    height: HEIGHT,
-  });
+  const draw = async () => {
+    const { owner, friend } = seen();
+    return {
+      jpeg: await jpeg(drawing([{ place: owner }, { place: friend, isFriend: true }])),
+      width: WIDTH,
+      height: HEIGHT,
+    };
+  };
 
   const camera = ({ url, credential }: { url: string; credential: string }) => {
     const addedAt = new Date().toISOString();
     const file = (id: number, name: string, bytes: number, width = WIDTH, height = HEIGHT) => ({
       id,
       name,
-      folder: id > 100 ? "DCIM/Camera" : "Pictures/Overseer",
+      folder: id > FIRST_FINISHED ? "DCIM/Camera" : "Pictures/Overseer",
       type: "image/jpeg",
       bytes,
       addedAt,
@@ -187,11 +200,13 @@ export function photoScene({ evidence, note }: { evidence: string; note: (what: 
     });
     const send = async (upload: string, name: string, bytes: Uint8Array<ArrayBuffer>) => {
       await Bun.write(join(evidence, `${name}-${finished}.jpg`), bytes);
-      await fetch(new URL(`/v1/phone-photos/${upload}/${name}`, url), {
+      const { ok, status } = await fetch(new URL(`/v1/phone-photos/${upload}/${name}`, url), {
         method: "POST",
         headers: { authorization: `Bearer ${credential}` },
         body: bytes,
       });
+      // As on a phone, the picture itself is safe, and she is told what is missing.
+      if (!ok) note(`the small copy of ${name} did not arrive: HTTP ${status}`);
     };
 
     const act: NonNullable<LabCaller["camera"]>["act"] = async (action, report) => {
@@ -218,7 +233,7 @@ export function photoScene({ evidence, note }: { evidence: string; note: (what: 
         );
         finished++;
         await send(action.upload, "photo", bytes);
-        const about = file(finished, `IMG_${finished}.jpg`, bytes.length, across, down);
+        const about = file(finished, nameOf(finished), bytes.length, across, down);
         return { status: "photo", file: about, straightenedDegrees: turn };
       }
 
@@ -228,6 +243,10 @@ export function photoScene({ evidence, note }: { evidence: string; note: (what: 
         return { status: wasTaking ? "stopped" : "nothing_to_stop" };
       const mine: Job = { isOver: false, takes: action.kind === "take_photo" };
       current = mine;
+      if (action.zoom && action.zoom !== zoom) {
+        zoom = action.zoom;
+        frame = undefined;
+      }
       const tell = () => report({ type: "camera.framing", measured: framing() });
       if (action.kind === "use_camera") {
         if (action.camera === "off") return { status: "camera", on: false };
@@ -255,9 +274,9 @@ export function photoScene({ evidence, note }: { evidence: string; note: (what: 
       await Bun.sleep(countdownSeconds * 1_000);
       if (mine.isOver) return { status: "stopped" };
       const { faces } = framing();
-      const { pictures, faces: sheet } = await burst(places);
+      const { pictures, faces: sheet } = await burst(seen());
       taken = pictures;
-      report({ type: "camera.taken", measured: { shots: SHOTS.length } });
+      report({ type: "camera.taken", measured: { upload: action.upload, shots: SHOTS.length } });
       note("taken");
       for (const [index, bytes] of pictures.entries())
         await send(action.upload, `${index + 1}`, bytes);
@@ -267,7 +286,7 @@ export function photoScene({ evidence, note }: { evidence: string; note: (what: 
         status: "photos",
         best: PHONES_PICK,
         shots: SHOTS.map(({ eyes, sharpness }, index) => ({
-          file: file(index + 1, `IMG_${index + 1}.jpg`, pictures[index]!.length),
+          file: file(index + 1, nameOf(index + 1), pictures[index]!.length),
           straightenDegrees: -LEAN,
           faces: faces.map((face, who) =>
             Object.assign({ eyesOpen: eyes[who]!, smile: 0.3, sharpness }, face),
@@ -283,6 +302,8 @@ export function photoScene({ evidence, note }: { evidence: string; note: (what: 
     framing,
     /** Whether the phone is still waiting for them, counting or taking pictures. */
     isTaking,
+    /** The name of the newest finished picture. */
+    finished: () => (finished > FIRST_FINISHED ? nameOf(finished) : undefined),
     /** How far they stand apart, which they know without a screen. */
     apartCm: () => Math.round(places.friend.left - places.owner.left),
     move(moves: Moves) {

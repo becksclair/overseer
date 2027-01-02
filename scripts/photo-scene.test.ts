@@ -21,3 +21,9 @@ test("whoever comes closer gets bigger, until the head leaves the picture", () =
   expect(at(100).cutOff).toBeUndefined();
   expect(at(50).cutOff).toContain("top");
 });
+
+test("from twice as far with twice the zoom a face is as big, and cut off when the zoom is too much", () => {
+  const far = { left: 0, away: 200 };
+  expect(framingOf([far], 2).faces).toEqual(framingOf([{ left: 0, away: 100 }]).faces);
+  expect(framingOf([far], 4).faces[0]!.cutOff).toContain("top");
+});

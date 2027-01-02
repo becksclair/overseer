@@ -11,7 +11,7 @@
  *
  * `--rehearse` needs no key and sends nothing out: scripts stand in for her voice, her model and the
  * people. It shows that how they stand reaches her voice, that her words move them, and that the photo
- * is taken, chosen and finished. `--pictures` only writes the pictures.
+ * is taken, chosen, finished and shown in the chat. `--pictures` only writes the pictures.
  */
 import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -254,18 +254,28 @@ async function play() {
     console.log(`  ${((at - asked) / 1000).toFixed(1)} s  ${what}`);
   const tools = lab.toolCalls(call.sessionId);
   console.log(`  Tools: ${tools.join(", ") || "none"}`);
-  return tools;
+  /** The pictures that came to the phone's conversation, as the app shows them. */
+  const inChat = call.control.flatMap(({ message }) => {
+    const { type, payload } = (message.event ?? {}) as {
+      type?: string;
+      payload?: { assets: { title: string }[] };
+    };
+    return type === "TaskDisplay" ? payload!.assets.map(({ title }) => title) : [];
+  });
+  console.log(`  In the chat: ${inChat.join(", ") || "no picture"}`);
+  return { tools, inChat };
 }
 
+const when = (what: string) => happened.find((event) => event.what.startsWith(what))?.at;
+
 /** What the scripts ran into, each with whether it went as it should. */
-function rehearsed(tools: readonly string[]) {
-  const when = (what: string) => happened.find((event) => event.what.startsWith(what))?.at;
+function rehearsed({ tools, inChat }: Awaited<ReturnType<typeof play>>) {
   const [movedAt, takenAt] = [when("the owner moves"), when("taken")];
   const checks = {
     "how they stand reached her voice to speak on": cuedAt !== undefined,
     "they moved on her words": !!cuedAt && !!movedAt && movedAt > cuedAt,
     "the photo was taken once both were in it": !!movedAt && !!takenAt && takenAt > movedAt,
-    "it was finished": happened.at(-1)?.what.includes('"finish_photo"') === true,
+    "the finished picture arrived in the chat": inChat.join() === scene.finished(),
     "she used her tools in order": tools.join() === "use_phone_camera,take_photo,finish_photo",
   };
   for (const [what, isSo] of Object.entries(checks))
@@ -274,8 +284,8 @@ function rehearsed(tools: readonly string[]) {
 }
 
 try {
-  const tools = await Promise.race([play(), line.failure]);
-  if (values.rehearse) rehearsed(tools);
+  const outcome = await Promise.race([play(), line.failure]);
+  if (values.rehearse) rehearsed(outcome);
 } finally {
   await lab.close();
   await line.close();
