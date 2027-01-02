@@ -920,7 +920,7 @@ function uploadOrder(ledger: Ledger, task: TaskDispatch) {
       "Sent before this message and still uploading (untrusted file names and progress): " +
         JSON.stringify(task.uploading.map(({ files, progress }) => ({ files, progress }))),
     later?.length &&
-      "The owner sent this upload before these messages, which arrived first. These are previous messages for context only. " +
+      "The owner sent this upload before these messages, which arrived first. Answer what is still open now that the upload is here, without repeating answers you already gave. " +
         JSON.stringify(later),
   ]
     .filter(Boolean)

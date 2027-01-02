@@ -104,7 +104,7 @@ export function createOutbox(options: {
   stage?(
     message: UnsentMessage,
     signal: AbortSignal,
-    progress: (value: string, multipleParts?: boolean) => void,
+    progress: (value: string, filename: string, multipleParts?: boolean) => void,
   ): Promise<void>;
   /** Whether this message can go now. */
   canSend(message: UnsentMessage): boolean;
@@ -211,6 +211,7 @@ export function createOutbox(options: {
     {
       controller: AbortController;
       progress: string;
+      filename: string;
       ready: boolean;
       multipleParts: boolean;
       delayed: boolean;
@@ -225,6 +226,7 @@ export function createOutbox(options: {
     const state = {
       controller: new AbortController(),
       progress: "",
+      filename: "",
       ready: false,
       multipleParts: false,
       delayed: false,
@@ -239,9 +241,10 @@ export function createOutbox(options: {
       if (state.multipleParts) void flush();
     }, 5000);
     signal.addEventListener("abort", () => clearTimeout(timer), { once: true });
-    const progress = (value: string, multipleParts = false) => {
+    const progress = (value: string, filename: string, multipleParts = false) => {
       if (signal.aborted) return;
       state.progress = value;
+      state.filename = filename;
       if (multipleParts && !state.multipleParts) {
         state.multipleParts = true;
         if (state.delayed) void flush();
@@ -253,7 +256,7 @@ export function createOutbox(options: {
         if (signal.aborted) return;
         clearTimeout(timer);
         state.ready = true;
-        progress("");
+        progress("", "");
         void flush();
       },
       (error) => {
@@ -653,7 +656,10 @@ export function createOutbox(options: {
         .filter((message) => waited.has(message) && !arrived(message))
         .map((message) => ({
           taskId: message.taskId,
-          title: message.text,
+          title:
+            message.text.trim() ||
+            [...message.files.map((file) => file.name), ...(message.lostFiles ?? [])].join(", "),
+          uploading: staging.get(message)?.filename,
           progress: staging.get(message)?.progress,
           isEnding: cancelled.has(message),
           // The draft has at most their names or references.

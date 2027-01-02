@@ -44,6 +44,23 @@ public final class ChatUploadWorker extends Worker {
     private final Semaphore retry = new Semaphore(0);
     private volatile Call active;
 
+    /** Reconnecting at the same offset isn't progress. Let an unreachable computer sleep. */
+    static final class RetryDelay {
+        private long offset;
+        private int seconds = 3;
+
+        void received(long bytes) {
+            if (bytes > offset) seconds = 3;
+            offset = bytes;
+        }
+
+        int nextSeconds() {
+            int delay = seconds;
+            seconds = Math.min(60, seconds * 2);
+            return delay;
+        }
+    }
+
     static void wake(boolean networkChanged) {
         for (var worker : running) {
             if (networkChanged) worker.cancelPart();
@@ -123,6 +140,7 @@ public final class ChatUploadWorker extends Worker {
             }
             // Stay in this work request across ordinary drops. Result.retry() would double
             // the delay on each drop, even after hundreds of successful intervening parts.
+            var delay = new RetryDelay();
             running.add(this);
             while (!isStopped() && SecureCredentialPlugin.samePairing(pairing, SecureCredentialPlugin.pairing(app))) {
                 retry.drainPermits();
@@ -131,6 +149,7 @@ public final class ChatUploadWorker extends Worker {
                     String hash = transfer(SecureCredentialPlugin.Clients.PARTS, device, data.getString("id"),
                         source, total, () -> isStopped() || !pairing.equals(SecureCredentialPlugin.pairing(app)),
                         sent -> {
+                            delay.received(sent);
                             setProgressAsync(new Data.Builder().putLong("sent", sent).putLong("total", total).build());
                             int percent = total > 0 ? (int) (100 * sent / total) : 0;
                             notifications.notify(notificationId, notice.setProgress(100, percent, total <= 0).build());
@@ -147,7 +166,7 @@ public final class ChatUploadWorker extends Worker {
                 } finally {
                     active = null;
                 }
-                if (!isStopped()) retry.tryAcquire(3, TimeUnit.SECONDS);
+                if (!isStopped()) retry.tryAcquire(delay.nextSeconds(), TimeUnit.SECONDS);
             }
             return Result.failure();
         } catch (FileNotFoundException | SecurityException error) {

@@ -1130,7 +1130,7 @@ test.each([true, false])(
       new Texts(),
       false,
       (_message, signal, progress) => {
-        progress("45%", true);
+        progress("45%", "film.mp4", true);
         signal.addEventListener("abort", () => {
           stopped = true;
         });
@@ -1147,7 +1147,11 @@ test.each([true, false])(
     expect(phone.sent[0]?.payload.uploading).toEqual([
       { taskId, files: ["film.mp4"], progress: "45%" },
     ]);
-    expect(outbox.waiting()[0]?.progress).toContain("45%");
+    expect(outbox.waiting()[0]).toMatchObject({
+      title: "Watch this",
+      uploading: "film.mp4",
+      progress: "45%",
+    });
     if (cancel) {
       expect(await outbox.cancel(taskId)).toBe(true);
       expect(stopped).toBe(true);
@@ -1177,4 +1181,24 @@ test.each([
   await outbox.flush();
   await until(() => outbox.isEmpty());
   expect(phone.arrived.slice(-2)).toEqual([caption + " + " + name, question]);
+});
+
+test("the row names the files without a caption and identifies the one on its way", async () => {
+  const done = Promise.withResolvers<void>();
+  const { outbox, start } = setup(memory(), new Texts(), false, (_, signal, progress) => {
+    progress("45%", "second.mp4");
+    signal.addEventListener("abort", () => done.resolve());
+    return done.promise;
+  });
+  await start();
+  const { taskId } = outbox.add("", [
+    new File(["uri"], "first.pdf"),
+    new File(["uri"], "second.mp4"),
+  ]);
+  expect(outbox.waiting()[0]).toMatchObject({
+    title: "first.pdf, second.mp4",
+    uploading: "second.mp4",
+    progress: "45%",
+  });
+  await outbox.cancel(taskId);
 });

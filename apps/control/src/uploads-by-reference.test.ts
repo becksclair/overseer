@@ -618,7 +618,7 @@ test("the question and the film each have the order in which the owner sent them
   expect(question?.text).toContain("45%");
   const id = await owner.upload("bench.mp4", "0000ftypisom");
   const [film] = await owner.say("film", "Look here", [id], [], { followedBy: ["task-ask"] });
-  expect(film?.text?.split("These are previous messages for context only. ").at(1)).toContain(
+  expect(film?.text?.split("without repeating answers you already gave. ").at(1)).toContain(
     "What do you make of it?",
   );
   expect(app.ledger.typedRequest("task-ask")?.text).toBe("What do you make of it?");

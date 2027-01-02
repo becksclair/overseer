@@ -28,7 +28,7 @@ afterEach(() => {
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
 });
 
-function setup(threadId = "operator-1") {
+function setup(threadId = "operator-1", reserveBytes?: number) {
   const root = mkdtempSync(join(tmpdir(), "overseer-attachments-test-"));
   roots.push(root);
   const ledger = new Ledger(join(root, "ledger.sqlite"));
@@ -51,7 +51,11 @@ function setup(threadId = "operator-1") {
     },
     DEFAULT_VOICE_SETTINGS,
   );
-  return { ledger, epoch, store: new AttachmentStore(join(root, "spool"), ledger) };
+  return {
+    ledger,
+    epoch,
+    store: new AttachmentStore(join(root, "spool"), ledger, undefined, reserveBytes),
+  };
 }
 
 function body(value: Uint8Array) {
@@ -1049,7 +1053,7 @@ test("an oversized film is refused on part one and the partial file goes on a fu
 test.skipIf(!process.env.OVERSEER_TEST_SMALL_DISK)(
   "a 150 MiB disk keeps room for chat",
   async () => {
-    const { store, ledger } = setup();
+    const { store, ledger } = setup("operator-1", 16 * 1024 * 1024);
     const id = randomUUID();
     const owner = "android:phone";
     try {

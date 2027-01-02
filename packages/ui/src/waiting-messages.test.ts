@@ -26,13 +26,28 @@ test("the warning names missing files in the same language as the waiting row", 
       "Cancel",
       "Could not store map.txt. Keep the app open until it is sent.",
     ]);
-    const film = { taskId: "film", title: "Watch this" };
+    const name = "Summer-".repeat(30) + "trip.mp4";
+    const film = { taskId: "film", title: "Watch this", uploading: name };
     render([{ ...film, progress: "10%" }]);
     const button = labels.at(-1);
-    expect(labels.at(-3)?.textContent).toBe("10%");
+    expect(labels.slice(-4).map((item) => item.textContent)).toEqual([
+      "Watch this",
+      "Uploading 10%",
+      name,
+      "Cancel",
+    ]);
+    expect(labels.at(-2)?.title).toBe(name);
     render([{ ...film, progress: "30%" }]);
-    expect(labels.at(-3)?.textContent).toBe("30%");
+    expect(labels.at(-3)?.textContent).toBe("Uploading 30%");
     expect(labels.at(-1)).toBe(button);
+    render([{ ...film, uploading: "next.mp4", progress: "5%" }]);
+    expect(labels.at(-2)?.textContent).toBe("next.mp4");
+    render([{ ...film, title: name, progress: "45%" }]);
+    expect(labels.slice(-3).map((item) => item.textContent)).toEqual([
+      "Uploading 45%",
+      name,
+      "Cancel",
+    ]);
   } finally {
     if (previous) Object.defineProperty(globalThis, "document", previous);
     else Reflect.deleteProperty(globalThis, "document");

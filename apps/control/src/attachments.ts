@@ -78,6 +78,7 @@ export class AttachmentStore {
     root: string,
     private readonly ledger: Ledger,
     private readonly displayRoots: DisplayAssetRoots = localDisplayAssetRoots(),
+    private readonly reserveBytes = 1024 ** 3,
   ) {
     this.root = resolve(root);
     this.initialized = this.initialize();
@@ -110,9 +111,9 @@ export class AttachmentStore {
   >();
 
   private async checkSpace(bytes: number) {
-    // Leave room for chat and the SQLite write-ahead log even when this film would just fit.
+    // The ledger, photos and extracted video frames all need space on this disk.
     const disk = await statfs(this.root);
-    if (bytes + 16 * 1024 * 1024 > disk.bavail * disk.bsize)
+    if (bytes + this.reserveBytes > disk.bavail * disk.bsize)
       throw new AttachmentSpaceError("Not enough disk space for this attachment");
   }
 
