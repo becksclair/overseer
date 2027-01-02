@@ -30,14 +30,12 @@ const told = ({ title, start }: { title: string; start: string }) =>
 type Synced = typeof DENTIST & { calendar?: string };
 /**
  * Two phones with one account, so each shows every event of it under an ID of its own. With `has`,
- * each shows only those of these calendars, and the dentist is in Personal.
+ * each shows only those of these calendars, written as name/account, and the dentist is in `where`.
  */
-function phones(has?: { daily: string[]; drawer: string[] }) {
+function phones(has?: { daily: string[]; drawer: string[] }, where = "Personal") {
   const ledger = new Ledger(":memory:");
   /** The events of the account, by the row that the first phone has them under. */
-  const synced = new Map<number, Synced>([
-    [1, { ...DENTIST, ...(has && { calendar: "Personal" }) }],
-  ]);
+  const synced = new Map<number, Synced>([[1, { ...DENTIST, ...(has && { calendar: where }) }]]);
   let rows = 1;
   let revision = 0;
   const made = (["daily", "drawer"] as const).map((name, index) => {
@@ -56,6 +54,9 @@ function phones(has?: { daily: string[]; drawer: string[] }) {
       first: index * 100,
       calendars: has?.[name],
       isOn: true,
+      /** It answers once this is over. */
+      waits: undefined as Promise<void> | undefined,
+      isAsked: () => {},
       refuses: false,
       asked: 0,
     };
@@ -65,13 +66,10 @@ function phones(has?: { daily: string[]; drawer: string[] }) {
   const changes: string[] = [];
 
   function wake(phone: typeof daily, observedAt = new Date().toISOString()) {
-    const calendars = phone.calendars?.map((name) => ({
-      name,
-      account: `${name}@example.com`,
-      isOn: true,
-      isSynced: true,
-      canWrite: true,
-    }));
+    const calendars = phone.calendars?.map((full) => {
+      const [name = full, account = name] = full.split("/");
+      return { name, account, isOn: true, isSynced: true, canWrite: true };
+    });
     const reading = { observedAt, timeZone: "Etc/UTC", events: [], calendars };
     const update = { kind: "calendar" as const, revision: ++revision, canRefresh: true, reading };
     readings.accept(phone.id, update, true);
@@ -89,7 +87,7 @@ function phones(has?: { daily: string[]; drawer: string[] }) {
       const events = shown.map(([row, { title, start, end, calendar }]) => ({
         title,
         start,
-        calendar,
+        calendar: calendar?.split("/")[0],
         event: `${row + phone.first}@${Date.parse(start)}`,
         endExclusive: end,
         allDay: false as const,
@@ -118,6 +116,8 @@ function phones(has?: { daily: string[]; drawer: string[] }) {
 
   const push = async (token: string) => {
     const phone = made.find(({ name }) => name === token)!;
+    phone.isAsked();
+    await phone.waits;
     if (!phone.isOn) throw new Error("It is off");
     wake(phone);
   };
@@ -170,6 +170,7 @@ function phones(has?: { daily: string[]; drawer: string[] }) {
   return {
     daily,
     drawer,
+    synced,
     wake,
     changes,
     messages,
@@ -207,10 +208,10 @@ test("a phone that is off for good keeps nothing from being done on the other", 
   expect(report).toContain("has been taken out of your calendar");
 });
 
-test("nothing is changed while the phone itself is off", async () => {
+test("nothing is changed while all phones are off", async () => {
   using f = phones();
   const saved = await f.saves();
-  f.daily.isOn = false;
+  f.daily.isOn = f.drawer.isOn = false;
   const { report } = await f.rings(moved, [saved]);
   expect(f.stands()).toEqual([told(DENTIST), told(NEW)]);
   expect(report).toContain("I could not read all of your calendar.");
@@ -260,11 +261,57 @@ test.each([
   },
 );
 
-test("an appointment of a calendar that both phones show is found once", async () => {
-  using f = phones({ daily: ["Personal"], drawer: ["Work", "Personal"] });
+test.each([
+  ["Personal", ["Work", "Personal"]],
+  // Both of the other phone have one name.
+  ["Calendar/home", ["Calendar/work", "Calendar/home"]],
+])("an appointment in %s, which both phones show, is found once", async (where, drawer) => {
+  using f = phones({ daily: [where], drawer }, where);
   await f.rings(moved);
   expect(f.stands()).toEqual([told({ ...NEW, title: "Dentist" })]);
   expect(f.changes).toEqual(["daily changes"]);
+});
+
+test.each([
+  ["Work", "Personal", ["Work", "Personal"]],
+  ["Calendar/work", "Calendar/home", ["Calendar/home"]],
+  ["Calendar/work", "Calendar/home", ["Calendar/work", "Calendar/home"]],
+])("the same title and time in %s and in %s are two entries", async (first, where, drawer) => {
+  using f = phones({ daily: [first], drawer }, where);
+  f.synced.set(2, { ...DENTIST, calendar: first });
+  const { report } = await f.rings({ change: "cancelled", earlier: "The dentist" });
+  // Which of them it was is not for a guess.
+  expect(f.changes).toEqual([]);
+  expect(report.split('"Dentist"')).toHaveLength(3);
+});
+
+test.each([
+  ["it has another calendar", WORK_AND_BOTH],
+  ["it has nothing more", { daily: ["Work", "Personal"], drawer: ["Personal"] }],
+  ["their apps do not say which they have", undefined],
+])("while the first phone is off, the other one is asked if %s", async (_what, has) => {
+  using f = phones(has);
+  f.daily.isOn = false;
+  await f.rings(moved);
+  expect(f.stands()).toEqual([told({ ...NEW, title: "Dentist" })]);
+  expect(f.changes).toEqual(["drawer changes"]);
+});
+
+test("what is not found while the first phone is off is not taken for missing", async () => {
+  using f = phones({ daily: ["Work"], drawer: ["Work", "Personal"] }, "Elsewhere");
+  f.daily.isOn = false;
+  const { report } = await f.rings({ change: "cancelled", earlier: "The dentist" });
+  expect(report).toContain("I could not read all of your calendar.");
+});
+
+test("the phones are asked at the same time", async () => {
+  using f = phones(WORK_AND_BOTH);
+  const other = Promise.withResolvers<void>();
+  f.daily.waits = other.promise;
+  f.drawer.isAsked = other.resolve;
+  await f.rings(moved);
+  expect(f.daily.asked).toBe(1);
+  expect(f.changes).toEqual(["drawer changes"]);
 });
 
 test("while the other phone is off, what the first one shows is changed and the rest is unknown", async () => {

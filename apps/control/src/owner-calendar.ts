@@ -23,8 +23,9 @@ type Changed = {
 export type OwnerCalendar = {
   /**
    * All that is on these days, on the phone that has one of the `saved` events, or else the one that
-   * was heard from last. Other phones add the calendars that it lacks. Nothing if some of its own is
-   * unknown or cannot be changed, and not `isAll` if that is so of another phone.
+   * was heard from last. Other phones add the calendars that it lacks, or stand in for it. A phone
+   * counts only if all of its days are known and can be changed. Nothing if none does, and not
+   * `isAll` if the first one or some calendar is left out.
    */
   entries(
     days: Days,
@@ -65,23 +66,31 @@ export function ownerCalendar(
   }
   return {
     async entries(days, saved) {
-      const [first, ...others] = appointments.phonesFrom(saved);
-      const found = first && (await onPhone(first.id, days));
-      if (!found) return;
-      const read = new Set(writableCalendars(first).map(({ full }) => full));
-      const missing = new Set<string>();
-      for (const phone of others) {
-        const lacks = writableCalendars(phone).filter(({ full }) => !read.has(full));
-        if (!lacks.length) continue;
-        const events = await onPhone(phone.id, days);
-        for (const { full } of lacks) (events ? read : missing).add(full);
-        // An event says only the name of its calendar, which those of two accounts can share.
-        const known = new Set(found.map(eventVersion));
-        const isNew = (one: CalendarEntry) =>
-          lacks.some(({ name }) => name === one.calendar) && !known.has(eventVersion(one));
-        found.push(...(events ?? []).filter(isNew));
+      const phones = appointments.phonesFrom(saved).map((phone) => ({
+        id: phone.id,
+        calendars: writableCalendars(phone),
+        events: undefined as CalendarEntry[] | undefined,
+      }));
+      const [first] = phones;
+      const ask = (some: typeof phones) =>
+        Promise.all(some.map(async (one) => (one.events = await onPhone(one.id, days))));
+      const own = new Set(first?.calendars.map(({ full }) => full));
+      const addsSome = (one: (typeof phones)[number]) =>
+        one === first || one.calendars.some(({ full }) => !own.has(full));
+      await ask(phones.filter(addsSome));
+      // The others have only what the first one has, so they matter only without it.
+      if (!first?.events) await ask(phones.filter((one) => !addsSome(one)));
+
+      let found: CalendarEntry[] | undefined;
+      const read = new Set<string>();
+      for (const { calendars, events } of phones) {
+        if (!events) continue;
+        found = found ? [...found, ...added(found, events, calendars, read)] : events;
+        for (const { full } of calendars) read.add(full);
       }
-      return { found, isAll: [...missing].every((one) => read.has(one)) };
+      const isAll =
+        !!first?.events && phones.every((one) => one.calendars.every(({ full }) => read.has(full)));
+      return found && { found, isAll };
     },
     calendars: () => appointments.calendars(),
     add: async (event) => became(await appointments.save(event)),
@@ -95,6 +104,28 @@ export function ownerCalendar(
       );
     },
   };
+}
+
+/** What a phone shows of the calendars that were not `read` on another one. */
+function added(
+  found: readonly CalendarEntry[],
+  events: readonly CalendarEntry[],
+  calendars: ReturnType<typeof writableCalendars>,
+  read: ReadonlySet<string>,
+) {
+  const names = (isRead: boolean) =>
+    new Set(calendars.filter(({ full }) => read.has(full) === isRead).map(({ name }) => name));
+  const [known, lacking] = [names(true), names(false)];
+  // An event says only the name of its calendar. If two accounts have one of that name, each event
+  // that was found there already accounts for one here.
+  const seen = found.filter(({ calendar = "" }) => known.has(calendar)).map(eventVersion);
+  return events.filter((one) => {
+    const { calendar = "" } = one;
+    if (!lacking.has(calendar)) return false;
+    const at = known.has(calendar) ? seen.indexOf(eventVersion(one)) : -1;
+    if (at >= 0) seen.splice(at, 1);
+    return at < 0;
+  });
 }
 
 /** An event that others can have written comes marked, and a new one plain. */
