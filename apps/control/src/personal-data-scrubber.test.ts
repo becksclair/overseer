@@ -702,3 +702,12 @@ test("scrubbing for a call and its report takes no longer for each secret or cod
         await growth(8_000, (size) => `password: ${part.repeat(size / part.length)}`, scrub),
       ).toBeLessThan(8);
 });
+
+test("an errand keeps identity and account fields in tables and JSON but never credentials", () => {
+  const text =
+    '| DNI | 12345678Z | PIN | 4815 |\n{"iban": "ES9121000418450200051332", "password": "hunter2"}';
+  const safe = scrubPersonalData(text, { matterCodes: [] });
+  expect(safe).toContain("12345678Z");
+  expect(safe).toContain("ES9121000418450200051332");
+  expect(safe).not.toMatch(/4815|hunter2/u);
+});

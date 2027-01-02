@@ -21,7 +21,7 @@ const EN = {
     `What the goal says, and ${accepted} within the limits below, without asking you again. Anything else comes back to you first.`,
   agreesLimited: "What the goal says. Every price, fee and replacement comes back to you first.",
   agreesToGoal:
-    "What the goal says. A deposit, a card guarantee, a cancellation charge, an unexpected fee or a replacement comes back to you first.",
+    "Ordinary charges and terms, including cancellation and no-show fees. I ask before paying now, giving a card number, exceeding a limit or accepting a different product.",
   commitments: { purchase: "a purchase", booking: "a booking" } satisfies Record<
     Commitment,
     string
@@ -29,7 +29,6 @@ const EN = {
   or: " or ",
   spends: "Spend at most",
   spendsNothing: "Nothing. No amount was set, so whatever costs money comes back to you first.",
-  spendsLimited: "No amount was set. Every price comes back to you first.",
   spendsForGoal:
     "No amount was set. The price of what the goal says is fine if it is paid there. Anything to pay in advance comes back to you first.",
   fees: "Of that in fees",
@@ -82,13 +81,12 @@ const ES: ErrandTexts = {
     `Lo que dice el objetivo, y ${accepted} dentro de los límites de abajo, sin volver a preguntarte. Todo lo demás te lo consulta antes.`,
   agreesLimited: "Lo que dice el objetivo. Cada precio, cargo y sustitución te lo consulta antes.",
   agreesToGoal:
-    "Lo que dice el objetivo. Un depósito, una garantía con tarjeta, un cargo por cancelación, un cargo inesperado o una sustitución te lo consulta antes.",
+    "Condiciones y cargos habituales, incluso por cancelar o no presentarte. Te pregunto antes de pagar ahora, dar un número de tarjeta, superar el límite o aceptar otro producto.",
   commitments: { purchase: "una compra", booking: "una reserva" },
   or: " o ",
   spends: "Gasto máximo",
   spendsNothing:
     "Nada. No se fijó ningún importe, así que todo lo que cueste dinero te lo consulta antes.",
-  spendsLimited: "No se fijó ningún importe. Cada precio te lo consulta antes.",
   spendsForGoal:
     "No se fijó ningún importe. El precio de lo que dice el objetivo vale si se paga allí. Cualquier pago por adelantado te lo consulta antes.",
   fees: "De eso, en cargos",
@@ -142,13 +140,12 @@ const IT: ErrandTexts = {
   agreesLimited:
     "Quello che dice l’obiettivo. Per ogni prezzo, costo aggiuntivo e sostituzione sente prima te.",
   agreesToGoal:
-    "Quello che dice l’obiettivo. Per una caparra, una garanzia con carta, una penale di cancellazione, un costo imprevisto o una sostituzione sente prima te.",
+    "Condizioni e costi abituali, anche per disdetta o mancata presentazione. Ti chiedo prima di pagare subito, dare il numero della carta, superare il limite o accettare un prodotto diverso.",
   commitments: { purchase: "un acquisto", booking: "una prenotazione" },
   or: " o ",
   spends: "Spesa massima",
   spendsNothing:
     "Niente. Non è stato fissato un importo, quindi per tutto quello che costa sente prima te.",
-  spendsLimited: "Non è stato fissato un importo. Per ogni prezzo sente prima te.",
   spendsForGoal:
     "Non è stato fissato un importo. Il prezzo di quello che dice l’obiettivo va bene se si paga sul posto. Per qualsiasi anticipo sente prima te.",
   fees: "Di cui costi aggiuntivi",
@@ -241,27 +238,26 @@ function terms(
   language: VoiceLocale,
   action?: PhoneErrandMandate["action"],
 ) {
-  const { permittedActions = [], approvedSubstitutions = [], standingPreferences } = policy;
+  const { permittedActions = [], approvedSubstitutions = [] } = policy;
   const limited = hasPolicyLimits(policy);
-  const decides =
-    limited &&
-    action === "transaction" &&
-    permittedActions.length > 0 &&
-    !standingPreferences?.length;
-  const limit = (amount: number | undefined, unset?: string) =>
-    amount !== undefined ? euros(amount, language) : decides ? texts.spendsNothing : unset;
-
+  const decides = limited && action === "transaction" && permittedActions.length > 0;
+  const purchase = permittedActions.includes("purchase");
   const named = approvedSubstitutions.join("\n");
   const replaces = decides && named && policy.allowSubstitutions !== false;
   const accepted = permittedActions.map((permitted) => texts.commitments[permitted]);
   return {
     [texts.agreesTo]: decides
       ? texts.agreesWithin(accepted.join(texts.or))
-      : limited
+      : purchase
         ? texts.agreesLimited
         : texts.agreesToGoal,
-    [texts.spends]: limit(policy.maxBudgetEur, limited ? texts.spendsLimited : texts.spendsForGoal),
-    [texts.fees]: limit(policy.maxFeeEur),
+    [texts.spends]:
+      policy.maxBudgetEur !== undefined
+        ? euros(policy.maxBudgetEur, language)
+        : purchase
+          ? texts.spendsNothing
+          : texts.spendsForGoal,
+    [texts.fees]: policy.maxFeeEur !== undefined ? euros(policy.maxFeeEur, language) : undefined,
     [texts.replacements]: replaces ? texts.replacesWith(named) : texts.asksToReplace(named),
   };
 }

@@ -2,6 +2,7 @@ import type { OperatorToolBinding } from "@overseer/operator-contract";
 import type { PhoneLineDtmfSentAs } from "@overseer/protocol";
 import type { KeyPress } from "@overseer/provider-openai";
 import { z } from "zod";
+import { hasCardDetails } from "./personal-data-scrubber.ts";
 
 /**
  * Built-in phone-call controls for SkyPhone sessions.
@@ -29,10 +30,10 @@ export const sendDtmfArgsSchema = z.strictObject({
   digits: z.string().regex(/^[0-9*#,wW]{1,32}$/),
   pauseMs: z.number().int().min(50).max(2000).optional(),
   purpose: z
-    .enum(["menu", "number"])
+    .enum(["menu", "number", "secret"])
     .optional()
     .describe(
-      "What the digits are: `menu` for an option that a phone menu offers, `number` for anything that was asked for, such as a code, a PIN or a customer, booking or phone number. Only the single key of a choice from a menu can be read in the log of the call. All else stays hidden there, and so it does if you leave this out.",
+      "Use menu for a menu option, number for customer, booking and phone numbers or a reference, secret for passwords, PINs, card details and other credentials. The call log shows menu choices and numbers.",
     ),
   sendAs: z
     .literal("audio_tone")
@@ -98,9 +99,10 @@ export type PhoneCallToolEvent = {
   reason?: string;
   /** Present for a valid `send_dtmf` call. */
   digits?: string;
-  purpose?: "menu" | "number" | undefined;
+  purpose?: "menu" | "number" | "secret" | undefined;
   sentAs?: PhoneLineDtmfSentAs | undefined;
-  /** The digits again, readable in the log. Only if they were stated to be the choice from a menu. */
+  /** The raw digits field is always hidden in diagnostics. */
+  enteredNumber?: string;
   menuKeys?: string;
   pauseMs?: number;
   /** Human-readable denial detail when `outcome === "denied"`. */
@@ -185,7 +187,15 @@ export function bindPhoneCallTools(options: BindPhoneCallToolsOptions): Operator
 
   const emit = (event: Omit<PhoneCallToolEvent, "sessionId" | "at">) => {
     try {
-      onEvent?.({ ...event, sessionId, at: now().toISOString() });
+      const { digits, purpose } = event;
+      const readable =
+        digits && purpose === "number" && !hasCardDetails(digits.replaceAll(/[,wW*#]/gu, ""));
+      onEvent?.({
+        ...event,
+        ...(readable && { enteredNumber: digits }),
+        sessionId,
+        at: now().toISOString(),
+      });
     } catch {
       // Telemetry/listener failures must not break call control.
     }
@@ -340,7 +350,7 @@ export function bindPhoneCallTools(options: BindPhoneCallToolsOptions): Operator
       const press = {
         toolCallId: call.toolCallId,
         digits,
-        isNumber: purpose === "number",
+        isNumber: purpose === "number" || purpose === "secret",
         isTone: sendAs !== undefined,
         ...(menuKeys && { menuKeys }),
       };

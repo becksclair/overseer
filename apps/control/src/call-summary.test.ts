@@ -36,12 +36,12 @@ test("whoever sums a call up knows what is on record of it, and takes no word of
   expect(asked[0]!.system).toContain("what the place asked and got no answer to");
 });
 
-test("only a call back says that nobody checked who it was", async () => {
+test("a call back flags doubts only when there is a reason", async () => {
   const booked = '{"report":"Booked."}';
   const { asked, summarize } = answering(booked, booked);
   await summarize(call, "en", "phone");
   await summarize({ ...call, isCallBack: true }, "en", "phone");
-  expect(asked.map(({ system }) => system.includes("Nobody checked who they were"))).toEqual([
+  expect(asked.map(({ system }) => system.includes("only when something suggests"))).toEqual([
     false,
     true,
   ]);

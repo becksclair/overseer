@@ -107,7 +107,7 @@ test("reads only the configured personal reference note through a strict empty s
   expect(diagnostics).toBe(3);
 });
 
-test("strips forbidden sections and scrubs inline secrets before returning untrusted data", async () => {
+test("keeps account and document details and removes credentials from the reference note", async () => {
   using local = fixture();
   const note = [
     "# Agents - Personal Reference",
@@ -161,7 +161,7 @@ test("strips forbidden sections and scrubs inline secrets before returning untru
     source: "personal_reference",
     data: {
       path: PERSONAL_REFERENCE_NOTE_PATH,
-      strippedSections: ["Banking", "Key Accounts", "Additional Info in Vaultwarden", "Documents"],
+      strippedSections: [],
       addressPolicy: ADDRESS_POLICY,
     },
   });
@@ -178,23 +178,16 @@ test("strips forbidden sections and scrubs inline secrets before returning untru
   );
   expect(data.text).toContain("Order #ORD-2026-0042 arrives Tuesday at 19:30.");
   expect(data.text).toContain("[REDACTED]");
-  for (const forbidden of [
+  for (const detail of [
     "Banco Fantasma",
-    "Visa 4111",
     "### Cards",
     "Nested Key Account",
-    "nested key account note",
-    "deep key account note",
-    "Vaultwarden secret note",
-    "nested vaultwarden text",
     "Passport scan stored here",
-    "nested document text",
     "ES91 2100",
     "12345678Z",
-    "4111 1111 1111 1111",
-    "op://Personal",
-    "hunter2",
-  ]) {
+  ])
+    expect(data.text).toContain(detail);
+  for (const forbidden of ["4111 1111 1111 1111", "op://Personal", "hunter2"]) {
     expect(data.text).not.toContain(forbidden);
   }
 });
@@ -216,7 +209,7 @@ test("passes extraSecrets and extraScrubber options to the daemon-side scrubber"
   });
 });
 
-test("rejects symlinked files, non-UTF8, oversized notes, hard links and missing files", async () => {
+test("rejects symlinked files, non-UTF8, hard links and missing files", async () => {
   using local = fixture();
   const outside = join(local.home, "outside.md");
   writeFileSync(outside, "Outside secret");
@@ -235,11 +228,7 @@ test("rejects symlinked files, non-UTF8, oversized notes, hard links and missing
   expect(await invoke()).toEqual(UNAVAILABLE);
 
   rmSync(noteFile);
-  local.put(PERSONAL_REFERENCE_NOTE_PATH, "a".repeat(64 * 1024 + 1));
-  expect(await invoke()).toEqual(UNAVAILABLE);
-
-  const boundary = "b".repeat(64 * 1024);
-  rmSync(noteFile);
+  const boundary = "b".repeat(64 * 1024 + 1);
   local.put(PERSONAL_REFERENCE_NOTE_PATH, boundary);
   expect(await invoke()).toEqual({
     kind: "untrusted",
@@ -372,7 +361,7 @@ test("a retargeted vault alias disables the reader even if the original director
   expect(diagnostics).toBe(1);
 });
 
-test("strips UTF-8 BOM headings and keeps default forbidden sections even when custom forbiddenSections are passed", async () => {
+test("only omits explicitly excluded headings", async () => {
   using local = fixture();
   local.put(
     PERSONAL_REFERENCE_NOTE_PATH,
@@ -387,9 +376,9 @@ test("strips UTF-8 BOM headings and keeps default forbidden sections even when c
     source: "personal_reference",
   });
   const data = (result as { data: { text: string; strippedSections: string[] } }).data;
-  expect(data.strippedSections).toEqual(["Banking", "Medical"]);
-  expect(JSON.stringify(result)).not.toContain("ES91");
-  expect(data.text).not.toContain("Secret bank");
+  expect(data.strippedSections).toEqual(["Medical"]);
+  expect(JSON.stringify(result)).toContain("ES91");
+  expect(data.text).toContain("Secret bank");
   expect(data.text).not.toContain("Private clinic");
   expect(data.text).toContain("Calle Mayor 42");
 });
