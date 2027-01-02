@@ -9,7 +9,9 @@ Use provider openai for portrait retouching even when the saved editing default 
 
 For today's photos find camera originals by folder and capture time in the owner's time zone. See the batches guide for dates and groups. Start with the original reference. Use local adjustments for exposure, white balance, noise, straightening and crop. An unmasked redraw can change faces and lose resolution.
 
-Aim for a visible, believable portrait retouch. Tame flyaways and frizz, define the hair and bring out its shine while retaining colour, length and style. Soften wrinkles and fine lines noticeably, clear temporary blemishes and redness, even the skin and lift shadows under the eyes. Retain real skin texture, identifying marks, makeup, jewellery, expression, pose and the scene's lighting.
+Aim for a visible, believable portrait retouch. Tame flyaways and frizz, define the hair and bring out its shine while retaining colour, length and style. Soften wrinkles and fine lines noticeably, clear temporary blemishes and redness, even the skin and lift shadows under the eyes. Take a little shine off the forehead, nose, cheeks and chin, as if lightly powdered. Leave a soft natural glow and real skin texture. Keep identifying marks, makeup, expression and pose intact. Preserve the metal and colour of each piece of jewellery.
+
+If the light already flatters the people in the photo or the owner wants natural light, keep it. Otherwise give everyone the same studio lighting, matched to the background. Place a large soft key just above the camera on the side the light already comes from. Let it shape the cheeks and jaw gently and leave clear catchlights in the eyes. Add soft fill from below and a warm rim of light along the hair. Keep colours natural and avoid haze.
 
 A close phone camera can exaggerate the nose and centre of the face. When correcting perspective for the owner, describe the view from about two metres away with a portrait lens. Keep the person recognisable. Apply the hair and skin treatment to other people too, keeping their facial geometry unless asked to change it.
 
