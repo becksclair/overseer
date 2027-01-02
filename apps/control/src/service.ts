@@ -9069,7 +9069,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
     checkingNow: () => objectiveWakes?.checkingNow() ?? [],
     checkingObjective: (id: string) => objectiveWakes?.isChecking(id) ?? false,
     /**
-     * What she keeps right of the owner's in work that runs by itself, such as a check of a goal.
+     * What she keeps right of the owner's in work that runs by itself, such as a check of a goal. It
+     * deletes nothing. The owner decides that in the chat.
      * Nobody asks from a phone there, so it is the one that they were on last.
      */
     ownersThings(
@@ -9084,6 +9085,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             ? (signal) => commandsFor({ ...asker, ...(signal && { signal }) })
             : undefined,
           appointments: options.phoneAppointments,
+          deletes: false,
         }),
         reminderThings(isCurrent, reminders, `request:goal:${crypto.randomUUID()}`),
       ]);

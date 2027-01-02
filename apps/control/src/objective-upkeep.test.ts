@@ -84,12 +84,11 @@ test("a delivery that moves to Thursday moves in the calendar, with a reminder a
   const slip = join(import.meta.dir, "objective-upkeep.test.ts");
   const { work, every, appointments, saved, asked } = await parcel(() => [
     ["save_to_phone_calendar", { event: EVENT, start: THURSDAY }],
-    ["remove_from_phone_calendar", { event: EVENT }],
     reminder("Be home for the parcel", THURSDAY),
     ["save_to_phone", { files: [slip] }],
     ["run_on_phone", { script: "ls /sdcard/Download" }],
   ]);
-  expect(appointments).toEqual([{ event: EVENT, start: THURSDAY }, { event: EVENT }]);
+  expect(appointments).toEqual([{ event: EVENT, start: THURSDAY }]);
   expect(saved).toEqual([{ names: ["objective-upkeep.test.ts"] }]);
   expect(every.reached.filter((name) => name === "command")).toHaveLength(1);
   expect(work.ledger.reminders.scheduled()).toMatchObject([{ title: "Be home for the parcel" }]);
@@ -110,4 +109,18 @@ test("she changes the reminder that the goal saved, which says that it is hers",
   ]);
   expect(listed).toContain("madeByYou");
   expect(work.ledger.reminders.scheduled()).toMatchObject([{ title: "The parcel comes" }]);
+});
+
+test("she deletes no entry and no reminder in a goal, and asks the owner in the chat instead", async () => {
+  const { work, appointments, asked } = await parcel(({ reminders }) => [
+    reminder("Be home for the parcel", THURSDAY),
+    ["remove_from_phone_calendar", { event: EVENT }],
+    () => {
+      const { id, revision } = reminders.scheduled()[0]!;
+      return ["delete_reminder", { reminderId: id, revision }];
+    },
+  ]);
+  expect(appointments).toEqual([]);
+  expect(work.ledger.reminders.scheduled()).toMatchObject([{ title: "Be home for the parcel" }]);
+  expect(asked.text).toContain("delete it in the chat on her yes");
 });

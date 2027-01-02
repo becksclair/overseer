@@ -10,12 +10,7 @@ import {
 } from "./phone-appointments.ts";
 import { runOnPhone, runOnPhoneTool } from "./phone-commands.ts";
 import { saveToPhone, type SaveToPhone } from "./phone-files.ts";
-import {
-  changeReminder,
-  changeReminderTool,
-  deleteReminderTool,
-  reminderChangeTools,
-} from "./reminder-changes.ts";
+import { changeReminder, changeReminderTool, deleteReminderTool } from "./reminder-changes.ts";
 import type { ReminderClock } from "./reminders.ts";
 import { saveReminder, saveReminderTool } from "./voice-reminders.ts";
 
@@ -53,10 +48,13 @@ export const phoneThings = (
     saveFiles,
     commands,
     appointments,
+    deletes = true,
   }: {
     saveFiles?: ((input: SaveToPhone, signal?: AbortSignal) => Promise<unknown>) | undefined;
     commands?: ((signal?: AbortSignal) => Parameters<typeof runOnPhone>[1]) | undefined;
     appointments?: Pick<PhoneAppointments, "saveTool" | "save" | "remove"> | undefined;
+    /** Whether an entry can be deleted there, and not only saved and changed. */
+    deletes?: boolean;
   },
 ): OperatorToolBinding =>
   combineOperatorToolBindings([
@@ -74,22 +72,26 @@ export const phoneThings = (
       }),
     appointments &&
       act(appointments.saveTool(), isCurrent, (input, signal) => appointments.save(input, signal)),
-    appointments &&
-      act(removeAppointment, isCurrent, (input, signal) => appointments.remove(input, signal)),
+    deletes
+      ? appointments &&
+        act(removeAppointment, isCurrent, (input, signal) => appointments.remove(input, signal))
+      : undefined,
   ]);
 
-/** The owner's reminders, for work that runs by itself. `requestId` marks those that she saves. */
+/**
+ * The owner's reminders, for work that runs by itself and deletes none. `requestId` marks those that
+ * she saves.
+ */
 export const reminderThings = (
   isCurrent: () => boolean,
   reminders: ReminderClock,
   requestId: string,
 ): OperatorToolBinding => ({
-  tools: [saveReminderTool, ...reminderChangeTools],
+  tools: [saveReminderTool, changeReminderTool],
   async invoke(name, args, { toolCallId, signal }) {
     if (signal?.aborted || !isCurrent()) return REQUEST_OVER;
-    const change = reminderChangeTools.find((tool) => tool.name === name);
-    return change
-      ? changeReminder(reminders, change.name, args)
+    return name === changeReminderTool.name
+      ? changeReminder(reminders, name, args)
       : saveReminder(reminders, args, `${requestId}:${toolCallId}`);
   },
 });
