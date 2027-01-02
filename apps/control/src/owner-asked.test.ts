@@ -8,6 +8,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import type { OperatorLane, OperatorToolBinding } from "@overseer/operator-contract";
 import { PURCHASE_CARD_TOOL, type OutgoingMessage, type Sources } from "@overseer/protocol";
+import { createToolIntentJudge } from "@overseer/provider-openai";
 import { until } from "@overseer/test-support";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -3101,6 +3102,60 @@ for (const [name, first, question, text] of [
     },
   );
 }
+
+test.each([undefined, "no"])(
+  "a message that the model still takes for wanted does not go twice after a question about it (again: %s)",
+  async (again) => {
+    const at = await onCall("Write Mara that I'm outside.");
+    const person = { name: "Mara", phone: ILSE.phone };
+    at.chat.contacts = [person];
+    at.state.script = looksUp("Mara") + sends(person, "I'm outside.");
+    const questions: string[][] = [];
+    const judge = createToolIntentJudge({
+      apiKey: "dummy-key",
+      fetch: (async (_url: string, init: RequestInit) => {
+        questions.push(JSON.parse(String(init.body)).text.format.schema.required);
+        // What the real one once said after the question.
+        const given = {
+          whose: "owner",
+          named: "yes",
+          wanted: "yes",
+          content: "yes",
+          to_assistant: "What did she say to that?",
+          for_them: "yes",
+          again,
+        };
+        const content = [{ type: "output_text", text: JSON.stringify(given) }];
+        return Response.json({ status: "completed", output: [{ content }] });
+      }) as unknown as typeof fetch,
+    });
+    at.state.whileJudging = async () => {
+      const { sentBefore, saidSince, judged } = at.state;
+      const last = judged.at(-1)!;
+      at.state.verdict = await judge({
+        ...last,
+        sources: [],
+        arguments: JSON.stringify(last.arguments),
+        sentBefore,
+        saidSince,
+        signal: new AbortController().signal,
+      });
+    };
+    const stated = asked("Mara", "I'm outside.");
+    await at.goes(stated);
+    expect(at.chat.sent).toHaveLength(1);
+
+    setSystemTime(Date.now() + 60_000);
+    try {
+      at.next("question", "What did she say to that?");
+      expect((await at.refusedOnCard(stated)).exact).toContain("already been sent");
+      expect(questions.at(-1)).toContain("again");
+      expect(at.chat.sent).toHaveLength(1);
+    } finally {
+      setSystemTime();
+    }
+  },
+);
 
 test.each(["sent", "lostReply"] as const)(
   "on a call a question about a message (%s) does not send it again in other words",
