@@ -1,0 +1,16 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "picture-studio",
+  "version": "1.0.0",
+  "description": "Create pictures and edit photographs, portraits and batches with GPT Image, Nano Banana and local corrections.",
+  "keywords": ["image", "photo", "portrait", "retouch", "art"],
+  "extensions": {
+    "com.openai": {
+      "interface": {
+        "displayName": "Picture Studio",
+        "shortDescription": "Create pictures and retouch photos",
+        "category": "Design"
+      }
+    }
+  }
+}

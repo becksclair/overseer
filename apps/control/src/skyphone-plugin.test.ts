@@ -435,6 +435,7 @@ test("plugin manager snapshot and voice brief include skyphone only for phone-ca
 
     const phoneCall = await manager.snapshot({ session: { sessionChannel: "phone_call" } });
     expect(phoneCall.plugins).toEqual([
+      expect.objectContaining({ name: "picture-studio", enabled: true }),
       expect.objectContaining({ name: "skyphone", enabled: true }),
     ]);
     const brief = await manager.enabledVoiceBrief({ session: { isPhoneCallSession: true } });

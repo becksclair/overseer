@@ -201,6 +201,8 @@ interface Window {
       changeStandingInstruction(
         body: import("@overseer/protocol").StandingInstructionChange,
       ): Promise<SettingsResponse>;
+      pictures(): Promise<SettingsResponse>;
+      savePictures(body: import("@overseer/protocol").PictureChange): Promise<SettingsResponse>;
       workerProfiles(): Promise<SettingsResponse>;
       saveWorkerProfiles(
         body: import("@overseer/protocol").WorkerProfileSettings,

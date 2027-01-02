@@ -518,6 +518,8 @@ export type LateBackground = {
 
 /** Live authority for this dispatch only. A reconciled action never carries it. */
 export type OperatorDispatchContext = {
+  /** How to deliver this reply, including additions that reached the run. Never journaled. */
+  replyGuidance?: () => string | undefined;
   /** Owner rules for this foreground run, read at inference time and never journaled. */
   standingInstructions?: () => string | undefined;
   /** A caller's thread gets only the current list, even when the owner writes there later. */

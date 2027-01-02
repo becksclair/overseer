@@ -117,7 +117,15 @@ export function PreviewableImage({
             if (key === "ArrowLeft") step(-1);
           }}
         >
-          <img className="chat-viewer-image" src={selected.url} alt={selected.title} />
+          <img
+            className="chat-viewer-image"
+            src={
+              /\/picture-[0-9a-f-]{36}-\d+$/.test(selected.url)
+                ? selected.url + "?original=1"
+                : selected.url
+            }
+            alt={selected.title}
+          />
           {note}
           {gallery.length > 1 && (
             <footer>

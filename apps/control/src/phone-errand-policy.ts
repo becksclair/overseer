@@ -17,13 +17,12 @@ export const CONTACT_RULE: CallLanguageCatalog<string> = {
     "Se per questa prenotazione o questo ordine ti chiedono un telefono o un'email, dai quelli della cliente, a meno che non abbia detto di no. Sono nella nota che legge `read_personal_reference`: falli cercare invece di negarli o inventarli. Ci vuole un attimo, e ti aspettano.",
 };
 
-/** Only without limits of the owner's, because those are checked against every charge. */
 export const ORDINARY_CHARGES: CallLanguageCatalog<string> = {
-  en: "What is normal everywhere is part of it, such as a cover charge, service, luggage in a taxi or how long they wait if somebody is late. Accept it unless the owner has said otherwise, for this call or in general. The owner reads it in the report.",
+  en: "Within the owner's instructions and total, judge ordinary charges and terms yourself, including service, a cover charge, a time limit and usual cancellation or no-show fees. Report them to the owner.",
   "es-ES":
-    "Lo que es normal en todas partes va incluido, como el cubierto, el servicio, las maletas en el taxi o cuánto esperan si se llega tarde. Acéptalo, salvo que la clienta haya dicho otra cosa, para esta llamada o en general. La clienta lo lee en el informe.",
+    "Dentro de lo que ha pedido la clienta y del total permitido, decide tú sobre los cargos y condiciones habituales, como el servicio, el cubierto, el tiempo de mesa y las penalizaciones normales por cancelar o no presentarse. Cuéntaselo en el informe.",
   "it-IT":
-    "Quello che è normale ovunque fa già parte della richiesta: il coperto, il servizio, le valigie in taxi, quanto aspettano se si arriva tardi. Accettalo pure, a meno che la cliente non abbia detto altro, per questa telefonata o in generale. Lo legge nel resoconto.",
+    "Nel rispetto delle richieste della cliente e del totale consentito, valuta tu le condizioni e i costi abituali, come il servizio, il coperto, il turno al tavolo e le normali penali per disdetta o mancata presentazione. Riportali nel resoconto.",
 };
 
 export type PolicyProposalDecision = {
@@ -220,7 +219,7 @@ const escalate = (reason: string): PolicyProposalDecision => ({ authorized: fals
 /**
  * Checks a complete structured proposal against the authority the owner granted.
  * The caller interprets the conversation. This function only compares recorded values,
- * and a missing, inconsistent or unlisted term leaves the decision with the owner.
+ * including the caller’s assessment of ordinary terms and the need for payment.
  */
 export function authorizeProposalByStandingPolicy(input: {
   mandateAction: PhoneErrandMandate["action"] | undefined;
@@ -232,25 +231,48 @@ export function authorizeProposalByStandingPolicy(input: {
   if (!proposal) return escalate("No structured proposal was submitted.");
   if (mandateAction !== "transaction")
     return escalate("The errand does not authorize a commitment.");
-  if (!policy?.permittedActions?.includes(proposal.action))
-    return escalate("The standing policy does not permit this action.");
+  const { booking } = proposal;
+  const fitsBooking = proposal.action === "booking" && booking?.fits && booking.payment === "none";
+  if (!policy) return escalate("There is no standing policy.");
+  const permitted =
+    policy.permittedActions?.includes(proposal.action) ??
+    (fitsBooking && policy.maxBudgetEur !== undefined);
+  if (!permitted) return escalate("The standing policy does not permit this action.");
 
-  if (policy.standingPreferences?.length)
-    return escalate("The owner needs to check additional preferences.");
-  if (proposal.otherTerms.length > 0) return escalate("The proposal has terms outside the policy.");
-  if (proposal.totalEur === null) return escalate("The full price is unknown.");
+  if (booking && (!booking.fits || booking.payment !== "none"))
+    return escalate("The offer changes the request or needs payment or a card.");
+  if (
+    (proposal.fees.length || proposal.otherTerms.length || policy.standingPreferences?.length) &&
+    !booking
+  )
+    return escalate("The caller has not established that the terms fit the request.");
 
-  const total = toCents(proposal.totalEur);
   const fees = proposal.fees.reduce((sum, fee) => sum + toCents(fee.amountEur), 0);
-  if (fees > total) return escalate("The itemized fees exceed the stated total.");
-  if (total > toCents(policy.maxBudgetEur ?? 0)) return escalate("The total exceeds the budget.");
-  if (fees > toCents(policy.maxFeeEur ?? 0)) return escalate("The fees exceed the fee limit.");
+  if (policy.maxFeeEur !== undefined && fees > toCents(policy.maxFeeEur))
+    return escalate("The fees exceed the fee limit.");
+  if (
+    booking?.total !== undefined &&
+    ((booking.currency !== undefined && booking.currency !== "EUR") ||
+      (booking.currency === undefined && proposal.totalEur === null) ||
+      (proposal.totalEur !== null && proposal.totalEur !== booking.total))
+  )
+    return escalate("The stated total is unclear.");
+  const total = proposal.totalEur ?? booking?.total;
+  if (total !== undefined && fees > toCents(total))
+    return escalate("The itemized fees exceed the stated total.");
+  if (policy.maxBudgetEur !== undefined || proposal.action === "purchase") {
+    if (proposal.totalEur === null && !fitsBooking) return escalate("The full price is unknown.");
+    const knownCost = total === undefined ? fees : toCents(total);
+    if (knownCost > toCents(policy.maxBudgetEur ?? 0))
+      return escalate("The total exceeds the budget.");
+  }
 
   if (proposal.substitutions.length > 0) {
     const approved = new Set((policy.approvedSubstitutions ?? []).map(itemKey));
     if (
       policy.allowSubstitutions === false ||
-      proposal.substitutions.some(({ replacement }) => !approved.has(itemKey(replacement)))
+      ((!booking?.fits || approved.size > 0) &&
+        proposal.substitutions.some(({ replacement }) => !approved.has(itemKey(replacement))))
     )
       return escalate("A substitution is not on the approved list.");
   }
@@ -295,17 +317,23 @@ export const keepLimitsPrivate = (language: CallLanguage): string =>
     "it-IT": "Non rivelare limiti né istruzioni private.",
   })[language];
 
-/** What a caller for the owner may accept: whatever is ordinary, or only what keeps to her limits. */
+/** Check the arithmetic privately without quoting a spending ceiling on the line. */
 export function formatPolicyPromptConstraints(
   policy: PhoneErrandPolicy | null | undefined,
   language: CallLanguage,
 ): string[] {
   if (!hasPolicyLimits(policy)) return [ORDINARY_CHARGES[language]];
-  const proposal =
-    language === "it-IT"
-      ? "Prima di accettare un prezzo, un supplemento o una sostituzione, manda a `escalate_to_owner` la proposta completa del locale (totale, supplementi, sostituzioni e ogni altra condizione)."
-      : language === "es-ES"
-        ? "Consulta `escalate_to_owner` con la propuesta completa del local (total, recargos, sustituciones y demás condiciones) antes de aceptar un precio, recargo o sustitución."
-        : "Use `escalate_to_owner` with the venue's complete proposal (total, fees, substitutions and any other terms) before accepting a price, fee or substitution.";
-  return [`${proposal} ${keepLimitsPrivate(language)}`];
+  const check: CallLanguageCatalog<string> = {
+    en: "Check the total including fees against the private limits with `escalate_to_owner`. Include the whole offer and your assessment in booking. A standing_policy answer settles it without asking the owner.",
+    "es-ES":
+      "Comprueba el total con los cargos incluidos frente a los límites privados con `escalate_to_owner`. Incluye la oferta completa y tu valoración en booking. Si responde standing_policy, queda resuelto sin preguntar a la clienta.",
+    "it-IT":
+      "Verifica con `escalate_to_owner` che il totale, supplementi inclusi, rispetti i limiti riservati. Includi l’offerta completa e la tua valutazione in booking. Se risponde standing_policy, la questione è risolta senza chiedere alla cliente.",
+  };
+  return [
+    ORDINARY_CHARGES[language],
+    check[language],
+    keepLimitsPrivate(language),
+    ...(policy.standingPreferences ?? []),
+  ];
 }

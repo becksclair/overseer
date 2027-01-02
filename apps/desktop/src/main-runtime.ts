@@ -1606,6 +1606,20 @@ function createWindow() {
         })
       : { available: false, reason: "Open worker models from the desktop window." },
   );
+  window.webContents.ipc.handle("settings-pictures-get", (event) =>
+    fromDesktopPage(event)
+      ? controlHttpRequest("/v1/settings/pictures")
+      : { available: false, reason: "Open pictures from the desktop window." },
+  );
+  window.webContents.ipc.handle("settings-pictures-put", (event, body) =>
+    fromDesktopPage(event)
+      ? controlHttpRequest("/v1/settings/pictures", {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+        })
+      : { available: false, reason: "Open pictures from the desktop window." },
+  );
   window.webContents.ipc.handle("settings-phone-line-get", (event) =>
     fromDesktopPage(event)
       ? controlHttpRequest("/v1/settings/phone-line?pairing=1")

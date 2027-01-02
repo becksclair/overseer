@@ -308,7 +308,8 @@ async function createWave1Fixture(options: Wave1FixtureOptions = {}) {
       `Account routing ${TEST_IBAN}.`,
       "",
       "## Banking",
-      "BANK-SECRET Account at Banco Fantasma. Visa 4111 1111 1111 1111",
+      "Account at Banco Fantasma. Visa 4111 1111 1111 1111",
+      "Password: BANK-SECRET",
       "",
       "## Key Accounts",
       "Key account private details",
@@ -825,7 +826,7 @@ describe("Wave 1 phone end-to-end integration", () => {
         expect(fixture.counters.portableReadInvocations).toBe(0);
         expect(fixture.counters.nodeReplInvocations).toBe(0);
 
-        // read_personal_reference: forbidden sections stripped, passphrase + IBAN scrubbed.
+        // read_personal_reference: all sections retained, credentials and card scrubbed.
         const refResult = await tools.invoke(
           readPersonalReferenceToolName,
           {},
@@ -837,15 +838,15 @@ describe("Wave 1 phone end-to-end integration", () => {
         });
         const refData = (refResult as { data: { text: string; strippedSections: string[] } }).data;
         expect(refData.text).toContain("Calle Mayor 1, 28013 Madrid");
-        expect(refData.text).not.toContain("Banco Fantasma");
+        expect(refData.text).toContain("Banco Fantasma");
+        expect(refData.text).not.toContain("4111 1111");
         expect(refData.text).not.toContain("BANK-SECRET");
         expect(refData.text).not.toContain(PASSPHRASE);
-        expect(refData.text).not.toContain("ES91 2100");
+        expect(refData.text).toContain(TEST_IBAN);
         expect(refData.text).toContain(REDACTED_PASSPHRASE_MARKER);
         expect(refData.text).toContain("[REDACTED]");
-        expect(refData.strippedSections).toEqual(
-          expect.arrayContaining(["Banking", "Key Accounts"]),
-        );
+        expect(refData.text).toContain("Key account private details");
+        expect(refData.strippedSections).toEqual([]);
 
         // append_now_followup: scrubbed in both tool output and the on-disk Now.md write.
         const followupResult = await tools.invoke(
@@ -1444,9 +1445,18 @@ describe("Wave 1 phone end-to-end integration", () => {
         );
         expect(result).toMatchObject({
           kind: "untrusted",
-          data: { matchStatus: "matched_expected" },
+          data: {
+            matchStatus: "matched_expected",
+            provenance: "external_claim_untrusted",
+            findings: [
+              {
+                source: "email",
+                orderRefSuffix: "991244",
+                notStatedByCaller: ["coarseWindow", "windowDate", "orderRefSuffix"],
+              },
+            ],
+          },
         });
-        expect(JSON.stringify(result)).not.toContain("991244");
         fixture.realtime.closeCall(sessionId);
         expect(
           await tools.invoke(

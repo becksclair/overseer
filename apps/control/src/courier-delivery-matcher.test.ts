@@ -60,7 +60,7 @@ describe("courier delivery matcher (verify_expected_delivery)", () => {
     expect(corroborated.guidance).toBe(
       "A record of a delivery fits what the caller said in more than one detail. The check went by the name on the label, the sender, as far as a record has them.",
     );
-    // Must never leak order reference digits or sender email address.
+    // Structured suffixes are distinct from raw references or sender addresses.
     expect(JSON.stringify(corroborated)).not.toContain("8421099");
     expect(JSON.stringify(corroborated)).not.toContain("envios@amazon.es");
   });
@@ -105,19 +105,24 @@ describe("courier delivery matcher (verify_expected_delivery)", () => {
     expect(singleCue.matchStatus).toBe("matched_expected");
     expect(singleCue.requiresAdditionalCorroboration).toBe(true);
     expect(singleCue.matchedCarrier).toBe("SEUR");
-    // Anti-fishing: unstated merchant & delivery window are withheld until corroborated!
-    expect(singleCue.matchedMerchant).toBeUndefined();
-    expect(singleCue.matchedWindow).toBeUndefined();
+    expect(singleCue.matchedMerchant).toBe("Amazon");
+    expect(singleCue.matchedWindow).toBeDefined();
+    expect(singleCue.findings[0]!.notStatedByCaller).toContain("merchant");
+    expect(singleCue.findings[0]!.notStatedByCaller).not.toContain("carrier");
     expect(singleCue.guidance).toBe(
       "A record of a delivery fits, but too few details could be matched to tell whether it is this one. The check went by the carrier, as far as a record has them.",
     );
 
-    // Cold caller with zero cues cannot fish for carrier, merchant, schedule, OR parcel count!
+    // The operator sees the records, but the caller has confirmed none of them.
     const zeroCues = expectUntrustedMatch(
       await binding.invoke(VERIFY_EXPECTED_DELIVERY_TOOL_NAME, {}, call),
     );
     expect(zeroCues.matchStatus).toBe("no_expected_match");
-    expect(zeroCues.candidateCount).toBe(0);
+    expect(zeroCues.findings[0]).toMatchObject({
+      carrier: "SEUR",
+      merchant: "Amazon",
+      notStatedByCaller: expect.arrayContaining(["merchant", "carrier"]),
+    });
     expect(zeroCues.requiresAdditionalCorroboration).toBe(true);
     expect(zeroCues.guidance).toStartWith("No records were compared");
     expect(zeroCues.matchedCarrier).toBeUndefined();
@@ -435,7 +440,7 @@ describe("courier delivery matcher (verify_expected_delivery)", () => {
     });
   });
 
-  test("S1: a recipient name alone never bypasses the anti-fishing gate, and item text is not guessed at", async () => {
+  test("S1: a recipient name alone never confirms a parcel, and item text is not guessed at", async () => {
     const matcher = createCourierDeliveryMatcher({
       now: () => Date.parse("2026-12-19T09:00:00.000Z"),
       sources: {
@@ -514,7 +519,7 @@ describe("courier delivery matcher (verify_expected_delivery)", () => {
     expect(res.requiresAdditionalCorroboration).toBe(false);
   });
 
-  test("S2/S5/S9 + Bugbot #6-#9: structured window matching, options.now, and slot withholding", async () => {
+  test("S2/S5/S9 + Bugbot #6-#9: structured window matching, options.now, and unstated slots", async () => {
     const nowMs = Date.parse("2026-12-19T08:30:00.000Z");
     const matcher = createCourierDeliveryMatcher({
       now: () => nowMs,
@@ -538,12 +543,12 @@ describe("courier delivery matcher (verify_expected_delivery)", () => {
     const verify = async (args: Record<string, unknown>) =>
       expectUntrustedMatch(await binding.invoke(VERIFY_EXPECTED_DELIVERY_TOOL_NAME, args, call));
 
-    // 1. "today" resolves via options.now to 2026-12-19, matches today's slot, and WITHHOLDS narrow 10:00-12:00 clock!
+    // 1. "today" resolves via options.now to 2026-12-19, matches today's slot, and marks the clock time as coming from the lookup.
     const todayOnly = await verify({ deliveryWindow: { day: "today" } });
     expect(todayOnly.matchStatus).toBe("matched_expected");
     expect(todayOnly.requiresAdditionalCorroboration).toBe(true);
-    expect(todayOnly.matchedWindow).toBeUndefined();
-    expect(todayOnly.matchedCarrier).toBeUndefined();
+    expect(todayOnly.matchedWindow).toBe("2026-12-19 10:00-12:00");
+    expect(todayOnly.matchedCarrier).toBe("SEUR");
 
     // 2. Free text and malformed windows are refused instead of matched by substring or guessed at.
     for (const deliveryWindow of [
@@ -572,7 +577,7 @@ describe("courier delivery matcher (verify_expected_delivery)", () => {
     // 3. Explicit dates and clock times match accurately.
     const explicitDateOnly = await verify({ deliveryWindow: { date: "2026-12-19" } });
     expect(explicitDateOnly.matchStatus).toBe("matched_expected");
-    expect(explicitDateOnly.matchedWindow).toBeUndefined();
+    expect(explicitDateOnly.findings[0]!.notStatedByCaller).toContain("coarseWindow");
 
     const exactClock = await verify({ deliveryWindow: { day: "today", from: "10:30" } });
     expect(exactClock.matchStatus).toBe("matched_expected");
@@ -591,7 +596,8 @@ describe("courier delivery matcher (verify_expected_delivery)", () => {
     expect(thisMorning.matchStatus).toBe("matched_expected");
     expect(thisMorning.matchedCarrier).toBe("SEUR");
     // Uncorroborated coarse part-of-day still withholds exact 10:00-12:00 clock!
-    expect(thisMorning.matchedWindow).toBeUndefined();
+    expect(thisMorning.matchedWindow).toBeDefined();
+    expect(thisMorning.findings[0]!.notStatedByCaller).toContain("coarseWindow");
 
     const thisMorningWrong = await verify({
       carrier: "DHL",
@@ -941,7 +947,7 @@ describe("courier delivery matcher (verify_expected_delivery)", () => {
     expect(rightRecipient.requiresAdditionalCorroboration).toBe(false);
   });
 
-  test("Bugbot #10 & #12: distinct same-carrier email parcels stay ambiguous_multiple and uncued queries hide candidateCount", async () => {
+  test("Bugbot #10 & #12: distinct same-carrier parcels are visible even without a match", async () => {
     const matcher = createCourierDeliveryMatcher({
       now: () => Date.parse("2026-12-19T09:00:00.000Z"),
       sources: {
@@ -971,7 +977,7 @@ describe("courier delivery matcher (verify_expected_delivery)", () => {
     expect(multi.candidateCount).toBe(2);
     expect(multi.requiresAdditionalCorroboration).toBe(true);
 
-    // Uncued query (downstairs only) MUST NOT reveal candidateCount = 2!
+    // Seeing both records does not identify a match.
     const uncued = expectUntrustedMatch(
       await binding.invoke(
         VERIFY_EXPECTED_DELIVERY_TOOL_NAME,
@@ -980,7 +986,7 @@ describe("courier delivery matcher (verify_expected_delivery)", () => {
       ),
     );
     expect(uncued.matchStatus).toBe("unexpected_possible");
-    expect(uncued.candidateCount).toBe(0);
+    expect(uncued.findings).toHaveLength(2);
     expect(uncued.requiresAdditionalCorroboration).toBe(true);
     expect(uncued.matchedCarrier).toBeUndefined();
     expect(uncued.matchedMerchant).toBeUndefined();

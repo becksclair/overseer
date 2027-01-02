@@ -872,7 +872,7 @@ public class SecureCredentialPlugin extends Plugin {
         });
     }
 
-    private Response openChatAsset(DeviceConfig device, String sessionId, String assetId, java.util.Map<String, String> headers) throws Exception {
+    private Response openChatAsset(DeviceConfig device, String sessionId, String assetId, java.util.Map<String, String> headers, boolean gallery) throws Exception {
         // The chat shows files of every conversation. The daemon decides which ones this phone may read.
         if (sessionId == null || sessionId.isBlank()) throw new IOException("Invalid asset");
         if (assetId == null || !assetId.matches("[a-zA-Z0-9_-]+")) throw new IOException("Invalid asset");
@@ -880,7 +880,8 @@ public class SecureCredentialPlugin extends Plugin {
             .url(endpoint(device, "/v1/sessions/" + encodePathComponent(sessionId) + "/assets/" + assetId))
             .header("Authorization", "Bearer " + device.credential())
             .header("X-Client-Id", "android:" + device.deviceId());
-        // Only WebView supplies request headers. Save and Share need the original file.
+        // The gallery may have a HEIC copy. Share uses the JPEG that other apps can open.
+        if (gallery) request.header("X-Overseer-Display", "gallery");
         if (headers != null) {
             request.header("X-Overseer-Display", "webp");
             headers.forEach((key, value) -> { if (key.equalsIgnoreCase("Range")) request.header("Range", value); });
@@ -928,7 +929,7 @@ public class SecureCredentialPlugin extends Plugin {
             return;
         }
         runHttp(call, device -> {
-            try (Response response = openChatAsset(device, call.getString("sessionId"), call.getString("assetId"), null);
+            try (Response response = openChatAsset(device, call.getString("sessionId"), call.getString("assetId"), null, false);
                  OutputStream output = getContext().getContentResolver().openOutputStream(destination, "wt")) {
                 if (output == null) throw new IOException("Unable to open document");
                 InputStream input = response.body().byteStream();
@@ -940,13 +941,13 @@ public class SecureCredentialPlugin extends Plugin {
     }
 
     /** The whole file. The caller closes the response. */
-    Response openChatAsset(String sessionId, String assetId) throws Exception {
-        return openChatAsset(config(), sessionId, assetId, null);
+    Response openChatAsset(String sessionId, String assetId, boolean gallery) throws Exception {
+        return openChatAsset(config(), sessionId, assetId, null, gallery);
     }
 
     android.webkit.WebResourceResponse chatAsset(String sessionId, String assetId,
             java.util.Map<String, String> headers, boolean isolated) throws Exception {
-        Response response = openChatAsset(config(), sessionId, assetId, headers);
+        Response response = openChatAsset(config(), sessionId, assetId, headers, false);
         ResponseBody body = response.body();
         String mime = body.contentType().type() + "/" + body.contentType().subtype();
         if (!isolated && mime.equals("text/html")) {
@@ -2132,8 +2133,16 @@ public class SecureCredentialPlugin extends Plugin {
         runHttp(call, "/v1/settings/worker-profiles", "GET", null);
     }
 
+    @PluginMethod public void getPictures(PluginCall call) {
+        runHttp(call, "/v1/settings/pictures", "GET", null);
+    }
+
     @PluginMethod public void putWorkerProfiles(PluginCall call) {
         runHttp(call, "/v1/settings/worker-profiles", "PUT", call.getData());
+    }
+
+    @PluginMethod public void putPictures(PluginCall call) {
+        runHttp(call, "/v1/settings/pictures", "PUT", call.getData());
     }
 
     @PluginMethod public void getOwnWriting(PluginCall call) {

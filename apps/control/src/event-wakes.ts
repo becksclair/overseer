@@ -17,6 +17,8 @@ const APP_BURST = { pause: 5_000, longest: 60_000 };
 export const CHAT_BURST = { pause: 60_000, longest: 180_000 };
 
 export type WakeEvent = {
+  /** Session holding the files needed to finish this work. */
+  sessionId?: string;
   /** Names the delivery, or the message that it was about. */
   id: string;
   plugin: string;
@@ -44,6 +46,7 @@ export type WakeEvent = {
 
 /** What a turn that events began is about, as it is kept with its request. */
 export type Wake = {
+  pictureJob?: string;
   /** What she gets of the events. It holds the words of others. */
   text: string;
   sources: Sources;
@@ -165,7 +168,7 @@ export class EventWakes {
     private readonly database: Database,
     private readonly options: {
       /** Where a turn can begin now, if it can. */
-      place: () => Place | undefined;
+      place: (sessionId?: string) => Place | undefined;
       /** Begins it, inside the transaction that takes the events. Returns what tells of it after. */
       begin: (events: WakeEvent[], place: Place) => () => void;
       onError: (error: unknown) => void;
@@ -225,11 +228,6 @@ export class EventWakes {
     try {
       const next = this.#next();
       if (!next || next.due > Date.now()) return this.#schedule();
-      const place = this.options.place();
-      if (!place) {
-        this.#isWaiting = true;
-        return;
-      }
       const tell = inOneTransaction(this.database, () => {
         const events = this.database
           .query<{ event: string }, [string]>(`
@@ -238,12 +236,14 @@ export class EventWakes {
           `)
           .all(next.burst)
           .map(({ event }) => JSON.parse(event) as WakeEvent);
+        const place = this.options.place(events[0]?.sessionId);
+        if (!place) return;
         this.database.query("DELETE FROM pending_event_wakes WHERE burst = ?").run(next.burst);
         return this.options.begin(events, place);
       });
       // The next burst waits for this turn like any other.
       this.#isWaiting = true;
-      tell();
+      tell?.();
     } catch (error) {
       // Nothing was taken, as while the history is being deleted.
       this.#schedule(APP_BURST.pause);

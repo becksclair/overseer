@@ -456,21 +456,16 @@ describe("a Yes to the question a call left behind", () => {
         said: "Card 4111 1111 1111 1111, CVV 739. Verification code: 480216. Thursday",
         kept: "Card [REDACTED], CVV: [REDACTED]. Verification code: 480216. Thursday",
       },
-      // The owner gives their own numbers to a call by answering with them, and only so.
-      {
-        said: numbers,
-        kept: "DNI: [REDACTED], NIE: [REDACTED], passport: [REDACTED], IBAN: [REDACTED]. Thursday",
-      },
+      { said: numbers },
     ])("$said", async ({ said, kept = said }) => {
       for (const [way, reach] of Object.entries(ways)) {
         const told = await reach(said);
         expect([way, told.length]).toEqual([way, way.endsWith("after the call") ? 1 : 2]);
-        const expected = way.startsWith("as an answer") && said === numbers ? said : kept;
         for (const text of told)
           expect([
             way,
             text.replaceAll("\u2060", "").replaceAll(/ \(dilo así: [^)]*\)/g, ""),
-          ]).toEqual([way, expect.stringContaining(expected)]);
+          ]).toEqual([way, expect.stringContaining(kept)]);
       }
     });
   });

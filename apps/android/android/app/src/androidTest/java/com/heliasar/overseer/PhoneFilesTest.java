@@ -43,6 +43,27 @@ public class PhoneFilesTest {
         return file;
     }
 
+    @Test public void editedPictureAppearsWithTheOriginalDate() throws Exception {
+        java.io.File copy = java.io.File.createTempFile("portrait", ".jpg", context.getCacheDir());
+        try {
+            try (var stream = new java.io.FileOutputStream(copy)) {
+                android.graphics.Bitmap.createBitmap(32, 32, android.graphics.Bitmap.Config.ARGB_8888)
+                    .compress(android.graphics.Bitmap.CompressFormat.JPEG, 95, stream);
+            }
+            var exif = new android.media.ExifInterface(copy);
+            exif.setAttribute(android.media.ExifInterface.TAG_DATETIME_ORIGINAL, "2024:02:14 14:15:16");
+            exif.setAttribute(android.media.ExifInterface.TAG_OFFSET_TIME_ORIGINAL, "+02:00");
+            exif.saveAttributes();
+            Uri saved = save(title + " (edited).jpg", "image/jpeg", java.nio.file.Files.readAllBytes(copy.toPath()), PhoneFiles.Place.GALLERY);
+            try (var row = context.getContentResolver().query(saved, new String[]{ MediaStore.MediaColumns.DATE_TAKEN }, null, null, null)) {
+                assertTrue(row.moveToFirst());
+                assertEquals(java.time.Instant.parse("2024-02-14T12:15:16Z").toEpochMilli(), row.getLong(0));
+            }
+        } finally {
+            copy.delete();
+        }
+    }
+
     private String[] row(Uri file) {
         try (var row = context.getContentResolver().query(file, COLUMNS, null, null)) {
             assertTrue(row.moveToFirst());

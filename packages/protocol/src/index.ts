@@ -1,6 +1,7 @@
 import { z } from "zod";
 export * from "./standing-instructions.ts";
 export * from "./own-writing.ts";
+export * from "./pictures.ts";
 export * from "./worker-profiles.ts";
 export * from "./call-card.ts";
 export * from "./requests.ts";
@@ -2555,7 +2556,12 @@ export const commandSchema = z.discriminatedUnion("type", [
   z.object({ type: z.literal("SessionReset"), payload: commandPayloadSchemas.SessionReset }),
   z.object({ type: z.literal("ClientAck"), payload: commandPayloadSchemas.ClientAck }),
   z.object({ type: z.literal("OperatorHandoff"), payload: commandPayloadSchemas.OperatorHandoff }),
-  z.object({ type: z.literal("TaskSteer"), payload: commandPayloadSchemas.TaskSteer }),
+  z.object({
+    type: z.literal("TaskSteer"),
+    payload: commandPayloadSchemas.TaskSteer,
+    // Older daemons ignore new envelope fields. The payload is strict.
+    watchDictation: z.literal(true).optional(),
+  }),
   z.object({ type: z.literal("TaskCancel"), payload: commandPayloadSchemas.TaskCancel }),
   z.object({ type: z.literal("ApprovalRespond"), payload: commandPayloadSchemas.ApprovalRespond }),
   z.object({ type: z.literal("DraftRespond"), payload: commandPayloadSchemas.DraftRespond }),

@@ -1,3 +1,4 @@
+import { PictureSettingsStore } from "./picture-settings.ts";
 import { whatsappServer, startWhatsAppSubscriptions } from "./whatsapp-awareness.ts";
 import { PhoneRecordings } from "./phone-recordings.ts";
 import { WhatsAppAudioReader } from "./whatsapp-audio.ts";
@@ -1777,6 +1778,7 @@ async function startDaemon(
     visionLane,
     camera,
     cameraCapable: cameraEnabledByEnv,
+    pictureSettings: new PictureSettingsStore(dirname(ledgerPath), openAiApiKey),
     pairedOwnerFiles: {
       directory: dirname(ledgerPath),
       modelPaths: [

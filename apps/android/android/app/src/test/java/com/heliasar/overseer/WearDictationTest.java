@@ -63,6 +63,7 @@ public class WearDictationTest {
         JSONObject command = new JSONObject(daemon.chat.get("a"));
         assertEquals("TaskSteer", command.getString("type"));
         assertEquals("android", command.getString("source"));
+        assertTrue(command.getBoolean("watchDictation"));
         assertEquals("Buy milk", command.getJSONObject("payload").getString("instruction"));
         assertEquals(WearDictation.Outcome.SENT, send("a", null));
         assertEquals(1, daemon.visits.size());

@@ -2115,7 +2115,7 @@ test("a call that is still being summed up as the daemon ends is told once, summ
   // The next one knows the same of the call.
   expect(asked).toHaveLength(2);
   expect(asked[0]!.actions?.keypad).toEqual([
-    { count: 4, purpose: "number", result: "sent", sentAs: "unknown" },
+    { count: 4, purpose: "number", enteredNumber: "76w83", result: "sent", sentAs: "unknown" },
   ]);
   expect(asked[1]!.actions).toEqual(asked[0]!.actions);
   expect(asked[1]!.turns).toEqual(asked[0]!.turns);
@@ -3254,7 +3254,8 @@ test("the review and the report share the phone's results even on a silent call,
   expect(ending).toMatchObject({ by: "assistant", keysPressed: 8, keypad });
   expect(judged).toMatchObject([{ turns: [], keysPressed: 8, actions }]);
   expect(summed).toMatchObject([{ turns: [], actions }]);
-  expect(JSON.stringify({ judged, summed, ending })).not.toMatch(/84w?29/u);
+  expect(ending?.keypad?.map((press) => press.enteredNumber)).toEqual(["84w29", "84w29", "84w29"]);
+  expect(JSON.stringify({ judged, summed, ending })).not.toContain("Test 8429 finished");
   expect(ledger.phoneErrands.getErrand(errand.errandId)).toMatchObject({
     state: "confirmed",
     pendingQuestion: null,
