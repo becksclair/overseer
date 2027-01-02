@@ -78,7 +78,7 @@ const denied = (reason: string) => ({ kind: "denied", reason }) as const;
 const stale = denied("Tool binding is no longer active");
 const setAside = (how: string) =>
   denied(
-    `The owner ${how} a procedure with this name, so nothing was saved. Tell them that it exists. ` +
+    `${how}, so nothing was saved. Tell the owner that it exists. ` +
       `Use ${changeProcedureToolName} to bring it back only if they ask for that. Use another name ` +
       "only for something else.",
   );
@@ -137,6 +137,7 @@ export function procedureWriting(workspace: string) {
       isWithheld,
       known,
       onSaved,
+      onForgotten,
     }: {
       isCurrent: () => boolean;
       /** Whether the owner keeps this conversation out of what stays. */
@@ -145,6 +146,7 @@ export function procedureWriting(workspace: string) {
       known: KnownProcedures;
       /** Shows the owner what she learned. */
       onSaved?: (title: string, isCorrection: boolean) => void;
+      onForgotten?: (title: string) => void;
     }): OperatorToolBinding {
       async function write(
         input: z.infer<typeof save.inputSchema>,
@@ -158,10 +160,13 @@ export function procedureWriting(workspace: string) {
         await mkdir(workspace, { recursive: true, mode: 0o700 });
         const saved = await readSkill(workspace, input.name);
         if (saved.content === null && (await archived()).includes(saved.name))
-          return setAside("had you forget");
+          return setAside(
+            "A procedure with this name was set aside, because the owner said so or another took its place",
+          );
         const before = saved.content === null ? [] : parseSkillFrontmatter(saved.content)?.from;
         if (saved.content !== null && saved.learned) {
-          if (isSwitchedOff(saved.content)) return setAside("switched off");
+          if (isSwitchedOff(saved.content))
+            return setAside("The owner switched off a procedure with this name");
           if (known.get(saved.name) !== saved.sha256) {
             const size = Buffer.byteLength(saved.content);
             if (size > MAX_PROCEDURE_BYTES)
@@ -246,7 +251,9 @@ export function procedureWriting(workspace: string) {
                 ? noneToBringBack([])
                 : denied(`${data.name} is not in the active skill catalog`);
             if (data.action === "bring_back") return await bringBack(data.name, onValidated);
+            const { content } = await readSkill(workspace, data.name);
             await archiveSkill(workspace, data.name);
+            onForgotten?.((content && parseSkillFrontmatter(content)?.title) || data.name);
             return { kind: "result", status: "forgotten", name: data.name };
           } catch (error) {
             if (error instanceof SkillWriteError) return denied(error.message);

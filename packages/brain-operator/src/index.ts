@@ -182,7 +182,7 @@ import { providerModelEfforts } from "./model-efforts.ts";
 export type { BrainDiagnostic } from "./diagnostics.ts";
 export { FIREWORKS_BRAIN_MODEL } from "@overseer/operator-contract";
 import { requestedModel } from "./requested-model.ts";
-import { RoutineBudget } from "./routine-budget.ts";
+import { SingleRequestBudget } from "./single-request-budget.ts";
 import { ANSWER_LOST, mayHaveActed, NO_SUCH_TOOL, toolFailure } from "./tool-failure.ts";
 import { codexToolsAgain } from "./tools-again.ts";
 import {
@@ -605,12 +605,6 @@ export class BrainOperatorManager implements OperatorManagerContract {
   async createRoutine(
     runId: string,
     model: OperatorModelSelection,
-    maxToolCalls?: number,
-    /**
-     * Asked synchronously once the model finishes a run that would otherwise complete: a fixed
-     * reason fails it instead, in both the live outcome and the recorded receipt.
-     */
-    routineCompletionFailure?: () => string | undefined,
   ): Promise<OperatorContract> {
     const threadId = `routine:${runId}`;
     if (!ROUTINE_THREAD.test(threadId))
@@ -621,8 +615,8 @@ export class BrainOperatorManager implements OperatorManagerContract {
     if (transcripts.load(threadId).length > 0)
       throw new OperatorBackendError(`Routine run ${runId} has already started`);
     return this.#open(threadId, model, transcripts, () => this.#options.systemPrompt, {
-      budget: new RoutineBudget(maxToolCalls),
-      ...(routineCompletionFailure && { routineCompletionFailure }),
+      maxTurns: DEFAULT_SUBAGENT_MAX_TURNS,
+      gracefulTurnWrapUp: true,
     });
   }
 
@@ -748,8 +742,6 @@ export class BrainOperatorManager implements OperatorManagerContract {
     policy: Pick<
       OperatorDeps,
       | "toolless"
-      | "budget"
-      | "routineCompletionFailure"
       | "maxTurns"
       | "trustTier"
       | "gracefulTurnWrapUp"
@@ -760,14 +752,11 @@ export class BrainOperatorManager implements OperatorManagerContract {
   ): Promise<BrainOperator> {
     this.#assertOpen();
     const foreground = model.instanceId === FOREGROUND_PROVIDER;
-    if (foreground && (policy.budget || !isForegroundSelection(model)))
+    if (foreground && !isForegroundSelection(model))
       throw new OperatorBackendError(
         "Fireworks requires the foreground Brain router with a supported effort",
       );
-    if (
-      model.instanceId === ANTHROPIC_PROVIDER &&
-      (policy.budget || !isClaudeBrainSelection(model))
-    )
+    if (model.instanceId === ANTHROPIC_PROVIDER && !isClaudeBrainSelection(model))
       throw new OperatorBackendError(
         "Anthropic requires a foreground Claude Brain model with a supported effort",
       );
@@ -784,10 +773,8 @@ export class BrainOperatorManager implements OperatorManagerContract {
     }
     const { onDiagnostic } = this.#options;
     const tap = onDiagnostic && new BrainTap(threadId, onDiagnostic);
-    const maxTurns =
-      policy.maxTurns ??
-      (policy.budget ? undefined : (this.#options.maxTurns ?? DEFAULT_BRAIN_MAX_TURNS));
-    if (maxTurns !== undefined && (!Number.isInteger(maxTurns) || maxTurns < 1)) {
+    const maxTurns = policy.maxTurns ?? this.#options.maxTurns ?? DEFAULT_BRAIN_MAX_TURNS;
+    if (!Number.isInteger(maxTurns) || maxTurns < 1) {
       throw new OperatorBackendError("maxTurns must be a positive integer");
     }
     // From here to the insert nothing awaits, so concurrent opens share one operator.
@@ -801,7 +788,7 @@ export class BrainOperatorManager implements OperatorManagerContract {
             : this.#runRoute(selection, threadId, tap, admit),
         systemPrompt,
         ...policy,
-        ...(maxTurns !== undefined && { maxTurns }),
+        maxTurns,
         ...(admit && { admit }),
         transcripts,
         ...(tap && { tap }),
@@ -1236,7 +1223,7 @@ class ApiKeyChildManager {
     }: {
       admit?: () => boolean;
       transcripts?: BrainTranscripts;
-      budget?: RoutineBudget;
+      budget?: SingleRequestBudget;
       maxTurns?: number;
       onFirstTextDelta?: (atPerfMs: number) => void;
     },
@@ -1357,7 +1344,7 @@ export class OllamaCloudChildManager extends ApiKeyChildManager {
     return this.openChild(threadId, selection, systemPrompt, {
       admit,
       transcripts,
-      budget: RoutineBudget.singleRequest(),
+      budget: new SingleRequestBudget(),
     });
   }
 }
@@ -1654,9 +1641,8 @@ type OperatorDeps = {
   maxTurns?: number;
   /** Warn as the turn limit nears and disable tools on the final turn so the run wraps up cleanly. */
   gracefulTurnWrapUp?: boolean;
-  budget?: RoutineBudget;
+  budget?: SingleRequestBudget;
   /** A routine run's `createRoutine` completion check. */
-  routineCompletionFailure?: () => string | undefined;
   /** An ephemeral child's `EphemeralOptions.admit`, asked after the credential check. */
   admit?: () => boolean;
   transcripts: BrainTranscripts | undefined;
@@ -3443,10 +3429,7 @@ class BrainOperator implements OperatorContract {
             message: BRAIN_FAILURES.noReply,
           };
         } else {
-          const failure = this.#routineCompletionFailure();
-          this.#terminal = failure
-            ? { kind: "failed", ...this.#ids(), message: failure }
-            : { kind: "completed", ...this.#ids(), ...(messageID && { messageID }) };
+          this.#terminal = { kind: "completed", ...this.#ids(), ...(messageID && { messageID }) };
         }
         return;
       }
@@ -4729,15 +4712,6 @@ class BrainOperator implements OperatorContract {
       }
     })().catch(failInto(wrapper, model, streamOptions?.signal));
     return wrapper;
-  }
-
-  /** The host's reason to fail a routine run that would otherwise complete; a throw fails it too. */
-  #routineCompletionFailure(): string | undefined {
-    try {
-      return this.#deps.routineCompletionFailure?.();
-    } catch {
-      return "The routine could not confirm its outcome";
-    }
   }
 
   #commandIds(messages: readonly AgentMessage[]): string[] {

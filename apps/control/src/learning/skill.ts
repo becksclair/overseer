@@ -39,6 +39,8 @@ export type SkillMetadata = {
   author: string | null;
   learned: boolean;
   hidden?: true;
+  /** What the owner was told that she learned, where that was noted. */
+  title?: string;
   /** The kinds of source it was written from, where that was noted. */
   from?: string[];
   executionOverride?: SkillModelEffortOverride;
@@ -131,6 +133,7 @@ export function parseSkillFrontmatter(
     author,
     learned,
     ...(parsed["disable-model-invocation"] === true && { hidden: true }),
+    ...(typeof metadata?.title === "string" && { title: metadata.title }),
     ...(isStrings(metadata?.from) && { from: metadata.from }),
     ...(!learned && parsedOverride.override && { executionOverride: parsedOverride.override }),
   };

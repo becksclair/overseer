@@ -32,7 +32,6 @@ import { gmailLabelReadToolName } from "./gmail-label-read.ts";
 import { googleCalendarReadToolName } from "./google-calendar-read.ts";
 import { googleContactsReadToolName } from "./google-contacts-read.ts";
 import { googleDriveReadToolName } from "./google-drive-read.ts";
-import { markCorrectionToolName } from "./learning/brain-learning-tools.ts";
 import {
   changeProcedureToolName,
   findProceduresToolName,
@@ -180,7 +179,6 @@ export const SILENT_OWNER_RULES: ReadonlyMap<string, SilentOwnerRule> = new Map<
   [decidePhoneErrandToolName, "refused"],
   [phonesForCallsToolName, "free"],
 
-  [markCorrectionToolName, "refused"],
   [watchT3ThreadTool.name, "refused"],
   [stopWatchingT3ThreadTool.name, "refused"],
   ...requestTools.map(({ name }) => [name, "refused"] as const),

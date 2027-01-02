@@ -89,7 +89,6 @@ import { recoverInterruptedReplacements } from "./plugin-marketplace.ts";
 import { ConnectorEventDispatcher } from "./connector-event-dispatcher.ts";
 import { ConnectorEventManager } from "./connector-event-manager.ts";
 import { OnePasswordSecretPlane } from "./onepassword-secrets.ts";
-import { PhoneCallLearningStore } from "./phone-call-learning.ts";
 import { PhoneLinePassphraseStore } from "./phone-line-passphrase.ts";
 import { PhoneLineControlBridge } from "./phone-line-control.ts";
 import { createDaemonPreCallSources } from "./outbound-errand.ts";
@@ -663,7 +662,6 @@ async function startDaemon(
     env: process.env,
     productionOwner: memoryProfile === "production",
     runtimeLedgerPath: ledgerPath,
-    signal: shutdown.signal,
     onError: (message) => console.error("Learning configuration", message),
   });
   const listLearnedProcedures = (): readonly string[] =>
@@ -1158,6 +1156,8 @@ async function startDaemon(
     database: ledger.database,
     transcripts: ledger.routineTranscripts,
     owner: routineOwner,
+    signal: shutdown.signal,
+    onChanged: (changes) => runtime.showReviewed(changes),
   });
   const operators: OperatorDrivers = new OperatorDrivers(
     t3Operators,
@@ -1647,14 +1647,6 @@ async function startDaemon(
     });
   /** One for each thread of a call. It goes with what that thread knows of addresses. */
   const publicWebOfCalls = new WeakMap<WebAddresses, OperatorToolBinding>();
-  let phoneCallLearning: PhoneCallLearningStore | undefined;
-  if (daemonLearning.enabled) {
-    try {
-      phoneCallLearning = new PhoneCallLearningStore({ library: daemonLearning.library });
-    } catch {
-      console.error("Phone-call learning unavailable; continuing without lessons");
-    }
-  }
   // Computer use checks its images on each request, which only the Brain does.
   const computerUse = () => operators.brainChoices().length > 0;
   const whatsappAudio = new WhatsAppAudioReader({
@@ -1710,7 +1702,6 @@ async function startDaemon(
   const runtime = await createOperatorRuntime({
     onStopDelayed,
     ownerClock,
-    phoneCallLearning,
     generateVoicePreview: (voiceId, language, style) =>
       generateOpenAiVoicePreview({
         apiKey: openAiApiKey,
@@ -2130,9 +2121,6 @@ async function startDaemon(
     ...(daemonLearning.procedureDiscovery && {
       procedureDiscovery: daemonLearning.procedureDiscovery,
     }),
-    ...(daemonLearning.nativeLearning && {
-      nativeLearning: daemonLearning.nativeLearning,
-    }),
     ...(subagents?.learning && {
       routineTandems: new Map([[LEARNING_EXECUTOR, subagents.learning]]),
     }),
@@ -2349,7 +2337,6 @@ async function startDaemon(
           await runtime.close();
         } finally {
           try {
-            phoneCallLearning?.close();
             pluginManager.close();
             phoneLineControl.close();
             onePassword.close();

@@ -3,7 +3,6 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Ledger } from "./ledger.ts";
-import { LEARNING_CUTOVER_RUNBOOK } from "./learning-routine.ts";
 import {
   claimExecution,
   RoutineNotStartedError,
@@ -136,18 +135,17 @@ describe("learning routine provisioning", () => {
     expect(routineRows()).toEqual({ count: 0 });
   });
 
-  test("a preview validates the schedule and shows the runbook without writing anything", async () => {
+  test("a preview validates the schedule without writing anything", async () => {
     const { call, routine, routineRows } = await harness();
     const before = Date.now();
-    const response = await call("/v1/routines/learning/preview", "POST", { ...SCHEDULE, limit: 4 });
+    const response = await call("/v1/routines/learning/preview", "POST", SCHEDULE);
     expect(response.status).toBe(200);
     const { preview } = (await response.json()) as {
-      preview: { routine: null; action: unknown; slots: string[]; runbook: unknown };
+      preview: { routine: null; action: unknown; slots: string[] };
     };
     expect(preview).toMatchObject({
       routine: null,
-      action: { executor: "learning", input: { limit: 4 } },
-      runbook: LEARNING_CUTOVER_RUNBOOK,
+      action: { executor: "learning", input: null },
     });
     const slots = preview.slots.map(Date.parse);
     expect(slots).toHaveLength(3);
@@ -159,8 +157,6 @@ describe("learning routine provisioning", () => {
     for (const body of [
       { cron: "not a cron", timezone: SCHEDULE.timezone },
       { cron: SCHEDULE.cron, timezone: "Mars/Olympus" },
-      { ...SCHEDULE, limit: 13 },
-      { ...SCHEDULE, limit: 0 },
       { cron: SCHEDULE.cron },
     ])
       expect((await call("/v1/routines/learning/preview", "POST", body)).status).toBe(400);
@@ -249,17 +245,16 @@ describe("learning routine provisioning", () => {
 
     const activate = (body: object) => call("/v1/routines/learning/activate", "POST", body);
     expect((await activate({ revision: 1 })).status).toBe(400);
-    expect((await activate({ revision: 1, quiesced: "yes" })).status).toBe(400);
-    expect((await activate({ revision: 0, quiesced: true })).status).toBe(409);
+    expect((await activate({ revision: 0 })).status).toBe(409);
     const before = Date.now();
-    const activated = await activate({ revision: 1, quiesced: true });
+    const activated = await activate({ revision: 1 });
     expect(activated.status).toBe(200);
     const { routine: active } = (await activated.json()) as { routine: Routine };
     expect(active).toMatchObject({ id: staged.id, revision: 2, state: "active" });
     const next = Date.parse(active.nextDueAt!);
     expect(next).toBeGreaterThan(before);
     expect(next - before).toBeLessThanOrEqual(DAY);
-    expect((await activate({ revision: 2, quiesced: true })).status).toBe(409);
+    expect((await activate({ revision: 2 })).status).toBe(409);
 
     // Paused again by its administrator, the generic enable is still refused.
     const paused = await call("/v1/routines/learning/pause", "POST", { revision: 2 });
@@ -274,14 +269,14 @@ describe("learning routine provisioning", () => {
     );
     expect(await (await call("/v1/routines/paused")).json()).toEqual({ routines: [] });
     // The same routine is reactivated later, not provisioned again.
-    expect((await activate({ revision: 3, quiesced: true })).status).toBe(200);
+    expect((await activate({ revision: 3 })).status).toBe(200);
     expect(await routine()).toMatchObject({ id: staged.id, revision: 4, state: "active" });
   });
 
   test("a device still resumes it after acknowledging a run-caused interruption", async () => {
     const { ledger, call, routine } = await harness();
     await call("/v1/routines/learning", "PUT", { ...SCHEDULE, clientRequestId: "cutover" });
-    await call("/v1/routines/learning/activate", "POST", { revision: 1, quiesced: true });
+    await call("/v1/routines/learning/activate", "POST", { revision: 1 });
     const { id } = (await routine())!;
     ledger.database
       .query(
@@ -313,7 +308,7 @@ describe("learning routine provisioning", () => {
   test("pausing is refused while a run is open, and nothing is scheduled while paused", async () => {
     const { ledger, call, routine } = await harness();
     await call("/v1/routines/learning", "PUT", { ...SCHEDULE, clientRequestId: "cutover" });
-    await call("/v1/routines/learning/activate", "POST", { revision: 1, quiesced: true });
+    await call("/v1/routines/learning/activate", "POST", { revision: 1 });
     const { id } = (await routine())!;
     const runId = crypto.randomUUID();
     const now = Date.now();
@@ -355,7 +350,7 @@ describe("learning routine provisioning", () => {
   test("pausing with acknowledgeRun closes an interrupted run and leaves the routine paused", async () => {
     const { directory, ledger, service, call, routine } = await harness();
     await call("/v1/routines/learning", "PUT", { ...SCHEDULE, clientRequestId: "cutover" });
-    await call("/v1/routines/learning/activate", "POST", { revision: 1, quiesced: true });
+    await call("/v1/routines/learning/activate", "POST", { revision: 1 });
     const { id } = (await routine())!;
     const now = Date.now();
     const runId = interruptedRun(ledger, id, now);
@@ -414,7 +409,7 @@ describe("learning routine provisioning", () => {
   test("an acknowledging pause that cannot apply changes nothing", async () => {
     const { ledger, call, routine } = await harness();
     await call("/v1/routines/learning", "PUT", { ...SCHEDULE, clientRequestId: "cutover" });
-    await call("/v1/routines/learning/activate", "POST", { revision: 1, quiesced: true });
+    await call("/v1/routines/learning/activate", "POST", { revision: 1 });
     const { id } = (await routine())!;
     const now = Date.now();
     const state = () => ({
@@ -512,7 +507,7 @@ const iso = (at: number) => new Date(at).toISOString();
 async function activatedLearning() {
   const h = await harness();
   await h.call("/v1/routines/learning", "PUT", { ...SCHEDULE, clientRequestId: "cutover" });
-  await h.call("/v1/routines/learning/activate", "POST", { revision: 1, quiesced: true });
+  await h.call("/v1/routines/learning/activate", "POST", { revision: 1 });
   const { id, nextDueAt } = (await h.routine())!;
   const executor = new StubLearning();
   const runner = h.ledger.reminders.routineRunner({ learning: executor });

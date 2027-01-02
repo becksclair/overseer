@@ -346,7 +346,6 @@ const HARMLESS_AGAIN: ReadonlySet<string> = new Set([
   "draft_message",
   "end_phone_call",
   "end_voice_call",
-  "mark_owner_correction",
   "memory_retain",
   "open_link",
   "open_map",

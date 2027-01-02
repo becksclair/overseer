@@ -206,10 +206,9 @@ import {
   ReminderNotFoundError,
 } from "./reminders.ts";
 import {
-  LEARNING_CUTOVER_RUNBOOK,
   LEARNING_EXECUTOR,
   LEARNING_ROUTINE_TITLE,
-  learningRoutineAction,
+  LEARNING_ROUTINE_ACTION,
 } from "./learning-routine.ts";
 import { objectiveTool, type ObjectiveTool } from "./objective-tool.ts";
 import { ObjectiveWakes, type ObjectiveRunner } from "./objective-wakes.ts";
@@ -370,8 +369,6 @@ import {
 } from "./daemon-tool-policy.ts";
 import { currentWeather } from "./current-weather.ts";
 import type { callWeatherData, fetchLocalWeather } from "./local-weather.ts";
-import { bindBrainEvidence } from "./learning/brain-evidence.ts";
-import { bindBrainLearningTools, type PreviousTask } from "./learning/brain-learning-tools.ts";
 import {
   changeProcedureToolName,
   findProceduresToolName,
@@ -2735,10 +2732,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
    * Whether the session is the owner's own and the Brain has it, on any of their devices. A public
    * persona has this only in the desktop app.
    */
-  const hasOwnersBrain = (sessionId: string, publicOnlyHere = false) =>
+  const hasOwnersBrain = (sessionId: string) =>
     isOwnersSession(sessionId) &&
     ledger.operatorGeneration(sessionId)?.driver === "brain" &&
-    (mayUsePrivateMemory(ledger, sessionId, false) || hasDesktop(sessionId, publicOnlyHere));
+    (mayUsePrivateMemory(ledger, sessionId, false) || hasDesktop(sessionId, false));
   function ownsCompanion(data: SocketData): boolean {
     return data.sessionChannel !== "phone_call" && ownsControlSession(data);
   }
@@ -5259,14 +5256,12 @@ export function createControlService(options: ControlServiceOptions = {}) {
             const { cron, timezone } = stringFields(body, ["cron", "timezone"]);
             if (cron === undefined || timezone === undefined)
               throw new Error("cron and timezone are required");
-            const action = learningRoutineAction(body.limit);
             if (step === "preview")
               return json({
                 preview: {
                   routine,
-                  action,
+                  action: LEARNING_ROUTINE_ACTION,
                   slots: reminders.upcomingSlots(cron, timezone, 3),
-                  runbook: LEARNING_CUTOVER_RUNBOOK,
                 },
               });
             const { clientRequestId } = stringFields(body, ["clientRequestId"]);
@@ -5275,7 +5270,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
               title: LEARNING_ROUTINE_TITLE,
               cron,
               timezone,
-              action,
+              action: LEARNING_ROUTINE_ACTION,
               clientRequestId,
             });
             return json(staged, staged.created ? 201 : 200);
@@ -5290,10 +5285,6 @@ export function createControlService(options: ControlServiceOptions = {}) {
               routine: reminders.pauseRoutine(routine.id, body.revision, body.acknowledgeRun),
             });
           }
-          if (body.quiesced !== true)
-            throw new Error(
-              "quiesced must be true: disable the old learning schedule and confirm no review is queued or running first",
-            );
           reminders.enableRoutine(routine.id, body.revision, undefined, true);
           return json({ routine: reminders.executorRoutine(LEARNING_EXECUTOR) });
         } catch (error) {
@@ -9224,9 +9215,6 @@ export function createControlService(options: ControlServiceOptions = {}) {
     /** The owner still holds this dispatch, on the Brain and on any of their devices. */
     isOwnersRequest: (expected: DaemonToolScope) =>
       heldByAsker(expected) && hasOwnersBrain(expected.sessionId),
-    /** The same, and what it shows may become a procedure. */
-    mayLearnFrom: (expected: DaemonToolScope) =>
-      heldByAsker(expected) && hasOwnersBrain(expected.sessionId, true),
     checkingNow: () => objectiveWakes?.checkingNow() ?? [],
     checkingObjective: (id: string) => objectiveWakes?.isChecking(id) ?? false,
     bindOperatorTools(
@@ -9264,8 +9252,6 @@ export function createControlService(options: ControlServiceOptions = {}) {
         ownRequest?: () => OwnRequest | undefined;
         /** For what the owner typed while they are on a call that a device shares its calendar with. */
         callCalendar?: CallCalendarRead | undefined;
-        /** Present only for an eligible typed owner dispatch. */
-        previousTask?: PreviousTask | undefined;
         /**
          * Present for a job the owner delegated on their own voice call. Hanging up ends the call,
          * not the job, so what needs neither the call nor a screen stays usable for it.
@@ -10096,12 +10082,6 @@ export function createControlService(options: ControlServiceOptions = {}) {
                       isCorrection,
                     ),
                 })
-              : undefined,
-            procedures && !lookup && !ephemeralReplay && bindOptions?.previousTask
-              ? onlyThere(
-                  "It corrects the record of typed requests, and nothing from a call is in it.",
-                  bindBrainLearningTools(ownerBrainCurrent, bindOptions.previousTask),
-                )
               : undefined,
             ...(!ephemeralReplay && options.onePassword?.hasForegroundToolsConfigured()
               ? [
@@ -11244,13 +11224,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
       // to external_phone / owner_locked immediately denies all owner tools.
       const onThisLine = (tools: OperatorToolBinding) =>
         readPhoneContext ? externalPhoneToolPolicy.wrapBinding(tools, readPhoneContext) : tools;
-      // A selected lookup is personal, so nothing from its turn is evidence for a procedure.
-      const ownBinding =
-        procedures && !lookup
-          ? bindBrainEvidence(ledger.database, expected, registry, ownerBrainCurrent)
-          : registry;
-      const inScript = onThisLine({ tools: ownBinding.tools, invoke: noted(ownBinding.invoke) });
-      const finalBinding = sessionTools.wrap(ownBinding, (name, args, call, kept) => {
+      const inScript = onThisLine({ tools: registry.tools, invoke: noted(registry.invoke) });
+      const finalBinding = sessionTools.wrap(registry, (name, args, call, kept) => {
         readSources = joinSources([readSources, kept]);
         return inScript.invoke(name, args, call);
       });
