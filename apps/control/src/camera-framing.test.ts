@@ -38,15 +38,15 @@ function setup(answer: () => "cued" | "noted" | false = () => "cued") {
 test("a camera without a photo to come tells nothing", () => {
   const { notes, told, report } = setup();
   report(cut);
-  notes.expect("call")();
+  notes.expect("call", "photo")();
   report(cut);
   expect(told).toEqual([]);
 });
 
 test("a request that another one replaced does not end the directions", () => {
   const { notes, told, report } = setup();
-  const first = notes.expect("call");
-  const second = notes.expect("call");
+  const first = notes.expect("call", "first");
+  const second = notes.expect("call", "second");
   first();
   report(cut);
   expect(told).toHaveLength(1);
@@ -58,7 +58,7 @@ test("a request that another one replaced does not end the directions", () => {
 test("what the numbers mean is said once, when it really got there", () => {
   let arrives = false;
   const { notes, told, report } = setup(() => arrives && "cued");
-  notes.expect("call");
+  notes.expect("call", "photo");
   report(whole);
   arrives = true;
   report(whole);
@@ -69,7 +69,7 @@ test("what the numbers mean is said once, when it really got there", () => {
 
 test("the same picture is not told again", () => {
   const { notes, told, report } = setup();
-  notes.expect("call");
+  notes.expect("call", "photo");
   report(whole);
   report(whole, 4_000);
   report(whole, 4_000);
@@ -80,7 +80,7 @@ test("the same picture is not told again", () => {
 
 test("she gets the floor for news, and for the same only while somebody is cut off", () => {
   const { notes, told, report } = setup();
-  notes.expect("call");
+  notes.expect("call", "photo");
   expect(report(cut)).toBe(true);
   expect(report(whole, 1_000)).toBe(false);
   expect(report(whole, 3_000)).toBe(true);
@@ -100,12 +100,28 @@ test("she gets the floor for news, and for the same only while somebody is cut o
 test("a cue that found no pause is given again", () => {
   let said: "cued" | "noted" = "noted";
   const { notes, told, report } = setup(() => said);
-  notes.expect("call");
+  notes.expect("call", "photo");
   expect(report(whole)).toBe(true);
   expect(report(whole, 700)).toBe(true);
   said = "cued";
   expect(report(whole, 700)).toBe(true);
   expect(told).toHaveLength(3);
+  report(whole, 60_000);
+  expect(told).toHaveLength(3);
+});
+
+test("a picture that comes late ends only its own request", () => {
+  const { notes, told, report } = setup();
+  const taken = (upload: string) =>
+    notes.report("call", { type: "camera.taken", measured: { upload, shots: 5 } });
+  notes.expect("call", "first");
+  notes.expect("call", "another");
+  taken("first");
+  // She hears of it, and the floor is for how they stand now.
+  expect(told.at(-1)!.mayCue).toBe(false);
+  expect(report(cut)).toBe(true);
+  taken("another");
+  expect(told.at(-1)!.mayCue).toBe(true);
   report(whole, 60_000);
   expect(told).toHaveLength(3);
 });

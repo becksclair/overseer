@@ -3723,34 +3723,21 @@ export function createControlService(options: ControlServiceOptions = {}) {
     { asker, taskId }: { asker: ScreenAsker; taskId: string },
   ) {
     const { sessionId, signal, onLine } = asker;
-    const step = { link: () => photoLink(sessionId), ...(signal && { signal }) };
+    const step = {
+      link: () => photoLink(sessionId),
+      expects: (upload: string) => options.photoFraming?.expect(sessionId, upload),
+      ...(signal && { signal }),
+    };
     const read = <Input>(tool: { inputSchema: z.ZodType<Input> }) => {
       const input = tool.inputSchema.safeParse(args);
       if (!input.success) throw new Refused(z.prettifyError(input.error));
       return input.data;
     };
     try {
-      if (name === usePhoneCameraTool.name) {
-        const input = read(usePhoneCameraTool);
-        const over = options.photoFraming?.expect(sessionId);
-        let isComing = false;
-        try {
-          const state = await usePhoneCamera(input, step);
-          isComing = state.on && input.forPhoto === true;
-          return seenByPhone(state);
-        } finally {
-          if (!isComing) over?.();
-        }
-      }
-      if (name === takePhotoTool.name) {
-        const input = read(takePhotoTool);
-        const over = options.photoFraming?.expect(sessionId);
-        try {
-          return seenByPhone(await takePhoto(input, photoProofs, step));
-        } finally {
-          over?.();
-        }
-      }
+      if (name === usePhoneCameraTool.name)
+        return seenByPhone(await usePhoneCamera(read(usePhoneCameraTool), step));
+      if (name === takePhotoTool.name)
+        return seenByPhone(await takePhoto(read(takePhotoTool), photoProofs, step));
       const input = read(finishPhotoTool);
       const device = deviceOf(input.photo);
       if (!device) throw new Refused("This is no reference to a photo on a phone.");

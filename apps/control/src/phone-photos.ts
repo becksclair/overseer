@@ -146,6 +146,8 @@ type Step = {
   /** The app that can do it now. It can be another connection after a break, or none during one. */
   link: () => PhotoLink | undefined;
   signal?: AbortSignal;
+  /** The voice hears how people stand for this request, until what it returns is called. */
+  expects?: (upload: string) => (() => void) | undefined;
   /** Between two tries while the app opens or connects again. */
   pause?: (signal?: AbortSignal) => Promise<void>;
 };
@@ -191,8 +193,12 @@ async function ask(
         const isSame = link()?.connection === phone.connection;
         if (result.photo && result.photo.status !== "opening") return result.photo;
         // The app that answers now is the one that did not know.
-        if (!result.photo && isSame)
-          throw new NotNow(result.uncertain ? LOST : (result.message ?? "The phone could not."));
+        if (!result.photo && isSame) {
+          if (!result.uncertain) throw new NotNow(result.message ?? "The phone could not.");
+          // Nobody waits for it any more. Left alone, it would go on once Android allows the camera.
+          stop();
+          throw new NotNow(LOST);
+        }
         wasSent ||= result.uncertain === true;
       }
       await pause(signal);
@@ -219,19 +225,22 @@ export async function usePhoneCamera(
   { forPhoto, ...rest }: z.infer<typeof usePhoneCameraTool.inputSchema>,
   step: Step,
 ) {
-  const answer = await ask(
-    {
-      kind: "use_camera",
-      upload: crypto.randomUUID(),
-      ...rest,
-      ...(forPhoto && { setUp: true }),
-    },
-    step,
-  );
-  if (answer.status === "awaiting_tap") return { on: false, why: AWAITING_TAP };
-  if (answer.status !== "camera") throw new NotNow("The phone could not.");
-  const { status: _, ...state } = answer;
-  return state;
+  const upload = crypto.randomUUID();
+  const over = step.expects?.(upload);
+  let isComing = false;
+  try {
+    const answer = await ask(
+      { kind: "use_camera", upload, ...rest, ...(forPhoto && { setUp: true }) },
+      step,
+    );
+    if (answer.status === "awaiting_tap") return { on: false, why: AWAITING_TAP };
+    if (answer.status !== "camera") throw new NotNow("The phone could not.");
+    const { status: _, ...state } = answer;
+    isComing = state.on && forPhoto === true;
+    return state;
+  } finally {
+    if (!isComing) over?.();
+  }
 }
 
 export async function takePhoto(
@@ -242,6 +251,7 @@ export async function takePhoto(
   const device = step.link()?.device;
   if (!device) throw new NotNow("The phone is not connected now.");
   const upload = proofs.expect(device);
+  const over = step.expects?.(upload.id);
   try {
     const { camera: facing, zoom: factor, people } = input;
     const answer = await ask(
@@ -296,6 +306,7 @@ export async function takePhoto(
         throw new NotNow("The phone could not.");
     }
   } finally {
+    over?.();
     upload.over();
   }
 }

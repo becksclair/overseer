@@ -71,7 +71,8 @@ function differs(now: PhotoFraming, then: PhotoFraming) {
 }
 
 type Setup = {
-  asked: object;
+  /** The latest request, by its `upload`. */
+  asked: string;
   isExplained: boolean;
   heard?: string;
   cuedAt: number;
@@ -96,17 +97,18 @@ export class PhotoFramingNotes {
   ) {}
 
   /**
-   * From here on a photo is wanted, until what this returns is called. That does nothing once a newer
-   * request has taken over.
+   * From here on a photo is wanted, until what this returns is called or the photo is taken. Neither
+   * ends anything once a newer request has taken over.
    */
-  expect(sessionId: string): () => void {
-    const asked = {};
+  expect(sessionId: string, asked: string): () => void {
     const setup = this.#setups.get(sessionId);
     if (setup) setup.asked = asked;
     else this.#setups.set(sessionId, { asked, isExplained: false, cuedAt: -Infinity });
-    return () => {
-      if (this.#setups.get(sessionId)?.asked === asked) this.#setups.delete(sessionId);
-    };
+    return () => this.#over(sessionId, asked);
+  }
+
+  #over(sessionId: string, asked: string) {
+    if (this.#setups.get(sessionId)?.asked === asked) this.#setups.delete(sessionId);
   }
 
   report(sessionId: string, { type, measured }: CameraReport) {
@@ -116,10 +118,10 @@ export class PhotoFramingNotes {
     const tell = (text: string, mayCue: boolean) => this.options.note(sessionId, text, mayCue);
     if (type === "camera.countdown") return void tell(texts.countdown(measured.seconds), false);
     if (type === "camera.taken") {
-      tell(texts.taken(measured.shots), true);
-      // People come to look at the screen now, which needs no directions.
-      this.#setups.delete(sessionId);
-      return;
+      // People come to look at the screen now, which needs no directions. Unless they want another one:
+      // then she only hears of it, and goes on with that.
+      tell(texts.taken(measured.shots), setup.asked === measured.upload);
+      return this.#over(sessionId, measured.upload);
     }
 
     const now = (this.options.now ?? Date.now)();

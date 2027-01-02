@@ -6,7 +6,7 @@ import { toolService } from "./control-service-fixture.ts";
 import type { PhoneResult } from "./device-tools.ts";
 import { phoneResult } from "./phone-actions.ts";
 import { phoneFileReference } from "./phone-files.ts";
-import { PhotoProofs, takePhoto, type PhotoLink } from "./phone-photos.ts";
+import { PhotoProofs, takePhoto, usePhoneCamera, type PhotoLink } from "./phone-photos.ts";
 import type { PhotoAction, PhotoAnswer } from "./photo-wire.ts";
 
 const cleanups: Array<() => unknown> = [];
@@ -105,7 +105,21 @@ test("a phone that did not answer on the same connection is not asked again", as
   await expect(takePhoto({}, new PhotoProofs(), { link, pause: noPause })).rejects.toThrow(
     "find_phone_files",
   );
-  expect(sent).toHaveLength(1);
+  expect(sent.map(({ kind }) => kind)).toEqual(["take_photo", "stop_photo"]);
+});
+
+test("a camera that nobody waits for any more does not turn on later", async () => {
+  // As when Android's question about the camera stays open for longer than the daemon waits.
+  const { sent, link } = phone([{ status: "unavailable", uncertain: true }]);
+  await expect(usePhoneCamera({ forPhoto: true }, { link, pause: noPause })).rejects.toThrow();
+  expect(sent.map(({ kind }) => kind)).toEqual(["use_camera", "stop_photo"]);
+
+  // A phone that said no has nothing left to stop.
+  const refuses = phone([photographed({ status: "unavailable", message: "Not allowed." })]);
+  await expect(
+    usePhoneCamera({ forPhoto: true }, { link: refuses.link, pause: noPause }),
+  ).rejects.toThrow("Not allowed.");
+  expect(refuses.sent).toHaveLength(1);
 });
 
 test("an app that never comes on screen is told as that", async () => {
@@ -228,6 +242,7 @@ async function onCall(answer: (action: PhotoAction, send: Upload) => Promise<obj
     tools.invoke(name, args, { toolCallId: crypto.randomUUID() }) as Promise<any>;
   return { ...control, device: device!.deviceId, asked, notes, shown, tell, tools, use };
 }
+const uploadOf = (action: PhotoAction) => ("upload" in action ? action.upload : "");
 type Upload = (id: string, name: string, headers?: Record<string, string>) => Promise<number>;
 
 test("a photo on a call comes back with its small copies, and its final version is shown", async () => {
@@ -295,7 +310,8 @@ test("the voice hears how they stand from the request to the picture, and not af
   await until(() => call.asked.length === 1);
   call.tell("camera.framing", framing);
   call.tell("camera.countdown", { seconds: 3 });
-  call.tell("camera.taken", { shots: 5 });
+  const upload = uploadOf(call.asked[0]!);
+  call.tell("camera.taken", { upload, shots: 5 });
   await until(() => call.notes.length === 3);
   const [first, countdown, taken] = call.notes;
   expect(first!.text).toContain(JSON.stringify(framing));
@@ -343,4 +359,22 @@ test("without a picture to come she hears no more, until another request", async
   await call.use("use_phone_camera", { forPhoto: true });
   call.tell("camera.framing", framing);
   await until(() => call.notes.length === 1);
+});
+
+test("the pictures of one request do not end the directions for the next", async () => {
+  const burst = Promise.withResolvers<object>();
+  const call = await onCall((action) =>
+    action.kind === "take_photo" ? burst.promise : { status: "camera", on: true },
+  );
+  const first = call.use("take_photo", {});
+  await until(() => call.asked.length === 1);
+  const upload = uploadOf(call.asked[0]!);
+  // "And another one!", while the first is still on its way.
+  await call.use("use_phone_camera", { forPhoto: true });
+  call.tell("camera.taken", { upload, shots: 2 });
+  burst.resolve(photos());
+  expect((await first).data.taken).toHaveLength(2);
+  call.tell("camera.framing", framing);
+  await until(() => call.notes.length === 2);
+  expect(call.notes.map(({ mayCue }) => mayCue)).toEqual([false, true]);
 });

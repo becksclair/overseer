@@ -103,6 +103,10 @@ export type PhotoAnswer = z.infer<typeof photoAnswer>;
 export const cameraReport = z.discriminatedUnion("type", [
   z.object({ type: z.literal("camera.framing"), measured: photoFraming }),
   z.object({ type: z.literal("camera.countdown"), measured: z.object({ seconds: part }) }),
-  z.object({ type: z.literal("camera.taken"), measured: z.object({ shots: z.int().positive() }) }),
+  z.object({
+    type: z.literal("camera.taken"),
+    /** `upload` is that of the request that the pictures belong to. */
+    measured: z.object({ upload: z.string(), shots: z.int().positive() }),
+  }),
 ]);
 export type CameraReport = z.infer<typeof cameraReport>;
