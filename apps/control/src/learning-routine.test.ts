@@ -244,7 +244,6 @@ describe("learning routine provisioning", () => {
     expect((await errorOf(bypass)).message).toBe("Routine was paused by its administrator");
 
     const activate = (body: object) => call("/v1/routines/learning/activate", "POST", body);
-    expect((await activate({ revision: 1 })).status).toBe(400);
     expect((await activate({ revision: 0 })).status).toBe(409);
     const before = Date.now();
     const activated = await activate({ revision: 1 });

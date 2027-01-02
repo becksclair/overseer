@@ -313,6 +313,7 @@ export type EphemeralOptions = {
   maxTurns?: number;
   /** Metadata-only hook fired once per run when the first streaming text delta arrives. */
   onFirstTextDelta?: (atPerfMs: number) => void;
+  onTextDelta?: (delta: string) => void;
 };
 
 const CHILD_NOT_ADMITTED = "the child is no longer wanted";
@@ -642,6 +643,7 @@ export class BrainOperatorManager implements OperatorManagerContract {
       {
         toolless: !options.allowTools,
         maxTurns: options.maxTurns ?? this.#options.maxTurns ?? DEFAULT_BRAIN_MAX_TURNS,
+        onTextDelta: options.onTextDelta,
         ...(options.onFirstTextDelta && { onFirstTextDelta: options.onFirstTextDelta }),
       },
       options.admit,
@@ -743,6 +745,7 @@ export class BrainOperatorManager implements OperatorManagerContract {
       | "trustTier"
       | "gracefulTurnWrapUp"
       | "onFirstTextDelta"
+      | "onTextDelta"
       | "workGuidance"
     > = {},
     admit?: () => boolean,
@@ -1187,7 +1190,7 @@ class ApiKeyChildManager {
     childId: string,
     selection: OperatorModelSelection,
     systemPrompt: string,
-    { admit, maxTurns, onFirstTextDelta }: EphemeralOptions = {},
+    { admit, maxTurns, onFirstTextDelta, onTextDelta }: EphemeralOptions = {},
   ): Promise<OperatorContract> {
     if (this.#closed)
       throw new OperatorBackendError(`${this.#route.label} child manager is closed`);
@@ -1200,6 +1203,7 @@ class ApiKeyChildManager {
       admit,
       maxTurns,
       onFirstTextDelta,
+      onTextDelta,
     });
   }
 
@@ -1217,12 +1221,14 @@ class ApiKeyChildManager {
       budget,
       maxTurns,
       onFirstTextDelta,
+      onTextDelta,
     }: {
       admit?: () => boolean;
       transcripts?: BrainTranscripts;
       budget?: SingleRequestBudget;
       maxTurns?: number;
       onFirstTextDelta?: (atPerfMs: number) => void;
+      onTextDelta?: (delta: string) => void;
     },
   ): BrainOperator {
     const { providerId, label } = this.#route;
@@ -1260,6 +1266,7 @@ class ApiKeyChildManager {
         ...(admit && { admit }),
         transcripts,
         ...(this.#onUsage && { onUsage: this.#onUsage }),
+        onTextDelta,
         ...(onFirstTextDelta && { onFirstTextDelta }),
         onClose: (closed) => {
           if (this.#operators.get(closed.target.threadId) === closed) {
@@ -1651,6 +1658,7 @@ type OperatorDeps = {
   isAtRest?: BrainOperatorOptions["isAtRest"];
   /** Metadata-only hook fired once per run on the first streaming assistant text delta. */
   onFirstTextDelta?: (atPerfMs: number) => void;
+  onTextDelta?: (delta: string) => void;
   onClose: (operator: BrainOperator) => void;
 };
 
@@ -3162,6 +3170,8 @@ class BrainOperator implements OperatorContract {
         this.#sawFirstTextDelta = false;
         return;
       case "message_update":
+        if (event.assistantMessageEvent.type === "text_delta")
+          this.#deps.onTextDelta?.(event.assistantMessageEvent.delta);
         if (
           !this.#sawFirstTextDelta &&
           event.assistantMessageEvent.type === "text_delta" &&
