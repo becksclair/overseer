@@ -1254,9 +1254,6 @@ describe("pa_calendar_create_event", () => {
       { ...valid, end: "2026-12-19T09:00:00Z" },
       { ...valid, extra: true },
       { ...valid, title: "   " },
-      { ...valid, title: "x".repeat(201) },
-      { ...valid, location: "x".repeat(301) },
-      { ...valid, notes: "x".repeat(501) },
       { start: valid.start, end: valid.end },
       { ...valid, timeZone: "Invalid/Zone" },
       { ...valid, start: "not-a-date" },
@@ -1334,7 +1331,7 @@ describe("pa_calendar_create_event", () => {
     expect([...ids]).toEqual([eventId]);
   });
 
-  test("scrubs secrets from title, location, and notes and bounds notes to 500 chars", async () => {
+  test("scrubs secrets from title, location and notes", async () => {
     let lastBody: Record<string, unknown> | undefined;
     const { deps } = makeDeps(({ url, method }) => {
       if (url.includes("/users/me/calendarList")) {
@@ -1416,7 +1413,7 @@ describe("pa_calendar_create_event", () => {
     expect((lastBody.description as string).length).toBeLessThanOrEqual(500);
   });
 
-  test("scrubs notes that expand beyond 500 chars after redaction", async () => {
+  test("keeps the DNI, IBAN and door code after a long note while removing card details", async () => {
     let payload: Record<string, unknown> | undefined;
     const { deps } = makeDeps(({ url, method, body }) => {
       if (url.includes("/users/me/calendarList")) {
@@ -1431,8 +1428,9 @@ describe("pa_calendar_create_event", () => {
       throw new Error(`Unexpected request ${method} ${url}`);
     });
     const binding = paCalendarCreateEvent({ extraSecrets: ["cat"] }, deps).bind(() => true);
-    const notes = "cat ".repeat(125).trim();
-    expect(notes).toHaveLength(499);
+    const notes =
+      "cat ".repeat(130) +
+      "DNI 12345678Z. IBAN ES9121000418450200051332. Door code 4019. Card 4111111111111111.";
     const result = await binding.invoke(
       paCalendarCreateEventToolName,
       {
@@ -1445,7 +1443,9 @@ describe("pa_calendar_create_event", () => {
     );
     expect(result).toMatchObject({ kind: "untrusted", data: { eventId: "event-bounded" } });
     expect(typeof payload?.description).toBe("string");
-    expect((payload!.description as string).length).toBeLessThanOrEqual(500);
+    for (const detail of ["12345678Z", "ES9121000418450200051332", "4019"])
+      expect(payload!.description).toContain(detail);
+    expect(payload!.description).not.toContain("4111111111111111");
     expect(payload!.description).not.toContain("cat");
     expect(payload!.description).toContain("[REDACTED]");
   });

@@ -70,6 +70,9 @@ export const DEFAULT_CORE_BRAIN_TOOLS: ReadonlySet<string> = new Set([
   // By its name alone she takes it to be only for what is near.
   "find_nearby_place",
   showInConversation.name,
+  "create_picture",
+  "edit_pictures",
+  "picture_settings",
   // The phone holds a shared screen only for a short time.
   lookAtPhoneScreen.name,
   // Nothing else says that she can use the computer, or run anything on the phone.

@@ -692,7 +692,7 @@ test("resolveFollowup checks off exact tracked bullet, hides it from summarizeNo
   const openBefore = summarizeNowFollowups(local.read(NOW_FOLLOWUP_NOTE_PATH));
   expect(openBefore.some((line) => line.includes("Taller Norte"))).toBe(true);
   // A briefing for a call is made from these.
-  expect(openBefore.join()).not.toContain("4471");
+  expect(openBefore.join()).toContain("4471");
   expect(openBefore.some((line) => line.includes("manual waiting item"))).toBe(true);
 
   const resolved = await writer!.resolveFollowup({

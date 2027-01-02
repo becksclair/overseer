@@ -23,6 +23,8 @@ import {
   PluginsPanel,
   StandingInstructionsPanel,
   type StandingInstructionsApi,
+  PicturesPanel,
+  type PicturesApi,
   WorkerProfilesPanel,
   type WorkerProfilesApi,
   UsagePanel,
@@ -59,6 +61,8 @@ type PluginsNativeBridge = {
   changeStandingInstruction(
     options: import("@overseer/protocol").StandingInstructionChange,
   ): Promise<unknown>;
+  getPictures(): Promise<unknown>;
+  putPictures(options: import("@overseer/protocol").PictureChange): Promise<unknown>;
   getWorkerProfiles(): Promise<unknown>;
   putWorkerProfiles(options: import("@overseer/protocol").WorkerProfileSettings): Promise<unknown>;
   getUsage(options?: { month?: string } | { sessionId: string; callId: string }): Promise<unknown>;
@@ -76,6 +80,7 @@ function readActivePanel(): Panel | undefined {
     value === "history" ||
     value === "plugins" ||
     value === "standing" ||
+    value === "pictures" ||
     value === "workers" ||
     value === "usage"
     ? value
@@ -218,6 +223,11 @@ const workersApi: WorkerProfilesApi = {
   save: (settings) => NativePlugins.putWorkerProfiles(settings),
 };
 
+const picturesApi: PicturesApi = {
+  read: () => NativePlugins.getPictures(),
+  save: (settings) => NativePlugins.putPictures(settings),
+};
+
 function AndroidShell() {
   const current = useCurrentPanel();
   return (
@@ -244,6 +254,11 @@ function AndroidShell() {
           />,
           document.querySelector("#app") ?? document.body,
         )}
+      {current === "pictures" &&
+        createPortal(
+          <PicturesPanel api={picturesApi} className="panel" onBack={() => setPanel("settings")} />,
+          document.querySelector("#app") ?? document.body,
+        )}
     </>
   );
 }
@@ -258,6 +273,7 @@ document.addEventListener("click", (event) => {
   if (target.closest("[data-close-panel]")) setPanel();
   else if (target.closest("[data-open-plugins]")) setPanel("plugins");
   else if (target.closest("[data-open-standing]")) setPanel("standing");
+  else if (target.closest("[data-open-pictures]")) setPanel("pictures");
   else if (target.closest("[data-open-workers]")) setPanel("workers");
   else if (target.closest("[data-open-history]")) setPanel("history");
   else if (target.closest("[data-open-usage]")) setPanel("usage");

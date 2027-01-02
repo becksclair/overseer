@@ -95,12 +95,12 @@ final class WearDictation {
         return false;
     }
 
-    /** The command of a message typed in the phone app. */
+    /** Older daemons ignore the origin on the envelope but reject unknown payload fields. */
     static JSONObject command(String id, JSONObject leg, int epoch, String text) throws JSONException {
         return new JSONObject().put("protocolVersion", 1).put("type", "TaskSteer")
             .put("sessionId", leg.getString("sessionId")).put("provider", leg.getString("provider"))
             .put("connectionEpoch", epoch).put("eventId", "android:" + id).put("commandId", id).put("taskId", id)
-            .put("source", "android").put("ingestionPolicy", "eligible")
+            .put("source", "android").put("ingestionPolicy", "eligible").put("watchDictation", true)
             .put("createdAt", Instant.now().truncatedTo(ChronoUnit.MILLIS).toString())
             .put("payload", new JSONObject().put("instruction", text));
     }

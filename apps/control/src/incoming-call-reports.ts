@@ -25,6 +25,7 @@ import {
   callerMessageTurnId,
   lastRequest,
   legSources,
+  numberForReport,
   quoted,
   toldSources,
 } from "./caller-messages.ts";
@@ -168,7 +169,7 @@ export function eventsOfCall(ledger: Ledger, sessionId: string, voiceCall: strin
 const TEXTS = {
   en: {
     lead: (number: string | null, at: string) =>
-      `Somebody called ${number ? `from ${number}` : "without showing a number"}. It was ${at}. Nobody checked who it was.`,
+      `Somebody called ${number ? `from ${number}` : "without showing a number"}. It was ${at}.`,
     nothingSaid: "None of their words were recorded.",
     unspoken: (reason: string) =>
       `Your assistant picked up but could not speak, so they heard nothing and the call was ended. ${reason} You may want to ring back.`,
@@ -180,21 +181,16 @@ const TEXTS = {
     assistant: "Assistant",
     found: "What was done for the call, which nobody on it was told:",
     atWork: "I am still working on something from this call and will tell you what comes of it.",
-    due: "You are still waiting for an answer from this number. The inbox says which. This call has not settled it.",
     errand: (venue: string, goal: string) =>
       `The number belongs to ${venue}, and an answer from there is still due. This call has not settled it. You wanted: “${goal}”`,
-    savedDue:
-      "An appointment was saved to your calendar on this call, but it is not clear what the call was about. The inbox says what it was saved for.",
     saved: (venue: string, goal: string) =>
       `An appointment was saved to your calendar on this call for ${venue}, but it is not clear that the call was about that, so please check it. An answer from there is still due. You wanted: “${goal}”`,
-    unconfirmedDue:
-      "On this call I tried to save an appointment to your calendar, but the calendar has not confirmed it, so please check whether it is there. The inbox says what it was for.",
     unconfirmed: (venue: string, goal: string) =>
       `On this call I tried to save an appointment to your calendar for ${venue}, but the calendar has not confirmed it, so please check whether it is there. An answer from there is still due. You wanted: “${goal}”`,
   },
   "es-ES": {
     lead: (number: string | null, at: string) =>
-      `Ha llamado alguien ${number ? `desde el ${number}` : "sin mostrar el número"}. Fue el ${at}. Nadie ha comprobado quién era.`,
+      `Ha llamado alguien ${number ? `desde el ${number}` : "sin mostrar el número"}. Fue el ${at}.`,
     nothingSaid: "No se ha registrado nada de lo que dijo.",
     unspoken: (reason: string) =>
       `Tu asistente contestó, pero no podía hablar, así que quien llamó no oyó nada y la llamada se cortó. ${reason} Quizá quieras devolverle la llamada.`,
@@ -206,21 +202,16 @@ const TEXTS = {
     assistant: "Asistente",
     found: "Lo que se hizo para la llamada, que a nadie se le dijo en ella:",
     atWork: "Sigo ocupándome de algo de esta llamada y te diré en qué queda.",
-    due: "Sigues esperando una respuesta de este número. En la bandeja pone cuál. Esta llamada no lo ha cerrado.",
     errand: (venue: string, goal: string) =>
       `El número es de ${venue}, y sigue pendiente su respuesta. Esta llamada no lo ha cerrado. Querías: «${goal}»`,
-    savedDue:
-      "En esta llamada se guardó una cita en tu calendario, pero no está claro de qué era la llamada. En la bandeja pone para qué se guardó.",
     saved: (venue: string, goal: string) =>
       `En esta llamada se guardó una cita en tu calendario para ${venue}, pero no está claro que la llamada fuera de eso, así que compruébala. Sigue pendiente su respuesta. Querías: «${goal}»`,
-    unconfirmedDue:
-      "En esta llamada intenté guardar una cita en tu calendario, pero el calendario no lo ha confirmado, así que comprueba si está. En la bandeja pone para qué era.",
     unconfirmed: (venue: string, goal: string) =>
       `En esta llamada intenté guardar una cita en tu calendario para ${venue}, pero el calendario no lo ha confirmado, así que comprueba si está. Sigue pendiente su respuesta. Querías: «${goal}»`,
   },
   "it-IT": {
     lead: (number: string | null, at: string) =>
-      `Ha chiamato qualcuno ${number ? `dal numero ${number}` : "con il numero nascosto"}. Quando: ${at}. Nessuno ha verificato chi fosse.`,
+      `Ha chiamato qualcuno ${number ? `dal numero ${number}` : "con il numero nascosto"}. Quando: ${at}.`,
     nothingSaid: "Non è rimasta traccia di quello che ha detto.",
     unspoken: (reason: string) =>
       `La tua assistente ha risposto ma non poteva parlare, quindi dall’altra parte non hanno sentito niente e la linea è caduta. ${reason} Potresti voler richiamare.`,
@@ -232,15 +223,10 @@ const TEXTS = {
     assistant: "Assistente",
     found: "Cosa è stato fatto per la chiamata senza dirlo al telefono:",
     atWork: "Sto ancora seguendo una cosa di questa telefonata. Ti farò sapere come va a finire.",
-    due: "Aspetti ancora una risposta da questo numero. Nei messaggi trovi i dettagli. Questa chiamata non ha risolto la questione.",
     errand: (venue: string, goal: string) =>
       `È il numero di ${venue}. Aspetti ancora una risposta e questa chiamata non ha risolto la questione. Chiedevi: «${goal}»`,
-    savedDue:
-      "Durante la telefonata è stato salvato un appuntamento nel tuo calendario, ma non è chiaro di cosa si parlasse. Nei messaggi trovi il motivo dell’appuntamento.",
     saved: (venue: string, goal: string) =>
       `Durante la telefonata è stato salvato un appuntamento nel tuo calendario per ${venue}. Non è chiaro se si parlasse di questo, quindi controlla. Aspetti ancora una risposta. Chiedevi: «${goal}»`,
-    unconfirmedDue:
-      "Durante la telefonata ho provato a salvare un appuntamento nel tuo calendario. Non è arrivata conferma, quindi controlla se c’è. Nei messaggi trovi il motivo dell’appuntamento.",
     unconfirmed: (venue: string, goal: string) =>
       `Durante la telefonata ho provato a salvare un appuntamento nel tuo calendario per ${venue}. Non è arrivata conferma, quindi controlla se c’è. Aspetti ancora una risposta. Chiedevi: «${goal}»`,
   },
@@ -551,11 +537,12 @@ export class IncomingCallReports {
       ),
       ...due.map(({ venueName, goal }) => text.errand(venueName, goal)),
     ];
+    const from = numberForReport(this.#database, number);
     this.#save({
       call,
       locale,
-      title: CALL_NAMES[locale].from(number),
-      lead: text.lead(number, at),
+      title: CALL_NAMES[locale].from(from),
+      lead: text.lead(from, at),
       outcome: isUnspoken
         ? text.unspoken(voiceReason(trouble, locale))
         : isLocked
@@ -566,11 +553,6 @@ export class IncomingCallReports {
       found: work && !isRead ? [text.found, quoted(work.text)].join("\n\n") : undefined,
       appointments: saves,
       errands,
-      dues: [
-        ...(saved.some(({ isConfirmed }) => isConfirmed) ? [text.savedDue] : []),
-        ...(saved.some(({ isConfirmed }) => !isConfirmed) ? [text.unconfirmedDue] : []),
-        ...(due.length ? [text.due] : []),
-      ],
       transcript,
       done,
       // The owner waits for a call from the number of an open errand, whatever came of it.
@@ -595,7 +577,6 @@ export class IncomingCallReports {
     found,
     appointments,
     errands,
-    dues,
     transcript,
     done,
     isQuiet,
@@ -613,13 +594,7 @@ export class IncomingCallReports {
     /** What became of those that she asked to save. */
     appointments: readonly string[];
     done: IncomingCallWork;
-    /**
-     * What the owner has asked for goes to the inbox alone. The conversation is also on the phone
-     * that carries the line.
-     */
     errands: readonly string[];
-    /** That there is something of the kind, for the chat. */
-    dues: readonly string[];
     transcript: ReturnType<typeof buildScrubbedTranscriptEntries>;
     /** It is theirs to read, but no device alerts them and she does not bring it up. */
     isQuiet: boolean;
@@ -661,7 +636,7 @@ export class IncomingCallReports {
           type: "AssistantTurnFinal",
           payload: {
             turnId,
-            text: [lead, ...body, ...dues].join("\n\n"),
+            text: [lead, ...body, ...errands].join("\n\n"),
             displayed: true,
           },
         });

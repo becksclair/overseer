@@ -488,6 +488,34 @@ async function handLocal(
   };
 }
 
+export const handOverFailure = (named: string, error: unknown) =>
+  `"${named}" could not be handed over. ${explain(error)}`;
+
+/** Reads the original bytes without the plugin transport's base64 encoding. */
+export async function readOriginal(
+  named: string,
+  closed: ClosedPlacesOptions,
+  signal?: AbortSignal,
+  readUpload?: ReadUpload,
+  readPhoneFile?: ReadPhoneFile,
+  left = Number.MAX_SAFE_INTEGER,
+) {
+  const upload = named.startsWith(SCHEME) && named.slice(SCHEME.length);
+  // A phone has its own time to wake up and send.
+  const onPhone = await readPhoneFile?.(named, signal);
+  if (onPhone) assertSize(onPhone.bytes.length, left);
+  const result =
+    onPhone ??
+    (await withinLimit(READ_MS, signal, (stop) =>
+      upload
+        ? handUpload(upload, left, readUpload)
+        : /^https?:\/\//iu.test(named)
+          ? handLink(named, left, stop)
+          : handLocal(named, left, stop, closed),
+    ));
+  return { ...result, upload };
+}
+
 /**
  * Reads the files Kate names for a plugin worker, or says why one cannot be handed over. `isForNow`:
  * it can work later, such as once a phone is on again.
@@ -503,19 +531,14 @@ export async function handFiles(
   let left = MAX_FILE_BYTES;
   for (const [index, named] of requested.entries()) {
     try {
-      const upload = named.startsWith(SCHEME) && named.slice(SCHEME.length);
-      // A phone has its own time to wake up and send.
-      const onPhone = await readPhoneFile?.(named, signal);
-      if (onPhone) assertSize(onPhone.bytes.length, left);
-      const { bytes, ...file } =
-        onPhone ??
-        (await withinLimit(READ_MS, signal, (stop) =>
-          upload
-            ? handUpload(upload, left, readUpload)
-            : /^https?:\/\//iu.test(named)
-              ? handLink(named, left, stop)
-              : handLocal(named, left, stop, closed),
-        ));
+      const { upload, bytes, ...file } = await readOriginal(
+        named,
+        closed,
+        signal,
+        readUpload,
+        readPhoneFile,
+        left,
+      );
       files.push({
         ref: upload ? named : `${SCHEME}${index + 1}`,
         from: named,
@@ -525,7 +548,7 @@ export async function handFiles(
       });
       left -= bytes.length;
     } catch (error) {
-      const refused = `"${named}" could not be handed over. ${explain(error)}`;
+      const refused = handOverFailure(named, error);
       return { refused, ...(error instanceof NotNow && { isForNow: true }) };
     }
   }

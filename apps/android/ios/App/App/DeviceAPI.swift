@@ -180,6 +180,9 @@ enum DeviceAPI {
     case "getWorkerProfiles", "putWorkerProfiles":
       path = "/v1/settings/worker-profiles"
       if call.methodName == "putWorkerProfiles" { method = "PUT" }
+    case "getPictures", "putPictures":
+      path = "/v1/settings/pictures"
+      if call.methodName == "putPictures" { method = "PUT" }
     case "getPhoneLineSettings", "putPhoneLineSettings":
       path = "/v1/settings/phone-line"
       if call.methodName == "putPhoneLineSettings" { method = "PUT" }

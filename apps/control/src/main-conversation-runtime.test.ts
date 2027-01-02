@@ -27,6 +27,7 @@ import {
   FakeOperator,
   Inbox,
   managerFor,
+  localCallFixture,
   openAiCall,
   operatorFinish,
   operatorReply,
@@ -37,7 +38,7 @@ import { recordTaskSources } from "./conversation-archive.ts";
 import { linkWork } from "./main-conversation.ts";
 import { readBtwContextSnapshot } from "./btw-mode.ts";
 import { readSharedMessages } from "./conversation-history.ts";
-import { recordedSources, recordSources } from "./source-labels.ts";
+import { markOutsideRecaps, recordedSources, recordSources } from "./source-labels.ts";
 import { readArchivedText, writeArchive } from "./conversation-archive.ts";
 import type { WorkGraphSnapshot } from "./work-graph.ts";
 
@@ -424,6 +425,74 @@ test("the title of another call is never told again once that session takes it b
   expect(JSON.stringify(later)).not.toMatch(/beekeeping|Climbing/u);
   expect(JSON.stringify(later)).not.toContain(old.pointerId);
 });
+
+test.each(["moved", "switched off"] as const)(
+  "A resumed call replaces earlier device facts when location has %s",
+  async (change) => {
+    const local = await localCallFixture(
+      { liveForksEnabled: true, backgroundChecksEnabled: false },
+      "brain",
+    );
+    try {
+      const started = await local.begin();
+      await started.located();
+      expect((await started.signal("POST")).ok).toBeTrue();
+      expect(local.gateway.created[0]!.persona.effectiveLiveInstructions).toContain("Test Borough");
+      await local.runtime.recordVoiceTurn({
+        ...call,
+        role: "user",
+        text: "How far to the garden?",
+        startMs: 1000,
+        sources: [],
+      });
+      await local.runtime.recordVoiceTurn({
+        ...call,
+        role: "assistant",
+        text: "Ten minutes on foot.",
+        startMs: 1500,
+        sources: [{ kind: "location" }],
+      });
+      await started.signal("DELETE");
+      const { onStored } = local.gateway.created.at(-1) as { onStored?: (id: string) => void };
+      onStored?.(local.gateway.providerSessionId);
+      expect(
+        local.ledger.database.query("SELECT provider_id FROM live_fork_checkpoints").all(),
+      ).toHaveLength(1);
+      markOutsideRecaps(local.ledger.database);
+      expect(local.ledger.contextPointers.getLatestCompletedEpisode("voice-1")).toMatchObject({
+        forkable: true,
+        sources: [{ kind: "location" }],
+      });
+      const next = await local.begin("resume");
+      const observedAt = new Date().toISOString();
+      if (change === "switched off") await next.sharing(false);
+      else
+        await next.reply({
+          status: "local_context",
+          locality: "Other Borough",
+          observedAt,
+          motion: { activity: "cycling", since: observedAt, observedAt },
+        });
+      expect((await next.signal("POST")).ok).toBeTrue();
+      const { current } = local.gateway.created.at(-1) as {
+        current?: () => LiveCallStart | undefined;
+      };
+      const briefing = current?.()?.briefing;
+      expect(briefing).toContain("Anything missing is unknown");
+      expect(briefing).not.toContain("Test Borough");
+      if (change === "moved") {
+        expect(briefing).toContain("Other Borough");
+        expect(briefing).toContain("cycling");
+      } else expect(briefing).not.toContain("Approximate locality");
+      expect(local.gateway.created.at(-1)).toMatchObject({
+        forkFrom: { providerSessionId: local.gateway.providerSessionId },
+      });
+      await next.signal("DELETE");
+    } finally {
+      await local.close();
+    }
+  },
+);
 
 test("a call that heard of another session, or had a Reset, is no start for a later one", async () => {
   const checkpoints = async (type: "start" | "resume", during = () => {}) => {
@@ -1602,7 +1671,7 @@ test("a recap that is taken back while a fork is made does not reach it", async 
   const { current } = realtime.created.at(-1) as { current?: () => LiveCallStart | undefined };
   const before = current!()!;
   expect(before.briefing).toContain("beekeeping");
-  expect(before.effectiveLiveInstructions).toContain(before.briefing);
+  expect(before.effectiveLiveInstructions).toContain("beekeeping");
   reset(ledger, "monday");
   const after = current!()!;
   expect(JSON.stringify(after)).not.toContain("beekeeping");
