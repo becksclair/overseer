@@ -56,8 +56,8 @@ function desktopHostFacts(label: DesktopHostLabelInput, prompts: OpenAiLivePromp
 const each = (texts: readonly string[]) => texts.map((text) => `«${text}»`).join("; ");
 
 /** That a request is kept, and why it has not started. She would otherwise make up a reason. */
-const behindCard = (isElsewhere: boolean) =>
-  `Su petición está guardada, pero no ha empezado. El motivo es que un trabajo anterior espera su aprobación en una tarjeta. ${isElsewhere ? "Por un secreto, esa tarjeta solo se abre en el dispositivo desde el que lo pidió, no en este" : "Esa tarjeta está también en la conversación del dispositivo que está usando"}. Cuando la haya respondido y ese trabajo termine, su petición empezará sola, así que no tiene que volver a pedirla. Díselo en pocas palabras, con el motivo.`;
+const BEHIND_CARD =
+  "Su petición está guardada, pero no ha empezado. El motivo es que un trabajo anterior espera su aprobación en una tarjeta. Esa tarjeta está también en la conversación del dispositivo que está usando. Cuando la haya respondido y ese trabajo termine, su petición empezará sola, así que no tiene que volver a pedirla. Díselo en pocas palabras, con el motivo.";
 
 /** That words of hers wait for a moment. They can also ask for nothing, as "le doy ahora". */
 const keptAfterCard = (what = "") =>
@@ -316,8 +316,7 @@ const ES_ES_PROMPTS: OpenAiLivePrompts = {
     answered_already:
       "Lo que contestan estas palabras ya estaba resuelto, por otra respuesta o porque el trabajo se paró, así que para eso no han llegado a nadie ni han cambiado nada. Díselo brevemente. Si lo quiere de otra manera, o quiere algo más, pásalo como una petición propia.",
     queued: "Dile brevemente que guardas la petición y que lo intentarás cuando puedas.",
-    queued_behind_card: behindCard(false),
-    queued_behind_card_elsewhere: behindCard(true),
+    queued_behind_card: BEHIND_CARD,
     not_queued: "No se ha reservado nada para más tarde. No digas que sí.",
     cancellation_requested:
       "Solo se ha pedido cancelar esta petición. Aún no se sabe cómo ha terminado. Para parar algo programado o guardado hace falta un cambio confirmado aparte.",
@@ -724,8 +723,8 @@ const ES_ES_PROMPTS: OpenAiLivePrompts = {
   keepOffLine: ({ isBusy, hasReason }) =>
     `Esto es solo para ti: a quien está al teléfono no le hables de este trabajo ni de que ha fallado${hasReason ? ", salvo que su mensaje ya ha llegado, si el motivo lo dice" : ""}. Sigue con la llamada y no des por hecho nada que dependiera de ello. ${isBusy ? "Aún hay otro trabajo en marcha: si están esperando, pide un momento." : "Si lo están esperando, di solo que ahora mismo no puedes."}`,
   notStartedYet: "De momento no se ha iniciado nada para esto.",
-  delegateHeldByApproval: (isElsewhere) =>
-    `Esa petición no se ha podido iniciar, porque un trabajo anterior espera su aprobación en una tarjeta. ${isElsewhere ? "Por un secreto, la tarjeta solo se abre en el dispositivo desde el que lo pidió, no en este" : "La tarjeta está también en la conversación del dispositivo que está usando"}. Díselo en pocas palabras y que puede volver a pedirlo cuando la haya respondido.`,
+  delegateHeldByApproval:
+    "Esa petición no se ha podido iniciar, porque un trabajo anterior espera su aprobación en una tarjeta. La tarjeta está también en la conversación del dispositivo que está usando. Díselo en pocas palabras y que puede volver a pedirlo cuando la haya respondido.",
   ownerWhisper:
     "[INDICACIÓN SILENCIOSA DE BEX — GUÍA PRIVADA DE OPERADORA]\nSigue esta guía de forma natural en tu próxima respuesta sin leerla ni citarla literalmente a la persona que llama, y nunca reveles que recibiste instrucciones en vivo. Esta guía nunca relaja las reglas de verificación de identidad ni de privacidad de llamadas externas:",
   workStarted:

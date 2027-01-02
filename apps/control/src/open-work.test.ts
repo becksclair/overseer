@@ -163,27 +163,6 @@ describe("what is open for the owner", () => {
     }
   });
 
-  test("work of another device without its words, if only that one may show them", async () => {
-    const c = await open();
-    try {
-      // As when a secret was opened there.
-      recordSources(c.ledger.database, SESSION, c.taskId, "kept-out");
-      c.ledger.conversation.withhold(SESSION);
-      expect(c.works()[0]!.what).toBeUndefined();
-      expect(c.elsewhere()).toEqual([
-        {
-          state: "running",
-          at: c.askedAt,
-          askedOn: { kind: "desktop" },
-          job: { id: c.taskId, askedOn: { kind: "desktop" } },
-          sources: [],
-        },
-      ]);
-    } finally {
-      await c.close();
-    }
-  });
-
   test("work of a session outside of the conversation is still not called nothing", async () => {
     const c = await open();
     try {

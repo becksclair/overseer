@@ -7,6 +7,7 @@ import { developmentCollective } from "./brain-driver-fixture.ts";
 import { brainThreadId } from "./brain-transcript-store.ts";
 import { configureHindsight, startLedgerCapture } from "./hindsight-daemon.ts";
 import { HindsightSpeech } from "./hindsight-live.ts";
+import { lookUp } from "./conversation-fixture.ts";
 import { HindsightReceipts } from "./hindsight-receipts.ts";
 import { Ledger } from "./ledger.ts";
 import {
@@ -17,8 +18,7 @@ import {
   reset,
   startSession,
 } from "./main-conversation-fixture.ts";
-import { OP_RESOLVE_SECRET_TOOL_NAME } from "./onepassword-secrets.ts";
-import { isWithheldFromMemory } from "./private-memory.ts";
+import { forgetLookedUp, keepLookedUpOut } from "./looked-up-passwords.ts";
 
 const PHONE_LINE = "phone-line-00000000-0000-4000-8000-000000000000";
 
@@ -58,18 +58,6 @@ const typed = (sessionId: string, text: string) =>
     capture: { role: "user", text, sources: [] },
   });
 
-/** Her request for a secret, which is stored before the tool runs. */
-const askForSecret = (sessionId: string) =>
-  ledger.brainTranscripts.transcripts.commit(brainThreadId(sessionId, generation(sessionId)), {
-    kind: "message",
-    payload: JSON.stringify({
-      message: {
-        role: "assistant",
-        content: [{ type: "toolCall", id: "call-1", name: OP_RESOLVE_SECRET_TOOL_NAME }],
-      },
-    }),
-  });
-
 /** The owner says something on a call that is over. */
 function spoken(memory: ReturnType<typeof configure>, sessionId: string, text: string) {
   const eventId = `voice:call-${sessionId}:user:${++turns}`;
@@ -102,6 +90,7 @@ beforeEach(() => {
   errors = [];
 });
 afterEach(async () => {
+  forgetLookedUp();
   await stop?.();
   stop = undefined;
   ledger.close();
@@ -109,35 +98,46 @@ afterEach(async () => {
 });
 
 test("turns that wait over a restart are sent or dropped by what the ledger records", async () => {
-  startSession(ledger, "secret");
+  startSession(ledger, "password");
   startSession(ledger, "deleting");
   startSession(ledger, "public", { persona: "kate-public" });
   startSession(ledger, "open");
   startSession(ledger, "marta", { persona: "marta" });
   startSession(ledger, PHONE_LINE, { persona: "marta-public", phoneCall: true });
   const memory = configure();
-  for (const id of ["secret", "deleting", "public", "open", "marta", PHONE_LINE])
+  for (const id of ["password", "deleting", "public", "open", "marta", PHONE_LINE])
     typed(id, `Typed in ${id}`);
-  for (const id of ["secret", "deleting", "public", "open", PHONE_LINE])
+  for (const id of ["password", "deleting", "public", "open", PHONE_LINE])
     spoken(memory, id, `Said in ${id}`);
   await memory.close();
-  ledger.conversation.withhold("secret");
+  // As an earlier version did after a lookup.
+  lookUp(ledger, "password", { value: "Tangerine-42" });
+  ledger.conversation.withhold("password");
+  typed("password", "Is it still Tangerine-42? Then book the table for nine");
   beginDeletion(ledger, "open", "deleting");
-  for (const id of ["secret", "public", "open"]) expect(waiting(id)).toEqual({ live: 1, brain: 1 });
+  for (const id of ["public", "open"]) expect(waiting(id)).toEqual({ live: 1, brain: 1 });
 
   restart();
   await until(
     () =>
-      sent().includes("Said in open") &&
-      ["secret", "public"].every((id) => waiting(id).live === 0) &&
-      ["secret", "deleting", "public", "open", "marta", PHONE_LINE].every(
+      ["Said in open", "Said in password"].every((text) => sent().includes(text)) &&
+      waiting("public").live === 0 &&
+      ["password", "deleting", "public", "open", "marta", PHONE_LINE].every(
         (id) => waiting(id).brain === 0,
       ),
   );
   await stop?.();
   stop = undefined;
   expect(sent()).toEqual(
-    ["Said in open", "Typed in marta", "Typed in open", `Typed in ${PHONE_LINE}`].toSorted(),
+    [
+      "Is it still [password]? Then book the table for nine",
+      "Said in open",
+      "Said in password",
+      "Typed in marta",
+      "Typed in open",
+      "Typed in password",
+      `Typed in ${PHONE_LINE}`,
+    ].toSorted(),
   );
   expect(errors).toEqual([]);
 });
@@ -171,49 +171,20 @@ test("a turn that does not name its request is only saved where no task was excl
   expect(errors).toEqual([]);
 });
 
-test("a conversation that leaves memory while the service is away loses what waits, until Reset", async () => {
-  startSession(ledger, "secret");
-  bank.offline = true;
+test("after a password was looked up, all but the password is remembered", async () => {
+  startSession(ledger, "mac");
   const memory = configure();
   stop = startLedgerCapture(ledger, memory, fail);
-  typed("secret", "Typed before");
-  spoken(memory, "secret", "Said before");
-  ledger.conversation.withhold("secret");
-  bank.offline = false;
-  typed("secret", "Typed after");
-  await until(() => waiting("secret").brain === 0);
-  spoken(memory, "secret", "Said after");
-  await until(() => waiting("secret").live === 0);
-  expect(sent()).toEqual([]);
-
-  reset(ledger, "secret");
-  typed("secret", "A fresh start");
-  await until(() => bank.records.length === 1);
-  await stop();
-  restart();
-  await stop?.();
-  stop = undefined;
-  expect(sent()).toEqual(["A fresh start"]);
+  typed("mac", "What is my Netflix password?");
+  lookUp(ledger, "mac", { value: "Tangerine-42" });
+  keepLookedUpOut({ reference: "op://Agents/Netflix/password", value: "Tangerine-42" });
+  typed("mac", "Tangerine-42 works. My sister comes on Friday");
+  spoken(memory, "mac", "Book the table for nine");
+  await until(() => bank.records.length === 3);
+  expect(sent()).toEqual([
+    "Book the table for nine",
+    "What is my Netflix password?",
+    "[password] works. My sister comes on Friday",
+  ]);
   expect(errors).toEqual([]);
-});
-
-test("a session outside the main conversation is withheld by its own request for a secret", () => {
-  startSession(ledger, "public", { persona: "kate-public" });
-  startSession(ledger, PHONE_LINE, { phoneCall: true });
-  startSession(ledger, "leg");
-  for (const id of ["public", PHONE_LINE]) {
-    typed(id, `The words ${OP_RESOLVE_SECRET_TOOL_NAME} alone`);
-    expect(isWithheldFromMemory(ledger, scopeOf(id))).toBe(false);
-    askForSecret(id);
-    expect(isWithheldFromMemory(ledger, scopeOf(id))).toBe(true);
-  }
-
-  askForSecret("leg");
-  ledger.conversation.withhold("leg");
-  const withheld = scopeOf("leg");
-  expect(isWithheldFromMemory(ledger, withheld)).toBe(true);
-  reset(ledger, "leg");
-  // Work that began before the Reset may still ask about its own part of the conversation.
-  expect(isWithheldFromMemory(ledger, withheld)).toBe(true);
-  expect(isWithheldFromMemory(ledger, scopeOf("leg"))).toBe(false);
 });

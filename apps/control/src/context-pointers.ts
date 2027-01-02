@@ -13,6 +13,7 @@ import { currentThread } from "./operator-lanes.ts";
 import { CALL_EPISODE_MAX_SUMMARY_CHARS, formatRelativeAge } from "./call-episodes.ts";
 import { endedSince, recappedCall, type EndedWork } from "./ended-work.ts";
 import { recordLegReads } from "./leg-reads.ts";
+import { withoutPasswords } from "./looked-up-passwords.ts";
 import {
   hasLegs,
   isPrivatePointer,
@@ -106,9 +107,9 @@ const TOKEN_SECRET_RE =
 const FENCE_TAG_RE =
   /<\/?(?:untrusted_data_[0-9a-f]{8,64}|untrusted_pointer_[0-9a-f]{8,64})[^>]*>/gi;
 
-/** Leaves out keys and tokens, and nothing else. The layout stays. */
+/** Leaves out keys, tokens and looked-up passwords, and nothing else. The layout stays. */
 export const withoutTokens = (text: string) =>
-  text
+  withoutPasswords(text)
     .replaceAll(REDACTED_PASSPHRASE_MARKER, REDACTED_PLACEHOLDER)
     .replaceAll(TOKEN_SECRET_RE, REDACTED_PLACEHOLDER);
 
@@ -876,7 +877,7 @@ export function scrubPointerText(
     preserveNewlines?: boolean;
   } = {},
 ): string {
-  let text = value;
+  let text = withoutPasswords(value);
   text = text.replaceAll(REDACTED_PASSPHRASE_MARKER, REDACTED_PLACEHOLDER);
   text = scrubPersonalData(text, {
     extraSecrets: options.extraSecrets,

@@ -322,12 +322,11 @@ describe("a worker that finishes while the owner is away", () => {
     expect(store.told(id)[0]?.text).toContain("Q77K23");
   });
 
-  test("a withheld message and its request stay off another device's inbox", async () => {
+  test("her message reaches another device's inbox, also if her thread holds something kept out", async () => {
     const { work, desk, finish, leaves, posts, open } = await asked();
     const secret = task("mac", desk.socket.epoch, "secret", "Remember my marzipan submarine");
     desk.socket.send({ ...secret, ingestionPolicy: "exclude" });
     await until(() => work.state("secret") === "completed");
-    work.ledger.conversation.withhold("mac");
     await leaves();
     work.follow([writes("The bakery opens at nine, marzipan submarine.")]);
     finish();
@@ -356,7 +355,7 @@ describe("a worker that finishes while the owner is away", () => {
     const found = () => pocket.socket.messages.find((m) => m.requestId === "probe");
     await until(() => !!found());
     expect(found()!.ok).toBe(true);
-    expect(JSON.stringify(found())).not.toContain("marzipan submarine");
+    expect(JSON.stringify(found())).toContain("marzipan submarine");
   });
 
   test("is known on their other devices if her thread holds something private, and stays out of memory", async () => {

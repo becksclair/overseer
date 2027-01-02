@@ -46,7 +46,8 @@ import {
   NODE_REPL_RESET_TOOL_NAME,
 } from "./node-repl-worker.ts";
 import { obsidianFindNotesToolName, obsidianReadNoteToolName } from "./obsidian-read.ts";
-import { OP_LIST_ITEMS_TOOL_NAME, OP_RESOLVE_SECRET_TOOL_NAME } from "./onepassword-secrets.ts";
+import { OP_RESOLVE_SECRET_TOOL_NAME } from "./looked-up-passwords.ts";
+import { OP_LIST_ITEMS_TOOL_NAME } from "./onepassword-secrets.ts";
 import { readOpenMattersToolName } from "./open-matters.ts";
 import {
   decidePhoneErrandToolName,

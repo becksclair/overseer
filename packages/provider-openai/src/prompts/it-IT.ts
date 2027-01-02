@@ -59,8 +59,8 @@ const desktopHostLabels: OpenAiLivePrompts["desktopHostLabels"] = {
 };
 
 /** That a request is kept, and why it has not started. She would otherwise make up a reason. */
-const behindCard = (isElsewhere: boolean) =>
-  `La sua richiesta è al sicuro, ma non è ancora partita. Il motivo è che un lavoro di prima aspetta la sua approvazione su una scheda. ${isElsewhere ? "C’è di mezzo un segreto, quindi quella scheda si apre solo sul dispositivo da cui l’ha chiesto, non su questo" : "Quella scheda è nella conversazione, anche sul dispositivo che sta usando"}. Quando avrà risposto e quel lavoro sarà finito, la richiesta parte da sola e non deve ripeterla. Diglielo in due parole, col motivo.`;
+const BEHIND_CARD =
+  "La sua richiesta è al sicuro, ma non è ancora partita. Il motivo è che un lavoro di prima aspetta la sua approvazione su una scheda. Quella scheda è nella conversazione, anche sul dispositivo che sta usando. Quando avrà risposto e quel lavoro sarà finito, la richiesta parte da sola e non deve ripeterla. Diglielo in due parole, col motivo.";
 
 /** That words of hers wait for a moment. They can also ask for nothing, as "I'm tapping it now". */
 const keptAfterCard = (what = "") =>
@@ -298,8 +298,7 @@ export const IT_OPENAI_LIVE_PROMPTS: OpenAiLivePrompts = {
     answered_already:
       "Quello a cui rispondeva era già chiuso, da un’altra risposta o perché il lavoro si era fermato. Per quello le sue parole non sono arrivate a nessuno e non hanno cambiato niente. Diglielo in breve. Se lo vuole diverso, o vuole qualcos’altro, passalo come una richiesta per conto suo.",
     queued: "Dille in breve che la richiesta la tieni tu e che ci provi appena puoi.",
-    queued_behind_card: behindCard(false),
-    queued_behind_card_elsewhere: behindCard(true),
+    queued_behind_card: BEHIND_CARD,
     not_queued: "Non è stato messo da parte niente per dopo. Non dire di sì.",
     cancellation_requested:
       "È stato chiesto di annullare solo questa richiesta. Com’è finita ancora non si sa. Per fermare una cosa programmata o salvata serve una modifica a parte, confermata.",
@@ -684,8 +683,8 @@ export const IT_OPENAI_LIVE_PROMPTS: OpenAiLivePrompts = {
   keepOffLine: ({ isBusy, hasReason }) =>
     `È solo per te: a chi è in linea non parlare di questo lavoro né del fatto che non è riuscito${hasReason ? ", tranne che il suo messaggio è arrivato, se lo dice il motivo" : ""}. Vai avanti con la telefonata e non dare per fatto niente che dipendeva da questo. ${isBusy ? "Un altro lavoro di questa telefonata è ancora in corso: se chi è in linea aspetta, chiedi un momento." : "Se chi è in linea lo aspetta, di’ solo che adesso non puoi."}`,
   notStartedYet: "Per ora non è partito niente per questo.",
-  delegateHeldByApproval: (isElsewhere) =>
-    `Quella richiesta non è potuta partire, perché un lavoro di prima aspetta la sua approvazione su una scheda. ${isElsewhere ? "C’è di mezzo un segreto, quindi la scheda si apre solo sul dispositivo da cui l’ha chiesto, non su questo" : "La scheda è nella conversazione, anche sul dispositivo che sta usando"}. Diglielo in due parole, e che può richiederlo quando avrà risposto.`,
+  delegateHeldByApproval:
+    "Quella richiesta non è potuta partire, perché un lavoro di prima aspetta la sua approvazione su una scheda. La scheda è nella conversazione, anche sul dispositivo che sta usando. Diglielo in due parole, e che può richiederlo quando avrà risposto.",
   workStarted:
     "Il lavoro sulla sua ultima richiesta adesso è partito. Non dire com’è andata finché non arriva il risultato.",
   ownerWhisper:

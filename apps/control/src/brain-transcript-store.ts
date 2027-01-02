@@ -6,10 +6,8 @@ import {
   type BrainTranscripts,
 } from "@overseer/brain-operator";
 import type { Sources } from "@overseer/protocol";
-import { legChanged } from "./leg-changes.ts";
 import { onLegReadsWithdrawn } from "./leg-reads.ts";
 import { EVENT_TASK, KEEPS_TASK_OUT } from "./main-conversation.ts";
-import { OP_RESOLVE_SECRET_TOOL_NAME } from "./onepassword-secrets.ts";
 import {
   brainMessageSource,
   hasSourceLabels,
@@ -294,9 +292,6 @@ export class BrainTranscriptStore {
           brainMessageSource(threadGeneration, next),
           sources,
         );
-      // Other devices may see less of the leg from here on, also if no event follows.
-      if (record.payload.includes(OP_RESOLVE_SECRET_TOOL_NAME))
-        legChanged(this.#database, voiceSessionId, "rules");
       return next;
     });
     if (capture === undefined) return;

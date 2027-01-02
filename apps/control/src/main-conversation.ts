@@ -123,19 +123,6 @@ export const isKeptLeg = (leg: string) => `NOT EXISTS (
   WHERE frozen.session_id = ${leg}.session_id AND o.state <> 'finalized')`;
 
 /**
- * The one exception: in a leg where a secret was opened, another device of the owner shows only
- * what is known to be free of it. The device that holds the leg shows all of it. Nobody recorded
- * what an `unknown` text drew on, so it may repeat the secret.
- */
-export const isFreeOfSecrets = (
-  database: Database,
-  sessionId: string,
-  { eventId, taskId }: { eventId: string; taskId?: string | null | undefined },
-): boolean =>
-  areNamed(recordedSources(database, sessionId, taskId ?? eventId)) &&
-  !(taskId && recordedSources(database, sessionId, eventId) === "kept-out");
-
-/**
  * What a piece of work drew on, by the names its pointer has: a helper, a coding thread, a routine
  * run or the recap of a call. A recap is an `episode`, also when its pointer can be forked.
  */
@@ -553,13 +540,12 @@ export class MainConversation {
     legChanged(this.#database, sessionId, "rules");
   }
 
-  /** The session left memory. Only Reset ends that. */
+  /** The archive of the session cannot be read, so nothing of it is told elsewhere. */
   withhold(sessionId: string): void {
     if (!this.id) return;
     inOneTransaction(this.#database, () => {
-      const isNew = this.#withhold(sessionId);
+      this.#withhold(sessionId);
       withdrawLeg(this.#database, sessionId);
-      if (isNew) legChanged(this.#database, sessionId, "withheld");
     });
   }
 
@@ -571,11 +557,9 @@ export class MainConversation {
     for (const sessionId of sessionIds) legChanged(this.#database, sessionId, "removed");
   }
 
-  #withhold(sessionId: string): boolean {
-    return (
-      this.#database
-        .query("UPDATE conversation_legs SET withheld = 1 WHERE session_id = ? AND withheld = 0")
-        .run(sessionId).changes > 0
-    );
+  #withhold(sessionId: string): void {
+    this.#database
+      .query("UPDATE conversation_legs SET withheld = 1 WHERE session_id = ?")
+      .run(sessionId);
   }
 }

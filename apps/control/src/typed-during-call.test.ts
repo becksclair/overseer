@@ -199,13 +199,16 @@ describe("something typed during a call", () => {
     expect(all.work.notes).toEqual(["send_message See you at eight"]);
   });
 
-  test("tells the voice nothing of what it says if it is private", async () => {
+  test("tells the voice only the owner's words if it is kept out of memory", async () => {
     const all = await onCall();
-    await all.typeAndWait("code", "The gate code is larch", [{ says: "Noted." }], {
+    await all.typeAndWait("code", "The gate code is larch", [{ says: "Written down." }], {
       ingestionPolicy: "exclude",
     });
     expect(all.told("code")).toHaveLength(2);
-    for (const { brief } of all.told("code")) expect(brief).not.toMatch(/gate|larch/u);
+    for (const { brief } of all.told("code")) {
+      expect(brief).toContain("The gate code is larch");
+      expect(brief).not.toContain("Written down");
+    }
   });
 
   test("is told once if it comes in and ends while the call is set up", async () => {

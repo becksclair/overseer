@@ -780,29 +780,15 @@ describe("a card that waits for what was asked for on the call", () => {
       expect([first, second].map((one) => one!.isPending!())).toEqual([false, true]);
     });
 
-    test.each([
-      ["is followed on their call on another device", false],
-      ["is not followed on another device if a secret came in", true],
-    ])("%s", async (_what, isSecret) => {
+    test("is followed on their call on another device", async () => {
       const { work, desk, card, voice } = await cardIsUp();
-      const keepHere = () => {
-        work.ledger.conversation.withhold("mac");
-        recordTaskSources(work.ledger.database, "mac", "task-typed", "kept-out");
-      };
-      if (isSecret) keepHere();
       enrollPhone(work.ledger, "phone");
       const pocket = await work.owner("pocket", "phone", CARDS);
       await openCall(work.runtime, "pocket", pocket.socket.epoch, { sessionChannel: "standard" });
       await until(() => voice.created.length === 2);
-      if (isSecret) {
-        expect(voice.cards).toEqual([]);
-        return;
-      }
       const [followed] = voice.cards;
       expect(voice.cards).toMatchObject([{ on: "pocket", about: TO_NORA, request: NORA }]);
       expect(followed!.isPending!()).toBe(true);
-      keepHere();
-      expect(followed!.isPending!()).toBe(false);
       desk.approve(card, "deny");
     });
 
@@ -1265,7 +1251,7 @@ describe("a job that goes on after one part of it is done", () => {
 
   test.each([
     ["is known on their call on another device", false, 1],
-    ["is not told on another device if a secret came in", true, 0],
+    ["is not told on another device if it is kept out", true, 0],
   ])("asked for on the phone, %s", async (_what, isSecret, times) => {
     const { work, saveTulips, done } = await onCall();
     enrollPhone(work.ledger, "phone");
@@ -1283,7 +1269,7 @@ describe("a job that goes on after one part of it is done", () => {
     await pocket.card();
     expect(work.ledger.reminders.scheduled()).toEqual([]);
     expect(done().map(({ voiceSessionId }) => voiceSessionId)).toEqual(Array(times).fill("mac"));
-    // A secret can come in while the note waits to go out.
+    // It can turn out to be kept out while the note waits to go out.
     if (times) {
       expect(done()[0]!.isCurrent!()).toBe(true);
       recordTaskSources(work.ledger.database, "pocket", "task-far", "kept-out");
@@ -1562,7 +1548,7 @@ describe("a request from another device that ends during a call", () => {
     expect(await saidThere(true)).toEqual([]);
   });
 
-  test("is told without its words if it is private", async () => {
+  test("is told with their words, and without what came of it, if that is kept out", async () => {
     const { work, typesThere, over, endings } = await withPhone();
     work.follow([
       () => {
@@ -1576,7 +1562,7 @@ describe("a request from another device that ends during a call", () => {
     expect(endings()).toMatchObject([{ sources: [] }]);
     expect(endings()[0]!.isCurrent!()).toBe(true);
     expect(endings()[0]!.brief).toEndWith(
-      'A request, typed by the owner on "Fixture", about something private, is no longer being worked on. The chat has written back there, where they can read it.',
+      `The request "${FERRY}", typed by the owner on "Fixture", is no longer being worked on. The chat has written back there, where they can read it.`,
     );
   });
 
@@ -1595,7 +1581,7 @@ describe("a request from another device that ends during a call", () => {
     ["and she has it once", "after its context was read"],
     ["and is in what the call starts with", "before its context is read again"],
     ["and she has it once if the chats cannot be read", "before, but that fails"],
-    ["and she has it once if that chat is left out for a secret", "before, but it is withheld"],
+    ["and she has it once if that chat is withheld", "before, but it is withheld"],
   ])("can end while the call is starting, %s", async (_how, when) => {
     const { work, voice, starts, typesThere, over, told, hangUp } = await withPhone();
     await hangUp();

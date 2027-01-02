@@ -152,6 +152,7 @@ import {
 import { HIDDEN_QUESTION, TOOL_INTENT_LIMITS } from "@overseer/provider-openai";
 import { createCallTold, recordWorkTold, withdrawFromCalls } from "./call-reads.ts";
 import {
+  releaseWithheldLegs,
   restoreArchiveSearch,
   rewriteClearedArchives,
   rewriteKeptOutArchives,
@@ -161,6 +162,7 @@ import { connectionTime } from "./conversation-leg.ts";
 import { inOneTransaction, onWithdrawn } from "./leg-reads.ts";
 import { moveToMainConversation, restoreShownWork } from "./conversation-move.ts";
 import { settleRecapReads } from "./kept-out-recaps.ts";
+import { recallLookedUp } from "./looked-up-passwords.ts";
 import {
   ASKED_BY_CALLER,
   CAME_FROM_NO_APP,
@@ -1320,6 +1322,8 @@ export class Ledger {
       calls: (...withdrawal) => withdrawFromCalls(this.database, ...withdrawal),
     });
     try {
+      // An upgrade can write archives, and a password must not get into one.
+      recallLookedUp(this.database);
       this.migrate(path);
       this.transaction(() => migratePhoneLineSettings(this.database));
     } catch (error) {
@@ -1344,6 +1348,7 @@ export class Ledger {
     this.phoneErrands.requestOf = (item) => this.requests.ofItem(item);
     this.standingInstructions = new StandingInstructionStore(this.database);
     this.assertPersonaRevisions();
+    this.transaction(() => releaseWithheldLegs(this.database));
     // Last, so a start that is refused leaves the ledger as it was.
     this.#endLog = useLog(this.database, path);
   }

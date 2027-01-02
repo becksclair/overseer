@@ -35,6 +35,7 @@ import {
 } from "./runtime-fixture.ts";
 import { recordTaskSources } from "./conversation-archive.ts";
 import { linkWork } from "./main-conversation.ts";
+import { isWithheldFromMemory } from "./private-memory.ts";
 import { readBtwContextSnapshot } from "./btw-mode.ts";
 import { readSharedMessages } from "./conversation-history.ts";
 import { recordedSources, recordSources } from "./source-labels.ts";
@@ -44,13 +45,12 @@ import type { WorkGraphSnapshot } from "./work-graph.ts";
 const BEES = "They agreed to order the beekeeping suit.";
 const secrets = {
   hasForegroundToolsConfigured: () => true,
-  async resolveForegroundSecret(
-    reference: string,
-    { onExcludeFromHindsight }: { onExcludeFromHindsight: () => boolean },
-  ) {
-    if (!onExcludeFromHindsight()) throw new Error("not excluded");
-    return { reference, vault: "Home", authMode: "service", value: "invented" };
-  },
+  resolveForegroundSecret: async (reference: string) => ({
+    reference,
+    vault: "Home",
+    authMode: "service",
+    value: "invented",
+  }),
 } as unknown as OnePasswordSecretPlane;
 
 let ledger: Ledger;
@@ -74,7 +74,6 @@ beforeEach(async () => {
   memories = [];
   grant = 0;
   onRecall = () => {};
-  const excluded = new Set<string>();
   operator = new (class extends FakeOperator {
     override async dispatch(action: OperatorAction, context?: OperatorDispatchContext) {
       tools ??= context?.tools;
@@ -100,8 +99,7 @@ beforeEach(async () => {
         return grant;
       },
     } as unknown as NonNullable<Parameters<typeof createOperatorRuntime>[0]["hindsight"]>,
-    excludeSessionFromHindsight: (id, generation) => Boolean(excluded.add(`${id}/${generation}`)),
-    isSessionExcludedFromHindsight: (id, generation) => excluded.has(`${id}/${generation}`),
+    isSessionExcludedFromHindsight: (id) => isWithheldFromMemory(ledger, id),
     workGraph: {
       subscribe(listener: typeof changeWork) {
         changeWork = listener;
@@ -143,7 +141,7 @@ test("a session joins as it connects. One on the phone line never does, or leave
   expect(ledger.conversation.has("ringing")).toBe(false);
 });
 
-test("opening a secret takes the session out of the others' sight", async () => {
+test("a conversation goes on everywhere after a password was looked up in it", async () => {
   const connectionEpoch = await connect("voice-1");
   startSession(ledger, "friday");
   const call = saveCall(ledger, "voice-1", "beekeeping");
@@ -158,12 +156,8 @@ test("opening a secret takes the session out of the others' sight", async () => 
     { toolCallId: "secret" },
   );
   expect(result).toMatchObject({ kind: "untrusted", source: "onepassword" });
-  expect(seen()).toBeUndefined();
-  expect(
-    ledger.database
-      .query("SELECT withheld FROM conversation_legs WHERE session_id = 'voice-1'")
-      .get(),
-  ).toEqual({ withheld: 1 });
+  expect(seen()).toBeDefined();
+  expect(isWithheldFromMemory(ledger, "voice-1")).toBe(false);
 });
 
 test.each(["a tool call", "a reply"])(

@@ -80,7 +80,8 @@ export function startLedgerCapture(
     // on it, even once the owner is known there.
     speech: { openCall, maySave: ({ sessionId }) => ledger.conversation.has(sessionId) },
     isKeptOut: (scope) =>
-      !mayUsePrivateMemory(ledger, scope.sessionId) || isWithheldFromMemory(ledger, scope),
+      !mayUsePrivateMemory(ledger, scope.sessionId) ||
+      isWithheldFromMemory(ledger, scope.sessionId),
     onError,
   });
   hindsight.enableOlderCalls(ledger, () => stop.busy() || foregroundBusy());

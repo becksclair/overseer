@@ -9,8 +9,7 @@ import {
 import { arrival, roundTrip } from "@overseer/test-support";
 import { DisplayImages } from "./display-images.ts";
 import { AttachmentStore } from "./attachments.ts";
-import { CallRecords } from "./call-records.ts";
-import { connectCall, delegate } from "./conversation-fixture.ts";
+import { connectCall, lookUp } from "./conversation-fixture.ts";
 import { Ledger } from "./ledger.ts";
 import { legChanged } from "./leg-changes.ts";
 import { IdleOperatorManager } from "./live-context-test-support.ts";
@@ -25,7 +24,6 @@ import {
 } from "./main-conversation-fixture.ts";
 import { PhoneLineControlBridge } from "./phone-line-control.ts";
 import { createOperatorRuntime } from "./runtime.ts";
-import { recordSources } from "./source-labels.ts";
 
 let ledger: Ledger;
 let runtime: Awaited<ReturnType<typeof createOperatorRuntime>>;
@@ -332,45 +330,20 @@ describe("each of the owner's devices", () => {
     expect(await phone.others()).toEqual([{ type: "conversation.reload" }]);
   });
 
-  test("is shown nothing of a secret that another one opened", async () => {
-    const desk = await connect("desk");
-    const second = await connect("second-window");
+  test("is shown all that another one says after a password was looked up there", async () => {
+    await connect("desk");
     const phone = await connect("phone-leg", { device: "phone" });
-    turn("desk", "Hello", "before");
-    recordSources(ledger.database, "desk", "before", []);
-    await Promise.all([desk.others(), second.others(), phone.others()]);
-
-    ledger.conversation.withhold("desk");
-    expect(await phone.others()).toEqual([{ type: "conversation.reload" }]);
-    expect(await second.others()).toEqual([]);
-
-    turn("desk", "It is 1234", "secret");
-    expect(await phone.others()).toEqual([]);
-    expect((await page("phone")).events.map(({ eventId }) => eventId)).toEqual(["before"]);
-    turn("desk", "It is 5678", "another");
-    expect(await phone.others()).toEqual([]);
-    expect((await second.others()).map(({ type }) => type)).toEqual([
-      "conversation.event",
-      "conversation.event",
-    ]);
-
-    const free = append(ledger, "desk", {
-      eventId: "free",
-      type: "UserTurnFinal",
-      payload: { turnId: "free", text: "Thanks" },
-    });
-    recordSources(ledger.database, "desk", "free", []);
-    runtime.publish(free);
-    expect(await phone.others()).toMatchObject([
-      { type: "conversation.event", event: { eventId: "free" } },
-    ]);
-    recordSources(ledger.database, "desk", "another", []);
-    expect(await phone.others()).toEqual([{ type: "conversation.reload" }]);
-    recordSources(ledger.database, "desk", "free", "kept-out");
-    expect(await phone.others()).toEqual([{ type: "conversation.reload" }]);
-    expect((await second.others()).map(({ type }) => type)).toEqual(["conversation.event"]);
-    turn("desk", "More", "more");
-    expect(await phone.others()).toEqual([]);
+    turn("desk", "My Netflix password?", "asked");
+    lookUp(ledger, "desk");
+    turn("desk", "It is Tangerine-42", "told");
+    turn("desk", "Book the table for nine", "after");
+    expect(await phone.others()).toMatchObject(
+      ["asked", "told", "after"].map((eventId) => ({
+        type: "conversation.event",
+        event: { eventId },
+      })),
+    );
+    expect((await page("phone")).events).toHaveLength(3);
   });
 
   test("hears of nothing that was rolled back, and of the rest once it is saved", async () => {
@@ -393,7 +366,7 @@ describe("each of the owner's devices", () => {
     expect(() =>
       ledger.database.transaction(() => {
         say("lost");
-        ledger.conversation.withhold("desk");
+        ledger.conversation.leave("desk");
         abandon();
       })(),
     ).toThrow("Rolled back");
@@ -412,54 +385,34 @@ describe("each of the owner's devices", () => {
 
     // By the time it is told of, another device may not have it any more.
     ledger.database.transaction(() => {
-      say("secret");
-      ledger.conversation.withhold("desk");
+      say("gone");
+      ledger.conversation.leave("desk");
     })();
     expect(await phone.others()).toEqual([{ type: "conversation.reload" }]);
-  });
-
-  test("hears that a call lost its brief to something that is kept back", async () => {
-    const desk = await connect("desk");
-    const phone = await connect("phone-leg", { device: "phone" });
-    connectCall(ledger, "desk", "call", new Date().toISOString());
-    turn("desk", "Hello", "voice:call:user:1");
-    recordSources(ledger.database, "desk", "voice:call:user:1", []);
-    const records = new CallRecords(ledger.database);
-    records.end("desk", "call", new Date().toISOString(), false);
-    records.saveBrief("desk", "call", "You said hello.");
-    ledger.conversation.withhold("desk");
-    expect((await page("phone")).calls).toMatchObject([{ call: { brief: { state: "ready" } } }]);
-    await Promise.all([desk.others(), phone.others()]);
-
-    delegate(ledger, "desk", "call", "asked");
-    tell("desk", { type: "TaskAccepted", taskId: "asked", payload: { title: "The code" } });
-    expect(await phone.others()).toMatchObject([
-      { type: "conversation.call", call: { callId: "call", brief: { state: "none" } } },
-    ]);
   });
 });
 
 /** How many wait to hear of what changes in the legs. */
 function listening() {
-  const lookUp = spyOn(WeakMap.prototype, "get");
+  const lookup = spyOn(WeakMap.prototype, "get");
   legChanged(ledger.database, "nobody", "rules");
-  const found = lookUp.mock.results.map(({ value }) => value as unknown);
-  lookUp.mockRestore();
+  const found = lookup.mock.results.map(({ value }) => value as unknown);
+  lookup.mockRestore();
   return found.flatMap((value) => (value instanceof Set ? value.size : []));
 }
 test("a daemon that was closed no longer listens to the ledger", async () => {
-  expect(listening()).toEqual([2]);
+  expect(listening()).toEqual([1]);
   await runtime.close();
   expect(listening()).toEqual([0]);
   runtime = await start();
-  expect(listening()).toEqual([2]);
+  expect(listening()).toEqual([1]);
 });
 
 test("a position that no longer holds is answered with 409, to read again", async () => {
   await connect("desk");
   for (const text of ["One", "Two"]) turn("desk", text);
   const { before } = await page("phone", "?limit=1");
-  ledger.conversation.withhold("desk");
+  ledger.conversation.leave("desk");
   const response = await get(
     `/v1/conversation?limit=1&before=${encodeURIComponent(before!)}`,
     "phone",
@@ -525,11 +478,6 @@ test("a phone opens a file of another leg only while its chat shows it", async (
   expect(await open("guest", "caller", "tablet")).toBe("caller");
   expect(ledger.currentSessionConnection("desk")).toMatchObject({ connectionEpoch: 1 });
 
-  ledger.conversation.withhold("desk");
-  expect(await open("desk", "plan", "phone")).toBe(404);
-  expect(await open("desk", "plan")).toBe("plan");
-  recordSources(ledger.database, "desk", "task-plan", []);
-  expect(await open("desk", "plan", "phone")).toBe("plan");
   revokePhone(ledger, "phone");
   expect(await open("desk", "plan", "phone")).toBe(404);
 });
@@ -562,7 +510,7 @@ test("only an authorized display may use a prepared copy, including after a cach
   }
   expect((await view({ ...display, ...conditional })).status).toBe(304);
   expect(await (await view(display)).text()).toBe("picture");
-  ledger.conversation.withhold(id);
+  ledger.conversation.leave(id);
   expect((await view({ ...display, ...conditional })).status).toBe(404);
 });
 
@@ -590,10 +538,6 @@ test("every repeat image view needs current permission even with the exact valid
   expect(again.headers.get("etag")).toBe(tag);
   expect((await view({ ...conditional, Range: "bytes=0-2" })).status).toBe(206);
   expect(await (await view({ "If-None-Match": '"different"' })).text()).toBe("picture");
-  ledger.conversation.withhold(id);
-  expect((await view(conditional)).status).toBe(404);
-  recordSources(ledger.database, id, `task-${id}`, []);
-  expect((await view(conditional)).status).toBe(304);
   revokePhone(ledger, "phone");
   expect((await view(conditional)).status).toBe(404);
 });
@@ -617,7 +561,7 @@ function showPicture(sessionId: string, device?: string) {
 
 test.each([
   ["the phone is revoked", () => revokePhone(ledger, "phone")],
-  ["a secret is opened in the leg", () => ledger.conversation.withhold("desk")],
+  ["the leg left the conversation", () => ledger.conversation.leave("desk")],
   ["the leg is being deleted", () => void beginDeletion(ledger, "other", "desk")],
 ])("a file does not go out once %s, also while it is looked for", async (_, change) => {
   startSession(ledger, "other");
@@ -642,7 +586,7 @@ test.each([
 test("a desktop opens a file of a phone only while its own chat shows it", async () => {
   showPicture("phone-leg", "phone");
   expect(await open("phone-leg", "phone-leg")).toBe("picture");
-  ledger.conversation.withhold("phone-leg");
+  ledger.conversation.leave("phone-leg");
   expect(await open("phone-leg", "phone-leg")).toBe(404);
   expect(await open("phone-leg", "phone-leg", "phone")).toBe("picture");
   revokePhone(ledger, "phone");

@@ -62,11 +62,10 @@ async function connect(sessionId: string, device?: string) {
   return { inbox, connectionEpoch };
 }
 
-test("a spoken turn reaches the other devices with what is known of its sources", async () => {
+test("each spoken turn reaches the other devices, whatever it drew on", async () => {
   const { connectionEpoch } = await connect("voice-1");
   const { inbox: phone } = await connect("phone-leg", "phone");
   expect((await openAiCall(runtime, "POST", { connectionEpoch })).ok).toBe(true);
-  ledger.conversation.withhold("voice-1");
   await roundTrip(phone.socket);
   phone.drain();
 
@@ -86,7 +85,7 @@ test("a spoken turn reaches the other devices with what is known of its sources"
     phone
       .drain()
       .filter(({ type }) => type === "conversation.event" || type === "conversation.reload"),
-  ).toMatchObject([{ event: { payload: { text: "Good morning" } } }]);
+  ).toMatchObject(["Good morning", "It is 1234"].map((text) => ({ event: { payload: { text } } })));
 });
 
 test("an answer that comes after the call hung up reaches the other devices", async () => {

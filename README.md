@@ -120,8 +120,7 @@ versions are kept. She cannot change a procedure that a person wrote or one that
 `metadata.from` in the file names the kinds of source a procedure was written from, such as
 `mail` or `web`, and `owner` where it was only you. She sees it when she reads the procedure.
 Keys and tokens are left out of what is saved, and she is told which lines had one, so that
-she can write where it is kept instead. A conversation that is kept out of memory, for example
-because a password was opened in it, saves nothing.
+she can write where it is kept instead. A password that she looked up is left out in the same way.
 
 Tell her to forget how she does something and she puts the procedure away with
 `change_procedure`. She no longer finds it, and it comes back when you ask. One that you
@@ -1894,11 +1893,13 @@ with a line is saved in several parts, each with the line.
 **Never saved.** This material stays out, and it also stops the capture of Kate's replies for as
 long as her context holds it. On a call that is until you hang up, in Brain chat until Reset:
 
-- passwords and other secrets
 - screen, window and camera observations
 - calls with other people, and public personas
 - turns and sessions you excluded
 - anything whose source is unknown
+
+A password that she looked up is left out of what is saved, and everything else about it is kept. Access
+keys are left out as well.
 
 The raw text of messages, mail, notes and tool results is never saved either, but it does not stop
 the capture. A denied or unavailable read changes nothing. Files you attach are treated the same

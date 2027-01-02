@@ -409,8 +409,8 @@ stays out. It counts as told only after the Brain accepts the turn, and that sur
   the call.
 - **Asked for on another device.** If such a request ends during a call, typed or said on a call that
   is over, Kate gets it silently and once: the request, the device, and its answer or why it failed.
-  It is only for her to know, and corrects what the call had as still open. Of something private she
-  learns only that it has ended. What a caller asked for is not told, nor does a caller hear of the
+  It is only for her to know, and corrects what the call had as still open. Of a request that is kept out
+  of memory she learns their words and that it has ended. What a caller asked for is not told, nor does a caller hear of the
   owner's requests. A coding job that ends later than the request that started it is not in this.
 - **More than one worker.** The request says with `about` what a worker is to look up, and gives those
   the same words that look for the same thing in different places. An answer goes to the call at once,

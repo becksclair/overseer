@@ -6,7 +6,7 @@ import { ConversationReader } from "./conversation-reader.ts";
 import type { UnsettledCall } from "./conversation-snapshot.ts";
 import type { Ledger } from "./ledger.ts";
 import { append, enrollPhone, startSession } from "./main-conversation-fixture.ts";
-import { OP_RESOLVE_SECRET_TOOL_NAME } from "./onepassword-secrets.ts";
+import { OP_RESOLVE_SECRET_TOOL_NAME } from "./looked-up-passwords.ts";
 import { noteWork } from "./requests.ts";
 
 /** The reader as the runtime makes it, over the calls that the ledger has. */
@@ -88,24 +88,33 @@ export function toldOn({ requests = [] }: SessionCall) {
   return told.length ? told : undefined;
 }
 
-/** Records that the Brain asked for a secret, in the thread of now unless another one is named. */
-export function askForSecret(
+/** Records that the Brain looked up a password, in the thread of now unless another one is named. */
+export function lookUp(
   ledger: Ledger,
   sessionId: string,
   {
+    value = "Tangerine-42",
+    field = "password",
     isCut = false,
     generation = ledger.operatorGeneration(sessionId)!.threadGeneration,
-  }: { isCut?: boolean; generation?: number } = {},
+  }: { value?: string; field?: string; isCut?: boolean; generation?: number } = {},
 ) {
-  const call = { type: "toolCall", id: "one", name: OP_RESOLVE_SECRET_TOOL_NAME, arguments: {} };
-  ledger.brainTranscripts.transcripts.commit(`${sessionId}/${generation}`, {
-    kind: "message",
-    payload: JSON.stringify(
-      isCut
-        ? { removed: { calls: [{ id: call.id, name: call.name }] } }
-        : { message: { role: "assistant", content: [call], timestamp: 1 } },
-    ),
-  });
+  const name = OP_RESOLVE_SECRET_TOOL_NAME;
+  const reference = `op://Agents/Netflix/${field}`;
+  const tag = `untrusted_data_${"a".repeat(32)}`;
+  const text = `<${tag} source="onepassword">${JSON.stringify({ reference, vault: "Agents", authMode: "service_account", value })}</${tag}>`;
+  const call = { type: "toolCall", id: "one", name, arguments: { reference } };
+  const result = { role: "toolResult", toolCallId: "one", toolName: name, isError: false };
+  for (const record of isCut
+    ? [{ removed: { calls: [{ id: "one", name }] } }, { removed: { password: text } }]
+    : [
+        { message: { role: "assistant", content: [call], timestamp: 1 } },
+        { message: { ...result, content: [{ type: "text", text }], timestamp: 2 } },
+      ])
+    ledger.brainTranscripts.transcripts.commit(`${sessionId}/${generation}`, {
+      kind: "message",
+      payload: JSON.stringify(record),
+    });
 }
 
 /** Counts the rows that are read, and the queries that read them. */

@@ -15,6 +15,11 @@ import { SessionFlightRecorder } from "./analysis-flight-recorder.ts";
 import { note, protectText } from "./diagnostic-note.ts";
 import { clearRuntimeSecrets, sanitize } from "./diagnostic-sanitize.ts";
 import {
+  forgetLookedUp,
+  OP_RESOLVE_SECRET_TOOL_NAME,
+  withoutPasswords,
+} from "./looked-up-passwords.ts";
+import {
   createOnePasswordToolBinding,
   extractOnePasswordReferences,
   maskOnePasswordReferences,
@@ -22,7 +27,6 @@ import {
   OnePasswordError,
   OnePasswordSecretPlane,
   OP_LIST_ITEMS_TOOL_NAME,
-  OP_RESOLVE_SECRET_TOOL_NAME,
   parseOnePasswordReference,
   type OnePasswordItemSummary,
   type OnePasswordSdkClientLike,
@@ -95,6 +99,7 @@ function createMockSdk(options: {
 
 afterEach(() => {
   clearRuntimeSecrets();
+  forgetLookedUp();
 });
 
 test("masking hides whole references, including names with spaces", () => {
@@ -343,7 +348,6 @@ test("Dual-auth routing: Path 1 plugin injection uses Service Account ONLY, Path
     expect(linuxSnap.desktopAuthSupported).toBe(false);
     await expect(
       linuxPlane.resolveForegroundSecret("op://Personal/Home Router/password", {
-        onExcludeFromHindsight: () => true,
         onProtectSecret: () => {},
       }),
     ).rejects.toMatchObject({ code: "desktop_unsupported" });
@@ -357,7 +361,7 @@ test("Dual-auth routing: Path 1 plugin injection uses Service Account ONLY, Path
   }
 });
 
-test("Foreground op_resolve_secret fails closed when Hindsight exclusion fails and scrubs plaintext from FlightRecorder + diagnostic-sanitize BEFORE returning", async () => {
+test("Foreground op_resolve_secret keeps the value out of memory and scrubs plaintext from FlightRecorder + diagnostic-sanitize BEFORE returning", async () => {
   const root = mkdtempSync(join(tmpdir(), "overseer-op-safety-"));
   const secureDir = join(root, "secure");
   mkdirSync(secureDir, { mode: 0o700 });
@@ -403,40 +407,13 @@ test("Foreground op_resolve_secret fails closed when Hindsight exclusion fails a
       allowedServiceAccountVaults: ["Agents"],
     });
 
-    // 1. If Hindsight exclusion returns false, op_resolve_secret MUST fail closed BEFORE calling SDK resolve.
-    const deniedBinding = createOnePasswordToolBinding(plane, {
-      isCurrent: () => true,
-      sessionId: "sess-1",
-      onExcludeFromHindsight: () => false,
-      onProtectSecret: (secret) => protectText(secret),
-    });
-    const deniedResult = await deniedBinding.invoke(
-      OP_RESOLVE_SECRET_TOOL_NAME,
-      { reference: "op://Agents/Service/api_key" },
-      { toolCallId: "tc-1" },
-    );
-    expect(deniedResult).toMatchObject({ kind: "denied" });
-    expect(resolveCalled).toBe(0);
-
-    // 2. When Hindsight exclusion succeeds, secret is scrubbed from BOTH prior & future flight-recorder
-    //    events AND diagnostic-sanitize runtime registry BEFORE returning.
-    const protectedOrder: string[] = [];
-    let hindsightExcluded = false;
     // Record a diagnostic event beforehand containing the secret string to verify retroactive scrub.
     note("tool", { session: "sess-2", echo: `prior leak ${secretValue}` });
 
     const allowedBinding = createOnePasswordToolBinding(plane, {
       isCurrent: () => true,
       sessionId: "sess-2",
-      onExcludeFromHindsight: () => {
-        hindsightExcluded = true;
-        protectedOrder.push("hindsight");
-        return true;
-      },
-      onProtectSecret: (secret) => {
-        protectedOrder.push(`protect:${secret === secretValue}`);
-        protectText(secret);
-      },
+      onProtectSecret: (secret) => protectText(secret),
     });
 
     const okResult = await allowedBinding.invoke(
@@ -444,8 +421,9 @@ test("Foreground op_resolve_secret fails closed when Hindsight exclusion fails a
       { reference: "op://Agents/Service/api_key" },
       { toolCallId: "tc-2" },
     );
-    expect(hindsightExcluded).toBe(true);
-    expect(protectedOrder).toEqual(["hindsight", "protect:true"]);
+    expect(withoutPasswords(`It was ${secretValue}, for the lamps`)).toBe(
+      "It was [password], for the lamps",
+    );
     expect(okResult).toEqual({
       kind: "untrusted",
       source: "onepassword",

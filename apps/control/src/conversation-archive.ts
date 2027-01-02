@@ -7,6 +7,7 @@ import {
   ContextPointerStore,
   scrubPointerText,
 } from "./context-pointers.ts";
+import { releaseCalls } from "./call-records.ts";
 import { endedSentence, type CallEpisodeSummary } from "./call-episodes.ts";
 import { endedSince } from "./ended-work.ts";
 import { readSharedMessages, type SharedMessage } from "./conversation-history.ts";
@@ -14,6 +15,8 @@ import { inOneTransaction, withdrawPointer } from "./leg-reads.ts";
 import {
   createConversationTables,
   EVENT_TASK,
+  hasMainConversation,
+  isKeptLeg,
   isPrivateWork,
   MainConversation,
   purgeArchivedTranscripts,
@@ -182,6 +185,26 @@ export function writeArchive(database: Database, sessionId: string): boolean {
   // The pointer has room for the first words and the recaps. A search still finds the rest.
   writeSearchText(database, sessionId, archive);
   return true;
+}
+
+/**
+ * Earlier versions kept a whole conversation out of memory and from the other devices once a password
+ * had been looked up there, until a Reset. Since the owner's decision of 2 January 2027 only the
+ * password stays out, so those go on. A conversation that is being deleted stays withheld, and so
+ * does one whose archive still cannot be read. Belongs in a transaction.
+ */
+export function releaseWithheldLegs(database: Database): void {
+  if (!hasMainConversation(database)) return;
+  for (const { sessionId } of database
+    .query<{ sessionId: string }, []>(`
+      SELECT leg.session_id AS sessionId FROM conversation_legs leg
+      WHERE leg.withheld = 1 AND ${isKeptLeg("leg")}
+    `)
+    .all()) {
+    database.query("UPDATE conversation_legs SET withheld = 0 WHERE session_id = ?").run(sessionId);
+    releaseCalls(database, sessionId);
+    writeArchive(database, sessionId);
+  }
 }
 
 /** All that the archive shares, as one text. */

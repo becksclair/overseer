@@ -254,7 +254,7 @@ describe("a new leg begins", () => {
     expect(choose().mode).toBe("start");
   });
 
-  test("after a secret was opened, and a Reset takes that back", () => {
+  test("after it was withheld, and a Reset takes that back", () => {
     begin("before");
     ledger.conversation.withhold("before");
     expect(choose().mode).toBe("start");

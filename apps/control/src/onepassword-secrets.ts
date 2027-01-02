@@ -30,10 +30,10 @@ import { z } from "zod";
 import projectPackage from "../../../package.json";
 import { note, protectText } from "./diagnostic-note.ts";
 import { registerRuntimeSecret } from "./diagnostic-sanitize.ts";
+import { keepLookedUpOut, OP_RESOLVE_SECRET_TOOL_NAME } from "./looked-up-passwords.ts";
 import { loadOnePasswordSdk } from "./onepassword-sdk-loader.ts";
 
 export const OP_LIST_ITEMS_TOOL_NAME = "op_list_items";
-export const OP_RESOLVE_SECRET_TOOL_NAME = "op_resolve_secret";
 export const onePasswordToolNames = [OP_LIST_ITEMS_TOOL_NAME, OP_RESOLVE_SECRET_TOOL_NAME] as const;
 
 const MAX_TOKEN_FILE_BYTES = 8 * 1024;
@@ -50,7 +50,6 @@ export type OnePasswordErrorCode =
   | "token_insecure"
   | "desktop_unsupported"
   | "desktop_not_configured"
-  | "hindsight_exclusion_failed"
   | "scrubber_failed"
   | "config_invalid"
   | "sdk_error";
@@ -177,11 +176,6 @@ export type OnePasswordSecretPlaneOptions = {
 
 export type OnePasswordToolBindingOptions = {
   isCurrent: () => boolean;
-  /**
-   * Must mark the current session/generation excluded from Hindsight capture.
-   * Returning anything other than `true` (or throwing) fails closed before any secret is resolved.
-   */
-  onExcludeFromHindsight: () => boolean | Promise<boolean>;
   /**
    * Must register the resolved plaintext secret with live diagnostic/flight-recorder scrubbers
    * BEFORE the tool returns the value to the model.
@@ -594,7 +588,7 @@ function sanitizeErrorMessage(error: unknown, fallback: string): string {
  *
  * - Path 1 (silent plugin/MCP `op://` injection): Service Account ONLY, allowlisted SA vaults ONLY.
  * - Path 2 (explicit foreground Kate tools): vault-allowlisted across Service Account + optional
- *   macOS Desktop App auth, with mandatory Hindsight exclusion and live scrubber registration.
+ *   macOS Desktop App auth. The value stays out of logs, memory, recaps and older conversations.
  */
 export class OnePasswordSecretPlane {
   readonly #configPath: string;
@@ -1252,14 +1246,12 @@ export class OnePasswordSecretPlane {
    *
    * Security invariants:
    *  1. Enforces vault allowlist across Service Account and optional macOS Desktop App.
-   *  2. Requires `onExcludeFromHindsight()` to succeed (`true`) BEFORE resolving; fails closed otherwise.
-   *  3. Registers the resolved plaintext secret with BOTH `onProtectSecret` and the plane's own
+   *  2. Registers the resolved plaintext secret with BOTH `onProtectSecret` and the plane's own
    *     diagnostic/flight-recorder scrubber BEFORE returning; fails closed if registration throws.
    */
   async resolveForegroundSecret(
     reference: string,
     guards: {
-      onExcludeFromHindsight: () => boolean | Promise<boolean>;
       onProtectSecret: (secret: string) => void;
     },
   ): Promise<{
@@ -1274,28 +1266,6 @@ export class OnePasswordSecretPlane {
     }
     const parsed = parseOnePasswordReference(reference);
     const authMode = this.#routeForegroundVault(config, parsed.vault);
-
-    // Fail closed if Hindsight exclusion cannot be guaranteed BEFORE touching the secret.
-    if (typeof guards.onExcludeFromHindsight !== "function") {
-      throw new OnePasswordError(
-        "hindsight_exclusion_failed",
-        "Cannot resolve secret without a Hindsight exclusion guarantee.",
-        500,
-      );
-    }
-    let excluded = false;
-    try {
-      excluded = (await guards.onExcludeFromHindsight()) === true;
-    } catch {
-      excluded = false;
-    }
-    if (!excluded) {
-      throw new OnePasswordError(
-        "hindsight_exclusion_failed",
-        "Refused secret resolution because Hindsight exclusion could not be confirmed.",
-        500,
-      );
-    }
 
     const client =
       authMode === "service_account"
@@ -1324,6 +1294,7 @@ export class OnePasswordSecretPlane {
     try {
       this.#protectSecret(secret);
       guards.onProtectSecret(secret);
+      keepLookedUpOut({ reference: parsed.raw, value: secret });
     } catch {
       throw new OnePasswordError(
         "scrubber_failed",
@@ -1484,7 +1455,7 @@ export function createOnePasswordToolBinding(
       {
         name: OP_RESOLVE_SECRET_TOOL_NAME,
         description:
-          "Resolve a 1Password secret reference (`op://<vault>/<item>/<field>` or `op://<vault>/<item>/<section>/<field>`) from an allowlisted vault. Excludes this session from Hindsight memory and scrubs the value from diagnostics.",
+          "Resolve a 1Password secret reference (`op://<vault>/<item>/<field>` or `op://<vault>/<item>/<section>/<field>`) from an allowlisted vault. The conversation goes on in memory. Only the value is left out of it, and of recaps, older conversations and diagnostics.",
         inputSchema: resolveSecretInputSchema,
         validateRawArguments: true as const,
       },
@@ -1527,7 +1498,6 @@ export function createOnePasswordToolBinding(
         }
         try {
           const resolved = await plane.resolveForegroundSecret(parsed.data.reference, {
-            onExcludeFromHindsight: options.onExcludeFromHindsight,
             onProtectSecret: options.onProtectSecret,
           });
           if (call.signal?.aborted || !options.isCurrent()) {

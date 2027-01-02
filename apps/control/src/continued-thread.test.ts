@@ -22,7 +22,6 @@ import { shareHistory } from "./continued-thread.ts";
 import { Ledger } from "./ledger.ts";
 import { withdrawPointer } from "./leg-reads.ts";
 import { FakePhoneRealtime, openCall } from "./phone-runtime-fixture.ts";
-import { isWithheldFromMemory } from "./private-memory.ts";
 import { saveCall, startSession } from "./main-conversation-fixture.ts";
 import { NodeReplWorkerPool } from "./node-repl-worker.ts";
 import { OperatorDrivers } from "./operator-drivers.ts";
@@ -434,19 +433,6 @@ test("memory gets every turn once, and nothing that draws on what is kept out", 
     "Echo: She likes herons",
     "What was that about?",
   ]);
-});
-
-test("a conversation that leaves memory after the change leaves it with all its threads", async () => {
-  const at = await chat();
-  await at.ask("Ottilie is my aunt");
-  await at.change();
-  const withheld = () =>
-    [1, 2].map((threadGeneration) =>
-      isWithheldFromMemory(at.ledger, { sessionId: CHAT, threadGeneration }),
-    );
-  expect(withheld()).toEqual([false, false]);
-  at.ledger.conversation.withhold(CHAT);
-  expect(withheld()).toEqual([true, true]);
 });
 
 test("a memory that is turned on after the change gets nothing from before", async () => {

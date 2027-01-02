@@ -226,15 +226,14 @@ test.each(["writes", "cannot write"])(
 );
 
 test.each([
-  ["writes", "kept-out", false],
-  ["cannot write", "kept-out", false],
-  ["finds it not worth a message", "kept-out", false],
-  ["cannot write", [], true],
+  ["writes", "kept-out"],
+  ["cannot write", "kept-out"],
+  ["finds it not worth a message", "kept-out"],
+  ["cannot write", []],
 ] as const)(
-  "if she %s, a plan from %p in a withheld conversation is seen on another device: %p",
-  async (how, sources, isSeen) => {
+  "if she %s, what came of a plan from %p is seen on another device",
+  async (how, sources) => {
     const at = await told({ sources });
-    at.ledger.conversation.withhold(at.sessionId);
     if (how !== "cannot write") at.work.follow([how === "writes" ? writes(NEWS) : notWorthIt]);
     await at.hang();
     await at.finds(CLOSED);
@@ -248,6 +247,6 @@ test.each([
     await until(() => !!answer());
     expect(answer()!.ok).toBe(true);
     const shown = JSON.stringify(answer());
-    expect([PLAN, CLOSED, NEWS].some((words) => shown.includes(words))).toBe(isSeen);
+    expect(shown).toContain(how === "writes" ? NEWS : CLOSED);
   },
 );

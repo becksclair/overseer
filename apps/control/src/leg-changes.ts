@@ -1,21 +1,11 @@
 import type { Database } from "bun:sqlite";
 
 /**
- * What can change what the owner's devices see of a session, apart from a new event:
- * - `rules`: a Reset, or that a secret was asked for. The ledger shows it by itself.
- * - `withheld`: a secret was opened, so other devices no longer see all of it.
+ * What happens to a part of the conversation, apart from a new event:
+ * - `rules`: a Reset.
  * - `removed`: it is no part of the conversation any more.
- * - `source`: the label of one task, spoken turn, helper or message.
- * - `limitedAfter`: a limit was set or lifted, for replies after this event.
- * - `connection`: this connection belongs to a call that it was not known to belong to.
  */
-export type LegChange =
-  | "rules"
-  | "withheld"
-  | "removed"
-  | { source: string }
-  | { limitedAfter: number }
-  | { connection: string };
+export type LegChange = "rules" | "removed";
 
 type Listener = (sessionId: string, change: LegChange) => void;
 const listeners = new WeakMap<Database, Set<Listener>>();

@@ -13,7 +13,6 @@ import {
 } from "@overseer/protocol";
 import type { AmbientItem, AmbientSource } from "./ambient-context.ts";
 import { callLimit, keptOutLimits, liftLimit, replyLimit } from "./call-limits.ts";
-import { legChanged } from "./leg-changes.ts";
 import { withdrawPointer } from "./leg-reads.ts";
 import { isOwnPost } from "./own-post-events.ts";
 import { UsageStore } from "./usage-store.ts";
@@ -559,7 +558,6 @@ export function recordSources(
       ON CONFLICT DO UPDATE SET labels = excluded.labels
     `)
     .run(sessionId, source, labels);
-  legChanged(database, sessionId, { source });
 
   const helper = /^subagent:(.+)$/su.exec(source)?.[1];
   if (helper !== undefined) labelPointer(database, sessionId, "subagent", helper);
