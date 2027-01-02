@@ -249,17 +249,18 @@ export function ownerReads(options: Options, ledger: Ledger, run: Run): Operator
           contextEpoch: 0,
           threadGeneration: 1,
         };
+  const isWithOthers = !("scope" in run || "signal" in run);
   const directly = combineOperatorToolBindings([
     notes,
     listReader && errands(listReader),
     options.googleCalendarRead?.bind(isCurrent),
     options.fastmailRead?.bind(isCurrent),
     options.gmailLabelRead?.bind(scope, isCurrent),
-    options.phoneReadings?.bind("scope" in run || "signal" in run),
+    options.phoneReadings?.bind(!isWithOthers),
     options.phoneTexts?.bind(isCurrent),
     options.phoneContacts?.bind(isCurrent),
     options.phoneFiles?.bind(isCurrent, sessionId),
-    ...(options.ownerConnections?.(isCurrent, sessionId) ?? []),
+    ...(options.ownerConnections?.(isCurrent, sessionId, isWithOthers) ?? []),
     ...("scope" in run
       ? [run.callCalendar?.bind(isCurrent)]
       : independentReads(options, ledger, scope, isCurrent)),
