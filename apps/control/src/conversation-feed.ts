@@ -30,12 +30,6 @@ function send(listener: Listener, message: ConversationControlMessage) {
   }
 }
 
-/** What may have happened to a leg. If several things did, the strongest one counts. */
-const STRENGTH = { changed: 0, withheld: 1, removed: 2 };
-type Happened = keyof typeof STRENGTH;
-/** Who reads again. The device that holds a leg always sees all of it. */
-type Again = "other devices" | "all";
-
 /**
  * Tells each of the owner's devices what changes in the legs that it is not connected to. It has
  * the rules of the pages, and asks them again for each message, so a phone that was revoked, the
@@ -66,20 +60,22 @@ export function createConversationFeed({
 }) {
   const { database } = ledger;
 
-  const legs = new Map<string, Happened>();
+  /** The legs that may be gone. */
+  const legs = new Set<string>();
   /** The session of each event, in the order in which they were reported first. */
   const events = new Map<string, string>();
   const calls = new Map<string, UnsettledCall>();
   /** The legs whose cards may have changed. */
   const cards = new Set<string>();
-  /** The legs because of which devices have to read again. */
-  const reloads = new Map<string, Again>();
+  /** Every device has to read again. */
+  let isReloadDue = false;
   let hasInboxMoved = false;
   const isWaiting = () =>
-    hasInboxMoved || legs.size + events.size + calls.size + reloads.size + cards.size > 0;
+    hasInboxMoved || isReloadDue || legs.size + events.size + calls.size + cards.size > 0;
   function forget() {
     hasInboxMoved = false;
-    for (const queue of [legs, events, calls, reloads, cards]) queue.clear();
+    isReloadDue = false;
+    for (const queue of [legs, events, calls, cards]) queue.clear();
   }
 
   let isDue = false;
@@ -109,8 +105,7 @@ export function createConversationFeed({
   }
 
   function giveUp() {
-    const sessions = [...legs.keys(), ...events.values(), ...[...calls.values()].map(([id]) => id)];
-    for (const sessionId of sessions) reloads.set(sessionId, "all");
+    isReloadDue ||= legs.size + events.size + calls.size > 0;
     for (const queue of [legs, events, calls]) queue.clear();
   }
 
@@ -120,29 +115,23 @@ export function createConversationFeed({
       forget();
       return;
     }
-    // These come first, so what is known of the legs is up to date for all that follows.
-    for (const [sessionId, happened] of legs) {
-      const again = whoReadsAgain(sessionId, happened);
-      if (again) cards.add(sessionId);
-      if (again && reloads.get(sessionId) !== "all") reloads.set(sessionId, again);
+    for (const sessionId of legs) {
+      if (!conversation.has(sessionId)) {
+        cards.add(sessionId);
+        isReloadDue = true;
+      }
       legs.delete(sessionId);
     }
 
     const devices = [...listeners()].filter(
       ({ sessionId }) => readableConversation(database, sessionId) === id,
     );
-    const reading = new Set(
-      [...reloads].flatMap(([sessionId, again]) =>
-        devices.filter(
-          (listener) => again === "all" || !conversation.isHolder(listener, sessionId),
-        ),
-      ),
-    );
-    for (const listener of reading) send(listener, { type: "conversation.reload" });
-    reloads.clear();
-
+    if (isReloadDue)
+      for (const listener of devices) send(listener, { type: "conversation.reload" });
     // Who reads again finds the rest there.
-    const others = devices.filter((listener) => !reading.has(listener));
+    const others = isReloadDue ? [] : devices;
+    isReloadDue = false;
+
     const elsewhere = (sessionId: string) =>
       others.filter((listener) => listener.sessionId !== sessionId);
     for (const [eventId, sessionId] of asCommitted()) {
@@ -183,34 +172,20 @@ export function createConversationFeed({
     });
   }
 
-  function whoReadsAgain(sessionId: string, happened: Happened): Again | undefined {
-    const isShown = conversation.isHolder({}, sessionId) !== undefined;
-    if (!isShown) return happened === "removed" ? "all" : undefined;
-    const hasChanged = conversation.hasChangedForOthers(sessionId);
-    const isWithheld = happened !== "changed" && ledger.conversation.isWithheld(sessionId);
-    return hasChanged || isWithheld ? "other devices" : undefined;
-  }
-
   // Both read all that they need before they send anything, so nobody is told twice.
   function tellEvent(sessionId: string, eventId: string, to: readonly Listener[]) {
     const event = to.length ? conversation.event(sessionId, eventId) : undefined;
     if (!event) return;
-    const { isShown, lostBrief } = conversation.tellOthers(event);
-    const told = to.filter((listener) => isShown || conversation.isHolder(listener, sessionId));
     const device = deviceOf(sessionId);
-    if (lostBrief) calls.set(callKey(sessionId, lostBrief), [sessionId, lostBrief]);
-    for (const listener of told) send(listener, { type: "conversation.event", event, ...device });
+    for (const listener of to) send(listener, { type: "conversation.event", event, ...device });
   }
 
   function tellCall(sessionId: string, callId: string, to: readonly Listener[]) {
-    if (!to.length) return;
-    const told = to.map((listener) => ({
-      listener,
-      call: conversation.call(listener, sessionId, callId),
-    }));
+    const call = to.length ? conversation.call(sessionId, callId) : undefined;
+    if (!call) return;
     const device = deviceOf(sessionId);
-    for (const { listener, call } of told)
-      if (call) send(listener, { type: "conversation.call", sessionId, call, ...device });
+    for (const listener of to)
+      send(listener, { type: "conversation.call", sessionId, call, ...device });
   }
 
   function deviceOf(sessionId: string) {
@@ -218,20 +193,17 @@ export function createConversationFeed({
     return device ? { device } : {};
   }
 
-  function look(sessionId: string, happened: Happened) {
-    const known = legs.get(sessionId);
-    if (!known || STRENGTH[happened] > STRENGTH[known]) legs.set(sessionId, happened);
+  const forgetLegs = onLegChanged(database, (sessionId, change) => {
+    if (change !== "removed") return;
+    legs.add(sessionId);
     schedule();
-  }
-  const forgetLegs = onLegChanged(database, (sessionId, change) =>
-    look(sessionId, change === "withheld" || change === "removed" ? change : "changed"),
-  );
+  });
 
   return {
     event({ type, eventId, sessionId }: EventEnvelope): void {
       if (!isChatEvent(type)) return;
       events.set(eventId, sessionId);
-      look(sessionId, "changed");
+      schedule();
     },
     /** The card is read when it is told of, so of several changes in a row only the last counts. */
     call(sessionId: string, callId: string): void {

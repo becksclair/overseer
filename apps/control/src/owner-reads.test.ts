@@ -369,3 +369,23 @@ test("it reads the weather, a contact, a document, a procedure and how the daemo
   stop.abort();
   expect(await read("get_call_weather")).toMatchObject({ kind: "denied" });
 });
+
+test("only a call with somebody else keeps the owner's connections to public addresses", async () => {
+  const told: boolean[] = [];
+  const options: ControlServiceOptions = {
+    ownerConnections: (_current, _sessionId, isWithOthers) => {
+      told.push(isWithOthers);
+      return [];
+    },
+  };
+  await using control = toolService(options, "Look at the camera in the garden");
+  await control.connect("private", "android");
+  told.length = 0;
+  control.offered("private");
+  expect(new Set(told)).toEqual(new Set([false]));
+
+  told.length = 0;
+  ownerReads(options, control.ledger, { sessionId: "work", signal: new AbortController().signal });
+  ownerReads(options, control.ledger, { sessionId: "work", isCurrent: () => true });
+  expect(told).toEqual([false, true]);
+});

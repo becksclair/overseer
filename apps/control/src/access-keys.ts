@@ -25,3 +25,14 @@ export const withoutAccessKeys = (text: string) =>
   });
 
 export const holdsAccessKey = (text: string) => withoutAccessKeys(text) !== text;
+
+/** A name and a password in an address. Only a request to its host may have them. */
+const LOGIN_IN_ADDRESS = /(?<=:\/\/)[^\s/?#@"<>]+:[^\s/?#"<>]*@/gu;
+
+/** A text for a result or a record, whose addresses still name the page but not the login for it. */
+export const withoutLogins = (text: string) => text.replace(LOGIN_IN_ADDRESS, "");
+
+/** What is stored and shown of what she writes by the way, where she can name either. */
+export const withoutKeysAndLogins = (text: string) => withoutLogins(withoutAccessKeys(text));
+
+export const holdsLogin = (text: string) => withoutLogins(text) !== text;

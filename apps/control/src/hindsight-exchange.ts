@@ -1,4 +1,5 @@
 import type { Ledger } from "./ledger.ts";
+import { asRemembered } from "./looked-up-passwords.ts";
 import { goesOnStill } from "./operator-lanes.ts";
 import { isMemorable, isWithheldFromMemory, mayUsePrivateMemory } from "./private-memory.ts";
 import {
@@ -54,7 +55,7 @@ export function includeExchange(
       if (
         !goesOnStill(database, sessionId, threadGeneration) ||
         !mayUsePrivateMemory(ledger, sessionId) ||
-        isWithheldFromMemory(ledger, scope)
+        isWithheldFromMemory(ledger, sessionId)
       )
         continue;
       const entries = database
@@ -106,7 +107,7 @@ export function includeExchange(
         speaker: turn.role === "user" ? "Bex" : group.persona,
         listener: turn.role === "user" ? group.persona : "Bex",
         eventTime: row.at,
-        text: turn.text,
+        text: asRemembered(turn.text, sessionId, turn.sources ?? []),
         sources: turn.sources,
       };
       known.set(receipt.documentId, savedTurn);

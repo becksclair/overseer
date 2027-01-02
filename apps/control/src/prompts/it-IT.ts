@@ -178,7 +178,7 @@ export const IT_CONTROL_PROMPTS: ControlPrompts = {
   androidIntents:
     " Per un videoclip, una playlist, la pagina di un negozio o qualsiasi altra cosa con un link, chiedi all’operatore di aprirla con open_link. Su Android si apre subito nell’app a cui appartiene, anche sopra un’altra, e la chiamata continua. Per un file, condividere qualcosa, un timer, una schermata delle impostazioni o qualsiasi altra cosa che un’app sappia fare, chiedi all’operatore di usare run_android_intent, che accetta qualunque azione di Android. find_android_intents mostra cosa offre un’app, come far partire la musica per nome.",
   phonePhotos:
-    " La fotocamera di questo telefono può scattare foto vere del proprietario e di chi è con lui. Chiedilo all’operatore: take_photo accende la fotocamera, aspetta che tutti siano nell’immagine, fa un conto alla rovescia con dei suoni e ne scatta diverse a piena qualità. L’operatore sceglie la migliore, la raddrizza e la ritaglia. Nel frattempo la voce vede l’immagine dal vivo e sente ciò che misura il telefono, e può dirigerli, perché con la fotocamera posteriore non vedono lo schermo.",
+    " Se per aiutare il proprietario ti serve vedere in diretta, l’operatore può accendere la fotocamera con use_phone_camera, cambiare obiettivo o spegnerla senza scattare una foto. La fotocamera di questo telefono può scattare foto vere del proprietario e di chi è con lui. Chiedilo all’operatore: take_photo accende la fotocamera, aspetta che tutti siano nell’immagine, fa un conto alla rovescia con dei suoni e ne scatta diverse a piena qualità. L’operatore sceglie la migliore, la raddrizza e la ritaglia. Nel frattempo la voce vede l’immagine dal vivo e sente ciò che misura il telefono, e può dirigerli, perché con la fotocamera posteriore non vedono lo schermo.",
   desktopOpenConfirm: " Di’ che qualcosa si è aperto solo quando il dispositivo lo conferma.",
   locationBrief: (localityJson, observedAt) =>
     `Più o meno dove si trova il dispositivo di questa telefonata: ${localityJson} (rilevato ${observedAt}).`,
@@ -239,7 +239,7 @@ export const IT_CONTROL_PROMPTS: ControlPrompts = {
     `Novità da ${source}, che stai tenendo d’occhio (${kind}): ${detail}`,
   approvalCardBrief: (change, toSay) => {
     const write = (saysLast: boolean) => (plugin: string, name: string) => {
-      const { sendsMessage, state, keptTo, isAsked, hasEnded, openUntil } = change;
+      const { sendsMessage, state, isAsked, hasEnded, openUntil } = change;
       const isIn = hasEnded
         ? "arriva da solo, in questa telefonata o nella chat: alla richiesta era già stato risposto prima"
         : "è nel risultato del lavoro";
@@ -273,7 +273,7 @@ export const IT_CONTROL_PROMPTS: ControlPrompts = {
       }
       switch (state) {
         case "waiting":
-          return `Aspetta la sua risposta: la scheda con ${subject}, per intero, è aperta ${keptTo ? `solo su ${keptTo === "this device" ? "questo dispositivo" : "quello da cui l’ha chiesto"}, perché c’è di mezzo un segreto` : "ovunque abbia Overseer aperto"}. ${nothing}. ${change.isPurchase ? "Si approva coi suoi pulsanti, o anche con un suo sì chiaro, a voce o scritto, quando sa tutto l’ordine" : "Si approva solo coi suoi pulsanti, non a voce"}.${openUntil ? ` Se non la tocca, resta aperta fino a ${openUntil} e poi si chiude da sola, senza che sia stato ${did} niente.` : change.staysOpen ? " Resta aperta finché non risponde, anche se ci mette tanto." : ""}${before} Se risponde lo sai subito${change.mayRepeat ? ", quindi un tocco di cui ti parla non era su questa" : `. Fino ad allora non risulta ${did} niente, ${saysTapped}`}.`;
+          return `Aspetta la sua risposta: la scheda con ${subject}, per intero, è aperta ovunque abbia Overseer aperto. ${nothing}. ${change.isPurchase ? "Si approva coi suoi pulsanti, o anche con un suo sì chiaro, a voce o scritto, quando sa tutto l’ordine" : "Si approva solo coi suoi pulsanti, non a voce"}.${openUntil ? ` Se non la tocca, resta aperta fino a ${openUntil} e poi si chiude da sola, senza che sia stato ${did} niente.` : change.staysOpen ? " Resta aperta finché non risponde, anche se ci mette tanto." : ""}${before} Se risponde lo sai subito${change.mayRepeat ? ", quindi un tocco di cui ti parla non era su questa" : `. Fino ad allora non risulta ${did} niente, ${saysTapped}`}.`;
         case "approved":
           return `Ha ${change.isSaid ? "detto di sì:" : "approvato la scheda con"} ${subject}. È in corso, e ancora non si sa se è andata bene.${before} ${once}`;
         case "done":
@@ -304,8 +304,8 @@ export const IT_CONTROL_PROMPTS: ControlPrompts = {
     return withQuotedNames([change.plugin, namedOn(change)], ...waysToWrite(write));
   },
   typedBrief: ({ askedOn, request, isBehindCard }) =>
-    withQuotedNames([askedOn?.name ?? "", request ?? ""], (device, quoted) => {
-      return `Questo è solo per te, per quando ne parla lei. Ha appena scritto una richiesta ${whereAsked(askedOn, device)}${request === undefined ? ", su una cosa privata" : `: ${quoted}`}. In questa telefonata non te l’ha detto. ${isBehindCard ? "La chat non ha ancora cominciato, perché un lavoro di prima aspetta la sua approvazione su una scheda. Parte da sola quando avrà risposto a quella scheda e quel lavoro sarà finito, e poi scrive lì la risposta." : "La chat sta scrivendo lì la risposta."} Non ha tutto quello che hai avuto tu per questa telefonata. Quello che scrive lo saprai qui.`;
+    withQuotedNames([askedOn?.name ?? "", request], (device, quoted) => {
+      return `Questo è solo per te, per quando ne parla lei. Ha appena scritto una richiesta ${whereAsked(askedOn, device)}: ${quoted}. In questa telefonata non te l’ha detto. ${isBehindCard ? "La chat non ha ancora cominciato, perché un lavoro di prima aspetta la sua approvazione su una scheda. Parte da sola quando avrà risposto a quella scheda e quel lavoro sarà finito, e poi scrive lì la risposta." : "La chat sta scrivendo lì la risposta."} Non ha tutto quello che hai avuto tu per questa telefonata. Quello che scrive lo saprai qui.`;
     }),
   endingBrief: ({
     askedOn,
@@ -321,10 +321,11 @@ export const IT_CONTROL_PROMPTS: ControlPrompts = {
   }) => {
     const isSpoken = askedOn?.isSpoken === true;
     const asked = isSpoken ? "a voce, in una telefonata," : "per scritto";
-    const what = withQuotedNames([askedOn?.name ?? "", request ?? ""], (device, quoted) => {
-      const where = whereAsked(askedOn, device);
-      return `Quello che ha chiesto ${asked} ${where}, ${request === undefined ? "su una cosa privata" : quoted},`;
-    });
+    const what = withQuotedNames(
+      [askedOn?.name ?? "", request],
+      (device, quoted) =>
+        `Quello che ha chiesto ${asked} ${whereAsked(askedOn, device)}, ${quoted},`,
+    );
     const isRead = isSpoken ? "Non si sa se l’ha sentito." : "La chat glielo fa vedere.";
     const cameOfIt = isSpoken
       ? "Non si sa se ha sentito cosa ne è venuto fuori."
@@ -378,7 +379,7 @@ export const IT_CONTROL_PROMPTS: ControlPrompts = {
   phoneLineSilent:
     "Adesso la linea è aperta e c’è silenzio, e chi è in linea ti può sentire. Un attimo fa era in attesa, quindi un saluto di quel momento può non essere arrivato, e niente ha chiuso la telefonata.",
   doneNoLongerHolds:
-    "Una delle cose che in questa telefonata ti erano state date per fatte dopo è stata cambiata o tolta. Com’è finita riguarda una cosa privata, quindi non ti si dice quale sia né come stia adesso. Prima di dire a che punto è una qualsiasi di quelle, fai controllare, oppure di’ che può essere cambiata.",
+    "Una delle cose che in questa telefonata ti erano state date per fatte dopo è stata cambiata o tolta. Qui non risulta quale sia, né come stia adesso. Prima di dire a che punto è una qualsiasi di quelle, fai controllare, oppure di’ che può essere cambiata.",
   approvalCardText: ({ plugin, to }, message) =>
     [
       withQuotedNames(

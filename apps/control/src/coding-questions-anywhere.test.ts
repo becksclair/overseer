@@ -192,16 +192,15 @@ test("is nothing for a device that may not read it", async () => {
   const answer = pocket.answer(card, "CSV");
   pocket.elsewhere(answer);
   expect(await pocket.reply(answer)).toMatchObject({ type: "error" });
-  // What the job works from is secret now, so only the device that asked for it has the question.
-  const other = await table.waits();
-  recordSources(work.ledger.database, "mac", "task-code", "kept-out");
-  work.ledger.conversation.withhold("mac");
-  await table.nothingWaits();
-  const secret = table.answer(other, "JSON");
-  table.elsewhere(secret);
-  expect(await table.reply(secret)).toMatchObject({ type: "error" });
-  expect((await mac.waits()).cardId).toBe(card.cardId);
   expect(t3.got).toEqual([]);
+
+  // The others still have it, whatever the job works from.
+  recordSources(work.ledger.database, "mac", "task-code", "kept-out");
+  expect((await mac.waits()).cardId).toBe(card.cardId);
+  const other = table.answer(await table.waits(), "JSON");
+  table.elsewhere(other);
+  expect(await table.reply(other)).toMatchObject({ type: "command" });
+  expect(t3.got).toEqual([{ format: "JSON" }]);
 });
 
 test("her thread learns once what the owner answered, on any of their devices", async () => {

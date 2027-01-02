@@ -229,16 +229,14 @@ export class OwnerCards {
   }
 
   /**
-   * Nothing of a card with a secret, or of one too long for that app, goes to the others, because a
-   * part could pass for all of it.
+   * Nothing of a card that is too long for that app goes to it, because a part could pass for all of
+   * it.
    */
   #seenBy(reader: CardListener, card: ConversationCard): Seen | undefined {
-    const { sessionId, cardId, taskId } = card;
-    const isPublic =
-      this.options.conversation.showsTask(reader, sessionId, taskId) ??
-      (this.options.onOwnerLine?.(sessionId, cardId) ? true : undefined);
-    if (isPublic === undefined) return;
-    const isWhole = isPublic && (reader.showsLongCards || !isLong(card));
+    const { sessionId, cardId } = card;
+    if (!this.options.conversation.has(sessionId) && !this.options.onOwnerLine?.(sessionId, cardId))
+      return;
+    const isWhole = reader.showsLongCards || !isLong(card);
     const device = this.#device(sessionId);
     const shared = {
       language: cardLanguage(this.options.ledger, sessionId),
@@ -270,8 +268,7 @@ export class OwnerCards {
     this.#onLine.get(sessionId)?.includes(cardId) === true;
 
   #isLeg = (reader: CardListener, sessionId: string) =>
-    sessionId === reader.sessionId ||
-    this.options.conversation.isHolder(reader, sessionId) !== undefined;
+    sessionId === reader.sessionId || this.options.conversation.has(sessionId);
 
   #device(sessionId: string): ConversationDevice | undefined {
     return this.options.conversation.devices([sessionId])[0];

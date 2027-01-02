@@ -153,7 +153,7 @@ export function chooseLeg(
   const isChosen = ({ instanceId, model }: { instanceId: string; model: string }) =>
     instanceId === brain.instanceId && model === brain.model;
   const fits = ({ sessionId, withheld, personaId, personaHash }: Candidate) => {
-    // One opened secret would keep all that follows in this leg out of memory and the other legs.
+    // What follows in a withheld leg would stay out of memory and the other legs.
     if (withheld || personaId !== persona.id || personaHash !== persona.hashes.package)
       return false;
     const { desired } = ledger.sessionSettings(sessionId);

@@ -6,10 +6,8 @@ import {
   type BrainTranscripts,
 } from "@overseer/brain-operator";
 import type { Sources } from "@overseer/protocol";
-import { legChanged } from "./leg-changes.ts";
 import { onLegReadsWithdrawn } from "./leg-reads.ts";
 import { EVENT_TASK, KEEPS_TASK_OUT } from "./main-conversation.ts";
-import { OP_RESOLVE_SECRET_TOOL_NAME } from "./onepassword-secrets.ts";
 import {
   brainMessageSource,
   hasSourceLabels,
@@ -83,6 +81,10 @@ export function migrateBrainSchema(database: Database): void {
     ) STRICT;
   `);
 }
+
+/** A reply as memory has it. What was left for the voice is no part of it, and the record keeps that. */
+export const saidInChat = (reply: string, sessionId: string): string =>
+  withoutMark(splitVoiceNote(reply, sessionId).text);
 
 /** Brain thread IDs are `${voiceSessionId}/${threadGeneration}`. */
 export function brainThreadId(voiceSessionId: string, threadGeneration: number): string {
@@ -250,13 +252,12 @@ export class BrainTranscriptStore {
   #commit(threadId: string, record: BrainTranscriptRecord): void {
     const { voiceSessionId, threadGeneration } = parseThreadId(threadId);
     const sources = record.capture?.sources ?? [];
-    // What was left for the voice is no part of what was said here. The record keeps it.
-    const reply =
-      record.capture?.role === "assistant" &&
-      splitVoiceNote(record.capture.text, voiceSessionId).text;
     const said = record.capture && {
       ...record.capture,
-      text: reply === false ? record.capture.text : withoutMark(reply),
+      text:
+        record.capture.role === "assistant"
+          ? saidInChat(record.capture.text, voiceSessionId)
+          : record.capture.text,
     };
     // Without its label, memory would take what someone else said for the assistant's own knowledge.
     const capture =
@@ -294,9 +295,6 @@ export class BrainTranscriptStore {
           brainMessageSource(threadGeneration, next),
           sources,
         );
-      // Other devices may see less of the leg from here on, also if no event follows.
-      if (record.payload.includes(OP_RESOLVE_SECRET_TOOL_NAME))
-        legChanged(this.#database, voiceSessionId, "rules");
       return next;
     });
     if (capture === undefined) return;

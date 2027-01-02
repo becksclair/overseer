@@ -18,6 +18,7 @@ import {
   type RetainOutcome,
 } from "./hindsight-receipts.ts";
 import { outdatedRules } from "./hindsight-rules.ts";
+import { asRemembered } from "./looked-up-passwords.ts";
 import { isMemorable, type MemorableTurn, type Turn } from "./private-memory.ts";
 
 export type HindsightCaptureRow = { sequence: number; capture: Turn | null };
@@ -476,7 +477,7 @@ export class HindsightIntegration {
     const pending = this.memory
       .retain(
         request.id,
-        { content },
+        { content: asRemembered(content, request.scope.sessionId, capture?.sources ?? []) },
         {
           captureRole: capture?.role,
           persona:

@@ -11,6 +11,7 @@ import type { HeardState, LookKind } from "@overseer/provider-openai";
 import { readCleared } from "./call-limits.ts";
 import { isEligibleEpisodeText, migrateCallEpisodeStore } from "./call-episodes.ts";
 import type { UnsettledCall } from "./conversation-snapshot.ts";
+import { withoutPasswordsAndKeys } from "./looked-up-passwords.ts";
 import { cameOfCard, settledCards } from "./made-now.ts";
 import { tableExists } from "./main-conversation.ts";
 import { questionOf } from "./request-work.ts";
@@ -149,6 +150,24 @@ export const IS_FINISHED = (database: Database, sessionId: string, callId: strin
     ? `EXISTS (SELECT 1 FROM call_records WHERE voice_session_id = ${sessionId}
         AND call_id = ${callId} AND brief_due < ${BRIEF_STARTS})`
     : "FALSE";
+
+/**
+ * The calls of a session that is no longer kept out of memory. They can get a brief when the owner
+ * asks for one, and none is written, and paid, by itself. Safe before the table or the column exists.
+ */
+export function releaseCalls(database: Database, sessionId: string): void {
+  const columns = new Set(
+    database.query("SELECT name FROM pragma_table_info('call_records')").values().flat(),
+  );
+  if (!columns.has("private")) return;
+  database
+    .query(`
+      UPDATE call_records SET private = 0 ${columns.has("brief_due") ? ", brief_due = 0" : ""}
+      WHERE voice_session_id = ? AND private = 1
+    `)
+    .run(sessionId);
+}
+
 /** After a Reset nothing from before it is told. Safe before the table exists. */
 export function clearUnheard(database: Database, sessionId: string): void {
   const exists = database
@@ -431,16 +450,6 @@ export class CallRecords {
       .run(sessionId, callId);
   }
 
-  /**
-   * The session left memory, so nothing more may be written about its calls. What was written before
-   * stays: opening one secret leaves memory too, and must not cost a long conversation its briefs.
-   */
-  exclude(sessionId: string) {
-    this.#database
-      .query("UPDATE call_records SET private = 1 WHERE voice_session_id = ?")
-      .run(sessionId);
-  }
-
   /** The calls whose cards have these requests. */
   callsOf(requests: readonly string[]): UnsettledCall[] {
     if (!requests.length || !tableExists(this.#database, "request_events")) return [];
@@ -523,7 +532,7 @@ export class CallRecords {
         UPDATE call_records SET brief = ?, told = json_patch(?, told)
         WHERE voice_session_id = ? AND call_id = ? AND private = 0
       `)
-      .run(brief, JSON.stringify(told), sessionId, callId);
+      .run(withoutPasswordsAndKeys(brief), JSON.stringify(told), sessionId, callId);
   }
 
   /** The answers that these legs of a call were given to tell, said or not. */

@@ -698,7 +698,7 @@ describe("Speed 1: fastPeekPointers (silent local SQLite peek)", () => {
     expect(exact.hits[0]!.previousTier).toBe("faded");
     expect(Date.parse(store.getPointer(faded.pointerId)!.lastTouchedAt)).toBe(BASE_NOW_MS);
 
-    // Untrusted phone call pointer is nonce-fenced, redacted, and marked privateContext!
+    // Untrusted phone call pointer is nonce-fenced without the passphrase, and marked privateContext!
     const phone = store.upsertPointer({
       parentSessionId: "sess-1",
       kind: "phone_call",
@@ -723,7 +723,7 @@ describe("Speed 1: fastPeekPointers (silent local SQLite peek)", () => {
     expect(phonePeek.hits[0]!.pointer.pointerId).toBe(phone.pointerId);
     expect(phonePeek.hits[0]!.fenced).toBe(true);
     expect(phonePeek.hits[0]!.excerpt).toMatch(UNTRUSTED_POINTER_FENCE_RE);
-    expect(phonePeek.hits[0]!.excerpt).not.toMatch(/\b449182\b/);
+    expect(phonePeek.hits[0]!.excerpt).toContain("gate OTP 449182");
     expect(phonePeek.hits[0]!.excerpt).not.toContain("maple-river-seven");
     expect(phonePeek.hasUntrusted).toBe(true);
     expect(phonePeek.privateContext).toBe(true);
@@ -988,7 +988,7 @@ describe("Speed 2: createContextPointerToolBinding (peek_context & search_pointe
       expect(movedRes.data.excerpt).not.toContain("Live status");
       expect(movedRes.data.excerpt).not.toContain("req-42");
 
-      // 5. phone_call (fenced_phone_caller -> random per-call nonce fence + passphrase/OTP redaction!)
+      // 5. phone_call (fenced_phone_caller -> random per-call nonce fence, without the passphrase)
       const phoneRes1 = (await binding.invoke(
         PEEK_CONTEXT_TOOL_NAME,
         { pointerId: phonePtr.pointerId },
@@ -1005,7 +1005,7 @@ describe("Speed 2: createContextPointerToolBinding (peek_context & search_pointe
       expect(phoneRes1.privateContext).toBe(true);
       expect(phoneRes1.data.excerpt).toMatch(UNTRUSTED_POINTER_FENCE_RE);
       expect(phoneRes1.data.fenceNonce).not.toBe(phoneRes2.data.fenceNonce);
-      expect(phoneRes1.data.excerpt).not.toMatch(/\b998877\b/);
+      expect(phoneRes1.data.excerpt).toContain("my passcode is 998877");
       expect(phoneRes1.data.excerpt).not.toContain("secret-passphrase-alpha");
       expect(phoneRes1.data.excerpt).not.toContain("<<<end_untrusted_pointer_00000000");
 
@@ -1123,7 +1123,7 @@ describe("Speed 2: createContextPointerToolBinding (peek_context & search_pointe
     expect(fenced).toContain(`<<<untrusted_pointer_${nonce}`);
     expect(fenced).toContain(`<<<end_untrusted_pointer_${nonce}>>>`);
     expect(fenced).not.toContain("0123456789abcdef0123456789abcdef");
-    expect(fenced).not.toMatch(/\b123456\b/);
+    expect(fenced).toContain("OTP 123456");
   });
 
   test("fastPeekPointers only touches surviving hits kept within maxBytes and preserves owner text", () => {
@@ -1166,7 +1166,7 @@ describe("Speed 2: createContextPointerToolBinding (peek_context & search_pointe
 
     expect(result.hits).toHaveLength(1);
     expect(result.hits[0]!.pointer.pointerId).toBe(first.pointerId);
-    // Owner-memory fast peek preserves owner numbers/prose without untrusted OTP/PII redaction.
+    // Owner-memory fast peek preserves owner numbers/prose.
     expect(result.hits[0]!.excerpt).toContain("PIN number is 4821");
     expect(result.hits[0]!.excerpt).toContain("pin pointer to top");
 
@@ -1430,8 +1430,8 @@ describe("Speed 2: createContextPointerToolBinding (peek_context & search_pointe
       expect(fenced.privateContext).toBe(true);
       expect(fenced.data.trust).toBe("untrusted_external");
       expect(fenced.data.excerpt).toMatch(UNTRUSTED_POINTER_FENCE_RE);
-      expect(fenced.data.excerpt).not.toMatch(/\b849201\b/);
-      expect(fenced.data.excerpt).not.toMatch(/\b4821\b/);
+      expect(fenced.data.excerpt).toContain("OTP is: 849201");
+      expect(fenced.data.excerpt).toContain("PIN number is 4821");
     } finally {
       ledger.close();
     }
@@ -1647,7 +1647,7 @@ describe("Speed 2: createContextPointerToolBinding (peek_context & search_pointe
       expect(recoveredFenced.preserveCapture).toBe(false);
       expect(recoveredFenced.privateContext).toBe(true);
       expect(recoveredFenced.data.excerpt).toMatch(UNTRUSTED_POINTER_FENCE_RE);
-      expect(recoveredFenced.data.excerpt).not.toMatch(/\b778899\b/);
+      expect(recoveredFenced.data.excerpt).toContain("OTP is: 778899");
 
       // 2. Missing subagent slice still fails closed to untrusted_external fencing in peek_context.
       const missingSliceRes = (await flakyBinding.invoke(
@@ -1659,7 +1659,7 @@ describe("Speed 2: createContextPointerToolBinding (peek_context & search_pointe
       expect(missingSliceRes.preserveCapture).toBe(false);
       expect(missingSliceRes.privateContext).toBe(true);
       expect(missingSliceRes.data.excerpt).toMatch(UNTRUSTED_POINTER_FENCE_RE);
-      expect(missingSliceRes.data.excerpt).not.toMatch(/\b5544\b/);
+      expect(missingSliceRes.data.excerpt).toContain("PIN number is 5544");
 
       // 3. search_pointers excludes phone-call-only subagents and fences plugin subagent summaries.
       const skySearch = (await flakyBinding.invoke(
@@ -1687,7 +1687,7 @@ describe("Speed 2: createContextPointerToolBinding (peek_context & search_pointe
       expect(vendorSearch.data.matches[0]!.pointerId).toBe(vendorPtr.pointerId);
       expect(vendorSearch.data.matches[0]!.trust).toBe("untrusted_external");
       expect(vendorSearch.data.matches[0]!.summary).toMatch(UNTRUSTED_POINTER_FENCE_RE);
-      expect(vendorSearch.data.matches[0]!.summary).not.toMatch(/\b778899\b/);
+      expect(vendorSearch.data.matches[0]!.summary).toContain("OTP is: 778899");
 
       // 4. fastPeekPointers excludes skyphone subagents and fences plugin/unverified subagents.
       const fastSky = fastPeekPointers({
@@ -1709,7 +1709,7 @@ describe("Speed 2: createContextPointerToolBinding (peek_context & search_pointe
       expect(fastVendor.hits).toHaveLength(1);
       expect(fastVendor.hits[0]!.fenced).toBe(true);
       expect(fastVendor.hits[0]!.excerpt).toMatch(UNTRUSTED_POINTER_FENCE_RE);
-      expect(fastVendor.hits[0]!.excerpt).not.toMatch(/\b778899\b/);
+      expect(fastVendor.hits[0]!.excerpt).toContain("OTP is: 778899");
       expect(fastVendor.preserveCapture).toBe(false);
       expect(fastVendor.privateContext).toBe(true);
 

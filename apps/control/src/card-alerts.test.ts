@@ -7,7 +7,6 @@ import {
 } from "@overseer/protocol";
 import { ownClock } from "@overseer/test-support/clock";
 import { enrollPhone } from "./brain-driver-daemon.ts";
-import { task as request } from "./brain-driver-fixture.ts";
 import { CardAlerts } from "./card-alerts.ts";
 import {
   HOW_TO_ANSWER,
@@ -51,7 +50,7 @@ function setup(given: { phones?: readonly string[]; ledger?: Ledger } = {}) {
   }
   const open = new Map<string, ConversationCard>();
   const state = {
-    withheld: false,
+    isElsewhere: false,
     older: false,
     cardsOnly: "work-phone",
     calls: [] as string[],
@@ -62,7 +61,7 @@ function setup(given: { phones?: readonly string[]; ledger?: Ledger } = {}) {
   const alerts = new CardAlerts({
     ledger,
     read: (sessionId) => [...open.values()].filter((card) => card.sessionId === sessionId),
-    isShared: () => !state.withheld,
+    isShared: () => !state.isElsewhere,
     isOnOlderApp: () => state.older,
     phones: () => phones,
     resultPhones: () => phones.filter((phone) => phone !== state.cardsOnly),
@@ -133,63 +132,11 @@ function setup(given: { phones?: readonly string[]; ledger?: Ledger } = {}) {
   };
 }
 
-test("a result on a withheld phone stays on that phone unless its sources are known", () => {
-  const { ledger, alerts, finish, on, showCards } = setup({ phones: ["phone", "tablet"] });
-  showCards(MAC);
-  ledger.conversation.withhold("pocket");
-  expect(ledger.conversation.isWithheld("pocket")).toBeTrue();
+test("a result is for every device, whatever its request had read", () => {
+  const { ledger, finish, on } = setup({ phones: ["phone", "tablet"] });
   recordSources(ledger.database, "pocket", "plan", "kept-out");
   finish("plan", "pocket");
-  const item = ledger.phoneErrands.listInboxItems()[0]!;
-  expect(alerts.mayShow(item, "phone")).toBeTrue();
-  expect(alerts.mayShow(item)).toBeFalse();
-  expect(alerts.mayShow(item, "tablet")).toBeFalse();
-  expect(on()).toEqual(["phone"]);
-  recordSources(ledger.database, "pocket", "tickets", []);
-  finish("tickets", "pocket");
-  const shared = ledger.phoneErrands
-    .listInboxItems()
-    .find(({ dedupeKey }) => dedupeKey === "job:tickets:12")!;
-  expect(alerts.mayShow(shared)).toBeTrue();
-  expect(alerts.mayShow(shared, "tablet")).toBeTrue();
-  ledger.conversation.clear("pocket", 0, new Date().toISOString());
-  expect(alerts.mayShow(item)).toBeFalse();
-});
-
-test("a withheld job saved after Reset still belongs to the phone that asked", async () => {
-  const { ledger, alerts, finish, on, showCards } = setup({ phones: ["phone", "tablet"] });
-  showCards(MAC);
-  ledger.conversation.withhold("pocket");
-  const ask = (id: string) => {
-    const input = { ...request("pocket", 1, id, "Plan the week"), source: "android" };
-    ledger.commitCommand(input);
-    ledger.appendTaskEvent(id, {
-      eventId: "done-" + id,
-      source: "operator",
-      ingestionPolicy: "eligible",
-      taskId: input.taskId,
-      type: "TaskCompleted",
-      payload: { summary: "Monday is free." },
-    });
-    return input.taskId;
-  };
-  const old = ask("plan");
-  recordSources(ledger.database, "pocket", old, "kept-out");
-  await Bun.sleep(1);
-  ledger.conversation.clear("pocket", 0, new Date().toISOString());
-  await Bun.sleep(1);
-  finish(old, "pocket");
-  const item = ledger.phoneErrands.listInboxItems()[0]!;
-  expect(alerts.mayShow(item, "phone")).toBeTrue();
-  expect(alerts.mayShow(item, "tablet")).toBeFalse();
-  expect(alerts.mayShow(item)).toBeFalse();
-  expect(on()).toEqual(["phone"]);
-  const fresh = ask("new");
-  finish(fresh, "pocket");
-  const next = ledger.phoneErrands
-    .listInboxItems()
-    .find(({ dedupeKey }) => dedupeKey === "job:task-new:12")!;
-  expect(alerts.mayShow(next, "tablet")).toBeTrue();
+  expect(on()).toEqual(["phone", "tablet"]);
 });
 
 /** Overseer starts again after a result that may have been shown or read by then. */
@@ -556,7 +503,7 @@ describe("the note of a card", () => {
 
   test("says nothing of a card that not every device may show", async () => {
     const { raise, items, state } = setup();
-    state.withheld = true;
+    state.isElsewhere = true;
     raise("mac", pluginCard("en", message, NO_NUMBER));
     await Bun.sleep(SEEN);
     expect(items()).toMatchObject([
@@ -568,7 +515,7 @@ describe("the note of a card", () => {
 describe("a card that not every device can show", () => {
   test("alerts the one that can answer it, then the phone, and does not say what it is about", async () => {
     const { raise, showCards, alerts, state, on, items } = setup();
-    state.withheld = true;
+    state.isElsewhere = true;
     showCards(MAC, 90 * SECOND);
     alerts.attention({}, "tablet", { here: true, cards: [] });
     raise();

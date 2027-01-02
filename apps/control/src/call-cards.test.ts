@@ -31,6 +31,10 @@ const BRIEF = "You settled on the nine o'clock ferry to Port Ellen. The hotel is
 
 const written = async () => ({ summary: RECAP, ownerBrief: BRIEF });
 
+/** As a daemon leaves them that kept the whole conversation out of memory. */
+const keepCallsOut = ({ database }: Ledger) =>
+  database.query("UPDATE call_records SET private = 1 WHERE voice_session_id = ?").run(SESSION);
+
 /** A daemon whose Brain answers the closing request of a call with `reply`. */
 async function daemon(ledger = new Ledger(":memory:")) {
   const instructions: string[] = [];
@@ -54,7 +58,6 @@ async function daemon(ledger = new Ledger(":memory:")) {
     ledger,
     port: 0,
     operators: new IdleOperatorManager(),
-    excludeSessionFromHindsight: (sessionId) => Boolean(excluded.add(sessionId)),
     isSessionExcludedFromHindsight: (sessionId) => excluded.has(sessionId),
     hindsight: {
       bind: () => ({
@@ -1107,7 +1110,7 @@ describe("call cards", () => {
     const owner = await host.connect();
     await owner.call("POST", { desktopAttemptId });
     talk(host);
-    new CallRecords(ledger.database).exclude(SESSION);
+    keepCallsOut(ledger);
     await host.runtime.close();
 
     // The new daemon no longer knows what the old one excluded.
@@ -1137,7 +1140,7 @@ describe("call cards", () => {
       await owner.call("DELETE");
       await until(() => owner.card()?.brief.state === "ready");
       host.exclude(SESSION);
-      new CallRecords(host.ledger.database).exclude(SESSION);
+      keepCallsOut(host.ledger);
       expect((await host.connect("resume")).card()!.brief).toEqual({ state: "ready", text: BRIEF });
     } finally {
       await stop(host);
@@ -1471,7 +1474,7 @@ describe("a daemon that stopped before a brief was written", () => {
 
   test("has nothing written about a call that was kept out of memory", async () => {
     const { ledger, recaps, start } = await stopped("still up");
-    new CallRecords(ledger.database).exclude(SESSION);
+    keepCallsOut(ledger);
     using timers = stoppedClock();
     const next = await start();
     const owner = await next.connect("resume");

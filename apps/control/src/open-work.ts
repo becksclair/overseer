@@ -348,8 +348,7 @@ function showsTask(
   taskId: string,
   isElsewhere: boolean,
 ) {
-  const isShown = service.showsTask(sessionId, taskId);
-  return isElsewhere ? isShown === true : isShown !== false;
+  return !isElsewhere || service.showsTask(sessionId, taskId);
 }
 
 /**

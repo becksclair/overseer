@@ -2322,7 +2322,7 @@ describe("the conversation as a judge reads it", () => {
     say(MAC, "call", "user", "Order the Heron from now on.");
     minutes(1);
     exchange(PHONE, "No coffee for me.", "Fine.");
-    // A secret was opened there, so no other session is shown what was said in it.
+    // It is withheld, so no other session is shown what was said in it.
     ledger.conversation.withhold(PHONE);
     sayHidden(MAC, "call", "What is on my screen?");
     expect(read()).toEqual([

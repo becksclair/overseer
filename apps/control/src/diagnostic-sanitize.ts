@@ -1,4 +1,5 @@
 import { CAMERA_LOG_HEADER } from "./camera-sessions.ts";
+import { REDACTED_PLACEHOLDER } from "./personal-data-scrubber.ts";
 import { type PassphraseFinder, replaceSpans, spokenWords } from "./passphrase-spellings.ts";
 
 /** Longest text kept from one field. A longer one is cut and its full length recorded. */
@@ -13,7 +14,8 @@ export const TOO_DEEP = "[omitted: nested too deeply]";
 const sensitiveKey =
   /^(?:(?:proxy[-_]?)?authorization|(?:set[-_]?)?cookies?|ticket|pairing[-_]?code|dtmf[-_]?digits|digits|blendshapes|owner[-_]?embedding|observable[-_]?cues|facial[-_]?cues|cue[-_]?text|perceived[-_]?state|[\w-]*(?:(?:api|access|private)[-_]?key|password|passwd|passphrase|secret|credentials?|capability|sdp|token))$/iu;
 
-const credentialShapes: [RegExp, string][] = [
+/** What is an access key or a login by its form alone, whatever stands around it. */
+const keyShapes: [RegExp, string][] = [
   [/\bBearer\s+[\w.~+/=-]{8,}/giu, "Bearer [redacted]"],
   [/\bBasic\s+[A-Za-z0-9+/]{16,}={0,2}/gu, "Basic [redacted]"],
   [/\beyJ[\w-]{8,}\.[\w-]{8,}(?:\.[\w-]*)?/gu, "[redacted token]"],
@@ -25,8 +27,23 @@ const credentialShapes: [RegExp, string][] = [
   [/\bya29\.[\w-]{20,}/gu, "[redacted key]"],
   [/\b(?:hf_|npm_|glpat-|pypi-)[\w-]{16,}/gu, "[redacted key]"],
   [/\bops_[A-Za-z0-9+/=_-]{20,}/gu, "[redacted key]"],
-  // What a browser or a terminal shows: addresses, headers and assignments that name a secret.
+  [
+    /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)/gu,
+    "[redacted key]",
+  ],
   [/(\b[a-z][\w+.-]{0,30}:\/\/)[^\s/@"'`]{1,512}@/giu, "$1[redacted]@"],
+];
+
+/**
+ * A key without a form of its own, by the name before it. A word, a code or a PIN is shorter, and a
+ * link that somebody sent stays one that opens.
+ */
+const NAMED_KEY =
+  /(?<![?&#\w-])([\w-]{0,64}(?:secret|token|(?:api|access|private)[-_ ]?key)["']?[ \t]*[=:][ \t]*["']?)[^\s"',;&]{16,}/giu;
+
+const credentialShapes: [RegExp, string][] = [
+  ...keyShapes,
+  // What a browser or a terminal shows: addresses, headers and assignments that name a secret.
   [
     /([?&#](?:[\w-]{0,64}(?:token|secret|password|passwd|passphrase|signature|credential|key|auth)|sig)=)[^&#\s"'`<>]+/giu,
     "$1[redacted]",
@@ -38,10 +55,6 @@ const credentialShapes: [RegExp, string][] = [
   [
     /\b([\w-]{0,64}(?:password|passwd|passphrase|secret|token|(?:api|access|private)[-_]?key|credentials?)["']?[ \t]*[=:][ \t]*)(?:"[^"\r\n]+"|'[^'\r\n]+'|[^\s"',;&]+)/giu,
     "$1[redacted]",
-  ],
-  [
-    /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)/gu,
-    "[redacted key]",
   ],
   // The part of a WebRTC description that lets another client join the call.
   [/\ba=(?:ice-pwd|ice-ufrag|fingerprint|crypto):[^\r\n"\\]*/gu, "a=[redacted]"],
@@ -55,10 +68,9 @@ const shapesForLogs: [RegExp, string][] = [
 const standsForSecret =
   /^["'`]?(?:(?:Bearer|Basic)\s+)?(?:op:\/\/|\$\(|\$\{?[A-Z_][A-Z0-9_]*\b|\{[^{}\r\n]*\}|<[^<>\r\n]*>|\[redacted)/u;
 
-/** `text` without the credentials in it. What says where one is kept stays, like all the rest. */
-export function withoutSecrets(text: string): string {
+function without(shapes: readonly [RegExp, string][], text: string): string {
   let safe = text;
-  for (const [shape, label] of credentialShapes)
+  for (const [shape, label] of shapes)
     safe = safe.replace(shape, (found: string, ...more: unknown[]) => {
       // The groups of a shape are what stands before the secret. Then come the offset and the text.
       const at = more.findIndex((each) => typeof each === "number");
@@ -68,6 +80,19 @@ export function withoutSecrets(text: string): string {
     });
   return safe;
 }
+
+/** `text` without the credentials in it. What says where one is kept stays, like all the rest. */
+export const withoutSecrets = (text: string): string => without(credentialShapes, text);
+
+const keptShapes = [...keyShapes, [NAMED_KEY, "$1[redacted]"] as [RegExp, string]].map(
+  ([shape, label]): [RegExp, string] => [
+    shape,
+    label.replace(/\[redacted[^\]]*\]/u, REDACTED_PLACEHOLDER),
+  ],
+);
+/** For what is kept of a conversation: only its access keys are left out, and no named password. */
+export const withoutKeys = (text: string): string => without(keptShapes, text);
+
 const dataUri = /\bdata:[\w.+-]+\/[\w.+-]+(?:;[\w=.-]+)*;base64,[A-Za-z0-9+/=_-]*/gu;
 // Pictures and sound reach JSON as one unbroken run. Prose, paths and identifiers never do.
 const encodedBytes = /[A-Za-z0-9+/_-]{2048,}={0,2}/gu;

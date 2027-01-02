@@ -43,7 +43,6 @@ import type { ProcedureDiscovery } from "./learning/discovery.ts";
 import { places } from "./objective-lookups.ts";
 import type { NamedPlaceSearch } from "./phone-places.ts";
 import { environmentSecrets, sanitize } from "./diagnostic-sanitize.ts";
-import { onLegChanged } from "./leg-changes.ts";
 import { MainConversation, linkWork } from "./main-conversation.ts";
 import { onLegReadsWithdrawn, type WithdrawnRead } from "./leg-reads.ts";
 import type { CallFinding } from "./call-summary.ts";
@@ -1121,22 +1120,9 @@ export class BrainSubagentCoordinator {
       options.brainChoices ?? (() => []),
       options.brainSpeed,
     );
-    const forgetReads = onLegReadsWithdrawn(options.store.database, (withdrawn) =>
+    this.#unsubscribe = onLegReadsWithdrawn(options.store.database, (withdrawn) =>
       this.#forgetWithdrawn(withdrawn),
     );
-    const forgetLeg = onLegChanged(options.store.database, (session, change) => {
-      if (change !== "withheld") return;
-      // The transaction may still roll back.
-      queueMicrotask(() => {
-        if (this.#closed || !new MainConversation(options.store.database).isWithheld(session))
-          return;
-        this.#stopLookups(session);
-      });
-    });
-    this.#unsubscribe = () => {
-      forgetReads();
-      forgetLeg();
-    };
   }
 
   /** A delayed read runs separately from any action or outstanding card on the original worker. */

@@ -13,8 +13,8 @@ import {
 } from "@overseer/protocol";
 import type { AmbientItem, AmbientSource } from "./ambient-context.ts";
 import { callLimit, keptOutLimits, liftLimit, replyLimit } from "./call-limits.ts";
-import { legChanged } from "./leg-changes.ts";
 import { withdrawPointer } from "./leg-reads.ts";
+import { withoutNumbers } from "./looked-up-passwords.ts";
 import { isOwnPost } from "./own-post-events.ts";
 import { UsageStore } from "./usage-store.ts";
 
@@ -238,7 +238,7 @@ const readLabels = (database: Database, sessionId: string, source: string): stri
     .get(sessionId, source)?.labels ?? null;
 
 /** What was recorded for a task, spoken turn, helper or message itself. */
-const ownSources = (database: Database, sessionId: string, source: string): Sources =>
+export const ownSources = (database: Database, sessionId: string, source: string): Sources =>
   hasSourceLabels(database) ? parseSources(readLabels(database, sessionId, source)) : "unknown";
 
 /**
@@ -250,6 +250,14 @@ export function recordedSources(database: Database, sessionId: string, source: s
   const own = ownSources(database, sessionId, source);
   return limit ? joinSources([limit, own]) : own;
 }
+
+/** What a turn or a task said, without a number that it looked up in the password store. */
+export const withoutLookedUp = (
+  database: Database,
+  sessionId: string,
+  source: string,
+  text: string,
+): string => withoutNumbers(text, sessionId, () => recordedSources(database, sessionId, source));
 
 export const TITLE_ONLY = "title:";
 
@@ -546,15 +554,22 @@ export function recordSources(
     known === null ? [] : parseSources(known),
     added === "unknown" ? "kept-out" : added === "unrecorded" ? "unknown" : added,
   ]);
-  const labels = JSON.stringify(sources);
-  if (labels === known) return;
+  if (JSON.stringify(sources) !== known) replaceSources(database, sessionId, source, sources);
+}
+
+/** Records what a source drew on in place of what was recorded, also for what was made from it. */
+export function replaceSources(
+  database: Database,
+  sessionId: string,
+  source: string,
+  sources: Sources,
+): void {
   database
     .query(`
       INSERT INTO source_labels VALUES (?, ?, ?)
       ON CONFLICT DO UPDATE SET labels = excluded.labels
     `)
-    .run(sessionId, source, labels);
-  legChanged(database, sessionId, { source });
+    .run(sessionId, source, JSON.stringify(sources));
 
   const helper = /^subagent:(.+)$/su.exec(source)?.[1];
   if (helper !== undefined) labelPointer(database, sessionId, "subagent", helper);

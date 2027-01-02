@@ -577,7 +577,7 @@ test.each([
 ])("the owner hears during the call what a caller wanted if the provider %s", async (how, work) => {
   const line = await phoneLine();
   const { ledger, owner, follow, restart, keyFile } = line;
-  // A secret was opened in the part of the conversation that was used last.
+  // The part of the conversation that was used last is withheld.
   await owner("pocket", "phone");
   ledger.conversation.withhold("pocket");
   const caller = await line.ring("caller");
@@ -618,7 +618,7 @@ test.each([
 ])("the report of a call says what became of its request if the provider %s", async (how, work) => {
   const line = await phoneLine();
   const { ledger, owner, requests, follow, restart, holdRequests } = line;
-  // A secret was opened in the part of the conversation that was used last.
+  // The part of the conversation that was used last is withheld.
   await owner("pocket", "phone");
   ledger.conversation.withhold("pocket");
   const caller = await line.ring("caller");

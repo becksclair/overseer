@@ -57,12 +57,13 @@ const KINDS: Readonly<Record<string, readonly SourceKind[]>> = {
 };
 
 /** Never kept in memory, whatever a result says. */
-const KEPT_OUT: ReadonlySet<string> = new Set([
-  COMPUTER_SOURCE,
-  "onepassword",
-  "phone_caller",
-  "unknown",
-]);
+const KEPT_OUT: ReadonlySet<string> = new Set([COMPUTER_SOURCE, "phone_caller", "unknown"]);
+
+/**
+ * The owner's password store. What it gave is replaced wherever a conversation is kept, so the rest
+ * of the conversation is remembered. Earlier versions marked each of its results as kept out.
+ */
+export const PASSWORD_SOURCE = "onepassword";
 
 /**
  * Earlier versions fenced every result of a plugin with this name, also those of a camera, a screen
@@ -97,6 +98,7 @@ export const outsideSources = (result: { source: string }): Sources =>
 export function resultSources(source: string, details: unknown): Sources {
   if (source === COMPUTER_SOURCE && details === SHOWN_RECEIPT) return [{ kind: "shown" }];
   if (KEPT_OUT.has(source)) return "kept-out";
+  if (source === PASSWORD_SOURCE) return [{ kind: "connector", ref: source }];
   if (details && typeof details === "object" && "sourceLabels" in details) {
     const sources = fromStored(sourcesSchema.safeParse(details.sourceLabels).data ?? "kept-out");
     // It opened or found something from before sources were recorded. Left unnamed, that would hide

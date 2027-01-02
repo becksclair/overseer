@@ -224,7 +224,6 @@ export class Explorers {
     private readonly onError: (error: unknown) => void,
   ) {
     this.#unlisten = onLegChanged(ledger.database, (sessionId, change) => {
-      if (typeof change !== "string") return;
       // A removed leg has just left the main conversation.
       const id =
         change === "removed" ? ledger.conversation.id : conversationOf(ledger.database, sessionId);

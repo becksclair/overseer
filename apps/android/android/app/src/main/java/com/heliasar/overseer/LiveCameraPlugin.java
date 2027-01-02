@@ -34,8 +34,8 @@ import org.json.JSONObject;
  * - Off by default; starts from a tap, or when the assistant needs it for what the owner asked,
  *   during an active foreground voice call.
  * - Requires visible on-screen preview overlay and ongoing camera foreground notification.
- * - Auto-stops immediately on call end, screen lock, app backgrounding, overlay detachment,
- *   notification stop action, or server 409/403.
+ * - The page restores an interrupted view after screen lock or app backgrounding on the same call.
+ * - Stops on call end, overlay detachment, notification stop action, or server 409/403.
  */
 @CapacitorPlugin(
     name = "LiveCamera",
@@ -79,7 +79,6 @@ public final class LiveCameraPlugin extends Plugin {
     };
     private PhotoBooth booth;
 
-    /** What the camera does while the app is in front. */
     static boolean handles(PhoneAction action) {
         return PhotoRequest.USE.equals(action.kind()) || PhotoRequest.TAKE.equals(action.kind());
     }
@@ -89,7 +88,7 @@ public final class LiveCameraPlugin extends Plugin {
         return current != null && current.booth != null && current.booth.stop();
     }
 
-    /** For an app in front. Runs on the main thread. */
+    /** Opening needs the app in front. Turning it off can also cancel a pending resume. */
     static void photo(String sessionId, int epoch, PhoneAction action, BooleanSupplier isCurrent, Consumer<JSObject> reply) {
         LiveCameraPlugin plugin = current;
         if (plugin == null) {
@@ -196,7 +195,7 @@ public final class LiveCameraPlugin extends Plugin {
                 requestPermissionForAlias("camera", call, "cameraPermissionResult");
                 return;
             }
-            startFromTap(call, sessionId, epoch);
+            startFromPage(call, sessionId, epoch);
         });
     }
 
@@ -215,11 +214,11 @@ public final class LiveCameraPlugin extends Plugin {
                 target.reject("Active voice session is required", "INVALID_ARGUMENT");
                 return;
             }
-            startFromTap(target, sessionId, epoch);
+            startFromPage(target, sessionId, epoch);
         });
     }
 
-    private void startFromTap(PluginCall call, String sessionId, int epoch) {
+    private void startFromPage(PluginCall call, String sessionId, int epoch) {
         startCapture(sessionId, epoch, "user".equals(call.getString("facing")) ? "user" : "environment",
             Boolean.TRUE.equals(call.getBoolean("recordTrace", false)), false, new Ready() {
                 @Override public void ready(JSObject state) { call.resolve(state); }
@@ -589,7 +588,8 @@ public final class LiveCameraPlugin extends Plugin {
                 } catch (RuntimeException ignored) {}
             }
         }
-        if (ending == null) return null;
+        // A stop from the notification or the assistant may arrive after Android paused the camera.
+        if (ending == null && !"notification".equals(reason) && !"assistant".equals(reason)) return null;
         if (!"restarting".equals(reason)) {
             if (booth != null) booth.cameraStopped(reason == null ? "" : reason);
             JSObject event = new JSObject();

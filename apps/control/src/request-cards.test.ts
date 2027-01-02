@@ -510,7 +510,7 @@ describe("the card of a call", () => {
     release();
   });
 
-  test("keeps back what another device wrote for a request once it opened a secret", async () => {
+  test("shows what another device wrote for a request, also if that looked up a password", async () => {
     const all = await finished();
     const { ledger, task, row, owner, work } = all;
     const { instructions } = ledger.standingInstructions.change(
@@ -523,25 +523,23 @@ describe("the card of a call", () => {
 
     enrollPhone(ledger, "phone");
     await work.owner("hand", "phone");
-    ledger.conversation.withhold("hand");
     const { ask, finish } = on(ledger, "hand");
     const later = ask({ heard: ["Put the door code in"], sessionId: "hand" });
     // Before the daemon could take it for one that it has to do.
     finish(later, "It is in there.");
-    recordSources(ledger.database, "hand", later.id, "kept-out");
+    recordSources(ledger.database, "hand", later.id, [{ kind: "connector", ref: "onepassword" }]);
     noteMade(ledger.database, later, rule);
     ledger.standingInstructions.change(
       { action: "update", ...instructions[0]!, text: "The door code is 1234." },
       "owner",
     );
-    await until(() => !all.rows().length);
-    // Nor does it come with a new connection.
+    await until(() => JSON.stringify(row()).includes("1234"));
+    // It comes with a new connection as well.
     owner.socket.close();
     const { socket } = await work.owner(MAC);
     const again = () => socket.messages.find(({ type }) => type === "session.call");
     await until(again);
-    expect(again()!.call).not.toHaveProperty("requests");
-    expect(JSON.stringify([...owner.socket.messages, ...socket.messages])).not.toContain("1234");
+    expect(JSON.stringify(again()!.call)).toContain("The door code is 1234.");
   });
 
   test("follows what goes on for a request in another session", async () => {

@@ -2,6 +2,7 @@ import { afterEach, expect, test } from "bun:test";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { keepLookedUpOut } from "../looked-up-passwords.ts";
 import {
   findProceduresToolName as find,
   MAX_PROCEDURE_BYTES,
@@ -238,6 +239,16 @@ test("only the secret itself is left out, of the file and of what is read later"
   for (const secret of secrets)
     for (const text of [content, JSON.stringify(opened), JSON.stringify(listed)])
       expect(text).not.toContain(secret);
+});
+
+test("a password that was looked up is left out without a name before it", async () => {
+  const workspace = project();
+  keepLookedUpOut({ reference: "op://v/skill/password", value: "Marigold-Kiln-58" });
+  const procedure = "1. Open the planner.\n2. Sign in with Marigold-Kiln-58.\n3. The PIN is 4821.";
+  expect(await request(workspace)({ ...invoice, procedure })).toMatchObject({ status: "saved" });
+  const { content } = await readSkill(workspace, invoice.name);
+  expect(content).not.toContain("Marigold");
+  expect(content).toContain("The PIN is 4821.");
 });
 
 test("a procedure that the owner wrote stays as it is", async () => {

@@ -3061,13 +3061,12 @@ describe("brain tools", () => {
   );
 
   test.each([
-    ["1Password", { kind: "untrusted", source: "onepassword", data: { note: "zebra-4417" } }],
     ["someone else's call", { kind: "untrusted", source: "phone_caller", data: "zebra-4417" }],
     ["an unnamed source", { kind: "untrusted", source: "Not a name", data: "zebra-4417" }],
     ["private context", { kind: "result", note: "zebra-4417", privateContext: true }],
     [
       "a kept-out source that claims a label",
-      { kind: "untrusted", source: "onepassword", data: "zebra-4417", sourceLabels: [] },
+      { kind: "untrusted", source: "phone_caller", data: "zebra-4417", sourceLabels: [] },
     ],
     [
       "an unreadable label",
@@ -3096,6 +3095,49 @@ describe("brain tools", () => {
     expect(captures(transcripts)).toEqual([
       { role: "user", text: CALL, sources: [] },
       { role: "user", text: "Repeat it", sources: [] },
+    ]);
+  });
+
+  test("after a password lookup the thread goes on in memory, also if an earlier version ended that", async () => {
+    const fixture = startCodexSseFixture();
+    const transcripts = memoryTranscripts(fixture);
+    const before = await setup({ fixture, transcripts: transcripts.store });
+    const data = { reference: "op://Home/Netflix/password", value: "zebra-4417" };
+    const { binding } = lookupTool(() => ({ kind: "untrusted", source: "onepassword", data }));
+    const events = await subscribe(before.operator);
+    await before.operator.dispatch(
+      { kind: "prompt", text: CALL, commandId: "read", ingestionPolicy: "eligible" },
+      { tools: binding },
+    );
+    await untilTerminal(events);
+    const lookup = { kind: "connector", ref: "onepassword" } as const;
+    expect(captures(transcripts).at(-1)).toMatchObject({ role: "assistant", sources: [lookup] });
+    const { target } = before.operator;
+    await before.manager.close();
+
+    // An earlier version marked the result, and what a call brought back of it.
+    const records = transcripts.threads.get(target.threadId)!;
+    for (const record of records) {
+      const payload = JSON.parse(record.payload);
+      if (payload.message?.role !== "toolResult") continue;
+      payload.message.details = "exclude-from-memory";
+      record.payload = JSON.stringify(payload);
+    }
+    const asked = { commandId: "called", eligible: true, transcript: true, sources: "kept-out" };
+    const said = { role: "user", content: [{ type: "text", text: "And dinner?" }], timestamp: 5 };
+    records.push(
+      { kind: "admission", payload: JSON.stringify(asked) },
+      { kind: "message", payload: JSON.stringify({ commandId: "called", message: said }) },
+    );
+
+    const { manager } = await setup({ fixture, transcripts: transcripts.store });
+    fixture.answer(() => "At nine");
+    await runPrompt(await manager.bind(target), "next", "When is dinner?");
+    const { text, sources } = captures(transcripts).at(-1)!;
+    expect(text).toBe("At nine");
+    expect(sources).toEqual([
+      { ...lookup, isCarried: true },
+      { kind: "outside", isCarried: true },
     ]);
   });
 

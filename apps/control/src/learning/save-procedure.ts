@@ -4,6 +4,7 @@ import { existsSync } from "node:fs";
 import { mkdir } from "node:fs/promises";
 import { z } from "zod";
 import { withoutSecrets } from "../diagnostic-sanitize.ts";
+import { withoutPasswords } from "../looked-up-passwords.ts";
 import {
   changeProcedureToolName,
   frontmatterOf,
@@ -196,9 +197,9 @@ export function procedureWriting(workspace: string) {
           }
         }
 
-        const description = withoutSecrets(input.description);
-        const procedure = withoutSecrets(input.procedure);
-        const title = withoutSecrets(input.title).replace(/\s+/g, " ");
+        const description = withoutSecrets(withoutPasswords(input.description));
+        const procedure = withoutSecrets(withoutPasswords(input.procedure));
+        const title = withoutSecrets(withoutPasswords(input.title)).replace(/\s+/g, " ");
         const from = originOf(sources, before);
         const content = written({ name: input.name, description, title, from, procedure });
         if (Buffer.byteLength(content) > MAX_PROCEDURE_BYTES)
