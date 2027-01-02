@@ -24,6 +24,7 @@ import { askOwnerTool } from "./ask-owner.ts";
 import { requestTools } from "./request-tools.ts";
 import { saveReminderTool } from "./voice-reminders.ts";
 import { nodeReplToolNames } from "./node-repl-worker.ts";
+import { runOnPhoneTool } from "./phone-commands.ts";
 import { lookAtPhoneScreen } from "./phone-screen.ts";
 import { showInConversation } from "./show-files.ts";
 
@@ -71,8 +72,9 @@ export const DEFAULT_CORE_BRAIN_TOOLS: ReadonlySet<string> = new Set([
   showInConversation.name,
   // The phone holds a shared screen only for a short time.
   lookAtPhoneScreen.name,
-  // Nothing else says that she can use the computer.
+  // Nothing else says that she can use the computer, or run anything on the phone.
   useComputerTool.name,
+  runOnPhoneTool.name,
   ...requestTools.map((tool) => tool.name),
   askOwnerTool.name,
   ...PUBLIC_WEB_TOOL_NAMES,

@@ -11,6 +11,7 @@ import {
   type NearbyPlace,
 } from "./phone-places.ts";
 import { NODE_REPL_JS_TOOL_NAME } from "./node-repl-worker.ts";
+import type { PhoneCommandSetup } from "./phone-commands.ts";
 import type { HoursFrom } from "./prompts/en.ts";
 import { controlPrompts } from "./prompts/index.ts";
 
@@ -47,6 +48,13 @@ export type PhoneAction =
       artist?: string;
     }
   | AndroidRequest
+  /** In Termux. `start` goes on by itself, and the answer is what `look` prints within `seconds`. */
+  | {
+      kind: "run_command";
+      start?: { script: string; stdin: string };
+      look: string;
+      seconds: number;
+    }
   | { kind: "location" }
   | { kind: "local_context" }
   /** Session-scoped desktop-only visual triggers; never exposed as a tool. */
@@ -91,6 +99,7 @@ export type PhoneResult = {
     | "captured"
     | "selected_text"
     | "queued"
+    | "ran"
     | "unavailable";
   /** Set if it is not the device that asked. */
   device?: "paired_phone";
@@ -107,6 +116,12 @@ export type PhoneResult = {
   observedAt?: string;
   weatherCenter?: { latitude: number; longitude: number };
   motion?: CallMotion;
+  /** What a command printed. */
+  stdout?: string;
+  /** Whether the phone has Termux:API. */
+  termuxApi?: boolean;
+  /** What the phone still needs before it runs commands. */
+  setup?: PhoneCommandSetup;
   message?: string;
   /** It may have been done all the same, so nothing may do it a second time. */
   uncertain?: true;

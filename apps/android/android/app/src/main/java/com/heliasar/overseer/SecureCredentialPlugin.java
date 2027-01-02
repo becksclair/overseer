@@ -2,6 +2,8 @@ package com.heliasar.overseer;
 
 import android.Manifest;
 import android.app.Activity;
+import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
@@ -92,6 +94,7 @@ import org.json.JSONObject;
             Manifest.permission.READ_MEDIA_IMAGES, Manifest.permission.READ_MEDIA_VIDEO,
             Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED, Manifest.permission.ACCESS_MEDIA_LOCATION
         }),
+        @Permission(alias = "termux", strings = PhoneCommands.PERMISSION),
         @Permission(alias = "phoneNumber", strings = Manifest.permission.READ_PHONE_NUMBERS)
     }
 )
@@ -1493,6 +1496,51 @@ public class SecureCredentialPlugin extends Plugin {
         Context app = getContext();
         HandoffWorker.enqueue(app, PhoneMedia.SYNC, false);
         call.resolve(new JSObject().put("photos", PhoneMedia.photos(app)).put("files", PhoneMedia.files(app)));
+    }
+
+    /** With `settings` it also leads to the next step that is left. */
+    @PluginMethod public void phoneCommands(PluginCall call) {
+        controlTimer.post(() -> PhoneCommands.state(getContext(), state -> {
+            if (call.getBoolean("settings", false) && getActivity() instanceof MainActivity activity) {
+                switch (state.optString("state")) {
+                    case "noTermux", "otherTermux" -> activity.startActivity(
+                        new Intent(Intent.ACTION_VIEW, Uri.parse(PhoneCommands.GET_TERMUX)));
+                    case "noPermission" -> {
+                        requestPermissionForAlias("termux", call, "commandsDecision");
+                        return;
+                    }
+                    case "ready" -> openAppPage(activity);
+                    case "externalApps" -> {
+                        activity.getSystemService(ClipboardManager.class)
+                            .setPrimaryClip(ClipData.newPlainText("Termux", PhoneCommands.ALLOW_EXTERNAL_APPS));
+                        openTermux(activity);
+                    }
+                    default -> openTermux(activity);
+                }
+            }
+            call.resolve(state);
+        }));
+    }
+
+    private static void openTermux(Activity activity) {
+        Intent termux = activity.getPackageManager().getLaunchIntentForPackage(PhoneCommands.TERMUX);
+        if (termux == null) return;
+        PhoneCommands.askAgain(activity);
+        activity.startActivity(termux);
+    }
+
+    @PermissionCallback private void commandsDecision(PluginCall call) {
+        Activity activity = getActivity();
+        // Android refuses without a question after two refusals.
+        if ("noPermission".equals(PhoneCommands.setup(getContext())) && isRefused(activity, PhoneCommands.PERMISSION))
+            new AlertDialog.Builder(activity)
+                .setTitle("Android has not allowed commands yet")
+                .setMessage("On the page that opens, tap Permissions › Additional permissions › "
+                    + "Run commands in Termux environment and choose Allow.")
+                .setPositiveButton("Open the page", (dialog, which) -> openAppPage(activity))
+                .setNegativeButton("Not now", null)
+                .show();
+        PhoneCommands.state(getContext(), call::resolve);
     }
 
     private void watchCallCalendar(WebSocket socket, long generation, ControlResume target) {
