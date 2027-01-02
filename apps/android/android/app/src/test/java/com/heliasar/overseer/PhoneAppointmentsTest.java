@@ -4,7 +4,6 @@ import static org.junit.Assert.*;
 
 import com.heliasar.overseer.PhoneAppointments.Target;
 import java.util.List;
-import java.util.Map;
 import org.json.JSONObject;
 import org.junit.Test;
 
@@ -18,12 +17,13 @@ public class PhoneAppointmentsTest {
     private static final Target OTHER_FAMILY = new Target(7, "Family", "club@example.org", false, false, true);
 
     private static Target choose(List<Target> calendars, String wanted) {
-        return PhoneAppointments.choose(calendars, wanted, Map.of(5L, 40, 4L, 2, 6L, 90, 1L, 500));
+        return PhoneAppointments.choose(calendars, wanted);
     }
 
-    @Test public void withoutANameItIsTheOneWhereTheOwnersEventsAre() {
-        var all = List.of(PHONE, HOLIDAYS, READ_ONLY, OLD, MAIN, FAMILY);
-        assertEquals(MAIN, choose(all, null));
+    @Test public void withoutANameItIsTheMainOneIfThereIsOnlyOne() {
+        assertEquals(MAIN, choose(List.of(PHONE, HOLIDAYS, READ_ONLY, MAIN, FAMILY), null));
+        assertNull(choose(List.of(PHONE, OLD, MAIN, FAMILY), null));
+        assertNull(choose(List.of(FAMILY, OTHER_FAMILY), null));
         assertEquals(FAMILY, choose(List.of(PHONE, READ_ONLY, FAMILY), null));
         assertEquals(PHONE, choose(List.of(PHONE, READ_ONLY), null));
         assertNull(choose(List.of(HOLIDAYS, READ_ONLY), null));

@@ -185,7 +185,7 @@ final class CallCalendar {
     /** Every calendar of the phone, also those whose events are left out. A call gets none of this. */
     static JSONArray calendars(Context app) throws JSONException {
         String[] columns = {Calendars.CALENDAR_DISPLAY_NAME, Calendars.ACCOUNT_NAME, Calendars.VISIBLE,
-            Calendars.SYNC_EVENTS, Calendars.ACCOUNT_TYPE};
+            Calendars.SYNC_EVENTS, Calendars.ACCOUNT_TYPE, Calendars.CALENDAR_ACCESS_LEVEL};
         JSONArray calendars = new JSONArray();
         try (Cursor rows = query(app, Calendars.CONTENT_URI, columns, Calendars.DELETED + " = 0",
                 Calendars._ID + " ASC")) {
@@ -195,7 +195,8 @@ final class CallCalendar {
                 boolean isLocal = CalendarContract.ACCOUNT_TYPE_LOCAL.equals(rows.getString(4));
                 calendars.put(new JSONObject().put("name", rows.isNull(0) ? account : rows.getString(0))
                     .put("account", account).put("isOn", rows.getInt(2) != 0)
-                    .put("isSynced", isLocal || rows.getInt(3) != 0));
+                    .put("isSynced", isLocal || rows.getInt(3) != 0)
+                    .put("canWrite", rows.getInt(5) >= Calendars.CAL_ACCESS_CONTRIBUTOR));
             }
         }
         return calendars;

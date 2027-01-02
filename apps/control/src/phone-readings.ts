@@ -17,21 +17,21 @@ const location = z.strictObject({
   longitude: z.number().min(-180).max(180),
   accuracyMeters: z.number().nonnegative().optional(),
 });
+const phoneCalendar = z.strictObject({
+  name: z.string(),
+  account: z.string(),
+  isOn: z.boolean(),
+  isSynced: z.boolean(),
+  /** An older app does not say. */
+  canWrite: z.boolean().optional(),
+});
+export type PhoneCalendar = z.infer<typeof phoneCalendar>;
 const calendar = z.strictObject({
   observedAt,
   timeZone: z.string().min(1),
   events: deviceCalendar.shape.events,
   /** All that the phone has, also those whose events are left out. An older app does not say. */
-  calendars: z
-    .array(
-      z.strictObject({
-        name: z.string(),
-        account: z.string(),
-        isOn: z.boolean(),
-        isSynced: z.boolean(),
-      }),
-    )
-    .optional(),
+  calendars: z.array(phoneCalendar).optional(),
 });
 // null withdraws access. An absent observation means a failed fix or calendar query.
 export const phoneUpdate = z.discriminatedUnion("kind", [
@@ -148,6 +148,18 @@ function eventsOf({ events, timeZone }: Calendar, { from, to }: Days, phone?: st
   const whole = fit(found);
   // More days are worth more than their notes.
   return "leftOutFrom" in whole ? fit((one) => withoutNotes(found(one))) : whole;
+}
+
+/**
+ * The calendars that an event can be saved in, each by a name that the phone finds it by. They are
+ * those of the last reading, so that nobody has to wait for the phone to choose one.
+ */
+export function writableCalendars(reading: string | null | undefined): string[] {
+  const { calendars = [] } = JSON.parse(reading ?? "{}") as Partial<Calendar>;
+  return calendars
+    .filter(({ isOn, isSynced, canWrite = true }) => isOn && isSynced && canWrite)
+    .map(({ name, account }) => `${name} (${account})`)
+    .toSorted();
 }
 
 /** Which calendars the phone has, for the owner only, and what that says of one that is not seen. */

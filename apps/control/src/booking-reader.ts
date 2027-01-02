@@ -1,6 +1,10 @@
 import { z } from "zod";
 import { type CallReader, readCall, replyJson } from "./brain-reply.ts";
 
+/** The calendar where an appointment belongs, if there are several. */
+const calendar = z.string().trim().min(1).nullish();
+const WHICH_CALENDAR =
+  'If the input has "calendars", always add "calendar" beside "title": the one of them where the appointment belongs, by what it is, written as it is there.';
 /** What was said of one that stood before the call, which moved or cancelled it. */
 const earlier = z.string().trim().min(1).max(300).nullish();
 const readingSchema = z.discriminatedUnion("appointment", [
@@ -15,6 +19,7 @@ const readingSchema = z.discriminatedUnion("appointment", [
       end: z.iso.datetime({ offset: true }),
       location: z.string().trim().min(1).max(300).nullish(),
       notes: z.string().trim().min(1).max(500).nullish(),
+      calendar,
     }),
   }),
 ]);
@@ -29,6 +34,8 @@ export type BookingCall = Readonly<{
   details?: string;
   ownerDecisions?: readonly string[];
   venueName: string;
+  /** Those of the owner that it can go to, if there are several. */
+  calendars?: readonly string[] | undefined;
   turns: readonly { speaker: "assistant" | "venue"; text: string }[];
 }>;
 
@@ -50,6 +57,7 @@ const SYSTEM_PROMPT = [
   '{"appointment":"unclear","day":"2026-01-31"}',
   '{"appointment":"settled","event":{"title":"...","start":"2026-01-31T20:00:00+01:00","end":"2026-01-31T21:30:00+01:00","location":"...","notes":"..."}}',
   "Give start and end as local time with its UTC offset on that day. If nobody said how long it lasts, choose a usual length and say in notes that it is an estimate. Leave out a day, location or notes you do not have. Write title and notes in the language of the goal.",
+  WHICH_CALENDAR,
 ].join("\n");
 
 export function createBookingReader(reader: CallReader): BookingReader {
@@ -67,6 +75,8 @@ export type AnsweredCall = Readonly<{
   /** What the owner had asked for, if whoever rang was ringing back about that. */
   goal?: string | undefined;
   venueName?: string | undefined;
+  /** Those of the owner that it can go to, if there are several. */
+  calendars?: readonly string[] | undefined;
 }>;
 
 const time = z.iso.datetime({ offset: true });
@@ -80,6 +90,7 @@ const changeSchema = z.discriminatedUnion("change", [
     title: said,
     start: time,
     end: time,
+    calendar,
   }),
 ]);
 export type AppointmentChange = z.infer<typeof changeSchema>;
@@ -101,6 +112,7 @@ const CHANGE_PROMPT = [
   '{"change":"cancelled","earlier":"..."}',
   '{"change":"moved","earlier":"...","title":"...","start":"2026-01-31T20:00:00+01:00","end":"2026-01-31T21:30:00+01:00"}',
   '"earlier" is what the call shows of the appointment that stood before: with whom, for what, and its day and time as far as they were said. Give start and end as local time with its UTC offset on that day. If nobody said when it ends, choose a usual length. "title" is short and names it for the calendar, with whom and for what, in the language of the call.',
+  WHICH_CALENDAR,
 ].join("\n");
 
 export const createAppointmentChangeReader =

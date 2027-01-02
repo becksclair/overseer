@@ -27,6 +27,7 @@ import type { OperatorRuntimeOptions } from "./runtime.ts";
 import { openAiCall } from "./runtime-fixture.ts";
 import { startTypedWork } from "./typed-work-fixture.ts";
 import { ringsAbout, settlesOn } from "./outbound-errand-fixture.ts";
+import { saveAppointment } from "./phone-appointments.ts";
 import { paCalendarCreateEventToolName } from "./phone-calendar-tools.ts";
 
 useBrainDaemon();
@@ -669,6 +670,8 @@ function sharesCalendar(entry: object) {
       phoneAppointments: {
         isThere: () => true,
         phoneOf: () => "phone",
+        calendars: () => [],
+        saveTool: () => saveAppointment,
         save: change("saved"),
         remove: change("removed"),
       },

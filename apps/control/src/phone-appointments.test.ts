@@ -1,10 +1,11 @@
 import { expect, test } from "bun:test";
+import type { z } from "zod";
 import { AndroidHandoffs } from "./android-handoffs.ts";
 import { DeferredToolRegistry } from "./brain-tool-search.ts";
 import { ownerCalendar } from "./owner-calendar.ts";
 import { PhoneAppointments, removeAppointment, saveAppointment } from "./phone-appointments.ts";
 import { paCalendarCreateEventToolName } from "./phone-calendar-tools.ts";
-import { eventOn, PhoneReadings } from "./phone-readings.ts";
+import { eventOn, type PhoneCalendar, PhoneReadings } from "./phone-readings.ts";
 import { toolService } from "./control-service-fixture.ts";
 
 type Ask = {
@@ -45,6 +46,7 @@ function fixture(does: (ask: Ask) => Outcome | undefined = () => saved, app = "?
     has: [] as object[],
     pushes: 0,
     revision: 0,
+    calendars: undefined as PhoneCalendar[] | undefined,
   };
   const told: string[] = [];
   let patience = new AbortController();
@@ -82,7 +84,12 @@ function fixture(does: (ask: Ask) => Outcome | undefined = () => saved, app = "?
       revision: ++phone.revision,
       canRefresh: isShared,
       reading: isShared
-        ? { observedAt: "2026-03-05T10:00:00Z", timeZone: "Etc/UTC", events: [] }
+        ? {
+            observedAt: "2026-03-05T10:00:00Z",
+            timeZone: "Etc/UTC",
+            events: [],
+            calendars: phone.calendars,
+          }
         : null,
     });
     if (response.status !== 200) return;
@@ -133,6 +140,87 @@ test("the phone saves an appointment for the chat, and nothing of it stays here"
   ).not.toContain("Optician");
   // They have her answer, so no message tells it again.
   expect(f.told).toEqual([]);
+});
+
+const onPhone = (name: string, account: string, more: Partial<PhoneCalendar> = {}) => ({
+  name,
+  account,
+  isOn: true,
+  isSynced: true,
+  canWrite: true,
+  ...more,
+});
+/** A private and a work account, and what nothing can be saved in. */
+const PRIVATE_AND_WORK = [
+  onPhone("Work", "ana@work.example"),
+  onPhone("Ana", "ana@example.com"),
+  onPhone("Holidays", "ana@example.com", { canWrite: false }),
+  onPhone("Shifts", "ana@work.example", { isOn: false }),
+  onPhone("Old", "old@example.com", { isSynced: false }),
+];
+const WRITABLE: [string, string] = ["Ana (ana@example.com)", "Work (ana@work.example)"];
+const calendarOf = (tool: { inputSchema: z.ZodType } | undefined) =>
+  tool!.inputSchema.toJSONSchema({ io: "input" }) as unknown as {
+    required?: string[];
+    properties: { calendar: { description: string } };
+  };
+
+test("she sees the calendars that she can choose from before she saves, and none is chosen for her", async () => {
+  await using f = fixture();
+  f.phone.calendars = PRIVATE_AND_WORK;
+  await f.upload();
+  await f.control.connect("private", "android");
+  const chat = f.control.offered("private");
+  const { description } = calendarOf(chat.tools.find(({ name }) => name === saveAppointment.name))
+    .properties.calendar;
+  for (const name of WRITABLE) expect(description).toContain(`"${name}"`);
+  expect(description).not.toMatch(/Holidays|Shifts|Old/u);
+
+  const pushes = f.phone.pushes;
+  const unnamed = await chat.invoke(saveAppointment.name, optician, { toolCallId: "unnamed" });
+  expect(unnamed).toMatchObject({ kind: "unavailable", calendars: WRITABLE });
+  expect(f.phone.pushes).toBe(pushes);
+  const named = { ...optician, calendar: WRITABLE[0] };
+  expect(await chat.invoke(saveAppointment.name, named, { toolCallId: "named" })).toMatchObject({
+    saved: true,
+  });
+  // A change leaves it where it is, unless she names another one.
+  const event = eventOn(f.device, inCalendar.event);
+  await f.appointments.save({ event, title: "Eye test" });
+  await f.appointments.save({ event, calendar: WRITABLE[1] });
+  expect(f.phone.asked.map(({ appointment }) => appointment)).toEqual([
+    named,
+    { title: "Eye test" },
+    { calendar: WRITABLE[1] },
+  ]);
+});
+
+test("on a call the calendar is asked for with the appointment", async () => {
+  await using f = fixture();
+  f.phone.calendars = PRIVATE_AND_WORK;
+  await f.upload();
+  const { tools, invoke } = f.appointments.bindCall(() => true)!;
+  const { required, properties } = calendarOf(tools[0]);
+  expect(required).toContain("calendar");
+  expect(properties.calendar.description).toContain(`"${WRITABLE[0]}"`);
+  const save = (more: object) =>
+    invoke(paCalendarCreateEventToolName, { ...optician, ...more }, { toolCallId: "call" });
+  expect(await save({})).toMatchObject({ kind: "unavailable", calendars: WRITABLE });
+  expect(f.phone.asked).toEqual([]);
+  expect(await save({ calendar: WRITABLE[0] })).toMatchObject({ kind: "untrusted" });
+  expect(ownerCalendar(f.readings, f.appointments)!.calendars()).toEqual(WRITABLE);
+});
+
+test.each([
+  ["with only one that can be used", PRIVATE_AND_WORK.slice(1)],
+  ["of an app that does not list them", undefined],
+])("nothing has to be chosen on a phone %s", async (_, calendars) => {
+  await using f = fixture();
+  f.phone.calendars = calendars;
+  await f.upload();
+  const { tools } = f.appointments.bindCall(() => true)!;
+  expect(calendarOf(tools[0]).required).not.toContain("calendar");
+  expect(await f.appointments.save(optician)).toMatchObject({ saved: true });
 });
 
 test("a call finds and changes what the owner had in their calendar", async () => {

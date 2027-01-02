@@ -8,6 +8,7 @@ import {
   type PhoneErrandMandate,
   type VoiceLocale,
 } from "@overseer/protocol";
+import { z } from "zod";
 import type { AfterCallTurn, AskAfterCall } from "./after-call-turn.ts";
 import type { AppointmentChange, BookingCall, BookingReading } from "./booking-reader.ts";
 import type { CallFindings, SummarizedCall } from "./call-summary.ts";
@@ -114,6 +115,8 @@ async function bookingCall(
       /** What else is in it. */
       also?: (typeof own)[];
       became?: EntryChange;
+      /** Those that can be chosen from. */
+      calendars?: string[];
       /** Its phone does not answer. */
       isUnread?: boolean;
       /** What a call back did to it. */
@@ -131,6 +134,8 @@ async function bookingCall(
   const written: CallFindings[] = [];
   /** What was changed in the owner's own calendar, without a start if it was taken out. */
   const changed: { event: string; start?: string | undefined }[] = [];
+  /** The calendars that were named for what was added. */
+  const addedTo: string[] = [];
   /** All that is in the owner's own calendar. */
   const inCalendar = [own, ...(options.owns?.also ?? [])];
   const judgedBack: Parameters<import("@overseer/provider-openai").ErrandJudge>[0][] = [];
@@ -166,7 +171,18 @@ async function bookingCall(
     },
   );
   const calendar = phone
-    ? { bind: () => ({ tools: [], invoke: async (_: string, args: unknown) => phone(args) }) }
+    ? {
+        bind: () => ({
+          tools: [
+            {
+              name: paCalendarCreateEventToolName,
+              description: "",
+              inputSchema: z.object({ calendar: z.string() }),
+            },
+          ],
+          invoke: async (_: string, args: unknown) => phone(args),
+        }),
+      }
     : google;
   const dials: string[] = [];
   const plans = options.objective ? new SessionPlanStore(ledger.database) : undefined;
@@ -224,8 +240,10 @@ async function bookingCall(
       readAppointmentChange: async () => options.owns?.change ?? { change: "none" },
       ownerCalendar: () =>
         options.owns && {
+          calendars: () => options.owns!.calendars ?? [],
           entries: async () => (options.owns!.isUnread ? undefined : [...inCalendar]),
-          add: async ({ end, ...event }) => {
+          add: async ({ end, calendar: named, ...event }) => {
+            if (named) addedTo.push(named);
             inCalendar.push({ event: "added", ...event, endExclusive: end });
             return { became: "done", calendarName: "Ana" };
           },
@@ -351,6 +369,7 @@ async function bookingCall(
     dialedNumbers,
     sent,
     changed,
+    addedTo,
     /** The titles and starts of all that is in the owner's calendar. */
     stands: () => inCalendar.map((one) => `${one.title} ${new Date(one.start).toISOString()}`),
     /** Somebody who belongs to no errand rang, and this was saved on the call. */
@@ -1698,6 +1717,30 @@ test("one that failed on the phone is tried again in the calendar that she named
   await call.save({ calendar: "Club" });
   expect(await call.hangUp()).toContain('Event saved in "Club" for');
   expect(asked).toMatchObject([{ calendar: "Club" }, { calendar: "Club" }]);
+});
+
+test("whoever reads a finished call chooses the calendar for what it still has to save", async () => {
+  const calendars = ["Ana (ana@example.com)", "Work (ana@work.example)"];
+  const calendar = calendars[0]!;
+  const reading: BookingReading = { appointment: "settled", event: { ...slot, calendar } };
+  const asked: object[] = [];
+  const phone = (args: unknown) => {
+    asked.push(args as object);
+    return { kind: "untrusted", data: { eventId: "entry", calendarName: "Ana", ...slot } };
+  };
+  const call = await bookingCall({ phone, reading, owns: { found: "missing", calendars } });
+  expect(await call.hangUp()).toContain('Event saved in "Ana" for');
+  expect(call.read).toMatchObject([{ calendars }]);
+  expect(asked).toMatchObject([{ calendar }]);
+
+  // A calendar that the phone line has for itself is the only one there.
+  const onLine = await bookingCall({ reading, owns: { found: "missing", calendars } });
+  expect(await onLine.hangUp()).toContain(saved);
+
+  const change: AppointmentChange = { change: "moved", earlier: "The dinner", ...slot, calendar };
+  const rung = await bookingCall({ owns: { found: "missing", calendars, change } });
+  await rung.rang([]);
+  expect(rung.addedTo).toEqual([calendar]);
 });
 
 test("a save whose answer was lost is never reported as failed", async () => {

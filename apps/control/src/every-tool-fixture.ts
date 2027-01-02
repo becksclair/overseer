@@ -18,6 +18,7 @@ import type { Ledger } from "./ledger.ts";
 import { NodeReplWorkerPool } from "./node-repl-worker.ts";
 import { configureObsidianRead } from "./obsidian-read.ts";
 import { ownerFiles } from "./owner-reads.ts";
+import { saveAppointment } from "./phone-appointments.ts";
 import { bindPhoneCallTools } from "./phone-call-tools.ts";
 import { phoneContactsTool } from "./phone-contacts.ts";
 import { phoneTools } from "./phone-readings.ts";
@@ -195,6 +196,7 @@ export async function everyTool(onCleanup: (cleanup: () => unknown) => void) {
       saveToPhone: noted("save"),
       phoneAppointments: {
         isThere: () => true,
+        saveTool: () => saveAppointment,
         save: noted("appointment", { saved: true }),
         remove: noted("appointment", { removed: true }),
       } as never,

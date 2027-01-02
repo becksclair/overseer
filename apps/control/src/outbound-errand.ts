@@ -2983,6 +2983,12 @@ const NOT_CHECKED = {
     "Nothing is saved yet, because what was agreed could not be read in time. That says nothing about the caller. Ask to save it once more, at the time that you both mean. If it still cannot be read then, or once the call is over, it is saved as you gave it, and the owner reads that it was not checked.",
 } as const;
 
+/** One that the phone line has for itself takes no name of another. */
+const takesCalendar = ({ tools }: OperatorToolBinding) =>
+  tools.some(
+    ({ inputSchema }) => inputSchema instanceof z.ZodObject && "calendar" in inputSchema.shape,
+  );
+
 /** What is missing can repeat what the caller said. */
 const notSaved = (
   data: { missing: string } | { note: string; settled?: object; missing?: string | undefined },
@@ -3072,7 +3078,9 @@ type EntryUpdate = {
   /** What was said of the one that stood before, if there was one. */
   earlier: string | undefined;
   /** The time agreed last. Without one it was cancelled. */
-  settled: { title: string; start: string; end: string } | undefined;
+  settled:
+    | { title: string; start: string; end: string; calendar?: string | null | undefined }
+    | undefined;
   isCertain: boolean;
   /** What was saved on a call that came in. Nothing else saves its new time. */
   saved?: readonly CallAppointment[];
@@ -4456,8 +4464,15 @@ export class OutboundErrandOrchestrator {
       details: errand.brief?.orderOrDetails,
       ownerDecisions: errand.brief?.ownerInstructions,
       venueName: errand.venueName,
+      calendars: this.#calendarsToChoose(),
       turns,
     };
+  }
+
+  /** Whoever reads a finished call chooses, as nobody can be asked any more. */
+  #calendarsToChoose() {
+    const calendars = this.#options.ownerCalendar?.()?.calendars() ?? [];
+    return calendars.length > 1 ? calendars : undefined;
   }
 
   /** The owner reads an hour as it is written, so one in UTC ("Z") is put on the clock of the line. */
@@ -4569,6 +4584,7 @@ export class OutboundErrandOrchestrator {
       callClock: callClock(startedAt, this.#options.timeZone),
       turns,
       ...(errand && { goal: errand.goal, venueName: errand.venueName }),
+      calendars: this.#calendarsToChoose(),
     };
     const change = await readAppointmentChange?.(call, phoneSessionId).catch((error: unknown) => {
       this.#options.onError?.(error);
@@ -4650,7 +4666,9 @@ export class OutboundErrandOrchestrator {
     });
     const entry = { ...(now && { now }), ...found };
     if (!slot || entry.now || atSlot || !input.saved || !mayStill()) return entry;
-    const { became, calendarName } = await calendar.add({ title: settled!.title, ...slot });
+    const { title, calendar: named } = settled!;
+    const added = { title, ...slot, ...(named && { calendar: named }) };
+    const { became, calendarName } = await calendar.add(added);
     return { ...entry, now: { ...slot, state: NOW[became], calendarName } };
   }
 
@@ -4841,13 +4859,14 @@ export class OutboundErrandOrchestrator {
     )
       return unsaved;
     const { title, start, end, location, notes } = reading.event;
+    const calendar = failed?.calendar ?? (takesCalendar(binding) && reading.event.calendar);
     const args = {
       title,
       start,
       end,
       ...(location && { location }),
       ...(notes && { notes }),
-      ...(failed?.calendar && { calendar: failed.calendar }),
+      ...(calendar && { calendar }),
     };
     await this.#saveEvent(errandId, session, args, (guard) =>
       binding.invoke(paCalendarCreateEventToolName, args, {

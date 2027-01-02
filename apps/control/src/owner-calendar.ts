@@ -25,7 +25,9 @@ export type OwnerCalendar = {
    * a new event goes to. Nothing if some of it is unknown or cannot be changed.
    */
   entries(from: string, to: string, saved: readonly string[]): Promise<CalendarEntry[] | undefined>;
-  add(event: { title: string; start: string; end: string }): Promise<Changed>;
+  /** Those that a new event can go to. Of several, whoever adds one names one. */
+  calendars(): string[];
+  add(event: { title: string; start: string; end: string; calendar?: string }): Promise<Changed>;
   /**
    * Without a time it is taken out. Without an end it keeps its length. Of a series only that day
    * changes.
@@ -59,6 +61,7 @@ export function ownerCalendar(
       // An event over several days can be on two pages.
       return [...new Map(found.map((one) => [one.event, one])).values()];
     },
+    calendars: () => appointments.calendars(),
     add: async (event) => became(await appointments.save(event)),
     async change(event, to) {
       // One that a call saved goes by its own ID, and is no day of a series.

@@ -4,7 +4,7 @@ import type { Database } from "bun:sqlite";
 import { z } from "zod";
 import { fingerprint } from "./portable-mcp-target.ts";
 import { untilAborted } from "./live-context-briefing.ts";
-import { eventOn, OLDER_APP } from "./phone-readings.ts";
+import { eventOn, OLDER_APP, writableCalendars } from "./phone-readings.ts";
 import {
   cleanEvent,
   createEventInputSchema,
@@ -25,19 +25,20 @@ const which = z
   .describe(
     "If it repeats: only this day, this day and all later ones, or all. Ask the owner only if they left it open.",
   );
-const calendarName = z
-  .string()
-  .trim()
-  .min(1)
-  .optional()
-  .describe("Name of the calendar, if the owner named one. Leave it out for their main one.");
-const appointment = createEventInputSchema.extend({ calendar: calendarName });
+const calendarName = z.string().trim().min(1);
+const quoted = (names: string[]) => names.map((name) => `"${name}"`).join(", ");
+/** What she chooses a calendar by, with those that there are to choose from. */
+const whichCalendar = (names: string[]) =>
+  names.length > 1
+    ? `The calendar where it belongs, by what it is and what you know of the owner and of these: ${quoted(names)}.`
+    : "Name of the calendar. Without it, it goes to their main one.";
+const appointment = createEventInputSchema.extend({ calendar: calendarName.optional() });
 const time = z.union([z.iso.datetime({ offset: true }), z.iso.date()]).optional();
 export const saveAppointment = {
   name: "save_to_phone_calendar",
   description:
     "Add an event to the owner's calendar, or change any event in it, whoever made it. " +
-    "To change, move or rename one, pass its event and only what becomes different. " +
+    "To change, move or rename one, pass its event and only what becomes different. With another calendar, it moves there. " +
     "It is in the calendar only if the answer says saved. Tell the owner what the answer says is there now, with the calendar. You invite nobody with it.",
   inputSchema: z.strictObject({
     event: event.optional(),
@@ -63,7 +64,7 @@ export const saveAppointment = {
       .describe(
         "Minutes before the start, for an all-day event before its midnight. They replace those that it has. A new event without any gives no reminder.",
       ),
-    calendar: calendarName,
+    calendar: calendarName.optional(),
     timeZone: createEventInputSchema.shape.timeZone,
   }),
   validateRawArguments: true,
@@ -143,7 +144,7 @@ type Kept = keyof typeof KEPT;
 
 const usable = (names: string[]) =>
   names.length
-    ? `These can be used, by their name: ${names.map((name) => `"${name}"`).join(", ")}.`
+    ? `These can be used, by their name: ${quoted(names)}.`
     : "There is no other calendar on the phone that can be used either.";
 /** Why it is not done and will not be. */
 function refusal(
@@ -151,7 +152,7 @@ function refusal(
 ) {
   switch (outcome.kind) {
     case "notMain":
-      return `The owner's main calendar cannot be written on this phone: it is read-only, hidden or not there. ${usable(outcome.calendars)}`;
+      return `No calendar was named, and this phone has no single main one that can be written. ${usable(outcome.calendars)}`;
     case "notThat":
       return `No single calendar with that name can be written on this phone. ${usable(outcome.calendars)}`;
     case "readOnly":
@@ -237,7 +238,7 @@ export function forgetPhoneAppointments(database: Database, deviceId: string) {
   database.query("DELETE FROM phone_appointments WHERE device_id = ?").run(deviceId);
 }
 
-type Phone = { id: string; token: string | null; displayName: string };
+type Phone = { id: string; token: string | null; displayName: string; reading?: string | null };
 type Row = { device: string; revision: number; change: string | null; state: string };
 type Waiting = { device: string; revision: number; answer: (outcome: Outcome | Kept) => void };
 
@@ -262,6 +263,27 @@ export class PhoneAppointments {
   /** Whether there is a phone whose calendar can be asked for this. */
   isThere() {
     return this.phones().length > 0;
+  }
+
+  /** Those that a new event can go to, if they are known. */
+  calendars() {
+    return writableCalendars(this.phones()[0]?.reading);
+  }
+
+  /** The tool, with the calendars that there are to choose from. */
+  saveTool() {
+    const names = this.calendars();
+    const ask = names.length > 1 ? " Ask them only if that leaves it open." : "";
+    const calendar = calendarName.optional().describe(whichCalendar(names) + ask);
+    return { ...saveAppointment, inputSchema: saveAppointment.inputSchema.extend({ calendar }) };
+  }
+
+  /** Nobody but her chooses between several, and nothing is saved before she has. */
+  #notChosen({ calendar }: Wanted) {
+    const names = calendar ? [] : this.calendars();
+    if (names.length < 2) return;
+    const reason = `Not done. Ask again with the calendar where it belongs. ${usable(names)}`;
+    return { kind: "unavailable", reason, calendars: names } as const;
   }
 
   /** The phone that one of these was saved on, or else the one that a new event goes to. */
@@ -468,6 +490,8 @@ export class PhoneAppointments {
       return denied("Not done. One day cannot repeat by itself. Use which with later or all.");
     if (start && end && !isAfter(start, end))
       return denied("Not done. It would end before it starts.");
+    const notChosen = !known && this.#notChosen(wanted);
+    if (notChosen) return notChosen;
     const about = known ? this.#about(known, days) : { id: idOf(wanted), change: {} };
     if (!about) return NOT_THERE_YET;
     return this.#change(about.id, { ...about.change, appointment: wanted }, signal, (outcome) => {
@@ -531,6 +555,8 @@ export class PhoneAppointments {
     scrub: Pick<PaCalendarWriteConfig, "asyncScrubber"> = {},
   ): OperatorToolBinding | undefined {
     if (!this.isThere()) return;
+    const names = this.calendars();
+    const calendar = calendarName.describe(whichCalendar(names));
     return {
       tools: [
         {
@@ -539,7 +565,10 @@ export class PhoneAppointments {
             "Save a confirmed booking or appointment in the owner's own calendar, through their phone. " +
             "Include confirmation references or the venue's phone number in notes (up to 500 characters). " +
             "It is saved only if the answer says so. If the phone cannot be reached now, it is kept and saved later, which the answer says too.",
-          inputSchema: appointment,
+          // Asking for it with the rest spares whoever is on the line a second try.
+          inputSchema: appointment.extend({
+            calendar: names.length > 1 ? calendar : calendar.optional(),
+          }),
           validateRawArguments: true,
         },
       ],
@@ -562,6 +591,8 @@ export class PhoneAppointments {
         const { success, data } = appointment.safeParse(args);
         if (!success || !isStrictlyAfter(data.start, data.end))
           return denied("Invalid calendar event.");
+        const notChosen = this.#notChosen(data);
+        if (notChosen) return notChosen;
         const clean = await cleanEvent(data, scrub);
         if (!clean) return denied("Invalid calendar event.");
         if (!mayStill()) return denied("Saving to the calendar is no longer authorized.");

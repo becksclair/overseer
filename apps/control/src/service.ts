@@ -10474,7 +10474,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           ...(placesTool ? [placesTool] : []),
           ...(showFiles ? [showInConversation] : []),
           ...(savesToPhone ? [saveToPhone] : []),
-          ...(appointments ? [saveAppointment, removeAppointment] : []),
+          ...(appointments ? [appointments.saveTool(), removeAppointment] : []),
           ...(lookAtScreen ? [lookAtPhoneScreen] : []),
           ...(memory?.tools ?? []),
           ...ownerTools.flatMap((group) => group?.tools ?? []),
