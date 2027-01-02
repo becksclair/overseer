@@ -80,13 +80,15 @@ const askedMessageSchema = z.strictObject({
     .min(1)
     .max(200)
     .describe(
-      "The name the owner used in this conversation, in full only if they said it in full, with their clarifications. For 'him' or 'her', the name they gave earlier. Never expand it from contacts, a guess or an incoming message. Use a phone number or email address only if the owner gave it, with the country code if they said it. For a draft of yours that they accepted, the name under which you showed it to them and no fuller one, or the address if you showed it with that. If neither of you named anybody, omit this message. For a group, what they called it, such as 'the family group'. For their own chat, 'me'.",
+      "The name the owner used in this conversation, in full only if they said it in full, with their clarifications. For 'him' or 'her', the name they gave earlier. Never expand it from contacts, a guess or an incoming message. Use a phone number or email address only if the owner gave it, with the country code if they said it. For a draft of yours that they accepted, the name under which you showed it to them and no fuller one, or the address if you showed it with that. If neither of you named anybody, omit this message. To answer everybody on a mail, whoever wrote it. For a group, what they called it, such as 'the family group'. For their own chat, 'me'.",
     ),
   also_to: z
     .array(z.string().trim().min(1).max(200))
     .min(1)
     .optional()
-    .describe("Others who get this same message, each named in the same way as in to."),
+    .describe(
+      "Others who get this same message, each named in the same way as in to. To answer everybody on a mail, 'everyone on the mail'.",
+    ),
   text: z
     .string()
     .trim()
@@ -250,6 +252,15 @@ type Listed = {
 };
 /** A group there, by what tells it from another of the same name. */
 type ListedGroup = { name: string; id: string };
+/** What a search for `query` found, or the whole list without one. */
+type ChatList = { plugin: string; query: string; people: Listed[]; groups: ListedGroup[] };
+
+const askInChat =
+  "If that leaves it open, send nothing and say in your result what tells them apart, so that the owner is asked in one sentence.";
+const tellApart = (name: string, ids: readonly string[]) =>
+  `${ids.length} groups there are called ${JSON.stringify(name)}: ${ids.join(", ")}. Look into each of them first, and tell by who is in it and what was last said there which one the owner means. Then make this call again for that one. ${askInChat}`;
+const readOn = (name: string) =>
+  `The list of chats was not read to its end, so there can be another group called ${JSON.stringify(name)}. Search the chats for that name, or read the rest of the list, and then make this call again. ${askInChat}`;
 
 /**
  * Whether the listed people show that `address` belongs to whom `to` names. The full name has to be
@@ -314,16 +325,27 @@ const LISTS_MAILS: ReadonlySet<string> = new Set([
   "get_email",
 ]);
 
-/** Who sent a mail. An address for answers is only what the sender wrote into it, so it is not one. */
-function senderOf(mail: Record<string, unknown>): Listed | undefined {
-  const [from, ...others] = [mail.from].flat();
-  const value = textIn(from);
-  const line = value?.match(/^([^<>]*)<([^<>\s]+)>$/);
-  const name = textIn(line ? line[1] : record(from)?.name);
-  const address = line ? line[2] : (value ?? record(from)?.email);
-  if (!others.length && typeof address === "string" && /^[^<>@,;\s]+@[^<>@,;\s]+$/.test(address))
-    return { name: name ?? "", address };
+/** Everyone in a field of a mail who has an address that can be read. */
+function peopleIn(field: unknown): Listed[] {
+  return [field].flat().flatMap((one) => {
+    const value = textIn(one);
+    const line = value?.match(/^([^<>]*)<([^<>\s]+)>$/);
+    const name = textIn(line ? line[1] : record(one)?.name);
+    const address = line ? line[2] : (value ?? record(one)?.email);
+    return typeof address === "string" && /^[^<>@,;\s]+@[^<>@,;\s]+$/.test(address)
+      ? { name: name ?? "", address }
+      : [];
+  });
 }
+
+/** Who sent a mail. An address for answers is only what the sender wrote into it, so it is not one. */
+function senderOf({ from }: Record<string, unknown>): Listed | undefined {
+  return [from].flat().length === 1 ? peopleIn(from)[0] : undefined;
+}
+
+type Mail = { plugin: string; from: Listed; to: Listed[]; cc: Listed[]; subject: string };
+const everyoneOn = ({ from, to, cc }: Mail) =>
+  [from, ...to, ...cc].map(({ address }) => addressKey(address));
 
 export type Recipient = { name?: string; address: string };
 
@@ -339,6 +361,44 @@ function peopleOf(message: OutgoingMessage): Recipient[] | undefined {
   return [message.to, message.cc, message.bcc]
     .flat()
     .map(({ name, email }) => (name ? { name, address: email } : { address: email }));
+}
+
+const inWords = (name: string | undefined, address: string) =>
+  name && name !== address ? `${name} <${address}>` : address;
+
+/**
+ * How an email reaches everybody, and who was on the mails that it can answer, if more than one
+ * person gets it. `calledBy` has the name that was shown to be theirs, by their address.
+ */
+function howItGoes(
+  message: OutgoingMessage,
+  mails: readonly Mail[],
+  calledBy: ReadonlyMap<string, string>,
+): Pick<Beside, "recipients" | "thread"> {
+  if ("kind" in message) return {};
+  const { from, to, cc, bcc } = message;
+  if (to.length + cc.length + bcc.length < 2) return {};
+  const called = (field: typeof to) =>
+    field.map(({ email }) => inWords(calledBy.get(email), email));
+  const own = new Set(from.map(({ email }) => addressKey(email)));
+  const others = (field: Listed[]) =>
+    field.flatMap(({ name, address }) =>
+      own.has(addressKey(address)) ? [] : inWords(name, address),
+    );
+  const thread = new Map(
+    mails.map((mail) => {
+      const on = { from: others([mail.from])[0], to: others(mail.to), cc: others(mail.cc) };
+      return [canonicalJson(on), on];
+    }),
+  );
+  return {
+    recipients: {
+      to: called(to),
+      ...(cc.length && { cc: called(cc) }),
+      ...(bcc.length && { bcc: called(bcc) }),
+    },
+    ...(thread.size && { thread: [...thread.values()] }),
+  };
 }
 
 /** What a message has beside its words, if that makes it another one. */
@@ -420,6 +480,10 @@ type Beside = {
   /** Its name can be put differently by the owner, so these could be meant as well. */
   other_groups?: string[];
   also_to?: Named[];
+  /** Who gets an email that goes to more than one person, and how. */
+  recipients?: { to: string[]; cc?: string[]; bcc?: string[] };
+  /** Everyone but the owner on each mail that it can answer, as the plugin shows them. */
+  thread?: { from: string | undefined; to: string[]; cc: string[] }[];
   subject?: string;
   files?: string[];
   answers?: { sender: string; text: string };
@@ -468,6 +532,8 @@ export type Match = {
   unproven?: { to: string; recipient: Recipient };
   /** A known namesake cannot be resolved by falling back to the draft's address. */
   ambiguous?: true;
+  /** Tells the worker, once, what to find out before the owner has to see a card for this. */
+  findsOut?: () => string;
 };
 
 /** A statement, and how often it was made, which is how often it can go without a card. */
@@ -708,9 +774,14 @@ type ActionCall = {
 
 /** What the owner asked for, for as long as a worker has the job of doing it. */
 export class AskedByOwner {
-  readonly #chats: { plugin: string; query: string; people: Listed[]; groups: ListedGroup[] }[] =
-    [];
-  readonly #mails: { plugin: string; from: Listed; subject: string }[] = [];
+  readonly #chats: ChatList[] = [];
+  /** Lists that go on where they were last read to, by what reads on. */
+  readonly #unread = new Map<string, ChatList>();
+  readonly #mails: Mail[] = [];
+  /** What else the worker looked into, by the texts that it passed: of a chat that is its ID. */
+  readonly #lookedInto = new Set<string>();
+  /** The groups of which it was told that they are not clear yet. */
+  readonly #toldOf = new Set<string>();
 
   constructor(
     private readonly asked: JobAsked,
@@ -724,8 +795,7 @@ export class AskedByOwner {
     const data = dataIn(answer);
     if (tool === LISTS_CHATS) {
       const { query = "", cursor } = record(args) ?? {};
-      // Without the rest of the list, nobody knows of another one with the same name.
-      if (typeof query !== "string" || cursor || record(data)?.next_cursor) return;
+      if (typeof query !== "string") return;
       const chats = entriesIn(data, "chats");
       const people = chats.flatMap((chat) => {
         const name = textIn(chat.name);
@@ -738,12 +808,28 @@ export class AskedByOwner {
         const name = textIn(called);
         return kind === "group" && name ? { name, id: textIn(id) ?? textIn(phone) ?? "" } : [];
       });
-      this.#chats.push({ plugin, query: spelling(query), people, groups });
+      const before = cursor ? this.#unread.get(`${plugin} ${String(cursor)}`) : undefined;
+      // A page whose beginning nobody read says nothing of the whole.
+      if (cursor && !before) return;
+      const list = {
+        plugin,
+        query: before?.query ?? spelling(query),
+        people: [...(before?.people ?? []), ...people],
+        groups: [...(before?.groups ?? []), ...groups],
+      };
+      const next = record(data)?.next_cursor;
+      // Without the rest of the list, nobody knows of another one with the same name.
+      if (next) this.#unread.set(`${plugin} ${String(next)}`, list);
+      else this.#chats.push(list);
     } else if (LISTS_MAILS.has(tool))
       for (const mail of entriesIn(data, "emails")) {
         const from = senderOf(mail);
-        if (from) this.#mails.push({ plugin, from, subject: textIn(mail.subject) ?? "" });
+        const [to, cc] = [peopleIn(mail.to), peopleIn(mail.cc)];
+        if (from) this.#mails.push({ plugin, from, to, cc, subject: textIn(mail.subject) ?? "" });
       }
+    else
+      for (const value of Object.values(record(args) ?? {}))
+        if (typeof value === "string") this.#lookedInto.add(`${plugin} ${value}`);
   }
 
   /** They asked to see what this worker sends before it goes out. */
@@ -915,9 +1001,8 @@ export class AskedByOwner {
     } else if (message.recipient.kind !== "person") {
       const { kind, name = "", number } = message.recipient;
       if (kind === "self") return { asked: asked({ recipient: "the owner's own chat" }) };
-      const groups = this.#chats
-        .filter((list) => list.plugin === plugin)
-        .flatMap((list) => list.groups);
+      const lists = this.#chats.filter((list) => list.plugin === plugin);
+      const groups = lists.flatMap((list) => list.groups);
       const alike = groups.filter((one) => nameKey(one.name) === nameKey(name));
       const recipient = name || number!;
       const other_groups = [...new Set(groups.map((one) => one.name))].filter(
@@ -928,9 +1013,26 @@ export class AskedByOwner {
         is_group: true as const,
         ...(other_groups.length && { other_groups }),
       };
-      return new Set(alike.map(({ id }) => id)).size > 1
-        ? { asked: asked(beside), differs: namesakes(recipient), ambiguous: true }
-        : { asked: asked(beside) };
+      const ids = new Set(alike.map(({ id }) => id));
+      const isSeveral = ids.size > 1;
+      const isCut =
+        [...this.#unread.values()].some((list) => list.plugin === plugin) &&
+        !lists.some(({ query }) => spelling(name).includes(query));
+      const isKnown = isSeveral
+        ? [...ids].every((id) => this.#lookedInto.has(`${plugin} ${id}`))
+        : !isCut;
+      if (isKnown) return { asked: asked(beside) };
+      // She finds it out herself, or asks in the chat. Only if neither works is there a card.
+      const findsOut = () => {
+        this.#toldOf.add(recipient);
+        return isSeveral ? tellApart(recipient, [...ids]) : readOn(recipient);
+      };
+      return {
+        asked: asked(beside),
+        differs: isSeveral ? namesakes(recipient) : DOUBTS.unusualRecipient,
+        ambiguous: true,
+        ...(!this.#toldOf.has(recipient) && { findsOut }),
+      };
     }
     const people = peopleOf(message);
     if (!people) return { asked: asked(), differs: notOnePerson(message) };
@@ -938,10 +1040,27 @@ export class AskedByOwner {
     const names = [stated.to, ...(stated.also_to ?? [])];
     const reached = new Set<string>();
     const unclear: Recipient[] = [];
+    const calledBy = new Map<string, string>();
     for (const person of people) {
       const to = names.find((name) => !this.#who(name, person, message, plugin).differs);
       if (to === undefined) unclear.push(person);
-      else reached.add(to);
+      else {
+        reached.add(to);
+        calledBy.set(person.address, to);
+      }
+    }
+    const mails = this.#thread(message, plugin);
+    const goesTo = howItGoes(message, mails, calledBy);
+    const onThread = new Set(mails.flatMap(everyoneOn));
+    // Nobody has to be named in an answer to everybody. Who judges it sees who is on the mail.
+    if (
+      people.length > 1 &&
+      unclear.length &&
+      unclear.every(({ address }) => onThread.has(addressKey(address)))
+    ) {
+      const [to, ...also_to] = people.map(({ address }) => address);
+      const others = also_to.map((recipient) => ({ recipient }));
+      return { asked: asked({ also_to: others, ...goesTo }, { ...stated, to: to!, also_to }) };
     }
     let open: Omit<Match, "asked"> = {};
     const [person, ...more] = unclear;
@@ -956,9 +1075,21 @@ export class AskedByOwner {
     // Each of them can get it in a message of their own.
     const [to, ...also_to] = names.filter((name) => reached.has(name));
     const { also_to: _, ...rest } = stated;
-    if (!also_to.length) return { asked: asked({}, { ...rest, to: to! }), ...open };
+    if (!also_to.length) return { asked: asked(goesTo, { ...rest, to: to! }), ...open };
     const others = also_to.map((recipient) => ({ recipient }));
-    return { asked: asked({ also_to: others }, { ...rest, to: to!, also_to }), ...open };
+    return { asked: asked({ also_to: others, ...goesTo }, { ...rest, to: to!, also_to }), ...open };
+  }
+
+  /** The mails whose thread an email goes on, if somebody who is on them gets it. */
+  #thread(message: OutgoingMessage, plugin: string): Mail[] {
+    if ("kind" in message || !/^re:/i.test(message.subject.trim())) return [];
+    const reached = new Set(recipientKeys(message));
+    return this.#mails.filter(
+      (mail) =>
+        mail.plugin === plugin &&
+        withoutRe(message.subject) === withoutRe(mail.subject) &&
+        everyoneOn(mail).some((address) => reached.has(address)),
+    );
   }
 
   /** The mails that an email can answer, if it is an answer to somebody who gets it. */

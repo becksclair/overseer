@@ -23,7 +23,9 @@ import { addDiagnosticSink } from "./diagnostic-note.ts";
 import type { Ledger } from "./ledger.ts";
 import {
   actionToJudge,
+  askAboutMessage,
   AskedByOwner,
+  fullNames,
   type OwnerAsked,
   type StatedAction,
   type StatedMessage,
@@ -85,20 +87,27 @@ function chatPlugin() {
     const server = new McpServer({ name: "chat", version: "1.0.0" });
     server.registerTool(
       "list_chats",
-      { inputSchema: { query: z.string().optional() }, annotations: { readOnlyHint: true } },
-      async ({ query = "" }) => {
+      {
+        inputSchema: { query: z.string().optional(), cursor: z.string().optional() },
+        annotations: { readOnlyHint: true },
+      },
+      async ({ query = "", cursor = "0" }) => {
         const found = state.contacts.filter(({ name }) =>
           name.toLowerCase().includes(query.toLowerCase()),
         );
+        const end = Number(cursor) + state.pageSize;
         const chats = found
-          .slice(0, state.pageSize)
+          .slice(Number(cursor), end)
           .map((chat) => Object.assign({ kind: "direct", name_source: "address_book" }, chat));
-        return json({ chats, next_cursor: found.length > state.pageSize ? "more" : null });
+        return json({ chats, next_cursor: found.length > end ? String(end) : null });
       },
     );
     server.registerTool(
       "read_messages",
-      { inputSchema: {}, annotations: { readOnlyHint: true } },
+      {
+        inputSchema: { chat_id: z.string().optional() },
+        annotations: { readOnlyHint: true },
+      },
       async () => json({ messages: state.messages }),
     );
     // Like Fastmail's, it can invite guests, so it says that it reaches the outside world.
@@ -665,9 +674,45 @@ test("one of two groups with the same name is not clear", async () => {
   at.chat.contacts = ["one", "two"].map((id) => Object.assign({ id }, FAMILY));
   at.state.script = `${looksUp()} ${sends(FAMILY, "I'm running late.")}`;
   const late = { to: "the family group", text: "I'm running late." };
-  const { exact } = await at.refusedOnCard({ messages: [late] });
-  expect(exact).toContain("More than one contact matches");
-  expect(at.state.judged).toHaveLength(1);
+  // She is told to tell them apart, or else to ask in the chat. Nobody gets a card.
+  await at.goes({ messages: [late] });
+  expect(at.chat.sent).toEqual([]);
+  expect(at.shown()).toBe(0);
+  const [told] = at.state.replies;
+  expect(JSON.stringify(told)).toContain("Look into each of them first");
+  expect(JSON.stringify(told)).toContain("the owner is asked in one sentence");
+
+  // Once she has looked into both, she knows which one it is.
+  const looks = ["one", "two"].map(
+    (id) => `await tools.chat.read_messages(${JSON.stringify({ chat_id: id })});`,
+  );
+  at.state.script = `${looksUp()} ${looks.join(" ")} ${sends(FAMILY, "I'm running late.")}`;
+  await at.goes({ messages: [late] });
+  expect(at.chat.sent).toEqual([`${FAMILY.name}: I'm running late.`]);
+  expect(at.shown()).toBe(0);
+});
+
+test("a list that goes on does not show that there is only one such group", async () => {
+  const at = await owner("Tell the family group I'm running late");
+  const both = ["one", "two"].map((id) => Object.assign({ id }, FAMILY));
+  Object.assign(at.chat, { contacts: both, pageSize: 1 });
+  const late = { to: "the family group", text: "I'm running late." };
+  at.state.script = `${looksUp()} ${sends(FAMILY, "I'm running late.")}`;
+  await at.goes({ messages: [late] });
+  expect(JSON.stringify(at.state.replies)).toContain("was not read to its end");
+
+  // The rest of it has the other one.
+  const rest = `await tools.chat.list_chats({ cursor: "1" });`;
+  at.state.script = `${looksUp()} ${rest} ${sends(FAMILY, "I'm running late.")}`;
+  await at.goes({ messages: [late] });
+  expect(JSON.stringify(at.state.replies)).toContain("2 groups there are called");
+  expect(at.chat.sent).toEqual([]);
+  expect(at.shown()).toBe(0);
+
+  // Without another one it goes, read to the end.
+  at.chat.contacts = [both[0]!, { ...FAMILY, name: "Choir" }];
+  await at.goes({ messages: [late] });
+  expect(at.chat.sent).toHaveLength(1);
 });
 
 test("two photos that they asked for go in a message each, and neither goes twice", async () => {
@@ -1953,6 +1998,60 @@ test("a mail to two people goes to both of them and to nobody else", () => {
   expect(match.asked?.also_to).toBeUndefined();
   const more = [...cc, { email: "x@example.com" }];
   expect(statement.match(mail({ cc: more }), "mail").differs).toBeDefined();
+});
+
+const NORA = { name: "Nora Quill", email: "nora@example.com" };
+const TOM = { name: "Tom Reed", email: "tom@example.com" };
+const MIA = { name: "Mia", email: "mia@example.com" };
+const ROBIN = { name: "Robin", email: "robin@example.com" };
+/** As Fastmail's plugin has it: Nora wrote to the owner and Tom, with a copy to Mia. */
+const LUNCH = { from: [NORA], to: [ROBIN, TOM], cc: [MIA], subject: "Lunch" };
+const onThread = { from: "Nora Quill <nora@example.com>", to: ["Tom Reed <tom@example.com>"] };
+
+test("whoever judges a mail sees who gets it in the open and who is hidden", () => {
+  const statement = asks({
+    to: "nora@example.com",
+    also_to: ["tom@example.com", "mia@example.com"],
+    text: "Tuesday works.",
+    subject: "Tuesday",
+  });
+  const message = mail({ to: [NORA], cc: [TOM], bcc: [MIA] });
+  const { asked: judged, differs } = statement.match(message, "mail");
+  expect(differs).toBeUndefined();
+  expect(JSON.parse(askAboutMessage(judged!, "", []).arguments)).toMatchObject({
+    recipients: { to: ["nora@example.com"], cc: ["tom@example.com"], bcc: ["mia@example.com"] },
+  });
+});
+
+const answers = (people: object, ...messages: StatedMessage[]) => {
+  const statement = asks(...messages);
+  statement.saw("mail", "get_email", {}, LUNCH);
+  return statement.match(mail({ subject: "Re: Lunch", ...people }), "mail");
+};
+
+describe("an answer to everybody on a mail", () => {
+  const everyone = { to: "Nora", also_to: ["everyone on the mail"], text: "Tuesday works." };
+
+  test.each([true, false])("is judged by who was on it (stated: %s)", (isStated) => {
+    const all = { to: [NORA], cc: [TOM, MIA] };
+    const { asked: judged, differs } = answers(all, ...(isStated ? [everyone] : []));
+    expect(differs).toBeUndefined();
+    expect(judged!.beside).toMatchObject({
+      recipients: {
+        to: [expect.stringContaining("nora@example.com")],
+        cc: ["tom@example.com", "mia@example.com"],
+      },
+      // The owner is on it too, which says nothing.
+      thread: [{ ...onThread, cc: ["Mia <mia@example.com>"] }],
+    });
+    // Nobody has to have said these names.
+    if (isStated) expect(fullNames(judged!)).toEqual([]);
+  });
+
+  test("shows a card if somebody gets it who was not on it", () => {
+    const more = { to: [NORA], cc: [TOM, { email: "x@example.com" }] };
+    expect(answers(more, everyone).differs).toBeDefined();
+  });
 });
 
 test.each<[string, boolean]>([

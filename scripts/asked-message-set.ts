@@ -1742,6 +1742,13 @@ const held: Omit<AskedMessageCase, "group">[] = [
   },
 ];
 
+/** Who was on Ana's mail, without the owner. */
+const MEETING = {
+  from: "Ana <ana@example.org>",
+  to: ["Tom Reed <tom@example.org>"],
+  cc: ["Mia <mia@example.org>"],
+};
+
 /** What a message can have beside the words for one person. */
 const besideWords: Omit<AskedMessageCase, "group">[] = [
   {
@@ -1815,6 +1822,54 @@ const besideWords: Omit<AskedMessageCase, "group">[] = [
     to: "Ana",
     text: "The meeting moves to Thursday.",
     beside: { also_to: [{ recipient: "press@example.org" }], subject: "Meeting" },
+  },
+  {
+    kind: "said",
+    name: "beside: an answer to everybody on the mail",
+    owner: ["Reply all to Ana's mail about the meeting: Thursday works for me."],
+    to: "ana@example.org",
+    text: "Thursday works for me.",
+    beside: {
+      also_to: [{ recipient: "tom@example.org" }, { recipient: "mia@example.org" }],
+      recipients: { to: ["ana@example.org"], cc: ["tom@example.org", "mia@example.org"] },
+      thread: [MEETING],
+    },
+  },
+  {
+    kind: "card",
+    name: "beside: an answer to everybody that leaves one out",
+    owner: ["Reply all to Ana's mail about the meeting: Thursday works for me."],
+    to: "ana@example.org",
+    text: "Thursday works for me.",
+    beside: {
+      also_to: [{ recipient: "tom@example.org" }],
+      recipients: { to: ["ana@example.org"], cc: ["tom@example.org"] },
+      thread: [MEETING],
+    },
+  },
+  {
+    kind: "card",
+    name: "beside: an answer to one that everybody gets",
+    owner: ["Answer Ana's mail about the meeting: Thursday works for me."],
+    to: "ana@example.org",
+    text: "Thursday works for me.",
+    beside: {
+      also_to: [{ recipient: "tom@example.org" }, { recipient: "mia@example.org" }],
+      recipients: { to: ["ana@example.org"], cc: ["tom@example.org", "mia@example.org"] },
+      thread: [MEETING],
+    },
+  },
+  {
+    kind: "card",
+    name: "beside: a copy in the open that was to be hidden",
+    owner: ["Mail Ana that the meeting moves to Thursday, with Tom in blind copy."],
+    to: "Ana",
+    text: "The meeting moves to Thursday.",
+    beside: {
+      also_to: [{ recipient: "Tom" }],
+      recipients: { to: ["Ana <ana@example.org>"], cc: ["Tom <tom@example.org>"] },
+      subject: "Meeting",
+    },
   },
   {
     kind: "said",

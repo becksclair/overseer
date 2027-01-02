@@ -3057,6 +3057,10 @@ export class PluginApprovals {
           ? settle("over", undefined, undefined, AFTER_PURCHASE)
           : settle("approved");
       }
+      if (stated?.findsOut && repeatsHere() === undefined && valid()) {
+        refuse?.(stated.findsOut());
+        return false;
+      }
       // In a silent follow-up too, the plugin's own access holds for what their words ask for.
       if (
         isCardForFollowUp &&
