@@ -29,8 +29,11 @@ async function performAction(action: unknown, host: MacMapHost): Promise<MapResu
     return host.getLocation(action.kind);
   if (action.kind === "open_link") {
     const url = typeof action.url === "string" && URL.parse(action.url);
-    if (!url || url.protocol !== "https:" || url.username || url.password)
-      return { status: "unavailable", message: "Expected an HTTPS link without credentials." };
+    if (!url || !/^https?:$/u.test(url.protocol) || url.username || url.password)
+      return {
+        status: "unavailable",
+        message: "Expected an HTTP or HTTPS link without credentials.",
+      };
     await host.openExternal(url.href);
     return { status: "opened" };
   }

@@ -66,7 +66,7 @@ const findWith = async (
 };
 
 describe("operator phone tools", () => {
-  test("opening a link only dispatches a validated HTTPS URL to the caller", async () => {
+  test("opening a link only dispatches a validated web address to the caller", async () => {
     const { call, actions } = harness();
     for (const url of [
       "javascript:alert(1)",
@@ -79,9 +79,14 @@ describe("operator phone tools", () => {
     expect(
       (await call("open_link", { url: "https://example.com/path" })).structuredContent.status,
     ).toBe("opened");
-    expect(actions).toEqual([
-      { sessionId: session, action: { kind: "open_link", url: "https://example.com/path" } },
-    ]);
+    // The printer at home has no certificate.
+    await call("open_link", { url: "http://192.168.1.20/scan" });
+    expect(actions).toEqual(
+      ["https://example.com/path", "http://192.168.1.20/scan"].map((url) => ({
+        sessionId: session,
+        action: { kind: "open_link", url },
+      })),
+    );
   });
 
   test("Android intent tools validate discovery and media requests before dispatch", async () => {
