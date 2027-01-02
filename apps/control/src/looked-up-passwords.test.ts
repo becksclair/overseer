@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Sources } from "@overseer/protocol";
+import { AttachmentStore } from "./attachments.ts";
 import { CallEpisodeStore } from "./call-episodes.ts";
 import { CallRecords } from "./call-records.ts";
 import { withoutTokens } from "./context-pointers.ts";
@@ -141,7 +142,7 @@ test("a recap, a brief and an older conversation have all but the password", () 
   ).not.toContain("Tangerine");
 });
 
-test("a conversation that an earlier version withheld goes on without a Reset", () => {
+test("a conversation that an earlier version withheld goes on without a Reset", async () => {
   enrollPhone(ledger, PHONE);
   for (const id of ["mac", "old", "deleting"]) startSession(ledger, id);
   const at = "2026-12-20T09:00:00.000Z";
@@ -162,6 +163,10 @@ test("a conversation that an earlier version withheld goes on without a Reset", 
     true,
   ]);
   expect(readArchivedText(ledger.database, "old")).toContain("It is [password].");
+  // Pictures that one part of the conversation made can be saved from another.
+  const attachments = new AttachmentStore(join(directory, "files"), ledger);
+  await attachments.close();
+  expect(attachments.sharesPictures("mac", "old")).toBe(true);
   const { events, calls } = conversationReader(ledger).page({ deviceId: PHONE });
   expect(events.map(({ taskId }) => taskId)).toContain(dinner);
   expect(calls).toMatchObject([{ call: { callId: "call" } }]);
