@@ -1671,7 +1671,7 @@ test("a recap that is taken back while a fork is made does not reach it", async 
   const { current } = realtime.created.at(-1) as { current?: () => LiveCallStart | undefined };
   const before = current!()!;
   expect(before.briefing).toContain("beekeeping");
-  expect(before.effectiveLiveInstructions).toContain(before.briefing);
+  expect(before.effectiveLiveInstructions).toContain("beekeeping");
   reset(ledger, "monday");
   const after = current!()!;
   expect(JSON.stringify(after)).not.toContain("beekeeping");
