@@ -130,6 +130,7 @@ type Asked = {
   download?: Download;
   /** The phone is awake and has it. */
   isTaken: boolean;
+  progress: () => void;
   /** The phone has the bytes to save, so it may have saved them. */
   isFetched: boolean;
   answer: (value: Answer | Content | { kind: "downloaded"; file: Row } | { why: string }) => void;
@@ -348,8 +349,16 @@ export class PhoneFiles {
     private readonly push?: PhoneFilesPush,
     /** How long a phone may take to wake up. */
     private readonly wakes = () => AbortSignal.timeout(20_000),
-    /** How long it may then take, also with a large file on a slow connection. */
-    private readonly works = () => AbortSignal.timeout(120_000),
+    /** Waiting for the next bytes, however long the whole file takes. */
+    private readonly works = (expire: () => void) => {
+      const idle = setTimeout(expire, 120_000);
+      return {
+        progress: () => {
+          idle.refresh();
+        },
+        stop: () => clearTimeout(idle),
+      };
+    },
   ) {}
 
   /** Returns what the phone is being asked for, or nothing if it is not paired. */
@@ -400,6 +409,10 @@ export class PhoneFiles {
   /** Whether the phone is asked for this now, before its bytes are taken in. */
   awaits = (device: string, id: string) => this.#open(device, id, "open") !== undefined;
 
+  progress(device: string, id: string) {
+    this.#open(device, id, "open")?.progress();
+  }
+
   /** Only a request that supplied its own destination can receive a large original. */
   download(device: string, id: string, about: z.infer<typeof filesContent>, request: Request) {
     const asked = this.#open(device, id, "open");
@@ -409,7 +422,17 @@ export class PhoneFiles {
       this.fail(device, { id });
       return Promise.resolve(false);
     }
-    return pipeline(request.body, createWriteStream(path), { signal: controller.signal }).then(
+    const progress = new TransformStream<Uint8Array, Uint8Array>({
+      transform(part, stream) {
+        if (part.length) asked.progress();
+        stream.enqueue(part);
+      },
+    });
+    return pipeline(
+      request.body.pipeThrough(progress, { signal: controller.signal }),
+      createWriteStream(path),
+      { signal: controller.signal },
+    ).then(
       () => {
         asked.answer({ kind: "downloaded", file: about.file });
         return true;
@@ -534,8 +557,10 @@ export class PhoneFiles {
     if (!token) throw new NotReached(NO_WAKE);
     const id = crypto.randomUUID();
     const { promise, resolve } = Promise.withResolvers<Parameters<Asked["answer"]>[0]>();
+    const idle = this.works(() => resolve({ why: NOT_FINISHED }));
     const asked: Asked = {
       device,
+      progress: idle.progress,
       query: { ...query, id },
       ...(transfer instanceof Uint8Array
         ? { content: new Uint8Array(transfer) }
@@ -550,7 +575,6 @@ export class PhoneFiles {
       [...this.#asked.values()].some((other) => other.device === device && other.isTaken);
     const over = (why: string) => () => resolve({ why });
     this.wakes().addEventListener("abort", () => isAwake() || over(NOT_REACHED)(), { once: true });
-    this.works().addEventListener("abort", over(NOT_FINISHED), { once: true });
     try {
       // One that is awake already asks again for what is new, whatever became of this wake-up.
       void wake(token).catch(() => isAwake() || over(PUSH_FAILED)());
@@ -563,6 +587,7 @@ export class PhoneFiles {
         throw new (answer.why === "failed" ? NotNow : Refused)(FAILURES[answer.why]);
       return answer;
     } finally {
+      idle.stop();
       this.#asked.delete(id);
       asked.download?.controller.abort();
     }

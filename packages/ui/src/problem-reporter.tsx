@@ -1,7 +1,7 @@
 import {
-  MAX_ATTACHMENT_BYTES,
+  MAX_INLINE_IMAGE_BYTES,
   MAX_ATTACHMENT_FILES,
-  MAX_ATTACHMENT_TOTAL_BYTES,
+  MAX_REPORT_IMAGE_BYTES,
   problemImageMimeSchema,
   type OperatorModelChoice,
   type ProblemReportRequest,
@@ -123,8 +123,8 @@ function ReportComposer({
     if (!added.length) return;
     if (
       all.length > MAX_ATTACHMENT_FILES ||
-      all.some((f) => f.size > MAX_ATTACHMENT_BYTES) ||
-      all.reduce((sum, f) => sum + f.size, 0) > MAX_ATTACHMENT_TOTAL_BYTES
+      all.some((f) => f.size > MAX_INLINE_IMAGE_BYTES) ||
+      all.reduce((sum, f) => sum + f.size, 0) > MAX_REPORT_IMAGE_BYTES
     ) {
       setError("Attach up to five images, 10 MiB each and 20 MiB in total.");
       return;

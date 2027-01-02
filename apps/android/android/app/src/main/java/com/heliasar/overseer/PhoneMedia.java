@@ -515,7 +515,8 @@ final class PhoneMedia {
                 about.put("shown", "page");
             } else {
                 if (!whole && type.startsWith("audio/")) throw new Failed("sound");
-                body = content(app, id, ask.getLong("limit"));
+                body = content(app, uri(id), null);
+                if (body.contentLength() > ask.getLong("limit")) throw new Failed("tooLarge");
                 if (!whole && !"application/pdf".equals(type) && !isText(app, id)) throw new Failed("noText");
                 about.put("shown", "whole");
             }
@@ -585,20 +586,30 @@ final class PhoneMedia {
     }
 
     /** Goes by the file itself. The size in the media store can be from before it changed. */
-    private static RequestBody content(Context app, long id, long limit) throws IOException, Failed {
+    static RequestBody content(Context app, Uri source, java.util.function.BiConsumer<Long, Long> progress)
+            throws IOException {
         long length;
-        try (AssetFileDescriptor file = app.getContentResolver().openAssetFileDescriptor(uri(id), "r")) {
+        try (AssetFileDescriptor file = app.getContentResolver().openAssetFileDescriptor(source, "r")) {
             if (file == null) throw new IOException("The file did not open");
             length = file.getLength();
         }
-        if (length > limit) throw new Failed("tooLarge");
         return new RequestBody() {
             @Override public MediaType contentType() { return null; }
             @Override public long contentLength() { return length; }
             @Override public void writeTo(BufferedSink sink) throws IOException {
-                try (InputStream file = app.getContentResolver().openInputStream(uri(id))) {
+                try (InputStream file = app.getContentResolver().openInputStream(source)) {
                     if (file == null) throw new IOException("The file did not open");
-                    file.transferTo(sink.outputStream());
+                    byte[] block = new byte[64 * 1024];
+                    long sent = 0, next = 0;
+                    for (int n; (n = file.read(block)) != -1;) {
+                        sink.write(block, 0, n);
+                        sent += n;
+                        if (progress != null && (sent >= next || sent == length)) {
+                            progress.accept(sent, length);
+                            next = sent + Math.max(256 * 1024, length / 100);
+                        }
+                    }
+                    if (length >= 0 && length != sent) throw new IOException("The file changed during upload");
                 }
             }
         };

@@ -48,9 +48,9 @@ import {
   type ReadAloudRequest,
   type VoicePreviewRequest,
   type EventEnvelope,
-  MAX_ATTACHMENT_BYTES,
+  MAX_INLINE_IMAGE_BYTES,
   MAX_ATTACHMENT_FILES,
-  MAX_ATTACHMENT_TOTAL_BYTES,
+  MAX_ATTACHMENT_BYTES,
   type OwningClientSession,
   type ConversationSeen,
   type PhoneAccess,
@@ -99,7 +99,14 @@ import {
   showPhoto,
   type PhotoDecoder,
 } from "./chat-photo.ts";
-import { mountComposerAttachments, uploadProblem } from "./composer-attachments.ts";
+import {
+  ANDROID_URI,
+  type AndroidPick,
+  mountComposerAttachments,
+  pickedAttachment,
+  uploadProblem,
+  uploadSource,
+} from "./composer-attachments.ts";
 import { createCaptionPresenter, mountWorkStatus } from "@overseer/ui/chat-events";
 import { createWaitingMessages } from "@overseer/ui/waiting-messages";
 import "@fontsource-variable/dm-sans";
@@ -350,11 +357,29 @@ type NativeBridge = {
     visit?: boolean;
   }): Promise<{ state: string }>;
   prepareChatPhoto: PhotoDecoder;
+  pickChatFiles(options: {
+    media: boolean;
+    count: number;
+  }): Promise<{ files: AndroidPick[] } | undefined>;
+  addListener(
+    eventName: "uploadProgress",
+    listener: (progress: { id: string; sent: number; total: number }) => void,
+  ): Promise<PluginListenerHandle>;
+  chatTransfer(options: {
+    id: string;
+    start?: boolean;
+    uri?: string;
+    filename?: string;
+    release?: boolean;
+  }): Promise<{ sent?: number; total?: number; hash?: string }>;
   uploadChatAttachment(options: {
+    hash?: string;
+    id: string;
+    uri?: string;
     sessionId: string;
     connectionEpoch: number;
     filename: string;
-    base64: string;
+    base64?: string;
   }): Promise<{ attachment: { id: string } }>;
   saveChatAsset(options: {
     sessionId: string;
@@ -433,6 +458,7 @@ type NativeBridge = {
   ): Promise<PluginListenerHandle>;
 };
 
+const isAndroid = Capacitor.getPlatform() === "android";
 const isIPad = Capacitor.getPlatform() === "ios";
 const Native = registerPlugin<NativeBridge>("SecureCredential");
 const ChatMedia = registerPlugin<{
@@ -554,7 +580,12 @@ const taskInput = $("#task") as HTMLTextAreaElement;
 const sendTaskButton = taskForm.querySelector<HTMLButtonElement>('button[type="submit"]')!;
 
 const pickAttachments = $<HTMLButtonElement>("#pick-attachments");
-const composerAttachments = mountComposerAttachments(taskForm, $("#app"), addSelectedFiles);
+const composerAttachments = mountComposerAttachments(
+  taskForm,
+  $("#app"),
+  addSelectedFiles,
+  isAndroid ? pickChatFiles : undefined,
+);
 const selectedFiles = new Set<File>();
 const chatPhotos = createChatPhotos(
   Capacitor.getPlatform() === "android" ? (part) => Native.prepareChatPhoto(part) : undefined,
@@ -1444,7 +1475,6 @@ function checkView() {
 }
 document.addEventListener("overseer-panel-change", checkView);
 document.addEventListener("toggle", checkView, true);
-const isAndroid = Capacitor.getPlatform() === "android";
 const duringCall = () => cardTexts(ownCards.language()).chat.blocked;
 function takeBack(open: boolean) {
   if (isAndroid) void Native.takeBack({ open });
@@ -4176,8 +4206,27 @@ function renderSelectedFiles() {
   updateComposer();
 }
 
+async function readPickedPhoto(uri: string) {
+  const response = await fetch(Capacitor.convertFileSrc(uri));
+  if (!response.ok) throw new Error("Could not read the selected photo");
+  return response.blob();
+}
+
+async function pickChatFiles(media: boolean) {
+  try {
+    const picked = await Native.pickChatFiles({ media, count: MAX_ATTACHMENT_FILES });
+    const files: File[] = [];
+    for (const item of picked?.files ?? [])
+      files.push(await pickedAttachment(item, readPickedPhoto));
+    return files;
+  } catch (error) {
+    showError(error);
+    return [];
+  }
+}
+
 async function addSelectedFiles(added: File[]) {
-  if (added.some((file) => file.size > MAX_ATTACHMENT_BYTES && isPhoto(file))) {
+  if (added.some((file) => file.size > MAX_INLINE_IMAGE_BYTES && isPhoto(file))) {
     const owner = unsentOf;
     preparingPhotos = true;
     updateComposer();
@@ -4197,10 +4246,9 @@ async function addSelectedFiles(added: File[]) {
   const files = [...selectedFiles, ...added];
   if (
     files.length > MAX_ATTACHMENT_FILES ||
-    files.some((file) => file.size > MAX_ATTACHMENT_BYTES) ||
-    files.reduce((total, file) => total + file.size, 0) > MAX_ATTACHMENT_TOTAL_BYTES
+    files.some((file) => file.size > (isIPad ? MAX_INLINE_IMAGE_BYTES : MAX_ATTACHMENT_BYTES))
   ) {
-    setResult("Choose up to five files, 10 MiB each and 20 MiB in total.");
+    setResult(`Choose up to ${MAX_ATTACHMENT_FILES} files${isIPad ? ", 10 MiB each" : ""}.`);
     return;
   }
   for (const file of added) {
@@ -4210,19 +4258,97 @@ async function addSelectedFiles(added: File[]) {
   renderSelectedFiles();
 }
 
-async function uploadFile(file: File, session: OwningClientSession, route: Route) {
-  const base64 = await readBase64(file, file.name);
-  route.check();
+const staged = new Map<string, string>();
+async function stageFiles(
+  { commandId, files }: UnsentMessage,
+  signal: AbortSignal,
+  progress: (value: string, filename: string, multipleParts?: boolean) => void,
+) {
+  for (const [index, file] of files.entries()) {
+    if (file.type !== ANDROID_URI) continue;
+    const id = commandId + "-" + index;
+    const uri = await file.text();
+    if (signal.aborted) return;
+    signal.addEventListener(
+      "abort",
+      () => {
+        staged.delete(id);
+        // A missed cleanup expires on the daemon as well.
+        void Native.chatTransfer({ id, release: true }).catch(() => {});
+      },
+      { once: true },
+    );
+    progress("", file.name);
+    let start = true;
+    while (!signal.aborted) {
+      try {
+        const { sent, total, hash } = await Native.chatTransfer({
+          id,
+          uri,
+          filename: file.name,
+          start,
+        });
+        if (signal.aborted) return;
+        start = false;
+        if (hash) {
+          if (hash !== "legacy") staged.set(id, hash);
+          break;
+        }
+        if (sent !== undefined)
+          progress(
+            total && total > 0
+              ? Math.floor((sent * 100) / total) + "%"
+              : (sent / 1048576).toFixed(1) + " MiB",
+            file.name,
+            // Unknown picker lengths prove a second part only after the first.
+            total && total > 0 ? total > 8 * 1024 * 1024 : sent >= 8 * 1024 * 1024,
+          );
+      } catch (error) {
+        if ((error as { code?: string }).code !== "TRANSPORT_ERROR")
+          throw new Error(uploadProblem(file.name, error), { cause: error });
+      }
+      await new Promise((resolve) => setTimeout(resolve, 1000));
+    }
+  }
+}
+
+async function uploadFile(
+  file: File,
+  session: OwningClientSession,
+  route: Route,
+  status: Text,
+  id: string,
+) {
+  const source = await uploadSource(file);
+  const hash = staged.get(id);
+  const updates =
+    !hash && "uri" in source
+      ? await Native.addListener("uploadProgress", (event) => {
+          if (event.id !== id) return;
+          const amount =
+            event.total > 0
+              ? Math.floor((event.sent * 100) / event.total) + "%"
+              : (event.sent / 1048576).toFixed(1) + " MiB";
+          status.data = `Uploading ${file.name} · ${amount}`;
+        })
+      : undefined;
   try {
+    route.check();
     const { attachment } = await Native.uploadChatAttachment({
+      id,
       sessionId: session.sessionId,
       connectionEpoch: session.connectionEpoch,
       filename: file.name,
-      base64,
+      ...(hash ? { hash } : source),
     });
     return attachment.id;
   } catch (error) {
+    const code = (error as { code?: string })?.code;
+    if (code === "UPLOAD_TIMEOUT" || code === "TRANSPORT_ERROR" || code === "COMPUTER_UNREACHABLE")
+      throw new Interrupted(uploadProblem(file.name, error), { cause: error });
     throw new Error(uploadProblem(file.name, error), { cause: error });
+  } finally {
+    await updates?.remove();
   }
 }
 
@@ -4304,6 +4430,7 @@ async function askElsewhere(command: MessageCommand) {
 }
 const outbox = createOutbox({
   store: deviceUnsentStore(),
+  stage: isAndroid ? stageFiles : undefined,
   keep: draft.save,
   warn: setResult,
   // One that was on its way before can be in the chat already, once that has everything.
@@ -4332,7 +4459,7 @@ const outbox = createOutbox({
 const OTHER_LEG =
   "This table is from an earlier part of your conversation, so it cannot be changed any more. Say what should be different instead.";
 
-/** Files belong to one connection, so each new command brings them again. */
+/** Claim staged originals on the same connection as the message. */
 async function prepareMessage(
   { taskId, commandId, text, files, sessionId, repeats }: UnsentMessage,
   route: Route,
@@ -4340,11 +4467,11 @@ async function prepareMessage(
   if (sessionId !== undefined && sessionId !== route.sessionId) throw new Error(OTHER_LEG);
   const session = thread.identity!;
   const attachmentIds = [];
-  for (const file of files) {
+  for (const [index, file] of files.entries()) {
     const status = document.createTextNode(`Uploading ${file.name}…`);
     uploadStatus.replaceChildren(status);
     try {
-      attachmentIds.push(await uploadFile(file, session, route));
+      attachmentIds.push(await uploadFile(file, session, route, status, commandId + "-" + index));
     } finally {
       status.remove();
     }

@@ -11,6 +11,7 @@ import { DEFAULT_VISION_MODEL, extractOutputText } from "./vision-lane.ts";
 type Clip = {
   directory: string;
   file: string;
+  sha256?: string;
   range: { from: number; to: number };
   audio: boolean;
   close: boolean;
@@ -222,13 +223,15 @@ export function createVideoReader(options: {
   const recent = new Map<string, Awaited<ReturnType<typeof watch>>>();
   return async (clip: Clip) => {
     const { file, close, signal } = clip;
-    if (close) return watch(clip);
+    if (close && !clip.sha256) return watch(clip);
     const hash = new Bun.CryptoHasher("sha256");
     for await (const part of Bun.file(file).stream()) {
       signal.throwIfAborted();
       hash.update(part);
     }
     const key = hash.digest("hex");
+    if (clip.sha256 && key !== clip.sha256) throw new Error("Attachment integrity check failed");
+    if (close) return watch(clip);
     const prior = recent.get(key);
     if (prior) return { ...prior, costUsd: 0 };
     const result = await watch(clip);

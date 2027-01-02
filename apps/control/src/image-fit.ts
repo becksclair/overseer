@@ -84,7 +84,7 @@ type SharpInstance = {
   toBuffer(options: { resolveWithObject: true }): Promise<{ data: Buffer; info: SharpOutputInfo }>;
 };
 
-type SharpConstructor = (input: Uint8Array | Buffer) => SharpInstance;
+type SharpConstructor = (input: Uint8Array | Buffer | string) => SharpInstance;
 
 const SUPPORTED_RASTER_MIMES = new Set([
   "image/png",
@@ -179,13 +179,37 @@ function clampQuality(quality: number): number {
   return Math.max(20, Math.min(100, Math.round(quality)));
 }
 
+export function assertBrainPicture(fitted: ImageFitResult) {
+  if (fitted.skippedReason || fitted.fittedBytes > DEFAULT_IMAGE_FIT_MAX_BYTES) {
+    throw new Error(
+      fitted.skippedReason === "sharp_unavailable"
+        ? "Image processing is unavailable on this host."
+        : "Cannot prepare this image. Try a smaller, readable still image.",
+    );
+  }
+}
+
 /**
  * Fit a raster image for model vision input (EXIF auto-orient, dimension cap, and byte budget).
  * Hard invariant: `purpose: "desktop_cua"` is ALWAYS returned byte-identical untouched because
  * desktop CUA click coordinates are bound to exact screenshot pixels.
  */
-export async function fitImage(options: ImageFitOptions): Promise<ImageFitResult> {
-  const { bytes, mimeType, purpose } = options;
+export async function fitImage(
+  options:
+    | ImageFitOptions
+    | {
+        path: string;
+        sizeBytes: number;
+        purpose: "brain_attachment";
+        mimeType: string;
+      },
+): Promise<ImageFitResult> {
+  const { mimeType, purpose } = options;
+  // A file-backed upload has no in-memory fallback. Its caller handles a skipped fit.
+  const bytes = "path" in options ? new Uint8Array() : options.bytes;
+  const source = "path" in options ? options.path : bytes;
+  const originalBytes = "path" in options ? options.sizeBytes : bytes.byteLength;
+  const settings: Partial<ImageFitOptions> = "path" in options ? {} : options;
 
   // HARD INVARIANT (see sky-desktop.ts): never modify desktop CUA screenshot pixels.
   if (purpose === "desktop_cua") {
@@ -206,7 +230,7 @@ export async function fitImage(options: ImageFitOptions): Promise<ImageFitResult
     return {
       bytes,
       mimeType,
-      originalBytes: bytes.byteLength,
+      originalBytes,
       fittedBytes: bytes.byteLength,
       resized: false,
       oriented: false,
@@ -214,12 +238,12 @@ export async function fitImage(options: ImageFitOptions): Promise<ImageFitResult
     };
   }
 
-  const sharp = loadSharp(options.sharpModulePath);
+  const sharp = loadSharp(settings.sharpModulePath);
   if (!sharp) {
     return {
       bytes,
       mimeType,
-      originalBytes: bytes.byteLength,
+      originalBytes,
       fittedBytes: bytes.byteLength,
       resized: false,
       oriented: false,
@@ -229,19 +253,19 @@ export async function fitImage(options: ImageFitOptions): Promise<ImageFitResult
 
   const maxDimension = Math.max(
     1,
-    Math.round(options.maxDimension ?? DEFAULT_IMAGE_FIT_MAX_DIMENSION),
+    Math.round(settings.maxDimension ?? DEFAULT_IMAGE_FIT_MAX_DIMENSION),
   );
-  const maxBytes = Math.max(1, Math.round(options.maxBytes ?? DEFAULT_IMAGE_FIT_MAX_BYTES));
-  const quality = clampQuality(options.quality ?? DEFAULT_IMAGE_FIT_QUALITY);
+  const maxBytes = Math.max(1, Math.round(settings.maxBytes ?? DEFAULT_IMAGE_FIT_MAX_BYTES));
+  const quality = clampQuality(settings.quality ?? DEFAULT_IMAGE_FIT_QUALITY);
 
   let metadata: SharpMetadata;
   try {
-    metadata = await sharp(bytes).metadata();
+    metadata = await sharp(source).metadata();
   } catch {
     return {
       bytes,
       mimeType,
-      originalBytes: bytes.byteLength,
+      originalBytes,
       fittedBytes: bytes.byteLength,
       resized: false,
       oriented: false,
@@ -262,7 +286,7 @@ export async function fitImage(options: ImageFitOptions): Promise<ImageFitResult
   const needsResize =
     (effectiveWidth !== undefined && effectiveWidth > maxDimension) ||
     (effectiveHeight !== undefined && effectiveHeight > maxDimension);
-  const needsShrinkBytes = bytes.byteLength > maxBytes;
+  const needsShrinkBytes = originalBytes > maxBytes;
 
   if (!upload && !needsOrient && !needsResize && !needsShrinkBytes) {
     return {
@@ -270,7 +294,7 @@ export async function fitImage(options: ImageFitOptions): Promise<ImageFitResult
       mimeType,
       ...(originalWidth !== undefined && { width: originalWidth, originalWidth }),
       ...(originalHeight !== undefined && { height: originalHeight, originalHeight }),
-      originalBytes: bytes.byteLength,
+      originalBytes,
       fittedBytes: bytes.byteLength,
       resized: false,
       oriented: false,
@@ -279,7 +303,7 @@ export async function fitImage(options: ImageFitOptions): Promise<ImageFitResult
   }
 
   const buildBasePipeline = () =>
-    sharp(bytes).rotate().resize({
+    sharp(source).rotate().resize({
       width: maxDimension,
       height: maxDimension,
       fit: "inside",
@@ -359,7 +383,7 @@ export async function fitImage(options: ImageFitOptions): Promise<ImageFitResult
       mimeType,
       ...(originalWidth !== undefined && { width: originalWidth, originalWidth }),
       ...(originalHeight !== undefined && { height: originalHeight, originalHeight }),
-      originalBytes: bytes.byteLength,
+      originalBytes,
       fittedBytes: bytes.byteLength,
       resized: false,
       oriented: false,
@@ -374,7 +398,7 @@ export async function fitImage(options: ImageFitOptions): Promise<ImageFitResult
       mimeType,
       ...(originalWidth !== undefined && { width: originalWidth, originalWidth }),
       ...(originalHeight !== undefined && { height: originalHeight, originalHeight }),
-      originalBytes: bytes.byteLength,
+      originalBytes,
       fittedBytes: bytes.byteLength,
       resized: false,
       oriented: false,
@@ -395,7 +419,7 @@ export async function fitImage(options: ImageFitOptions): Promise<ImageFitResult
     height: encoded.info.height,
     ...(originalWidth !== undefined && { originalWidth }),
     ...(originalHeight !== undefined && { originalHeight }),
-    originalBytes: bytes.byteLength,
+    originalBytes,
     fittedBytes: fitted.byteLength,
     resized,
     oriented: needsOrient,

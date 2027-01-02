@@ -22,6 +22,8 @@ export type UnsentMessage = MessageIds & {
   sessionId?: string;
   /** The failed request that this one sends again. The daemon has its files. */
   repeats?: string;
+  /** Later messages already delivered while this file was uploading. */
+  followedBy?: string[];
   /**
    * The command it was sent with. It can have arrived although nobody said so, and the daemon
    * confirms exactly this one.
@@ -98,6 +100,12 @@ export function createOutbox(options: {
    * change, before anything is sent.
    */
   keep(unstored: Unstored): boolean;
+  /** Upload independently of the connection. Only the ready message takes a turn on the leg. */
+  stage?(
+    message: UnsentMessage,
+    signal: AbortSignal,
+    progress: (value: string, filename: string, multipleParts?: boolean) => void,
+  ): Promise<void>;
   /** Whether this message can go now. */
   canSend(message: UnsentMessage): boolean;
   /** The way out for messages, which decides to which leg they go. */
@@ -198,7 +206,78 @@ export function createOutbox(options: {
     }
     return isKept;
   }
+  const staging = new Map<
+    UnsentMessage,
+    {
+      controller: AbortController;
+      progress: string;
+      filename: string;
+      ready: boolean;
+      multipleParts: boolean;
+      delayed: boolean;
+    }
+  >();
+  function ready(message: UnsentMessage) {
+    if (!isComplete(message)) return false;
+    if (!options.stage || message.command || !message.files.length || message.lostFiles?.length)
+      return true;
+    const existing = staging.get(message);
+    if (existing) return existing.ready;
+    const state = {
+      controller: new AbortController(),
+      progress: "",
+      filename: "",
+      ready: false,
+      multipleParts: false,
+      delayed: false,
+    };
+    const { signal } = state.controller;
+    staging.set(message, state);
+    waited.add(message);
+    // Give even a large file time to go through on a fast connection. A photo
+    // or a single part always keeps its place, including after a reconnect.
+    const timer = setTimeout(() => {
+      state.delayed = true;
+      if (state.multipleParts) void flush();
+    }, 5000);
+    signal.addEventListener("abort", () => clearTimeout(timer), { once: true });
+    const progress = (value: string, filename: string, multipleParts = false) => {
+      if (signal.aborted) return;
+      state.progress = value;
+      state.filename = filename;
+      if (multipleParts && !state.multipleParts) {
+        state.multipleParts = true;
+        if (state.delayed) void flush();
+      }
+      quietly(options.onChange, undefined);
+    };
+    void options.stage(message, signal, progress).then(
+      () => {
+        if (signal.aborted) return;
+        clearTimeout(timer);
+        state.ready = true;
+        progress("", "");
+        void flush();
+      },
+      (error) => {
+        if (signal.aborted || cancelled.has(message)) return;
+        clearTimeout(timer);
+        if (error instanceof Interrupted) {
+          staging.delete(message);
+          setTimeout(() => void flush(), RETRY_MS);
+        } else {
+          quietly(() => options.onSettled(message, error), undefined);
+          drop(message);
+          changed();
+          void flush();
+        }
+      },
+    );
+    return false;
+  }
   function forget(message: UnsentMessage) {
+    staging.get(message)?.controller.abort();
+    staging.delete(message);
     messages = messages.filter((other) => other !== message);
     waited.delete(message);
     if (tried === message) tried = undefined;
@@ -270,6 +349,21 @@ export function createOutbox(options: {
       }
       // Cleared meanwhile.
       if (!messages.includes(message)) return;
+      const earlier = due();
+      const uploading = earlier.slice(0, earlier.indexOf(message)).flatMap((before) => {
+        const state = staging.get(before);
+        return state
+          ? [
+              {
+                taskId: before.taskId,
+                files: before.files.map((file) => file.name),
+                progress: state.progress || "finishing",
+              },
+            ]
+          : [];
+      });
+      if (uploading.length) command.payload.uploading = uploading;
+      if (message.followedBy) command.payload.followedBy = message.followedBy;
       message.command = command;
       let isOut = false;
       try {
@@ -332,6 +426,12 @@ export function createOutbox(options: {
       if (!due().includes(message)) return true;
       if (error instanceof Interrupted || error instanceof NeverArrived) return false;
     }
+    if (!error && options.stage) {
+      for (const { taskId } of message.command?.payload.uploading ?? []) {
+        const earlier = messages.find((item) => item.taskId === taskId);
+        if (earlier) (earlier.followedBy ??= []).push(message.taskId);
+      }
+    }
     quietly(() => options.onSettled(message, error), undefined);
     drop(message);
     return true;
@@ -362,7 +462,15 @@ export function createOutbox(options: {
     isFlushing = true;
     try {
       for (;;) {
-        const message = due().find(isComplete);
+        let message: UnsentMessage | undefined;
+        for (const next of due()) {
+          if (ready(next)) {
+            message = next;
+            break;
+          }
+          const state = staging.get(next);
+          if (state && !(state.multipleParts && state.delayed)) break;
+        }
         if (!message || !quietly(() => options.canSend(message), false)) break;
         attempts = message === tried ? attempts + 1 : 1;
         tried = message;
@@ -408,6 +516,8 @@ export function createOutbox(options: {
     clearTimeout(goOn);
     for (const { resolve } of cancelled.values()) resolve(true);
     cancelled.clear();
+    for (const state of staging.values()) state.controller.abort();
+    staging.clear();
     waited.clear();
     messages = [];
     stored = new Map();
@@ -522,7 +632,7 @@ export function createOutbox(options: {
         dropped.add(taskId);
         refresh();
         void save();
-        call();
+        void flush();
       }
       return ending.promise;
     },
@@ -546,7 +656,11 @@ export function createOutbox(options: {
         .filter((message) => waited.has(message) && !arrived(message))
         .map((message) => ({
           taskId: message.taskId,
-          title: message.text,
+          title:
+            message.text.trim() ||
+            [...message.files.map((file) => file.name), ...(message.lostFiles ?? [])].join(", "),
+          uploading: staging.get(message)?.filename,
+          progress: staging.get(message)?.progress,
           isEnding: cancelled.has(message),
           // The draft has at most their names or references.
           isLosingFiles:

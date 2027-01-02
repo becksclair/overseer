@@ -20,6 +20,8 @@ import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
+import android.provider.MediaStore;
+import android.provider.OpenableColumns;
 import android.provider.Settings;
 import android.security.keystore.KeyGenParameterSpec;
 import android.security.keystore.KeyProperties;
@@ -131,6 +133,9 @@ public class SecureCredentialPlugin extends Plugin {
         static final OkHttpClient UPLOAD = REQUEST.newBuilder()
             .socketFactory(new UploadSocketFactory())
             .readTimeout(2, TimeUnit.MINUTES).writeTimeout(2, TimeUnit.MINUTES).build();
+        // Each read or write can stall, but a slow part can still take as long as it needs.
+        static final OkHttpClient PARTS = UPLOAD.newBuilder()
+            .readTimeout(10, TimeUnit.SECONDS).writeTimeout(10, TimeUnit.SECONDS).build();
         static final OkHttpClient CATALOG = REQUEST.newBuilder().retryOnConnectionFailure(true).build();
         static final OkHttpClient ASSETS = CATALOG.newBuilder().addInterceptor(chatImages).build();
         static final OkHttpClient REPORT = REQUEST.newBuilder().readTimeout(2, TimeUnit.MINUTES).build();
@@ -197,6 +202,7 @@ public class SecureCredentialPlugin extends Plugin {
                 if (changed && heartbeat != null) heartbeat.activity();
                 scheduleResume(true);
             }
+            if (changed) ChatUploadWorker.wake(true);
             if (!BuildConfig.DEBUG && changed) ReleaseUpdateWorker.wake(getContext());
         }
         @Override public void onLost(@NonNull Network network) {
@@ -620,7 +626,7 @@ public class SecureCredentialPlugin extends Plugin {
         }
     }
 
-    private static Request.Builder authenticated(DeviceConfig device, String path) {
+    static Request.Builder authenticated(DeviceConfig device, String path) {
         return new Request.Builder()
             .url(endpoint(device, path))
             .header("Authorization", "Bearer " + device.credential())
@@ -738,7 +744,7 @@ public class SecureCredentialPlugin extends Plugin {
     static String safeCode(Exception error) {
         if (error instanceof ComputerUnreachable) return "COMPUTER_UNREACHABLE";
         String value = error.getMessage();
-        return value != null && value.matches("HTTP_[0-9]{3}|REMINDER_EXPIRED|IN_CALL|UPLOAD_TIMEOUT") ? value : "TRANSPORT_ERROR";
+        return value != null && value.matches("HTTP_[0-9]{3}|REMINDER_EXPIRED|IN_CALL|UPLOAD_TIMEOUT|FILE_UNAVAILABLE") ? value : "TRANSPORT_ERROR";
     }
 
     private synchronized void requireForegroundSession(String sessionId, Integer epoch) throws IOException {
@@ -765,25 +771,92 @@ public class SecureCredentialPlugin extends Plugin {
     }
 
     @PluginMethod
+    public void pickChatFiles(PluginCall call) {
+        Intent picker = call.getBoolean("media", false)
+            ? new Intent(MediaStore.ACTION_PICK_IMAGES)
+                .putExtra(MediaStore.EXTRA_PICK_IMAGES_MAX, call.getInt("count"))
+            : new Intent(Intent.ACTION_OPEN_DOCUMENT).setType("*/*")
+                .addCategory(Intent.CATEGORY_OPENABLE).putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+        startActivityForResult(call, picker, "chatFilesChosen");
+    }
+
+    @ActivityCallback
+    private void chatFilesChosen(PluginCall call, ActivityResult result) {
+        if (call == null) return;
+        Intent data = result.getData();
+        if (result.getResultCode() != Activity.RESULT_OK || data == null) {
+            call.resolve();
+            return;
+        }
+        previewIo.execute(() -> {
+            try {
+                var files = new JSONArray();
+                var resolver = getContext().getContentResolver();
+                ClipData many = data.getClipData();
+                for (int i = 0; i < (many == null ? 1 : many.getItemCount()); i++) {
+                    Uri uri = many == null ? data.getData() : many.getItemAt(i).getUri();
+                    resolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                    String name = uri.getLastPathSegment();
+                    try (var row = resolver.query(uri, new String[]{OpenableColumns.DISPLAY_NAME}, null, null, null)) {
+                        if (row != null && row.moveToFirst() && !row.isNull(0)) name = row.getString(0);
+                    }
+                    files.put(new JSONObject().put("name", name).put("uri", uri.toString())
+                        .put("mime", resolver.getType(uri)));
+                }
+                call.resolve(new JSObject().put("files", files));
+            } catch (Exception error) {
+                call.reject("Could not read the selected files", "PICK_FAILED", error);
+            }
+        });
+    }
+
+    @PluginMethod
+    public void chatTransfer(PluginCall call) {
+        runHttp(call, previewIo, device -> {
+            String id = call.getString("id");
+            if (call.getBoolean("release", false)) {
+                ChatUploadWorker.release(getContext(), device, id);
+                return new JSONObject();
+            }
+            return ChatUploadWorker.status(getContext(), id, call.getString("uri"),
+                call.getString("filename"), call.getBoolean("start", false));
+        });
+    }
+
+    @PluginMethod
     public void uploadChatAttachment(PluginCall call) {
         String sessionId = call.getString("sessionId");
         String filename = call.getString("filename");
         Integer epoch = call.getInt("connectionEpoch");
         String encoded = call.getString("base64");
-        if (encoded == null || encoded.length() > ((ChatPhoto.MAX_BYTES + 2) / 3) * 4 ||
-                filename == null || filename.isBlank() || filename.length() > 255 || epoch == null) {
+        String uri = call.getString("uri");
+        String hash = call.getString("hash");
+        if ((hash == null && uri == null && encoded == null) || filename == null || filename.isBlank() || epoch == null) {
             call.reject("Invalid attachment", "INVALID_ARGUMENT");
             return;
         }
         runHttp(call, previewIo, device -> {
-            Request request = new Request.Builder()
+            RequestBody body;
+            try {
+                body = hash != null ? RequestBody.create(new byte[0], null) : uri == null
+                    ? RequestBody.create(Base64.decode(encoded, Base64.NO_WRAP), MediaType.get("application/octet-stream"))
+                    : PhoneMedia.content(getContext(), Uri.parse(uri), (sent, total) ->
+                        notifyListeners("uploadProgress", new JSObject().put("id", call.getString("id"))
+                            .put("sent", sent).put("total", total)));
+            } catch (IOException | SecurityException error) {
+                throw new IOException("FILE_UNAVAILABLE", error);
+            }
+            Request.Builder upload = new Request.Builder();
+            if (hash != null) upload.header("X-Transfer-Id", call.getString("id")).header("X-File-Sha256", hash);
+            Request request = upload
                 .url(endpoint(device, "/v1/sessions/" + encodePathComponent(sessionId) + "/attachments"))
                 .header("Authorization", "Bearer " + device.credential())
                 .header("X-Client-Id", "android:" + device.deviceId())
                 .header("X-Connection-Epoch", String.valueOf(epoch))
                 .header("X-Filename-Encoded", encodePathComponent(filename))
                 .header("X-Upload-Heartbeat", "1")
-                .post(RequestBody.create(Base64.decode(encoded, Base64.NO_WRAP), MediaType.get("application/octet-stream")))
+                .header("Content-Type", "application/octet-stream")
+                .post(body)
                 .build();
             ControlHeartbeat control = beginUpload(sessionId, epoch);
             try (Response response = Clients.UPLOAD.newCall(request).execute()) {
@@ -1391,6 +1464,7 @@ public class SecureCredentialPlugin extends Plugin {
 
     @Override protected void handleOnResume() {
         super.handleOnResume();
+        ChatUploadWorker.wake(false);
         PluginCall call = messagesAfterSettings;
         messagesAfterSettings = null;
         if (call != null) requestMessages(call);

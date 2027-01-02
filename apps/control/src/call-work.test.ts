@@ -2619,7 +2619,7 @@ test("a daemon that stops as the look ends passes the request on as well", async
   using scrub = spyOn(PhoneLinePassphraseStore.prototype, "scrubPassphrase");
   scrub.mockImplementation(async (text) => (await promise, text));
   // What the operator gets is still being prepared when the daemon has stopped.
-  using prepares = spyOn(AttachmentStore.prototype, "resolve");
+  using prepares = spyOn(AttachmentStore.prototype, "describeSent");
   prepares.mockImplementation(() => new Promise(() => {}));
   line.release();
   // The operator is free, and the request is nearly ready for it.

@@ -4498,22 +4498,25 @@ describe("brain driver", () => {
         ["assistant", "Files inspected"],
         ["assistant", "Files inspected"],
       ]);
-      // She is told why a file cannot be opened, and still has her tools.
+      // A broken image explains its failure. A long document gives her a page and a continuation.
       const unreadable = resolveSharpModulePath()
         ? "Cannot prepare this image"
         : "Image processing is unavailable";
       for (const [id, name, body, reason] of [
         ["bad", "broken.png", Buffer.from("89504e470d0a1a0a", "hex"), unreadable],
-        ["large", "large.txt", "a".repeat(500000), "Attachments exceed"],
+        ["large", "large.txt", "a".repeat(500000), "next offset 40000"],
       ] as const) {
         expect(await send(id, [await upload(name, body)])).toBe("TaskCompleted");
         expect(wire.at(-1)).toContain(reason);
         expect(fireworks.requests.at(-1)?.tools).toBeGreaterThan(0);
       }
+      expect(wire.at(-1)).toContain("a".repeat(40000));
+      expect(wire.at(-1)).not.toContain("a".repeat(40001));
       expect(wire).toHaveLength(6);
       expect(await send("fresh", [])).toBe("TaskCompleted");
       expect(wire).toHaveLength(7);
       expect(wire[6]).not.toContain("unique file contents");
+      expect(wire[6]).not.toContain("a".repeat(40000));
       expect(wire[6]).not.toContain("image_url");
       incomplete = true;
       expect(await send("partial", [await upload("notes.txt", "partial details")])).toBe(

@@ -6333,7 +6333,7 @@ async function delegationAwaitingThread() {
 async function sendingTask({
   withAttachment,
   ...options
-}: { recoveryRetryMs?: number; withAttachment?: boolean } = {}) {
+}: { recoveryRetryMs?: number; withAttachment?: boolean | "movie" } = {}) {
   const operator = new HeldSendOperator();
   const runtime = await createT3OperatorRuntime({ operators: managerFor(operator), ...options });
   const { inbox, session } = await startSession(
@@ -6349,8 +6349,8 @@ async function sendingTask({
         sessionId: "voice-1",
         ownerId: "slot-test",
         epoch: session.connectionEpoch,
-        filename: "notes.txt",
-        body: new Response("task notes").body,
+        filename: withAttachment === "movie" ? "trip.mp4" : "notes.txt",
+        body: new Response(withAttachment === "movie" ? "0000ftypisom" : "task notes").body,
       })
     : undefined;
   inbox.socket.send(
@@ -6367,6 +6367,18 @@ async function sendingTask({
   };
   return { operator, runtime, inbox, session, close };
 }
+
+test("a legacy turn names the recording it cannot watch", async () => {
+  const { operator, close } = await sendingTask({ withAttachment: "movie" });
+  try {
+    expect(operator.actions[0]).toMatchObject({ text: expect.stringContaining("trip.mp4") });
+    expect(JSON.stringify(operator.actions[0])).not.toContain(
+      Buffer.from("0000ftypisom").toString("base64"),
+    );
+  } finally {
+    await close();
+  }
+});
 
 /** Choose the operator model for a session, which creates its thread if it has none. */
 function changeModel(

@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import {
-  MAX_ATTACHMENT_BYTES,
-  MAX_ATTACHMENT_TOTAL_BYTES,
+  MAX_INLINE_IMAGE_BYTES,
+  MAX_REPORT_IMAGE_BYTES,
   problemReportResultSchema,
   type ProblemReportRequest,
   type ProblemReportResult,
@@ -37,7 +37,7 @@ function checkImages(images: ProblemReportRequest["images"]) {
   for (const image of images) {
     const bytes = Buffer.from(image.dataBase64, "base64");
     total += bytes.length;
-    if (bytes.length > MAX_ATTACHMENT_BYTES || total > MAX_ATTACHMENT_TOTAL_BYTES)
+    if (bytes.length > MAX_INLINE_IMAGE_BYTES || total > MAX_REPORT_IMAGE_BYTES)
       throw new ReportRequestError("Report images exceed the attachment size limit.");
     if (
       bytes.toString("base64") !== image.dataBase64 ||

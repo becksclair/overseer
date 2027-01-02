@@ -19,7 +19,12 @@ ownClock();
 const OWNER = "enrolment-1";
 
 /** A phone with its storage, and a daemon that takes messages while it can be reached. */
-function setup(store: UnsentStore = memory(), texts = new Texts(), filesAreReferences = false) {
+function setup(
+  store: UnsentStore = memory(),
+  texts = new Texts(),
+  filesAreReferences = false,
+  stage?: Parameters<typeof createOutbox>[0]["stage"],
+) {
   const phone = {
     /** What is in the composer. */
     typed: "",
@@ -58,6 +63,7 @@ function setup(store: UnsentStore = memory(), texts = new Texts(), filesAreRefer
   const files = new Map<string, string[]>();
   const outbox = createOutbox({
     store,
+    stage,
     keep: draft.save,
     canSend: () => phone.isConnected,
     leg: createLegConnection({
@@ -1112,4 +1118,87 @@ test("an empty file with a type of its own comes back exactly as it was", async 
   expect(found!.files).toHaveLength(1);
   const [file] = found!.files;
   expect(file).toMatchObject({ name: "Über den Fluss.txt", type, size: 0, lastModified: 5 });
+});
+
+test.each([true, false])(
+  "sending a film leaves the chat free and the message can be cancelled: %s",
+  async (cancel) => {
+    const done = Promise.withResolvers<void>();
+    let stopped = false;
+    const { outbox, start, phone } = setup(
+      memory(),
+      new Texts(),
+      false,
+      (_message, signal, progress) => {
+        progress("45%", "film.mp4", true);
+        signal.addEventListener("abort", () => {
+          stopped = true;
+        });
+        return done.promise;
+      },
+    );
+    await start();
+    const { taskId } = outbox.add("Watch this", [new File(["uri"], "film.mp4")]);
+    const question = outbox.add("Another question", []);
+    await Bun.sleep(4_000);
+    expect(phone.sent).toEqual([]);
+    await until(() => phone.arrived.length === 1);
+    expect(phone.arrived).toEqual(["Another question"]);
+    expect(phone.sent[0]?.payload.uploading).toEqual([
+      { taskId, files: ["film.mp4"], progress: "45%" },
+    ]);
+    expect(outbox.waiting()[0]).toMatchObject({
+      title: "Watch this",
+      uploading: "film.mp4",
+      progress: "45%",
+    });
+    if (cancel) {
+      expect(await outbox.cancel(taskId)).toBe(true);
+      expect(stopped).toBe(true);
+    }
+    done.resolve();
+    await until(() => outbox.isEmpty());
+    expect(phone.arrived).toEqual(
+      cancel ? ["Another question"] : ["Another question", "Watch this + film.mp4"],
+    );
+    if (!cancel) expect(phone.sent[1]?.payload.followedBy).toEqual([question.taskId]);
+  },
+);
+
+test.each([
+  ["quote.pdf", "Sum this up", "And keep it short", true],
+  ["wall.jpg", "Look here", "Is this mould?", false],
+] as const)("a small %s keeps its place", async (name, caption, question, offline) => {
+  const { outbox, start, phone } = setup(memory(), new Texts(), false, async () => {
+    if (offline) await Bun.sleep(6_000);
+  });
+  await start();
+  if (offline) phone.isConnected = false;
+  else outbox.add("One moment", []);
+  outbox.add(caption, [new File(["x"], name)]);
+  outbox.add(question, []);
+  phone.isConnected = true;
+  await outbox.flush();
+  await until(() => outbox.isEmpty());
+  expect(phone.arrived.slice(-2)).toEqual([caption + " + " + name, question]);
+});
+
+test("the row names the files without a caption and identifies the one on its way", async () => {
+  const done = Promise.withResolvers<void>();
+  const { outbox, start } = setup(memory(), new Texts(), false, (_, signal, progress) => {
+    progress("45%", "second.mp4");
+    signal.addEventListener("abort", () => done.resolve());
+    return done.promise;
+  });
+  await start();
+  const { taskId } = outbox.add("", [
+    new File(["uri"], "first.pdf"),
+    new File(["uri"], "second.mp4"),
+  ]);
+  expect(outbox.waiting()[0]).toMatchObject({
+    title: "first.pdf, second.mp4",
+    uploading: "second.mp4",
+    progress: "45%",
+  });
+  await outbox.cancel(taskId);
 });

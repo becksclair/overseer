@@ -663,16 +663,15 @@ describe("by voice", () => {
 function holdPreparing() {
   const reached = Promise.withResolvers<void>();
   const goesOn = Promise.withResolvers<void>();
-  const { resolve } = AttachmentStore.prototype;
-  const held = spyOn(AttachmentStore.prototype, "resolve").mockImplementationOnce(async function (
-    this: AttachmentStore,
-    id,
-  ) {
-    held.mockRestore();
-    reached.resolve();
-    await goesOn.promise;
-    return resolve.call(this, id);
-  });
+  const { describeSent } = AttachmentStore.prototype;
+  const held = spyOn(AttachmentStore.prototype, "describeSent").mockImplementationOnce(
+    async function (this: AttachmentStore, records) {
+      held.mockRestore();
+      reached.resolve();
+      await goesOn.promise;
+      return describeSent.call(this, records);
+    },
+  );
   return { reached: reached.promise, goOn: goesOn.resolve };
 }
 

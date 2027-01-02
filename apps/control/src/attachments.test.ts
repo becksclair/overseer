@@ -28,7 +28,7 @@ afterEach(() => {
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
 });
 
-function setup(threadId = "operator-1") {
+function setup(threadId = "operator-1", reserveBytes?: number) {
   const root = mkdtempSync(join(tmpdir(), "overseer-attachments-test-"));
   roots.push(root);
   const ledger = new Ledger(join(root, "ledger.sqlite"));
@@ -51,7 +51,11 @@ function setup(threadId = "operator-1") {
     },
     DEFAULT_VOICE_SETTINGS,
   );
-  return { ledger, epoch, store: new AttachmentStore(join(root, "spool"), ledger) };
+  return {
+    ledger,
+    epoch,
+    store: new AttachmentStore(join(root, "spool"), ledger, undefined, reserveBytes),
+  };
 }
 
 function body(value: Uint8Array) {
@@ -145,7 +149,7 @@ async function bindAndResolve(ledger: Ledger, store: AttachmentStore, epoch: num
     undefined,
     "desktop-client",
   );
-  return store.resolve(command.commandId);
+  return store.resolve(ledger.taskAttachmentRecords(command.commandId));
 }
 
 test.skipIf(!sharp)(
@@ -267,7 +271,9 @@ describe("daemon attachment spool", () => {
     const restored = new Ledger(backup);
     const reopened = new AttachmentStore(store.root, restored);
     try {
-      expect(await reopened.resolve("without-attachments")).toEqual([]);
+      expect(await reopened.resolve(restored.taskAttachmentRecords("without-attachments"))).toEqual(
+        [],
+      );
       const [resolved] = await bindAndResolve(restored, reopened, epoch, known);
       expect(Buffer.from(resolved!.dataBase64, "base64").toString()).toBe("kept");
       await reopened.upload({
@@ -675,10 +681,9 @@ describe("daemon attachment spool", () => {
       title: "Read",
       submission: { text: "Read these", attachments: [second, first] },
     });
-    expect((await store.resolve(command.commandId)).map(({ id }) => id)).toEqual([
-      second.id,
-      first.id,
-    ]);
+    expect(
+      (await store.resolve(ledger.taskAttachmentRecords(command.commandId))).map(({ id }) => id),
+    ).toEqual([second.id, first.id]);
     expect(
       ledger.commitCommand(command, () => [], undefined, undefined, "desktop-client").duplicate,
     ).toBe(true);
@@ -821,7 +826,7 @@ describe("attachments on a Brain generation", () => {
     expect(send("command-1").duplicate).toBe(false);
     expect(send("command-1").duplicate).toBe(true);
     expect(() => send("command-2")).toThrow(/already submitted/);
-    expect(await store.resolve("command-1")).toMatchObject([
+    expect(await store.resolve(ledger.taskAttachmentRecords("command-1"))).toMatchObject([
       { filename: "notes.txt", dataBase64: Buffer.from("synthetic notes").toString("base64") },
     ]);
     await store.close();
@@ -891,3 +896,193 @@ describe("attachments on a Brain generation", () => {
     ledger.close();
   });
 });
+
+test("upgrading a ledger keeps old messages and a new turn can bring a large video by reference", async () => {
+  const { ledger, epoch, store } = brainSetup();
+  const notes = await uploadNotes(store, epoch);
+  await bindAndResolve(ledger, store, epoch, notes.id);
+  ledger.claimTaskDispatch("command-1");
+  ledger.transitionTaskDispatch("command-1", "dispatching", "completed");
+  const path = ledger.database.filename;
+  // Recreate the previous size constraint on a populated spool.
+  const table = ledger.database
+    .query<{ sql: string }, []>("SELECT sql FROM sqlite_master WHERE name='attachments'")
+    .get()!;
+  ledger.database.exec(`
+    CREATE TABLE old AS SELECT * FROM attachments;
+    DROP TABLE attachments;
+    ${table.sql.replace(/size_bytes INTEGER NOT NULL CHECK \([^)]+\)/, "size_bytes INTEGER NOT NULL CHECK (size_bytes >= 0 AND size_bytes <= 10485760)")};
+    INSERT INTO attachments SELECT * FROM old;
+    DROP TABLE old;
+    PRAGMA user_version = 101;
+  `);
+  await store.close();
+  ledger.close();
+
+  const upgraded = new Ledger(path);
+  const reopened = new AttachmentStore(store.root, upgraded);
+  try {
+    expect(await reopened.resolve(upgraded.taskAttachmentRecords("command-1"))).toMatchObject([
+      { filename: "notes.txt" },
+    ]);
+    const block = new Uint8Array(1024 * 1024);
+    let remaining = 21;
+    const video = await reopened.upload({
+      sessionId: "session-1",
+      ownerId: "desktop-client",
+      epoch,
+      filename: "trip.mp4",
+      body: new ReadableStream({
+        start(control) {
+          control.enqueue(Buffer.from("0000ftypisom"));
+        },
+        pull(control) {
+          if (remaining-- > 0) control.enqueue(block);
+          else control.close();
+        },
+      }),
+    });
+    const turn = task(epoch, [video.id], "another");
+    const committed = upgraded.commitCommand(
+      turn,
+      () => [accepted("another")],
+      undefined,
+      undefined,
+      "desktop-client",
+    );
+    expect(committed.events[0]?.payload).toMatchObject({
+      submission: { attachments: [{ sizeBytes: 10 * 1024 * 1024 }] },
+    });
+    expect(upgraded.taskAttachmentRecords("another")[0]?.sizeBytes).toBe(video.sizeBytes);
+    expect(upgraded.claimTaskDispatch("another")).toBeTruthy();
+    expect(await reopened.resolve(upgraded.taskAttachmentRecords("another"))).toEqual([]);
+    expect(await reopened.submittedPath("another-session", video.id)).toBeUndefined();
+    const movie = await reopened.submittedPath("session-1", video.id);
+    expect(Bun.file(movie!.path).size).toBe(video.sizeBytes);
+    expect(upgraded.removedAttachmentIds()).toEqual([]);
+    expect(
+      upgraded.database
+        .query("SELECT name FROM sqlite_master WHERE type='trigger' AND name='attachment_removed'")
+        .get(),
+    ).toBeTruthy();
+  } finally {
+    await reopened.close();
+    upgraded.close();
+  }
+});
+
+test("an incomplete upload leaves no usable attachment or partial original", async () => {
+  const { ledger, epoch, store } = brainSetup();
+  try {
+    const input = { sessionId: "session-1", ownerId: "phone", epoch, filename: "short.mp4" };
+    await expect(
+      store.upload({ ...input, body: body(Buffer.from("0000ftypisom")), contentLength: 256 }),
+    ).rejects.toThrow("incomplete");
+    await expect(
+      store.upload({
+        ...input,
+        body: body(Buffer.from("movie")),
+        contentLength: Number.MAX_SAFE_INTEGER,
+      }),
+    ).rejects.toThrow("disk space");
+    expect(ledger.attachmentIds()).toEqual([]);
+    expect(readdirSync(store.root)).toEqual([]);
+  } finally {
+    await store.close();
+    ledger.close();
+  }
+});
+
+test("a message resumes on a different connection overnight, only from its own phone", async () => {
+  const { ledger, store, epoch } = setup();
+  const id = randomUUID();
+  const phone = "android:device";
+  try {
+    const movie = Buffer.from("0000ftypisom" + "x".repeat(10000));
+    const part = (offset: number, bytes: Buffer) =>
+      store.appendPart(phone, id, offset, body(bytes));
+    expect(await part(0, movie.subarray(0, 91))).toBe(91);
+    await store.sweep(Date.now() + 12 * 3600_000);
+    const back = new AttachmentStore(store.root, ledger);
+    expect(await back.partSize(phone, id)).toBe(91);
+    expect(await back.partSize("android:another", id)).toBe(0);
+    await expect(part(0, movie)).rejects.toThrow("offset");
+    expect(await back.appendPart(phone, id, 91, body(movie.subarray(91)))).toBe(movie.length);
+    const file = await back.fromParts({
+      sessionId: "session-1",
+      ownerId: phone,
+      epoch,
+      filename: "film.mp4",
+      transfer: id,
+      expectedHash: createHash("sha256").update(movie).digest("hex"),
+    });
+    await back.dropParts(phone, id);
+    expect(await back.partSize(phone, id)).toBe(0);
+    expect(readFileSync(join(store.root, file.id)).equals(movie)).toBeTrue();
+    await back.close();
+  } finally {
+    await store.close();
+    ledger.close();
+  }
+});
+
+test("an oversized film is refused on part one and the partial file goes on a full disk", async () => {
+  const { store, ledger } = setup();
+  const id = randomUUID();
+  const owner = "android:phone";
+  try {
+    await expect(
+      store.appendPart(owner, id, 0, body(Buffer.from("first")), Number.MAX_SAFE_INTEGER),
+    ).rejects.toThrow("disk space");
+    expect(await store.partSize(owner, id)).toBe(0);
+    await store.appendPart(owner, id, 0, body(Buffer.from("first")));
+    const full = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        controller.error(Object.assign(new Error("full"), { code: "ENOSPC" }));
+      },
+    });
+    await expect(store.appendPart(owner, id, 5, full)).rejects.toThrow("disk space");
+    expect(readdirSync(store.root)).toEqual([]);
+  } finally {
+    await store.close();
+    ledger.close();
+  }
+});
+
+// Run only in a private mount namespace with TMPDIR on a 150 MiB tmpfs.
+test.skipIf(!process.env.OVERSEER_TEST_SMALL_DISK)(
+  "a 150 MiB disk keeps room for chat",
+  async () => {
+    const { store, ledger } = setup("operator-1", 16 * 1024 * 1024);
+    const id = randomUUID();
+    const owner = "android:phone";
+    try {
+      const { statfs } = await import("node:fs/promises");
+      const { bsize, blocks } = await statfs(tmpdir());
+      expect(bsize * blocks).toBe(150 * 1024 * 1024);
+      const part = Buffer.alloc(8 * 1024 * 1024);
+      await expect(store.appendPart(owner, id, 0, body(part), 148 * 1024 * 1024)).rejects.toThrow(
+        "disk space",
+      );
+      expect(await store.partSize(owner, id)).toBe(0);
+      // A second writer consumes what was free when the upload began.
+      await store.appendPart(owner, id, 0, body(part), part.length * 2);
+      const filler = join(store.root, "other");
+      const { bavail } = await statfs(store.root);
+      writeFileSync(filler, Buffer.alloc((bavail - 16) * bsize));
+      await expect(
+        store.appendPart(owner, id, part.length, body(part), part.length * 2),
+      ).rejects.toThrow("disk space");
+      expect(await store.partSize(owner, id)).toBe(0);
+      ledger.database.run("CREATE TABLE probe (v TEXT)");
+      for (let n = 0; n < 100; n++)
+        ledger.database.run("INSERT INTO probe VALUES (randomblob(4096))");
+      expect(ledger.database.query("SELECT COUNT(*) AS writes FROM probe").get()).toEqual({
+        writes: 100,
+      });
+    } finally {
+      await store.close();
+      ledger.close();
+    }
+  },
+);
