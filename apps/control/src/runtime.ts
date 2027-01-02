@@ -22044,6 +22044,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       } else if (typeof turn.visual === "boolean") {
         ledger.setEventIngestionPolicy(turnId, "eligible");
         label();
+        if (turn.role === "user") service.ownerWordsSettled();
       }
       options.hindsight?.spoke(turn.voiceSessionId);
       return;

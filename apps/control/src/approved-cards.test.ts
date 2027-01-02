@@ -8,6 +8,7 @@ import { brainThreadId } from "./brain-transcript-store.ts";
 import { Ledger } from "./ledger.ts";
 import { MAX_CARD_BYTES, PluginApprovals, type PluginApprovalChange } from "./plugin-approvals.ts";
 import type { AllowedCallOutcome, OwnCallOutcome } from "./portable-mcp-pool.ts";
+import type { OrderToJudge } from "./purchase-yes.ts";
 
 const SESSION = "mac";
 const UNKNOWN = "No answer came back, so nobody knows whether it went through.";
@@ -423,23 +424,42 @@ test.each(["approve", "deny"] as const)(
   },
 );
 
+const NOTEBOOKS = {
+  tool: { name: PURCHASE_CARD_TOOL, inputSchema: {} },
+  plugin: "Overseer",
+  isOwnTool: true as const,
+  purchase: {
+    shop: "Paper & Twine",
+    items: "2 × Blue notebook, A5",
+    price: "EUR 23.40",
+    isChanged: false,
+  },
+};
+
+test("a no to an order outlives a restart, also on a card that could not", async () => {
+  const at = conversation();
+  const before = Date.now();
+  const { tap } = await at.start().ask(NOTEBOOKS, "deny");
+  await tap();
+
+  Object.assign(at.scope, { taskId: "task-2", dispatchId: "ask-again" });
+  const asked: OrderToJudge[] = [];
+  const next = new PluginApprovals(at.ledger, undefined, undefined, undefined, {
+    saidYes: async (order) => void asked.push(order),
+  });
+  await (await at.start(next).ask(NOTEBOOKS, "deny")).tap();
+  expect(asked[0]!.since).toBeGreaterThanOrEqual(before);
+  expect(asked[0]!.onCards).toMatchObject([
+    { text: "The owner declined an order: EUR 23.40 at Paper & Twine" },
+  ]);
+});
+
 test("the click that an approval was for is still known after a restart, and that it is used up", async () => {
   const at = conversation();
   const before = at.start();
-  const tool = { name: PURCHASE_CARD_TOOL, inputSchema: {} };
-  await before.approve({
-    plugin: "Overseer",
-    tool,
-    isOwnTool: true,
-    purchase: {
-      shop: "Paper & Twine",
-      items: "2 × Blue notebook, A5",
-      price: "EUR 23.40",
-      isChanged: false,
-    },
-  });
+  await before.approve(NOTEBOOKS);
   // A plugin can call a tool of its own the same.
-  await before.approve({ tool, outcome: never });
+  await before.approve({ tool: NOTEBOOKS.tool, outcome: never });
   const next = at.start();
   next.approvals.cutOff({ ...at.scope, since: 0, cause: "stop" });
   const [bought, called] = next.news()!.text.split("\n");

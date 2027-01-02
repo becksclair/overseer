@@ -316,7 +316,6 @@ type OrderCard = {
   order: string;
   /** When it was shown. */
   at?: number;
-  answer?: { outcome: PluginApprovalOutcome; at: number };
 };
 
 /** One that is over without an approval. Nothing else needs to know of it any more. */
@@ -1587,6 +1586,36 @@ export class PluginApprovals {
     this.#open.delete(card.shown.approvalId);
   }
 
+  /** Keeps the no to a purchase whose card could not outlive its call, as it has to outlive a restart. */
+  #keepDeclined(
+    scope: DaemonToolScope,
+    by: string | undefined,
+    server: string,
+    shown: OwnerCard,
+    asked: AskedAs,
+  ) {
+    const agentId = by ?? ownWorker(scope.dispatchId);
+    const card: OpenCard = {
+      scope,
+      agentId,
+      server,
+      shown,
+      text: undefined,
+      salt: "",
+      account: "",
+      call: undefined,
+      asked,
+      state: "up",
+      since: shown.at,
+    };
+    try {
+      this.#openStore.add(card);
+      this.#dropOpen(card, "declined");
+    } catch (error) {
+      note("approval.unsaved", { error });
+    }
+  }
+
   /** The call that the owner approved is made. From here on that yes is used up. */
   #useOpen(
     card: OpenCard,
@@ -1723,11 +1752,9 @@ export class PluginApprovals {
         const declined = record && outcome !== "approved" && this.#answeredOrder(card);
         if (shown.isPurchase && (outcome !== "approved" || card.asked.isChanged || hasLook(record)))
           this.#endOrders(scope);
-        const order = shown.isPurchase && this.#orderOn(shown.approvalId);
         if (outcome === "approved") this.#approveOpen(card, showsMessageReasons, keepAnswer);
         else this.#closeOpen(card, "declined", keepAnswer);
         if (declined) record.add(declined);
-        if (order) order.answer = { outcome, at: Date.now() };
       },
     };
   }
@@ -1757,25 +1784,31 @@ export class PluginApprovals {
       [...this.#cards.values()]
         .flat()
         .filter((card) => card.isPurchase && card.state !== "waiting");
+    // Their no outlives a restart, which the whole order on its card does not.
+    const declined = () =>
+      this.#openStore
+        .declinedOrders()
+        .flatMap(({ shown, asked: { order: of }, since: at }) =>
+          of ? { at, approvalId: shown.approvalId, shop: of.shop, price: of.price } : [],
+        );
     const since = () =>
       Math.max(
         0,
         ...approved().flatMap((card) => (isOfTotal(card) ? card.at : [])),
-        ...[...this.#orders.values()].flatMap((one) =>
-          one.price === price && one.answer ? one.answer.at : [],
-        ),
+        ...declined().flatMap((one) => (one.price === price ? one.at : [])),
       );
     const answeredAt = since();
-    const onCards = approved().map(({ at, to }) => ({
-      at,
-      text: `The owner approved an order: ${to}`,
-    }));
-    for (const { at, order: text, answer } of this.#orders.values()) {
+    const onCards = [
+      ...approved().map(({ at, to }) => ({ at, text: `The owner approved an order: ${to}` })),
+      ...declined().map((one) => {
+        const whole = this.#orders.get(one.approvalId)?.order;
+        const what = whole ? `this order:\n${whole}` : `an order: ${purchaseName(one)}`;
+        return { at: one.at, text: `The owner declined ${what}` };
+      }),
+    ];
+    for (const { at, order: text } of this.#orders.values())
       if (at !== undefined)
         onCards.push({ at, text: `A card with this order was shown:\n${text}` });
-      if (answer?.outcome === "declined")
-        onCards.push({ at: answer.at, text: `The owner declined this order:\n${text}` });
-    }
     const asked = { sessionId, order, since: answeredAt, onCards };
     const stands = await this.asides.saidYes?.(asked, signal).catch(() => undefined);
     return stands?.() === true && since() === answeredAt;
@@ -3384,11 +3417,12 @@ export class PluginApprovals {
               result === "declined" || result === "withdrawn" ? result : "unrepeatable",
               keepAnswer,
             );
-          else keepAnswer?.();
+          else {
+            keepAnswer?.();
+            if (purchase && result === "declined")
+              this.#keepDeclined(scope, by, server, shown, askedAs);
+          }
           settled = true;
-          const onOrder = this.#orders.get(approvalId);
-          if (onOrder && (result === "approved" || result === "declined"))
-            onOrder.answer = { outcome: result, at: Date.now() };
           clearInterval(timer);
           signal.removeEventListener("abort", withdraw);
           if (result === "approved" || result === "declined") {

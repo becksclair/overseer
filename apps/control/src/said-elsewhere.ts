@@ -2064,8 +2064,8 @@ export function talkThrough(
 }
 
 /**
- * The talk in the owner's conversation up to now, oldest first, and which words of theirs are the
- * last. Nothing if those may not be shown, as they can have taken back what stands before them.
+ * The talk in the owner's conversation up to now, as it was recorded, and which words of theirs are
+ * the last. Nothing if those may not be shown, as they can have taken back what stands before them.
  */
 export function talkUpToNow(database: Database, conversationId: string) {
   const last = database
@@ -2082,7 +2082,17 @@ export function talkUpToNow(database: Database, conversationId: string) {
   if (!last) return;
   const { newest, shown } = recentDialogue(database, conversationId);
   if (!shown.has(`${last.sessionId}:${last.sequence}`)) return;
-  return { last, said: asSaid(database, newest) };
+  const said = newest.map(({ sessionId, event, role, text, at }) => ({
+    sessionId,
+    id: event.eventId,
+    sequence: event.sequence,
+    role,
+    text,
+    at,
+    isOutside:
+      role === "assistant" && !areOnly(eventSources(database, sessionId, [event]), OWNERS_OWN),
+  }));
+  return { last, said };
 }
 
 function asSaid(

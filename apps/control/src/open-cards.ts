@@ -356,6 +356,17 @@ export class OpenCardStore {
       .map(toCard);
   }
 
+  /** The purchases that the owner declined, in any request. Each of these cards says when. */
+  declinedOrders(): OpenCard[] {
+    const declined = "WHERE closed = 'declined' AND shown ->> 'isPurchase'";
+    return this.database
+      .query<Row, []>(
+        `SELECT * FROM open_cards ${declined} UNION ALL SELECT * FROM own_open_cards ${declined}`,
+      )
+      .all()
+      .map(toCard);
+  }
+
   /** The owner has added something to a request, which its answered purchases came before. */
   noteAddition(dispatchId: string): void {
     for (const card of this.orders(dispatchId))
