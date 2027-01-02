@@ -815,6 +815,8 @@ type ActiveTask = TaskDispatch & {
   };
   /** The operator itself last reported that it waits for an approval. */
   awaitsApproval?: boolean;
+  /** The owner wrote while this event was at work. Its next words are a draft. */
+  reconsiderWake?: boolean;
   /** The operator's reply so far. */
   replyText?: string;
   /** It answered with `NOTHING_TO_ADD` alone, so without other words nobody hears of its end. */
@@ -6293,6 +6295,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   };
   /** A new request of the owner is told to the end, and to a call that is up. */
   const followRequest = (task: TaskDispatch): void => {
+    for (const { slot } of allLines) {
+      const current = slot.task;
+      if (current?.wake && !current.hasFinishedAnswer) current.reconsiderWake = true;
+    }
+
     // The owner can leave the app at any time, and the work goes on without them.
     if (isPrivateConversation(task.sessionId)) jobAlerts.track(task.sessionId, task.taskId);
     try {
@@ -15320,18 +15327,16 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   function parkOnCard(task: ActiveTask, base: OperatorEventBase) {
     clearTimeout(task.partialTimer);
     tellPart(task);
-    const isCutOff = task.wake && isSettled(cardWaitOf(ledger.database, task.commandId)!.agentIds);
+    const { agentIds } = cardWaitOf(ledger.database, task.commandId)!;
+    const message =
+      task.wake && isSettled(agentIds)
+        ? agentIds.length
+          ? SEND_BACK.retry.progress
+          : "Answering the owner first"
+        : controlPrompts(sessionLocale(task.sessionId)).waitsForCard;
     ledger.parkTaskDispatch(
       task.commandId,
-      {
-        ...base,
-        type: "TaskProgress",
-        payload: {
-          message: isCutOff
-            ? SEND_BACK.retry.progress
-            : controlPrompts(sessionLocale(task.sessionId)).waitsForCard,
-        },
-      },
+      { ...base, type: "TaskProgress", payload: { message } },
       service.publish,
       true,
     );
@@ -15416,6 +15421,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     if (open.length && !hasNews)
       return {
         text: "The card of this request is still open. You are called back once it is answered.",
+      };
+    if (task.wake && !agentIds.length)
+      return {
+        text: `The owner wrote while you were working on this event. Your draft was not sent. With the updated conversation and the same instructions about the event, decide what the owner still needs to hear. Do not repeat actions you already took. If there is nothing to add, answer only ${NOTHING_TO_ADD}.`,
       };
     // No card was up. A restart cut it off while she was at an event.
     if (task.wake && !hasNews) return { text: SEND_BACK.retry.prompt(task) };
@@ -16610,6 +16619,17 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         askOnCall(task, question, event.prompt);
         break;
       case "assistant-text":
+        if (task.reconsiderWake && !addsNothing(event.text)) {
+          // The Brain keeps the draft and tool results with this request. Resume it in the
+          // same thread, with no cards to wait for, once the owner has their answer.
+          if (!isWaiting) beginCardWait(ledger.database, task, []);
+          append(task, {
+            ...base,
+            type: "TaskProgress",
+            payload: { message: "Reviewing the latest conversation" },
+          });
+          return;
+        }
         if (
           event.displayEventIds &&
           !event.displayEventIds.some((id) => task.publishedDisplayEvents?.has(`t3:${id}:display`))
@@ -17141,6 +17161,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   function currentQueueHead(line: Line, queue = ledger.queuedTaskDispatches()) {
     const waiting: TaskDispatch[] = [];
     const ids = new Set<string>();
+    let ownerFirst: boolean | undefined;
     let head: QueueHead | undefined;
     for (const task of queue) {
       const threadGeneration = ledger.operatorGeneration(
@@ -17149,7 +17170,26 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       )?.threadGeneration;
       const id = `${task.commandId}:${threadGeneration}`;
       ids.add(id);
-      if (head || task.lane !== line.lane || parked(task) || !heldRequest(task)) continue;
+      if (head || task.lane !== line.lane) continue;
+      // The same answer holds every event back. A request waiting for the desktop to
+      // reconnect cannot start, so it leaves the way clear even in its own lane.
+      if (task.wake) {
+        ownerFirst ??=
+          allLines.some((other) => {
+            const active = other.slot.task;
+            return (
+              active &&
+              (active.needsOwner || ledger.isTyped(active.commandId)) &&
+              !heldByApproval(other)
+            );
+          }) ||
+          queue.some(
+            (other) =>
+              other.needsOwner && !parked(other) && !isBehindCard(other) && heldRequest(other),
+          );
+        if (ownerFirst) continue;
+      }
+      if (parked(task) || !heldRequest(task)) continue;
       if (queueRetries.get(id)?.timer) {
         waiting.push(task);
         continue;
