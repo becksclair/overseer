@@ -228,6 +228,11 @@ export function appOffer(nodes: UiNode[]) {
   return { decline: nodes.find(({ text }) => text?.toLowerCase() === "no thanks") };
 }
 
+/** Android's page for choosing the assistant, which the app opens once on its first launch. */
+export const assistantPage = (nodes: UiNode[]) =>
+  nodes[0]?.package === "com.android.settings" &&
+  nodes.some(({ text }) => text === "Default digital assistant app");
+
 /** Android's "isn't responding" or "keeps stopping" dialog, which covers whatever is behind it. */
 export function errorDialog(nodes: UiNode[]) {
   const button = (name: string) =>
@@ -300,6 +305,10 @@ function ui(emulator: Emulator) {
     const look = async () => {
       const nodes = await screen();
       last = nodes;
+      if (assistantPage(nodes)) {
+        await emulator.adb(["shell", "input", "keyevent", "KEYCODE_BACK"]);
+        return undefined;
+      }
       const prompt = permissionPrompt(nodes);
       if (!prompt) {
         const offer = appOffer(nodes);
