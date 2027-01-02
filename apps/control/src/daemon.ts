@@ -1833,7 +1833,7 @@ async function startDaemon(
       watchVideo({
         pool: pluginMcpPool,
         ledger: ledger.database.filename,
-        phone: phoneFiles.handOver,
+        phone: phoneFiles.saveForWatch,
         upload: async (id) => voice?.readUpload(sessionId, id),
         read: readVideo,
         current,

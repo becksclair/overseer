@@ -1,8 +1,10 @@
 import { expect, test } from "bun:test";
 import { existsSync } from "node:fs";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { PortableMcpAuthRequiredError } from "./portable-mcp-oauth.ts";
+import { PortableMcpError } from "./portable-mcp-target.ts";
 import { createVideoReader } from "./video-reader.ts";
 import { watchVideo } from "./watch-video.ts";
 
@@ -62,24 +64,31 @@ async function fixture(seconds: number, sound = false) {
     },
   });
   const directories: string[] = [];
+  const reads: unknown[] = [];
   const binding = watchVideo({
     ledger: join(root, "ledger.sqlite"),
     current: () => true,
-    phone: async () => ({ name: "film", location: "gallery", mime: "video/mp4", bytes }),
+    phone: async (_named, path) => writeFile(path, bytes),
     upload: async () => ({ filename: "film", mime: "video/mp4", bytes }),
     pool: {
       listTools: async () => [
         { name: "download", inputSchema: {}, annotations: { readOnlyHint: true } },
       ],
       async callReadOnlyTool(id, tool, input, options) {
-        expect([id, tool, input, options?.includeFile]).toEqual([
-          { plugin: "post", server: "inbox" },
-          "download",
-          { id: "sent" },
-          true,
-        ]);
+        expect([id, tool]).toEqual([{ plugin: "post", server: "inbox" }, "download"]);
+        reads.push(input);
+        const { account, job_id } = input as Record<string, string>;
+        if (account && !job_id)
+          return {
+            data: { status: "pending", job_id: "download-1", retry_after_seconds: 0.001 },
+            text: "",
+            durationMs: 0,
+            trust: "untrusted",
+            isError: false,
+          };
+        await writeFile(options!.saveFileTo!, bytes);
         return {
-          file: bytes,
+          fileSaved: true,
           data: {},
           text: "",
           durationMs: 0,
@@ -96,6 +105,7 @@ async function fixture(seconds: number, sound = false) {
   return {
     file,
     requests,
+    reads,
     fail: () => {
       offline = true;
     },
@@ -123,7 +133,17 @@ media(
     });
     for (const file of [f.file, "phone-file:given", "overseer-file:sent"])
       expect(await f.watch({ file })).toMatchObject({ data: { watched: true } });
+    expect(
+      await f.watch({ ...app, argumentsJson: '{"account":"personal","id":"sent"}' }),
+    ).toMatchObject({
+      data: { watched: true },
+    });
     expect(f.requests.vision).toBe(1);
+    expect(f.reads).toEqual([
+      { id: "sent" },
+      { account: "personal", id: "sent" },
+      { account: "personal", job_id: "download-1" },
+    ]);
     expect(f.requests.speech).toBe(1);
     expect(f.requests.audioSeconds).toBeCloseTo(4);
     expect(await f.watch({ ...app, from: 1, to: 2 })).toMatchObject({
@@ -157,6 +177,11 @@ media(
       data: { watched: false, seconds: 1200, title: "Bike collection" },
     });
     expect(long.requests.vision).toBe(0);
+    for (const to of [2500, undefined]) {
+      expect(await long.watch({ ...app, from: 1197, to })).toMatchObject({
+        data: { watched: true, range: { from: 1197, to: 1200 } },
+      });
+    }
     expect(await long.watch({ ...app, watchLonger: true })).toMatchObject({
       data: { watched: true, seconds: 1200 },
     });
@@ -168,7 +193,7 @@ test("a broken link or an app that could not deliver the original gives no inven
     ledger: ":memory:",
     current: () => true,
     upload: async () => undefined,
-    phone: () => undefined,
+    phone: async () => undefined,
     read: async () => {
       throw new Error("Unexpected read");
     },
@@ -176,13 +201,17 @@ test("a broken link or an app that could not deliver the original gives no inven
       listTools: async () => [
         { name: "download", inputSchema: {}, annotations: { readOnlyHint: true } },
       ],
-      callReadOnlyTool: async () => ({
-        data: { error: "media_too_large" },
-        text: "",
-        durationMs: 0,
-        trust: "untrusted",
-        isError: true,
-      }),
+      callReadOnlyTool: async (id, _tool, input) => {
+        if (id.plugin === "signed-out") throw new PortableMcpAuthRequiredError(id);
+        if (!Object.hasOwn(input as object, "id")) throw new PortableMcpError("Missing id");
+        return {
+          data: { error: "media_too_large" },
+          text: "",
+          durationMs: 0,
+          trust: "untrusted",
+          isError: true,
+        };
+      },
     },
   });
   expect(await binding.invoke("watch_video", { url: "broken" }, call)).toMatchObject({
@@ -191,4 +220,13 @@ test("a broken link or an app that could not deliver the original gives no inven
   expect(await binding.invoke("watch_video", app, call)).toMatchObject({
     data: { watched: false, answer: { error: "media_too_large" } },
   });
+  for (const [args, reason] of [
+    [{ plugin: "signed-out" }, "The app needs sign-in."],
+    [{ argumentsJson: "{}" }, "Missing id"],
+    [{ argumentsJson: "{" }, "argumentsJson must contain valid JSON."],
+  ] as const) {
+    expect(await binding.invoke("watch_video", { ...app, ...args }, call)).toMatchObject({
+      data: { watched: false, reason },
+    });
+  }
 });

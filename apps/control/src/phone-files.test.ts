@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, truncateSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DEFAULT_VOICE_SETTINGS } from "@overseer/protocol";
@@ -765,6 +765,35 @@ test("a file goes both ways over the routes of the phone, under any name", async
     phone: "Fixture",
     files: [{ saved: true, name }],
   });
+});
+
+test("the phone streams a video past both the buffered read and HTTP body limits", async () => {
+  const s = await served();
+  await s.report();
+  const dir = mkdtempSync(join(tmpdir(), "phone-video-"));
+  cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+  const source = join(dir, "source.mp4");
+  const destination = join(dir, "movie.mp4");
+  const bytes = 129 * 1024 * 1024;
+  writeFileSync(source, "original");
+  truncateSync(source, bytes);
+  const entry = file(7, "movie.mp4", { bytes, type: "video/mp4" });
+  const about = { file: entry, shown: "whole", mime: entry.type };
+  const saved = s.phoneFiles.saveForWatch(
+    phoneFileReference(s.device, entry),
+    destination,
+    new AbortController().signal,
+  );
+  const [asked] = await s.report();
+  expect(asked).toMatchObject({ kind: "open", whole: true });
+  expect(asked!.kind === "open" && asked!.limit >= bytes).toBe(true);
+  const sent = await s.send(`/self/files/${asked!.id}`, "PUT", Bun.file(source), {
+    "x-file-encoded": encodeURIComponent(JSON.stringify(about)),
+  });
+  expect(sent.status).toBe(204);
+  await saved;
+  expect(Bun.file(destination).size).toBe(bytes);
+  expect(await Bun.file(destination).slice(0, 8).text()).toBe("original");
 });
 
 test("what the phone sends has a limit, and she hears at once why nothing came of it", async () => {

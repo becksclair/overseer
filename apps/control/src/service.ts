@@ -1885,6 +1885,7 @@ function stringFields<Name extends string>(
 export function reserveControlListener(address: { hostname: string; port: number }) {
   return Bun.serve<SocketData>({
     ...address,
+    maxRequestBodySize: Number.MAX_SAFE_INTEGER,
     fetch: () => new Response("overseerd is starting", { status: 503 }),
   });
 }
@@ -5641,6 +5642,11 @@ export function createControlService(options: ControlServiceOptions = {}) {
             phoneFiles.fail(deviceId, { id: part });
             return errorResponse("invalid_request", "Invalid file", 400);
           }
+          const download = phoneFiles.download(deviceId, part, about, request);
+          if (download)
+            return (await download)
+              ? new Response(null, { status: 204 })
+              : errorResponse("invalid_request", "File transfer failed", 400);
           let bytes;
           try {
             bytes = await readBoundedRequestBytes(request, MAX_FILE_BYTES);
@@ -8787,6 +8793,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
   } satisfies Bun.Serve.Options<SocketData>;
   const answers: Bun.Serve.Options<SocketData> = {
     ...handlers,
+    // The phone streams video originals to disk. Buffered routes enforce their own limits.
+    maxRequestBodySize: Number.MAX_SAFE_INTEGER,
     async fetch(request, bunServer) {
       const response = await handlers.fetch.call(this, request, bunServer);
       return response && signed(response, askedBy.get(request));

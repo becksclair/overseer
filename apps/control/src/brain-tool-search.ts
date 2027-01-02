@@ -53,6 +53,7 @@ export const DEFAULT_CORE_BRAIN_TOOLS: ReadonlySet<string> = new Set([
   ...requestTools.map((tool) => tool.name),
   askOwnerTool.name,
   ...PUBLIC_WEB_TOOL_NAMES,
+  "watch_video",
   "spawn_agent",
   "send_input",
   "wait_agent",
@@ -82,7 +83,6 @@ export const DEFAULT_CORE_BRAIN_TOOLS: ReadonlySet<string> = new Set([
 export const MESSAGE_LOOKUPS: readonly string[] = [
   "list_connected_reads",
   "read_connected_app",
-  "watch_video",
   "find_vault_notes",
   "obsidian_read_note",
   "find_files",

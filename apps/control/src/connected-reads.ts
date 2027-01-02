@@ -94,7 +94,7 @@ export const connectedToolKind = ({ annotations, sendsMessage }: CachedMcpTool) 
   return annotations.readOnlyHint ? "read" : "change";
 };
 
-const failed = (error: unknown) =>
+export const connectedReadFailure = (error: unknown) =>
   error instanceof PortableMcpAuthRequiredError
     ? "The app needs sign-in."
     : error instanceof PortableMcpError
@@ -182,7 +182,7 @@ export function connectedReads(
                   }),
                 };
               } catch (error) {
-                return { ...id, unavailable: true, reason: failed(error) };
+                return { ...id, unavailable: true, reason: connectedReadFailure(error) };
               }
             }),
           );
@@ -235,7 +235,7 @@ export function connectedReads(
           answerVersion: versionOf(answer.data),
         });
       } catch (error) {
-        return active() ? result({ error: failed(error) }) : unavailable;
+        return active() ? result({ error: connectedReadFailure(error) }) : unavailable;
       }
     },
   };

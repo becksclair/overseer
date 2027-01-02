@@ -601,6 +601,7 @@ type UrlCheckOptions = {
   dnsLookup?: PublicWebDnsLookup;
   allowHttpForTests?: boolean;
   ownerPhoneNumbers?: readonly string[];
+  purpose?: "video";
 };
 
 /** The part of `validatePublicWebUrl` that asks nobody, not even for the address of the host. */
@@ -609,7 +610,7 @@ async function checkUrlOffline(
   options: UrlCheckOptions,
 ): Promise<{ ok: true; url: URL } | { ok: false; reason: string }> {
   const trimmed = rawUrl.trim();
-  if (!trimmed || trimmed.length > PUBLIC_WEB_MAX_URL_CHARS) {
+  if (!trimmed || (options.purpose !== "video" && trimmed.length > PUBLIC_WEB_MAX_URL_CHARS)) {
     return {
       ok: false,
       reason: `URL must be between 1 and ${PUBLIC_WEB_MAX_URL_CHARS} characters.`,
@@ -647,12 +648,13 @@ async function checkUrlOffline(
     };
   }
 
-  const exfil = await checkExfiltrationRisk(trimmed, {
-    mode: "url",
-    ownerPhoneNumbers: options.ownerPhoneNumbers,
-  });
-  if (!exfil.safe) {
-    return { ok: false, reason: exfil.reason };
+  // Media hosts routinely sign the path and query, including long token values.
+  if (options.purpose !== "video") {
+    const exfil = await checkExfiltrationRisk(trimmed, {
+      mode: "url",
+      ownerPhoneNumbers: options.ownerPhoneNumbers,
+    });
+    if (!exfil.safe) return { ok: false, reason: exfil.reason };
   }
 
   // Strip fragment after exfiltration inspection so fragments never leave the host.
@@ -1348,8 +1350,6 @@ function pageAddress(raw: string): string | undefined {
   return url.href;
 }
 
-/** The longest address that any tool opens. */
-const MAX_WRITTEN_URL_CHARS = 4096;
 const OPENS = new Set("('[{“‘«*");
 const CLOSES = new Set(")'’]}”»*.,;:!?…");
 
@@ -1386,7 +1386,6 @@ function wordsWithAddresses(text: string, limit = MAX_ADDRESSES): string[][] {
     while (from > next && !isBreak(text.charCodeAt(from - 1))) from--;
     next = mark.index;
     while (next < text.length && !isBreak(text.charCodeAt(next))) next++;
-    if (next - from > MAX_WRITTEN_URL_CHARS) continue;
 
     const word = text.slice(from, next);
     const scheme = word.search(/https?:\/\//iu);
