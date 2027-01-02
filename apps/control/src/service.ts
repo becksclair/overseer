@@ -11,6 +11,7 @@ import {
   joinSources,
   type SourceKind,
   type Sources,
+  learnedSkillChangeSchema,
   type StandingInstruction,
   standingInstructionChangeSchema,
   workerProfileSettingsSchema,
@@ -393,6 +394,7 @@ import {
   type KnownProcedures,
   type procedureDiscovery,
 } from "./learning/discovery.ts";
+import { learnedSkills } from "./learning/learned-skills.ts";
 import { procedureWriting } from "./learning/save-procedure.ts";
 import { PlaceBookmarkStore, formatPlaceRecall } from "./place-bookmarks.ts";
 import type { DisplayAssetRoots } from "./display-assets.ts";
@@ -6309,6 +6311,17 @@ export function createControlService(options: ControlServiceOptions = {}) {
         const result = store.change(change, "owner");
         if (!result.conflict) standingChanged();
         return privateJson({ ...result, instructions: forApp(result.instructions) });
+      }
+      if (url.pathname === "/v1/settings/learned-skills") {
+        const workspace = options.procedureDiscovery?.workspace;
+        if (!workspace) return errorResponse("unavailable", "Learning is switched off", 503);
+        const learned = learnedSkills(workspace);
+        if (request.method === "GET") return privateJson(await learned.list());
+        if (request.method !== "PUT")
+          return errorResponse("method_not_allowed", "Use GET or PUT", 405);
+        const change = learnedSkillChangeSchema.safeParse(await request.json().catch(() => null));
+        if (!change.success) return errorResponse("invalid_request", "Invalid skill change", 400);
+        return privateJson(await learned.change(change.data));
       }
       if (url.pathname === "/v1/settings/memory-check") {
         if (!memoryChecks) return errorResponse("unavailable", "Memory checks need T3 Code", 503);

@@ -151,7 +151,7 @@ final class DevicePlugin: CAPPlugin, CAPBridgedPlugin {
     "getSessionPlan", "replaceSessionPlan", "patchSessionPlanItem",
     "getSettingsCapabilities", "getDefaultSettings", "patchDefaultSettings", "previewVoice",
     "dictationActive", "transcribeDictation",
-    "memoryCheck",
+    "memoryCheck", "getLearnedSkills", "changeLearnedSkill",
     "getOwnWriting", "putOwnWriting", "getStandingInstructions", "changeStandingInstruction",
     "getPictures", "putPictures",
     "getWorkerProfiles", "putWorkerProfiles",
@@ -382,6 +382,8 @@ final class DevicePlugin: CAPPlugin, CAPBridgedPlugin {
   @objc func putPictures(_ call: CAPPluginCall) { execute(call) }
   @objc func putWorkerProfiles(_ call: CAPPluginCall) { execute(call) }
   @objc func memoryCheck(_ call: CAPPluginCall) { execute(call) }
+  @objc func getLearnedSkills(_ call: CAPPluginCall) { execute(call) }
+  @objc func changeLearnedSkill(_ call: CAPPluginCall) { execute(call) }
   @objc func getOwnWriting(_ call: CAPPluginCall) { execute(call) }
   @objc func putOwnWriting(_ call: CAPPluginCall) { execute(call) }
   @objc func getStandingInstructions(_ call: CAPPluginCall) { execute(call) }

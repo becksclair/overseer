@@ -177,6 +177,9 @@ enum DeviceAPI {
     case "memoryCheck":
       path = "/v1/settings/memory-check"
       if call.getString("requestId") != nil { method = "POST" }
+    case "getLearnedSkills", "changeLearnedSkill":
+      path = "/v1/settings/learned-skills"
+      if call.methodName == "changeLearnedSkill" { method = "PUT" }
     case "getOwnWriting", "putOwnWriting":
       path = "/v1/settings/own-writing"
       if call.methodName == "putOwnWriting" { method = "PUT" }
