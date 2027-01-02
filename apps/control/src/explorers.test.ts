@@ -1005,3 +1005,133 @@ test("the same context selection in a delta and the final reply has one handle",
   await clock.skip(230);
   expect(sweep.plan(reply)[0]!.args).toEqual(first.args);
 });
+
+function memoryDiagnostics() {
+  const events: { type: string; fields: DiagnosticFields }[] = [];
+  onCleanup(
+    addDiagnosticSink({
+      protect() {},
+      record(type, fields) {
+        if (type === "memory.read" || type === "memory.delivered") events.push({ type, fields });
+      },
+    }),
+  );
+  return events;
+}
+
+function recallFixture(wait?: Promise<void>) {
+  return {
+    ...inventedRecords({ memory_recall: [] }),
+    async invoke() {
+      await wait;
+      return {
+        kind: "untrusted",
+        source: "hindsight",
+        data: { results: [{ text: "East door at 10:15" }] },
+      };
+    },
+  };
+}
+
+test("a typed memory read is matched to the first prompt that received it", async () => {
+  const events = memoryDiagnostics();
+  const { typed } = await session({
+    explorers: scriptedExplorers([["memory_recall", {}]]),
+    ownerConnections: () => [recallFixture()],
+  });
+  const prompt = await typed("Where do we go?", "The east door.");
+  expect(prompt).toContain("East door at 10:15");
+  expect(events).toMatchObject([
+    {
+      type: "memory.read",
+      fields: { kind: "explorer", channel: "chat", status: "found", count: 1 },
+    },
+    { type: "memory.delivered", fields: { via: "initial", request: events[0]?.fields.request } },
+  ]);
+  expect(JSON.stringify(events)).not.toContain("East door");
+});
+
+test("a memory found after admission is acknowledged at the next model step", async () => {
+  using clock = stoppedClock();
+  const release = Promise.withResolvers<void>();
+  const events = memoryDiagnostics();
+  const explorers = scriptedExplorers([["memory_recall", {}]]);
+  const { typed, work } = await session({
+    explorers,
+    ownerConnections: () => [recallFixture(release.promise)],
+  });
+  const finish = work.keepBusy();
+  const turn = typed("Where do we go?", "East door.", [["list_reminders"]]);
+  await clock.until(() => explorers.runs === 1);
+  await clock.skip(5000);
+  await clock.until(() => work.requests.length === 1);
+  expect(work.requests[0]!.text).not.toContain("East door at 10:15");
+  release.resolve();
+  await clock.pass(1);
+  finish();
+  expect(await clock.through(turn)).toContain("East door at 10:15");
+  expect(events).toMatchObject([
+    { type: "memory.read", fields: { channel: "chat", count: 1 } },
+    { type: "memory.delivered", fields: { via: "update", request: events[0]?.fields.request } },
+  ]);
+});
+
+test("an app event reading memory is not a delivery until the operator accepts the prompt", async () => {
+  const events = memoryDiagnostics();
+  const explorers = memoryExplorers();
+  const turn = explorers.start({
+    sessionId: MAC,
+    eventId: "delivery",
+    lane: "chat",
+    words: "Museum",
+    sources: [],
+    current: () => true,
+  });
+  await turn.wait;
+  expect(turn.read()?.text).toContain("East door at 10:15");
+  expect(events).toMatchObject([{ type: "memory.read", fields: { channel: "event", count: 1 } }]);
+  turn.accepted();
+  expect(events[1]).toMatchObject({
+    type: "memory.delivered",
+    fields: { request: events[0]?.fields.request, via: "initial" },
+  });
+});
+
+function memoryExplorers() {
+  const ledger = new Ledger(":memory:");
+  onCleanup(() => ledger.close());
+  startSession(ledger, MAC);
+  const explorers = new Explorers(
+    ledger,
+    scriptedExplorers([["memory_recall", {}]]),
+    () => recallFixture(),
+    (error) => {
+      throw error;
+    },
+  );
+  onCleanup(() => explorers.close());
+  return explorers;
+}
+
+test("a work read first used by a later turn is credited once as reuse", async () => {
+  const events = memoryDiagnostics();
+  const explorers = memoryExplorers();
+  const input = {
+    sessionId: MAC,
+    lane: "work" as const,
+    words: "Museum",
+    sources: [],
+    current: () => true,
+  };
+  const skipped = explorers.start({ ...input });
+  await skipped.wait;
+  expect(skipped.read()?.text).toContain("East door at 10:15");
+  const next = explorers.start({ ...input }, true);
+  expect(next.read()?.text).toContain("East door at 10:15");
+  next.accepted();
+  skipped.accepted();
+  expect(events).toMatchObject([
+    { type: "memory.read", fields: { channel: "work", count: 1 } },
+    { type: "memory.delivered", fields: { request: events[0]?.fields.request, via: "reuse" } },
+  ]);
+});

@@ -269,7 +269,7 @@ def diagnostics(directory, window):
                 if event == "memory.read":
                     calls[row["request"]] = row
                 elif event == "memory.delivered":
-                    delivered[row["request"]] = row["delayMs"]
+                    delivered[row["request"]] = row
                 elif event in (
                     "explorers.planned",
                     "explorers.context",
@@ -298,7 +298,11 @@ def diagnostics(directory, window):
     by_kind = {}
     for kind in sorted({row["kind"] for row in calls.values()}):
         group = [r for r in calls.values() if r["kind"] == kind]
-        delays = [delivered[r["request"]] for r in group if r["request"] in delivered]
+        delays = [
+            delivered[r["request"]]["delayMs"]
+            for r in group
+            if r["request"] in delivered
+        ]
         by_kind[kind] = {
             "firstRead": min(r["at"] for r in group),
             "lastRead": max(r["at"] for r in group),
@@ -310,6 +314,16 @@ def diagnostics(directory, window):
             "delivered": len(delays),
             "firstDeliveryMs": latency(delays),
         }
+        by_channel = defaultdict(Counter)
+        for row in group:
+            if channel := row.get("channel"):
+                delivery = delivered.get(row["request"])
+                status = "undelivered" if row["status"] == "found" else row["status"]
+                if delivery:
+                    status = delivery.get("via", "delivered")
+                by_channel[channel][status] += 1
+        if by_channel:
+            by_kind[kind]["byChannel"] = dict(by_channel)
     return {
         "firstRecord": first,
         "lastRecord": last,

@@ -2,19 +2,25 @@ import { note } from "./diagnostic-note.ts";
 
 type Status = "found" | "empty" | "timeout" | "failed" | "cancelled";
 
+export type MemoryDelivery = (via?: "initial" | "update" | "reuse") => void;
+
 /** Match completion and first transport acknowledgement without logging any
  * search terms, results or provider conversation ids. */
-export function memoryRead(session: string, kind: "startup" | "mid-call" | "card" | "explorer") {
+export function memoryRead(
+  session: string,
+  kind: "startup" | "mid-call" | "card" | "explorer",
+  explorer?: { channel: "chat" | "work" | "event" | "call"; plan: string },
+) {
   const started = performance.now();
   const elapsed = () => Math.round(performance.now() - started);
-  const fields = { session, kind, request: crypto.randomUUID() };
-  return (status: Status, count = 0, cache = false) => {
+  const fields = { session, kind, ...explorer, request: crypto.randomUUID() };
+  return (status: Status, count = 0, cache = false): MemoryDelivery => {
     note("memory.read", { ...fields, status, count, cache, durationMs: elapsed() });
     let sent = false;
-    return () => {
+    return (via) => {
       if (sent) return;
       sent = true;
-      note("memory.delivered", { ...fields, delayMs: elapsed() });
+      note("memory.delivered", { ...fields, ...(via && { via }), delayMs: elapsed() });
     };
   };
 }
