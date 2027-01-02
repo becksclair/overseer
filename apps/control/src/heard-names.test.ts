@@ -433,6 +433,28 @@ const texts = (
   options: Parameters<typeof formatHindsightMemories>[1],
 ) => formatHindsightMemories(items, { timeZone: "UTC", ...options }).map(({ text }) => text);
 
+test("a full call brief keeps a claim with its correction or skips both for the next hit", () => {
+  const first = { entry: 1, text: "The studio is open." };
+  const old = { entry: 2, text: "Class on Monday.", later: [4] };
+  const next = { entry: 3, text: "Take clay." };
+  const correction = { entry: 4, text: "No, Thursday instead.", sourceRole: "user" as const };
+  const items = [first, old, next, correction];
+  const withRoomFor = (...rows: { text: string }[]) => {
+    const maxBytes = Buffer.byteLength(rows.map(({ text }) => `- (memory) ${text}`).join("\n"));
+    return texts(items, { maxItems: 3, maxBytes });
+  };
+  expect(withRoomFor(...items)).toEqual([
+    "(memory) The studio is open.",
+    "(memory) Class on Monday.",
+    "(memory) No, Thursday instead.",
+    "(memory) Take clay.",
+  ]);
+  expect(withRoomFor(first, old, next)).toEqual([
+    "(memory) The studio is open.",
+    "(memory) Take clay.",
+  ]);
+});
+
 test("on a call, only the best matches count, and what was told before is not replaced by a worse one", () => {
   const items = [...memories, { text: "Bex likes tea", domain: "relationship:kate" }];
   const [first] = texts(items, { maxItems: 1 });

@@ -940,7 +940,6 @@ export function formatHindsightMemories(
     if (turn) add(turn, true);
   }
   const { exclude = new Map<string, number>() } = options;
-  const left: Close[] = [];
   const saidAgain = new Set(
     [...close.values()].filter(({ fp, derived, eventTime = "" }) => {
       const toldAtMs = exclude.get(fp);
@@ -979,25 +978,42 @@ export function formatHindsightMemories(
   const fresh = ordered.filter((item) => !whole.has(item));
   // The room is for memories. What a tag adds must not push one out.
   let maxChars = Math.max(WHOLE_MEMORY_CHARS, ...fresh.map(({ body }) => body.length));
-  const sizeOf = ({ domainTag, body }: Close) =>
-    Buffer.byteLength(`- (${domainTag}) ${clean(body, maxChars)}\n`);
+  // When later turns share the brief, shorten long excerpts before giving
+  // up a match. Short memories still come whole.
+  const floor =
+    references.length && fresh.length
+      ? Math.min(WHOLE_MEMORY_CHARS, Math.floor(maxBytes / fresh.length))
+      : WHOLE_MEMORY_CHARS;
+  const excerpt = ({ body }: Close) =>
+    body.length <= WHOLE_MEMORY_CHARS ? body : clean(body, maxChars);
+  const sizeOf = (item: Close) => Buffer.byteLength(`- (${item.domainTag}) ${excerpt(item)}\n`);
   const isOver = () =>
     fresh.reduce((total, item) => total + sizeOf(item), 0) > (options.wholeBytes ?? maxBytes) + 1;
   // Only the longest are cut, and no more than it takes.
-  while (maxChars > WHOLE_MEMORY_CHARS && isOver())
-    maxChars = Math.max(WHOLE_MEMORY_CHARS, Math.floor(maxChars * 0.95));
-  const kept: Close[] = [];
+  while (maxChars > floor && isOver()) maxChars = Math.max(floor, Math.floor(maxChars * 0.95));
+
+  // A low-ranked correction may also be a match in its own right. Reserve
+  // its place beside the earlier claim, counting a shared turn just once.
+  const byEntry = new Map(untold.map((item) => [item.entry, item]));
+  const attached = new Set(untold.flatMap((item) => item.later ?? []));
+  const selected = new Set<Close>();
   let bytes = 0;
   for (const item of ordered) {
-    const size = whole.has(item) ? 0 : sizeOf(item);
-    if (size && (left.length || bytes + size > maxBytes + 1)) {
-      left.push(item);
-      continue;
-    }
+    if (item.entry && attached.has(item.entry)) continue;
+    const group = new Set([item]);
+    for (const hit of group)
+      for (const id of hit.later ?? []) {
+        const turn = byEntry.get(id);
+        if (turn && !selected.has(turn)) group.add(turn);
+      }
+    let size = 0;
+    for (const turn of group) if (!whole.has(turn)) size += sizeOf(turn);
+    if (bytes + size > maxBytes + 1 || waiting.some((turn) => group.has(turn))) continue;
     bytes += size;
-    kept.push(item);
+    for (const turn of group) selected.add(turn);
   }
-  const isCut = (item: Close) => !whole.has(item) && clean(item.body, maxChars) !== item.body;
+  const kept = [...selected];
+  const isCut = (item: Close) => !whole.has(item) && excerpt(item) !== item.body;
   const toldAsOf = (item: Close) => {
     if (!isCut(item)) return whole.get(item)?.toldAs;
     // The rest of what was said again is known already.
@@ -1005,11 +1021,11 @@ export function formatHindsightMemories(
   };
   // What was said later can also be in a part that is still to come.
   const isPartial = (item: Close) => (toldAsOf(item) ?? item.fp) !== item.fp;
-  const missing = [...left, ...waiting, ...kept.filter(isPartial)];
+  const missing = untold.filter((item) => !selected.has(item) || isPartial(item));
   return kept.map((item) => {
     const { sources, domainTag, eventTime = "" } = item;
     const retold = whole.get(item);
-    const body = retold?.words ?? clean(item.body, maxChars);
+    const body = retold?.words ?? excerpt(item);
     // The name comes from outside, and a bracket would end the tags.
     const author = clean((item.sourceAuthor ?? "").replaceAll(/[();]/gu, " "), 60);
     const kinds = (isCarried: boolean) => [
