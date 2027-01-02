@@ -286,20 +286,55 @@ test("a pause while Browse connects wins over an already admitted click", async 
   expect(actions).not.toContain("click");
 });
 
+const values = {
+  username: "invented@stage.test",
+  password: "Invented-Pw-7731",
+  one_time_code: "",
+};
+const logins: SavedLogins = {
+  list: async () => [
+    { id: "stage", title: "Stage", vault: "Home", websites: [{ url: "https://stage.example" }] },
+    { id: "bank", title: "Bank", vault: "Home", websites: [{ url: "https://bank.test" }] },
+  ],
+  read: async (_login, field) => values[field] || undefined,
+};
+
+test("signs in to read the order that the owner wants watched, without a permission to buy", async () => {
+  const { bridge, initial, run, fills, tabs, actions } = fixture("Watch my order at Stage.");
+  const user = { ref: "a3", login: "username", submit: false, named: true };
+  const password = { ref: "a4", login: "password", submit: true, named: true };
+  expect(await run(initial)("sign_in", user)).toMatchObject({ kind: "denied" });
+  bridge.logins = logins;
+  bridge.onFill = ({ value }) => (bridge.page = `Your order is on its way. ${String(value)}`);
+  const invoke = run(initial);
+
+  expect(await invoke("sign_in", user)).toMatchObject({ kind: "denied" });
+  await invoke("browser_page", { tab: "account", url });
+  expect(tabs).toMatchObject([{ readOnly: false, keepOpen: true }]);
+  expect(await invoke("sign_in", { ...user, named: false })).toMatchObject({ kind: "denied" });
+  expect(await invoke("sign_in", { ...user, savedLogin: "bank" })).toMatchObject({
+    kind: "denied",
+  });
+  expect(fills).toEqual([]);
+
+  expect(await invoke("sign_in", user)).toMatchObject({ kind: "untrusted" });
+  expect(actions).not.toContain("press");
+  const signedIn = JSON.stringify(await invoke("sign_in", password));
+  expect(signedIn).toContain("Your order is on its way.");
+  expect(signedIn).not.toContain(values.password);
+  expect(fills).toMatchObject([{ value: values.username }, { value: values.password }]);
+  expect(actions.filter((name) => name === "press")).toHaveLength(1);
+
+  // Buying keeps its rules.
+  expect(actions).not.toContain("click");
+  expect(await invoke(PURCHASE_CARD_TOOL, buy)).toMatchObject({ kind: "denied" });
+  expect(await invoke("prepare_purchase", { ref: "a5" })).toMatchObject({ kind: "denied" });
+  expect(await invoke("browser_page", { tab: "checkout", url })).toMatchObject({ kind: "denied" });
+});
+
 test("signs in to the shop with the saved login and never reads the password back", async () => {
   const { bridge, allow, run, fills, tabs } = fixture();
-  const values = {
-    username: "invented@stage.test",
-    password: "Invented-Pw-7731",
-    one_time_code: "",
-  };
-  bridge.logins = {
-    list: async () => [
-      { id: "stage", title: "Stage", vault: "Home", websites: [{ url: "https://stage.example" }] },
-      { id: "bank", title: "Bank", vault: "Home", websites: [{ url: "https://bank.test" }] },
-    ],
-    read: async (_login, field) => values[field] || undefined,
-  };
+  bridge.logins = logins;
   // A page that shows the password shows it to nobody here.
   bridge.onFill = ({ value }) => (bridge.page = `textbox "Password": ${String(value)}`);
   const invoke = run(await allow());
