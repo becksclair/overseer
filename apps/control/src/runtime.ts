@@ -1,3 +1,4 @@
+import { withoutAccessKeys } from "./access-keys.ts";
 import type { AfterCallTurn, AskAfterCall } from "./after-call-turn.ts";
 import {
   deviceCalendarItems,
@@ -16552,19 +16553,21 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             outcome: "approval_required",
           });
         task.awaitsApproval = event.approval;
+        // She can name a key that she looks for. This is stored, and shown on the owner's screens.
+        const activity = event.activity && withoutAccessKeys(event.activity);
         // Calls that name a step one right after the other belong to it, and it began with the
         // first. Named again after anything else, it was begun anew.
-        if (event.activity) {
-          if (event.activity !== task.step?.text || task.step.isPast)
-            task.step = { text: event.activity, at: Date.now() };
+        if (activity) {
+          if (activity !== task.step?.text || task.step.isPast)
+            task.step = { text: activity, at: Date.now() };
         } else if (task.step) task.step.isPast = true;
         append(task, {
           ...base,
           type: "TaskProgress",
           payload: {
-            message: event.text,
-            ...(event.activity !== undefined && { activity: event.activity }),
-            ...(event.review && { review: event.review }),
+            message: withoutAccessKeys(event.text),
+            ...(activity !== undefined && { activity }),
+            ...(event.review && { review: withoutAccessKeys(event.review) }),
             ...(event.itemId ? { itemId: event.itemId } : {}),
             ...(event.detail ? { detail: event.detail } : {}),
             ...(event.item ? { item: event.item } : {}),
