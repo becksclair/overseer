@@ -74,7 +74,7 @@ const schema = z.strictObject({
 
 export const askToBuyTool = {
   name: PURCHASE_CARD_TOOL,
-  description: `Ask the owner before a purchase on their computer or in a browser. ${purchaseRule} It shows them a card, waits for their answer and buys nothing itself. Only the card can approve it, a yes in the conversation cannot.`,
+  description: `Ask the owner before a purchase on their computer or in a browser. ${purchaseRule} It shows them a card, waits for their answer and buys nothing itself. A clear yes in the conversation approves it as well, said or typed, once they know this order: the shop, every item and the total. So you can tell them the order yourself and ask here after their yes, also where they have no screen for a card.`,
   inputSchema: schema,
   validateRawArguments: true as const,
   withoutSecrets: (args: unknown) => withoutCardNumbers(asCharacters(args)),

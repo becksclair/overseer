@@ -219,6 +219,7 @@ import {
 import { currentOwner, type RoutineOwner } from "./routine-transcripts.ts";
 import { aboutCall, type ActionDetails } from "./action-review.ts";
 import { askToBuy, askToBuyTool } from "./purchase.ts";
+import { saidYesTo } from "./purchase-yes.ts";
 import {
   createDeviceActions,
   deviceTools,
@@ -2056,6 +2057,17 @@ export function createControlService(options: ControlServiceOptions = {}) {
       isStopping: () => options.isClosing?.() === true,
       onChanged: cardsChanged,
       onApproved: repeatApproved,
+      saidYes: (order, signal) =>
+        saidYesTo(
+          ledger,
+          order,
+          {
+            judge: options.judgePurchase,
+            isSpeaking: () => options.ownerSpeechPending?.(order.sessionId) === true,
+            timeZone: ownerClock.timeZone,
+          },
+          signal,
+        ),
     },
   );
   const drafts = new DaemonDrafts(ledger, options.draftTransport);
@@ -3860,6 +3872,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
       }
     }
     conversationFeed?.event(event);
+    if (event.type === "UserTurnFinal" || event.type === "TaskAccepted")
+      pluginApprovals.ownerSpoke();
     if (MOVES_CARDS.has(event.type)) cardsMoved(event.sessionId);
     if (ENDS_TASK.has(event.type)) pluginApprovals.reviewOpen();
     try {

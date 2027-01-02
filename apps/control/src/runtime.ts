@@ -11963,7 +11963,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
    * whatever has become of the session of the card since.
    */
   const callsForCard = (
-    card: Pick<PluginApprovalChange, "sessionId" | "taskId" | "approvalId"> & { state: string },
+    card: Pick<PluginApprovalChange, "sessionId" | "taskId" | "approvalId" | "isPurchase"> & {
+      state: string;
+    },
     isCleared = false,
   ) =>
     [...new Set([card.sessionId, ...openAiConnections.keys()])].flatMap((voiceSessionId) => {
@@ -11971,7 +11973,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       if (!takesNews(connection)) return [];
       const isTold =
         voiceSessionId === card.sessionId
-          ? !isCleared && isOwnersSession(voiceSessionId)
+          ? !isCleared &&
+            (isOwnersSession(voiceSessionId) || (card.isPurchase && !!unlockedLine(voiceSessionId)))
           : isOwnersPart(voiceSessionId) &&
             (hasWordOf(voiceSessionId, connection, card.approvalId) ||
               (!isCleared &&
@@ -11991,22 +11994,24 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     ]);
     return card.sessionId === voiceSessionId ? sources : lentSources(sources);
   };
-  /** What the message on a card draws on, if she may be told what it says. */
-  const sourcesOnCard = ({ message, ...card }: PluginApprovalChange, voiceSessionId: string) => {
-    if (!message || service.isWithheldTask(card.sessionId, card.taskId)) return;
-    const sources = cardSources(card, voiceSessionId, message.author);
+  /** What the message or the order on a card draws on, if she may be told what it says. */
+  const sourcesOnCard = (
+    { message, order, ...card }: PluginApprovalChange,
+    voiceSessionId: string,
+  ) => {
+    if (!(message || order) || service.isWithheldTask(card.sessionId, card.taskId)) return;
+    const sources = cardSources(card, voiceSessionId, message?.author);
     return areNamed(sources) ? sources : undefined;
   };
   /**
-   * Gives the call what the message on a waiting card says, or says that she has not seen it, once
+   * Gives the call what the message or the order on a waiting card says, or says that she has not seen it, once
    * for each connection and again after a compaction.
    */
   const tellCardText = (
     change: PluginApprovalChange,
-    message: MessageOnCard,
     { voiceSessionId, connection }: { voiceSessionId: string; connection: OpenAiConnection },
   ) => {
-    const { sessionId, threadGeneration, approvalId } = change;
+    const { sessionId, threadGeneration, approvalId, message, order } = change;
     const prompts = controlPrompts(sessionLocale(voiceSessionId));
     const told = (connection.cardTexts ??= new Map());
     const sources = sourcesOnCard(change, voiceSessionId);
@@ -12023,7 +12028,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         restsOn: {
           ...cardWork(change, voiceSessionId),
           pieces:
-            telling.isText && message.author
+            telling.isText && message?.author
               ? [helperPiece(sessionId, message.author.agentId)]
               : [],
         },
@@ -12054,9 +12059,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           sources: cardSources(change, voiceSessionId),
         },
       );
-    if (sources)
-      tell({ isText: true }, { brief: prompts.approvalCardText(change, message), sources });
-    else tellUnseen();
+    const brief = message
+      ? prompts.approvalCardText(change, message)
+      : order && prompts.approvalCardOrder(order);
+    if (sources && brief) tell({ isText: true }, { brief, sources });
+    else if (message) tellUnseen();
   };
   /**
    * The note of a card is silent, so she can pass it over, and the owner hangs up in the belief that
@@ -12203,7 +12210,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       service.cardToldOnCall(change, callIdForUsage(connection));
       // One that stays open can wait for days. She knows of it and need not bring it up on each call.
       if (change.state === "waiting" && !change.isAside) followWaitingCard(told, call);
-      if (change.message) tellCardText(change, change.message, call);
+      if (change.message || change.order) tellCardText(change, call);
     }
   };
   const doneSources = (done: WorkDone, voiceSessionId: string) =>

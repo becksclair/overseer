@@ -842,8 +842,8 @@ describe("a card that waits for what was asked for on the call", () => {
     ],
     [
       { sendsMessage: false, isPurchase: true, to: "EUR 4.00 at Tulip Hall", tool: "ask_to_buy" },
-      'Not ordered yet: the last click of a purchase, "EUR 4.00 at Tulip Hall". It waits for their tap on an approval card that is open. Nothing was ordered through this card.',
-      'Aún sin pedir: el último clic de una compra, "EUR 4.00 at Tulip Hall". Espera a que le dé un toque en una tarjeta que está abierta. Con esta tarjeta no se ha pedido nada.',
+      'Not ordered yet: the last click of a purchase, "EUR 4.00 at Tulip Hall". It waits for their yes, in their own words or on an approval card that is open. Nothing was ordered through this card.',
+      'Aún sin pedir: el último clic de una compra, "EUR 4.00 at Tulip Hall". Espera a que diga que sí, con sus palabras o en una tarjeta que está abierta. Con esta tarjeta no se ha pedido nada.',
     ],
     [
       { sendsMessage: false, tool: "archive_chat" },

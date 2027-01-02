@@ -144,6 +144,17 @@ export class ObjectivePurchases {
       .run(sessionId, eventId, call);
   }
 
+  /** The owner's latest words on a phone line that they had unlocked, whichever call that was. */
+  lastOnPhone() {
+    return this.db
+      .query<{ sessionId: string; call: string; id: string; at: string }, []>(
+        `SELECT t.session_id AS sessionId,t.call_id AS call,e.event_id AS id,e.created_at AS at
+        FROM objective_phone_turns t JOIN session_events e ON e.event_id=t.event_id
+        WHERE e.event_type='UserTurnFinal' ORDER BY e.created_at DESC,e.sequence DESC LIMIT 1`,
+      )
+      .get();
+  }
+
   phoneDialogue(sessionId: string, call: string) {
     return this.db
       .query<

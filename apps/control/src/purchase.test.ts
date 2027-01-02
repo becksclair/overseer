@@ -5,6 +5,7 @@
 import { afterEach, describe, expect, setSystemTime, test } from "bun:test";
 import type { OperatorToolBinding } from "@overseer/operator-contract";
 import { type ActionApproval, PURCHASE_CARD_TOOL } from "@overseer/protocol";
+import type { PurchaseJudge } from "@overseer/provider-openai";
 import { until } from "@overseer/test-support";
 import { enrollPhone, onCleanup, useBrainDaemon } from "./brain-driver-daemon.ts";
 import { task } from "./brain-driver-fixture.ts";
@@ -448,7 +449,7 @@ describe("a helper with full access at the last page of a shop", () => {
     const waiting = noted.filter((brief) => brief.startsWith("Waiting"));
     expect(waiting.map((brief) => brief.includes("Els Tres Peixos"))).toEqual([false, true]);
     expect(waiting[1]).toContain(
-      "Nothing was ordered through this card. Only its buttons approve it, not a spoken yes.",
+      "Nothing was ordered through this card. Its buttons approve it, and so does a clear yes from them",
     );
     expect(waiting[1]).toContain(
       "Earlier in this request they approved another purchase, so let them know that this one can be a repeat.",
@@ -1570,5 +1571,149 @@ describe("Kate herself", () => {
     const requests = await said;
     expect(requests).toHaveLength(3);
     expect(countCards(desk)).toBe(1);
+  });
+});
+
+describe("a yes of the owner in their own words", () => {
+  type Judged = Parameters<PurchaseJudge>[0];
+  const YES = "Yes, go ahead and buy them";
+  const TOLD = "Two blue A5 notebooks at Paper & Twine, EUR 23.40 in all. Shall I?";
+  /** Only the words that can be the yes, as the judge has them. */
+  const counted = ({ dialogue }: Judged) =>
+    dialogue.flatMap((line) => (line.inRequest && "text" in line ? line.text : []));
+  async function talking(judge?: PurchaseJudge, voice?: FakePhoneRealtime) {
+    const judged: Judged[] = [];
+    const its = await shopping({
+      ...(voice && { openAiRealtime: voice }),
+      judgePurchase: async (request, signal) => {
+        judged.push(request);
+        return judge ? judge(request, signal) : counted(request).includes(YES);
+      },
+    });
+    return { ...its, judged, desk: await its.mac() };
+  }
+  const buys: Call = [PURCHASE_CARD_TOOL, ORDER];
+
+  test("buys what she has just told them about, with no card", async () => {
+    const { desk, judged } = await talking();
+    await desk.say("find", "Find me two blue notebooks", [], [{ says: TOLD }]);
+    const [, after] = await desk.say("yes", YES, [], [buys, { says: "Ordering them." }]);
+    expect(after!.text).toContain("for one click");
+    expect(countCards(desk)).toBe(0);
+    // The judge has just this order, and what she had told them before their yes.
+    expect(judged).toHaveLength(1);
+    for (const part of ["Paper & Twine", "2 × Blue notebook, A5", "EUR 23.40", "Tuesday"])
+      expect(judged[0]!.order).toContain(part);
+    expect(judged[0]!.dialogue.at(-2)).toMatchObject({ role: "assistant", text: TOLD });
+    expect(judged[0]!.dialogue.at(-1)).toMatchObject({
+      role: "user",
+      text: YES,
+      inRequest: true,
+    });
+  });
+
+  test("approves the card that is up, also from another device", async () => {
+    const { desk, phone, judged, work } = await talking();
+    const pocket = await phone();
+    work.follow([buys, { says: "Ordering them." }]);
+    desk.socket.send(task("mac", desk.socket.epoch, "buy", "Order two blue notebooks"));
+    await desk.card();
+    const before = judged.length;
+    pocket.socket.send({ ...task("pocket", pocket.socket.epoch, "yes", YES), source: "android" });
+    await until(() => work.requests.some(({ text }) => text.includes("for one click")));
+    const request = judged[before]!;
+    expect(counted(request)).toContain(YES);
+    expect(request.dialogue).toContainEqual(
+      expect.objectContaining({
+        role: "card",
+        text: expect.stringContaining("2 × Blue notebook, A5"),
+      }),
+    );
+    expect(countCards(desk)).toBe(1);
+  });
+
+  test("said on a call approves it too, and she is given the whole order to tell them", async () => {
+    const told: string[] = [];
+    class Voice extends FakePhoneRealtime {
+      noteWatch({ brief }: { brief: string }) {
+        return !!told.push(brief);
+      }
+      addBackground({ brief }: { brief: string }) {
+        return !!told.push(brief);
+      }
+    }
+    const { desk, work } = await talking(undefined, new Voice());
+    await openCall(work.runtime, "mac", desk.socket.epoch);
+    work.follow([buys, { says: "Ordering them." }]);
+    desk.socket.send(task("mac", desk.socket.epoch, "buy", "Order two blue notebooks"));
+    await desk.card();
+    await until(() => told.some((brief) => brief.includes("2 × Blue notebook, A5")));
+    expect(told.join("\n")).toContain("so does a clear yes from them");
+    work.runtime.recordVoiceTurn({
+      voiceSessionId: "mac",
+      providerSessionId: "rtc_mac",
+      role: "user",
+      text: YES,
+      startMs: 1,
+      sources: [],
+    });
+    await until(() => told.some((brief) => brief.startsWith("The owner said yes to")));
+    await until(() => work.requests.some(({ text }) => text.includes("for one click")));
+  });
+
+  test.each([
+    ["was no yes to this order", false],
+    ["cannot be checked", undefined],
+  ])("leaves the card up if it %s", async (_, verdict) => {
+    const { desk, judged, work } = await talking(async () => verdict);
+    await desk.say("find", "Find me two blue notebooks", [], [{ says: TOLD }]);
+    work.follow([buys, { says: "Not bought." }]);
+    desk.socket.send(task("mac", desk.socket.epoch, "buy", "What about the red ones?"));
+    desk.approve(await desk.card(), "deny");
+    expect(judged).toHaveLength(1);
+    await until(() => work.state("buy") === "completed");
+    expect(work.requests.some(({ text }) => text.includes("for one click"))).toBe(false);
+  });
+
+  test("does not count once they have said more while it was being checked", async () => {
+    const answer = Promise.withResolvers<boolean>();
+    const { desk, phone, judged, work } = await talking((request) =>
+      counted(request).includes("Wait, don't") ? Promise.resolve(false) : answer.promise,
+    );
+    const pocket = await phone();
+    await desk.say("find", "Find me two blue notebooks", [], [{ says: TOLD }]);
+    work.follow([buys, { says: "Not bought." }]);
+    desk.socket.send(task("mac", desk.socket.epoch, "buy", YES));
+    await until(() => judged.length === 1);
+    pocket.socket.send({
+      ...task("pocket", pocket.socket.epoch, "wait", "Wait, don't"),
+      source: "android",
+    });
+    await until(() => !!work.ledger.taskDispatchForCommand("wait"));
+    answer.resolve(true);
+    desk.approve(await desk.card(), "deny");
+    await until(() => work.state("buy") === "completed");
+    expect(work.requests.some(({ text }) => text.includes("for one click"))).toBe(false);
+  });
+
+  test("is good for one purchase, also after a restart", async () => {
+    for (const isRestarted of [false, true]) {
+      const { mac, desk, judged, work } = await talking();
+      await desk.say("find", "Find me two blue notebooks", [], [{ says: TOLD }]);
+      await desk.say("yes", YES, [], [buys, { says: "Ordering them." }]);
+      if (isRestarted) await work.restart();
+      const now = isRestarted ? await mac() : desk;
+      work.follow([buys, { says: "Not bought." }]);
+      now.socket.send(task("mac", now.socket.epoch, "more", "How are my notebooks doing?"));
+      now.approve(await now.card(), "deny");
+      expect(counted(judged.at(-1)!)).toEqual(["How are my notebooks doing?"]);
+      expect(judged.at(-1)!.dialogue).toContainEqual(
+        expect.objectContaining({
+          role: "card",
+          text: "The owner approved an order: EUR 23.40 at Paper & Twine",
+        }),
+      );
+      await until(() => work.state("more") === "completed");
+    }
   });
 });
