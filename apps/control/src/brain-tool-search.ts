@@ -82,6 +82,7 @@ export const DEFAULT_CORE_BRAIN_TOOLS: ReadonlySet<string> = new Set([
 export const MESSAGE_LOOKUPS: readonly string[] = [
   "list_connected_reads",
   "read_connected_app",
+  "watch_video",
   "find_vault_notes",
   "obsidian_read_note",
   "find_files",

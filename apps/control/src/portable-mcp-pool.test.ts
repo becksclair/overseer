@@ -46,9 +46,11 @@ function buildMockMcpServer() {
   );
   server.registerTool(
     "voice_memo",
-    { inputSchema: {}, annotations: { readOnlyHint: true } },
-    async () => ({
-      content: [{ type: "resource", resource: { uri: "memo://1", blob: "T2dnUw==" } }],
+    { inputSchema: { gif: z.boolean().optional() }, annotations: { readOnlyHint: true } },
+    async ({ gif }) => ({
+      content: gif
+        ? [{ type: "image", mimeType: "image/gif", data: Buffer.from("GIF89a").toString("base64") }]
+        : [{ type: "resource", resource: { uri: "memo://1", blob: "T2dnUw==" } }],
     }),
   );
   server.registerTool(
@@ -303,6 +305,13 @@ test("PortableMcpPool connects lazily, filters app_only tools, caches catalog, r
     // A file only comes back when the caller asks for it.
     const memo = await pool.callReadOnlyTool(id, "voice_memo", {}, { includeFile: true });
     expect(Buffer.from(memo.file!).toString()).toBe("OggS");
+    const animation = await pool.callReadOnlyTool(
+      id,
+      "voice_memo",
+      { gif: true },
+      { includeFile: true },
+    );
+    expect(Buffer.from(animation.file!).toString()).toBe("GIF89a");
     expect(await pool.callReadOnlyTool(id, "voice_memo", {})).not.toHaveProperty("file");
 
     // App-only tool cannot be invoked directly.

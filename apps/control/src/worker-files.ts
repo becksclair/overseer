@@ -82,6 +82,8 @@ const expand = (value: string) => {
   return full;
 };
 
+export { expand as expandFilePath };
+
 function explain(error: unknown) {
   if (error instanceof Refused) return error.message;
   switch ((error as NodeJS.ErrnoException).code) {

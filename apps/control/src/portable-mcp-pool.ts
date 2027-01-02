@@ -750,6 +750,8 @@ function extractToolFile(content: unknown): Uint8Array | undefined {
   for (const item of content) {
     if (item?.type === "resource" && typeof item.resource?.blob === "string")
       return Buffer.from(item.resource.blob, "base64");
+    if (item?.type === "image" && item.mimeType === "image/gif" && typeof item.data === "string")
+      return Buffer.from(item.data, "base64");
   }
   return undefined;
 }

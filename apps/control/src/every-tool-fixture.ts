@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { makeFakeBrainFactory } from "./brain-subagents-fixture.ts";
 import { BrainSubagentCoordinator } from "./brain-subagents.ts";
+import { watchVideoTool } from "./watch-video.ts";
 import { connectedReads } from "./connected-reads.ts";
 import { fastmailRead } from "./fastmail-read.ts";
 import { gmailLabelRead } from "./gmail-label-read.ts";
@@ -113,6 +114,7 @@ export async function everyTool(onCleanup: (cleanup: () => unknown) => void) {
           phoneContactsTool,
           findPhoneFilesTool,
           openPhoneFileTool,
+          watchVideoTool,
         ]),
         recorded(ownerFiles(current, ledger, directory).tools),
         recorded(connectedReads(workers, {} as never, current).tools),

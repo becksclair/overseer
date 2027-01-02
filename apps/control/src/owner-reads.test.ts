@@ -76,7 +76,7 @@ test.each(["typed", "call", "independent", "objective"])(
     };
     let connections: NonNullable<ControlServiceOptions["ownerConnections"]>;
     await using control = toolService(
-      { ...options, ownerConnections: (current) => connections(current) },
+      { ...options, ownerConnections: (...args) => connections(...args) },
       "Read my plans",
     );
     const { ledger } = control;

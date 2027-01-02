@@ -833,6 +833,48 @@ test("an event is no word of the owner's, so a message to a person still needs t
   expect(notes()).toEqual([expect.objectContaining({ taskId, type: "TaskProgress" })]);
 });
 
+test("the inbox has the video before her one turn for it, its caption and the next message", async () => {
+  using clock = stoppedClock();
+  let next = false;
+  const { work, subscribe, deliver, settle, wakes } = await owner(clock, {
+    whatsappRead: async () => {
+      const common = { chat_id: "friend", from_me: false, time: now() };
+      const message = next
+        ? { id: "note", kind: "text", text: "They can hold it until Friday." }
+        : {
+            id: "movie",
+            kind: "video",
+            text: "Here it is!",
+            attachment: { id: "bike-film", mime_type: "video/mp4", duration_seconds: 12 },
+          };
+      return {
+        chats: [{ id: "friend", kind: "direct", name: "Nela" }],
+        messages: [{ ...common, ...message }],
+      };
+    },
+  });
+  const chats = subscribe({ plugin: "whatsapp-mcp", eventName: "whatsapp.chat_activity" });
+  work.follow([{ says: "Nela sent the bike. They can hold it until Friday." }]);
+  await deliver(chats, "video", dm);
+  expect(work.ledger.phoneErrands.listInboxItems()).toMatchObject([
+    { kind: "whatsapp", summary: "Here it is!" },
+  ]);
+  expect(wakes()).toHaveLength(0);
+  next = true;
+  await deliver(chats, "note", dm);
+  await settle(1);
+  expect(wakes()).toHaveLength(1);
+  for (const detail of [
+    "watch_video",
+    "Here it is!",
+    "bike-film",
+    "video/mp4",
+    "duration_seconds",
+    "They can hold it until Friday.",
+  ])
+    expect(work.requests[0]!.text).toContain(detail);
+});
+
 test("a WhatsApp message wakes her with its words, once however often its chat is announced", async () => {
   using clock = stoppedClock();
   const friend = friendWrites();
@@ -984,6 +1026,7 @@ test("what people write has her look with all that a message brought before, and
   const lookups = [
     "list_connected_reads",
     "read_connected_app",
+    "watch_video",
     "find_vault_notes",
     "obsidian_read_note",
     "find_files",

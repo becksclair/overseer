@@ -372,6 +372,7 @@ const ARGUMENTS: Record<string, Arguments> = {
   },
   show_in_conversation: { files: ["overseer-file:none"] },
   open_phone_file: { file: "phone-file:00000000-0000-4000-8000-000000000000/1/AAAAAAAAAAAA" },
+  watch_video: { file: "overseer-file:none" },
   save_to_phone: { files: ["overseer-file:none"] },
   save_to_phone_calendar: { title: "Dentist", start: later, end: "2099-01-03T18:30:00+01:00" },
   remove_from_phone_calendar: { event: "0".repeat(32) },

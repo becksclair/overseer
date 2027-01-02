@@ -140,6 +140,8 @@ import { describeSaves } from "./standing-instructions.ts";
 import { subagentsConfigFromEnvironment } from "./subagents-config.ts";
 import { OpenAiChecks } from "./openai-checks.ts";
 import { createVisionLane } from "./vision-lane.ts";
+import { createVideoReader } from "./video-reader.ts";
+import { watchVideo } from "./watch-video.ts";
 import { CameraSessions, createCameraExaminer } from "./camera-sessions.ts";
 import { LookRayPlacesResolver } from "./look-ray-places.ts";
 import { configuredPlaceSearch } from "./phone-places.ts";
@@ -1612,6 +1614,11 @@ async function startDaemon(
     );
     return { qr: androidEnrollmentQrSchema.parse(JSON.parse(issued.payload)) };
   };
+  const readVideo = createVideoReader({
+    apiKey: openAiApiKey,
+    fetch: checks.wrap(),
+    onUsage: onAuxiliaryUsage,
+  });
   const visionLane = createVisionLane({
     onUsage: onAuxiliaryUsage,
     apiKey: openAiApiKey,
@@ -1822,7 +1829,15 @@ async function startDaemon(
         : undefined,
     ),
     phoneFiles,
-    ownerConnections: (current) => [
+    ownerConnections: (current, sessionId) => [
+      watchVideo({
+        pool: pluginMcpPool,
+        ledger: ledger.database.filename,
+        phone: phoneFiles.handOver,
+        upload: async (id) => voice?.readUpload(sessionId, id),
+        read: readVideo,
+        current,
+      }),
       connectedReads(brainSubagents, pluginMcpPool, current),
       ownerFiles(
         current,

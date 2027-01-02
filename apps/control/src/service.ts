@@ -735,6 +735,7 @@ const COMES_WITH_REQUEST: ReadonlySet<string> = new Set([
 /** The tools that open an address that she gives. */
 const OPENS_ADDRESS: ReadonlySet<string> = new Set([
   PUBLIC_WEB_FETCH_TOOL_NAME,
+  "watch_video",
   "open_link",
   "run_android_intent",
 ]);
@@ -884,7 +885,7 @@ export type ControlServiceOptions = {
   fetchLocalWeather?: typeof fetchLocalWeather;
   findPlaces?: Parameters<typeof createDeviceActions>[0]["search"];
   resolveArea?: typeof resolveArea;
-  ownerConnections?: (current: () => boolean) => OperatorToolBinding[];
+  ownerConnections?: (current: () => boolean, sessionId: string) => OperatorToolBinding[];
   fastmailRead?: FastmailReadBinding;
   googleCalendarRead?: GoogleCalendarReadBinding;
   googleDriveRead?: GoogleDriveReadBinding;
@@ -9430,10 +9431,11 @@ export function createControlService(options: ControlServiceOptions = {}) {
         if (!OPENS_ADDRESS.has(tool)) return;
         const { url: given, offset, ...rest } = (args ?? {}) as Record<string, unknown>;
         if (tool === PUBLIC_WEB_FETCH_TOOL_NAME && offset !== undefined) return;
+        if (tool === "watch_video" && given === undefined) return;
         const words = typedWords();
         const refused = (url: string) => {
           const isGiven =
-            tool === PUBLIC_WEB_FETCH_TOOL_NAME
+            tool === PUBLIC_WEB_FETCH_TOOL_NAME || tool === "watch_video"
               ? webAddresses.isGiven(url, words)
               : webAddresses.isGivenLink(url, words);
           if (progress?.().isOwnerSilent)

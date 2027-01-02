@@ -63,6 +63,7 @@ const NO_PLACES: ReadonlySet<string> = new Set([
   // They open one thing by its name or path, or only count.
   "list_connected_reads",
   "read_file",
+  "watch_video",
   openPhoneFileTool.name,
   "drive_doc_modified_time",
   "gmail_label_count",

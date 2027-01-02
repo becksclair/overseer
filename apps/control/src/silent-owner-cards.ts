@@ -105,6 +105,7 @@ export const ONLY_READ: ReadonlySet<string> = new Set([
   "find_vault_notes",
   "list_connected_reads",
   "read_connected_app",
+  "watch_video",
   "list_standing_instructions",
   "list_watch_rules",
   "list_reminders",
