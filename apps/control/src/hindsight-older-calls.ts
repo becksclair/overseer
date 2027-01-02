@@ -227,9 +227,8 @@ export class OlderCalls {
     if (!binding) return "outside";
     if (row.sequence <= binding.reset || readCleared(database, sessionId).hides(row))
       return "reset";
-    const scope = { sessionId, threadGeneration: binding.threadGeneration };
-    if (isWithheldFromMemory(this.ledger, scope)) return "withheld";
-    return scope;
+    if (isWithheldFromMemory(this.ledger, sessionId)) return "withheld";
+    return { sessionId, threadGeneration: binding.threadGeneration };
   }
 
   #call(sessionId: string, call: string, row: SpeechTurn) {

@@ -2418,7 +2418,7 @@ export class PluginApprovals {
   retellWaiting(sessionId: string): void {
     for (const [other, up] of this.#pending)
       if (this.#isTogether(sessionId, other)) this.#report(up.waiting());
-    for (const change of this.asidesIn())
+    for (const change of this.#asides())
       if (this.#isTogether(sessionId, change.sessionId)) this.#report(change);
   }
 
@@ -2432,14 +2432,10 @@ export class PluginApprovals {
       sessionIds.has(sessionId) ? up.waiting() : [],
     );
 
-  /** Those that wait on after their call was over, in these sessions or in all. */
-  asidesIn(sessionIds?: ReadonlySet<string>): PluginApprovalChange[] {
+  /** Those that wait on after their call was over. */
+  #asides(): PluginApprovalChange[] {
     return [...this.#open.values()].flatMap((card) =>
-      card.state === "aside" &&
-      sessionIds?.has(card.shown.sessionId) !== false &&
-      this.#isKept(card)
-        ? this.#answerable(card).waiting()
-        : [],
+      card.state === "aside" && this.#isKept(card) ? this.#answerable(card).waiting() : [],
     );
   }
 

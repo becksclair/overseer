@@ -2012,17 +2012,7 @@ describe("OpenAiLiveGateway", () => {
 
   test.each([
     ["en", "queued_behind_card", "waiting for her approval on a card. That card is in"],
-    [
-      "en",
-      "queued_behind_card_elsewhere",
-      "waiting for her approval on a card. Because of a secret",
-    ],
     ["es-ES", "queued_behind_card", "espera su aprobación en una tarjeta. Esa tarjeta está"],
-    [
-      "es-ES",
-      "queued_behind_card_elsewhere",
-      "espera su aprobación en una tarjeta. Por un secreto",
-    ],
   ] as const)(
     "a request kept behind a card says why it waits (%s, %s)",
     async (language, status, why) => {
@@ -4322,33 +4312,23 @@ describe("OpenAiLiveGateway", () => {
   test.each([
     [
       "en",
-      false,
       "waiting for her approval on a card. The card is in the conversation on the device she is using",
     ],
-    ["en", true, "the card opens only on the device she asked from, not on this one"],
-    [
-      "es-ES",
-      false,
-      "espera su aprobación en una tarjeta. La tarjeta está también en la conversación",
-    ],
-    ["es-ES", true, "la tarjeta solo se abre en el dispositivo desde el que lo pidió"],
-  ] as const)(
-    "says what holds up new work in %s (card elsewhere: %s)",
-    async (locale, isElsewhere, reason) => {
-      const live = harness({ language: locale });
-      await live.start();
-      live.state.callError = new HeldByApproval("task-1", isElsewhere);
-      live.say("Do the thing.");
-      live.delegate("item_1");
-      await Bun.sleep(40);
-      expect(live.appends("commentary")).toMatchObject([
-        { delegation_id: "item_1", content: expect.stringContaining(reason) },
-      ]);
-      expect(live.appends("commentary")[0].content).toStartWith(
-        openAiPrompts(locale).heldWords("Do the thing."),
-      );
-    },
-  );
+    ["es-ES", "espera su aprobación en una tarjeta. La tarjeta está también en la conversación"],
+  ] as const)("says what holds up new work in %s", async (locale, reason) => {
+    const live = harness({ language: locale });
+    await live.start();
+    live.state.callError = new HeldByApproval("task-1");
+    live.say("Do the thing.");
+    live.delegate("item_1");
+    await Bun.sleep(40);
+    expect(live.appends("commentary")).toMatchObject([
+      { delegation_id: "item_1", content: expect.stringContaining(reason) },
+    ]);
+    expect(live.appends("commentary")[0].content).toStartWith(
+      openAiPrompts(locale).heldWords("Do the thing."),
+    );
+  });
 
   test("says so when what she says while work runs could not be passed on to it", async () => {
     const live = harness({ intent: "steer" });
@@ -4473,7 +4453,6 @@ describe("OpenAiLiveGateway", () => {
     test.each([
       ["queued", "en"],
       ["queued_behind_card", "en"],
-      ["queued_behind_card_elsewhere", "es-ES"],
       ["queued_after_card", "es-ES"],
       ["queued_after_work", "en"],
     ] as const)(

@@ -59,7 +59,7 @@ test("an older app gets the card of a chat message without what it would refuse"
     });
     const cards = new OwnerCards({
       ledger,
-      conversation: { showsTask: () => true, isHolder: () => true, devices: () => [] } as never,
+      conversation: { has: () => true, isHolder: () => true, devices: () => [] } as never,
       read: () => [waiting],
       isConnected: () => true,
       listeners: () => [listener("newer", true), listener("older", false)],
@@ -89,7 +89,7 @@ test("an owner app may answer only the particular card lent by the line", () => 
     };
     const cards = new OwnerCards({
       ledger,
-      conversation: { isHolder: () => undefined } as never,
+      conversation: { has: () => false } as never,
       read: () => [{ cardId: "mine" } as ConversationCard],
       onOwnerLine: (session, id) => session === "bridge" && id === "mine",
       isConnected: () => true,
@@ -129,7 +129,7 @@ test("a card of another leg that is over by now goes with what became of it", ()
     let isExpired = false;
     const cards = new OwnerCards({
       ledger,
-      conversation: { showsTask: () => true, isHolder: () => true, devices: () => [] } as never,
+      conversation: { has: () => true, isHolder: () => true, devices: () => [] } as never,
       read: (session) =>
         session === "mac" && !isExpired ? [waiting as unknown as ConversationCard] : [],
       isConnected: () => true,

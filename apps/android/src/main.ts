@@ -1209,7 +1209,11 @@ const liveCamera = createLiveCameraControls({
   recordTraceEnabled: () => cameraTraceEnabled.checked,
   activeSession: () =>
     thread.ready && thread.identity
-      ? { sessionId: thread.identity.sessionId, connectionEpoch: thread.identity.connectionEpoch }
+      ? {
+          sessionId: thread.identity.sessionId,
+          connectionEpoch: thread.identity.connectionEpoch,
+          ...(!isIPad && { callGeneration: voiceCall.generation }),
+        }
       : undefined,
   canCapture: () =>
     voiceCall.phase === "active" &&
@@ -4752,6 +4756,8 @@ void Native.addListener("foregroundReady", (event) => {
     void refreshPhoneLineRoleAndSync();
   }
   syncHealthPolling();
+  // The active service owns this socket even across an Activity resume.
+  if (voiceCall.phase === "active") void liveCamera.syncAvailability();
   if (event.assistantLaunch) {
     if (appReady && enrolled)
       void consumeAndStartAssistantVoice(
@@ -4761,10 +4767,8 @@ void Native.addListener("foregroundReady", (event) => {
       ).catch(showError);
     return;
   }
-  // The active service owns this socket even across an Activity resume.
-  if (voiceCall.phase === "active") void liveCamera.syncAvailability();
   // Native restores the connection to the last leg itself, if that is still the one.
-  else void legConnection.check();
+  if (voiceCall.phase !== "active") void legConnection.check();
 });
 
 if (initialEnrollment) {

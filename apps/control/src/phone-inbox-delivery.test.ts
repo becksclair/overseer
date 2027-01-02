@@ -828,6 +828,27 @@ describe("a question from a call in progress", () => {
     expect(heard).toEqual([expect.stringContaining("Yes, proceed")]);
   });
 
+  test("a phone that still receives alerts can answer after its companion role moves", async () => {
+    const { ledger, errands, heard, device, call, setCompanion } = await onTheLine({
+      companion: true,
+    });
+    await ask(errands);
+    const path = "/v1/android/devices/self/inbox-notifications";
+    expect((await (await call(device, path)).json()).pendingDecisions).toHaveLength(1);
+    await setCompanion(null);
+    expect((await call(device, path)).status).toBe(200);
+    const { cardId, revision } = ledger.phoneErrands.getPendingDecisionCardForErrand("errand-1")!;
+    const response = await call(device, path + "/reply", "POST", {
+      cardId,
+      revision,
+      choice: "no",
+      clientRequestId: crypto.randomUUID(),
+    });
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({ status: "accepted", answer: "no" });
+    expect(heard).toEqual([expect.stringContaining("No, cancel")]);
+  });
+
   const mayBuy: PendingOutboundCallContext["policy"] = { permittedActions: ["purchase"] };
   const price = { totalEur: 45, fees: [], substitutions: [], otherTerms: [] };
   test.each([

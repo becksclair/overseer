@@ -524,7 +524,7 @@ import {
 import { createVoicePreviewer, type GenerateVoicePreview } from "./voice-preview.ts";
 import { handleSessionPlanRoute, matchSessionPlanRoute } from "./session-plan-routes.ts";
 import { handleObjectiveRoute, matchObjectiveRoute } from "./objective-routes.ts";
-import { CardAlerts, type CardAlertTiming, isDesktop } from "./card-alerts.ts";
+import { CardAlerts, type CardAlertTiming } from "./card-alerts.ts";
 import {
   cardAnswer,
   type CardAnswer,
@@ -899,7 +899,11 @@ export type ControlServiceOptions = {
   fetchLocalWeather?: typeof fetchLocalWeather;
   findPlaces?: Parameters<typeof createDeviceActions>[0]["search"];
   resolveArea?: typeof resolveArea;
-  ownerConnections?: (current: () => boolean, sessionId: string) => OperatorToolBinding[];
+  ownerConnections?: (
+    current: () => boolean,
+    sessionId: string,
+    isWithOthers: boolean,
+  ) => OperatorToolBinding[];
   fastmailRead?: FastmailReadBinding;
   googleCalendarRead?: GoogleCalendarReadBinding;
   googleDriveRead?: GoogleDriveReadBinding;
@@ -979,8 +983,6 @@ export type ControlServiceOptions = {
   onWorkDone?: (done: WorkDone) => void;
   /** A reminder was set, changed or called off, or went off. */
   onRemindersMoved?: () => void;
-  /** Such cards wait, and another device may show them or no longer show them by now. */
-  onCardsMoved?: (waiting: readonly PluginApprovalChange[]) => void;
   /** How far word of such a card has got on the call that is up. */
   cardOnCall?: CardOnCall;
   /** A screen of this conversation came or went. `messageApprovalScreen` says what is left. */
@@ -1063,8 +1065,6 @@ export type ControlServiceOptions = {
   conversation?: ConversationReader;
   /** Writes a missing brief. The changed call is broadcast. */
   retryCallBrief?: (sessionId: string, callId: string) => void;
-  /** Mark a voice session + generation excluded from Hindsight capture after secret resolution. */
-  excludeSessionFromHindsight?: (sessionId: string, threadGeneration: number) => boolean;
   /** Revision-checked shared plan checklist; defaults to a store on the ledger database. */
   sessionPlans?: SessionPlanStore;
   canPeekContext?: (sessionId: string, unlockedLine?: boolean) => boolean;
@@ -1338,7 +1338,6 @@ const MOVES_CARDS: ReadonlySet<EventEnvelope["type"]> = new Set([
 ]);
 
 /** Nobody's, so it holds no part of the conversation. */
-const NO_DEVICE: Reader = { deviceId: "" };
 const readerOf = (auth: AuthPrincipal): Reader =>
   auth.kind === "device" ? { deviceId: auth.deviceId } : {};
 const sessionCallMessage = (sessionId: string, call: SessionCall) =>
@@ -2309,6 +2308,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
       const isLine = phoneLineControl.deviceRole(deviceId) === "full_line";
       return token && !isLine ? { deviceId, token, onlyCards: true } : [];
     });
+  const receivesInboxNotifications = (recipientId: string) =>
+    alertedPhones().some(({ deviceId }) => deviceId === recipientId);
   const inboxRows = new InboxRows({
     ledger,
     timeZone: () => ownerClock.timeZone,
@@ -2321,10 +2322,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
     recipients: alertedPhones,
     push: options.phoneInboxPush,
     isFor: (item, deviceId) => cardAlerts.isFor(item, deviceId),
-    rowsFor(recipient) {
-      const reader = isDesktop(recipient) ? {} : { deviceId: recipient };
-      return rowsOf(reader, ledger.phoneErrands.getInboxSnapshot().items).map(({ row }) => row);
-    },
+    rowsFor: () => rowsOf(ledger.phoneErrands.getInboxSnapshot().items).map(({ row }) => row),
     takeDownDelayMs: options.phoneInboxTakeDownDelayMs,
     onError: options.onError,
   });
@@ -3096,10 +3094,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
       isConnected: (sessionId) => !!targetFor(ledger.actionSession(sessionId), false)?.socket,
       closedBecause: (sessionId, cardId) =>
         pluginApprovals.closedBecause(cardId)?.[cardLanguage(ledger, sessionId)],
-      inInbox: ({ deviceId }) =>
-        (codingInbox?.cards() ?? []).flatMap(({ item, card }) =>
-          cardAlerts.mayShow(item, deviceId) ? card : [],
-        ),
+      inInbox: () => (codingInbox?.cards() ?? []).map(({ card }) => card),
       listeners: cardListeners,
       onChange: (sessionId) => conversationFeed?.cards(sessionId),
     });
@@ -3127,16 +3122,14 @@ export function createControlService(options: ControlServiceOptions = {}) {
     cardAlerts.changed(sessionId);
     options.onCardsChanged?.(sessionId);
   }
-  /** These items as a device of the owner's sees them, with all that belongs to one request together. */
-  const rowsOf = (reader: Reader, items: readonly PhoneInboxItem[]) =>
+  /** These items as the owner's devices see them, with all that belongs to one request together. */
+  const rowsOf = (items: readonly PhoneInboxItem[]) =>
     inboxRows.of(
-      items.filter((item) => cardAlerts.mayShow(item, reader.deviceId)),
-      (sessionId, request) =>
-        options.conversation?.showsRequest(reader, sessionId, request) ?? true,
+      items,
+      (sessionId, request) => options.conversation?.showsRequest(sessionId, request) ?? true,
     );
   function inboxFor(auth: AuthPrincipal) {
-    const reader = readerOf(auth);
-    const { deviceId } = reader;
+    const { deviceId } = readerOf(auth);
     const snapshot = ledger.phoneErrands.getInboxSnapshot();
     // An open phone app posts what is unread here as notifications.
     const isShown = (item: PhoneInboxItem) =>
@@ -3144,23 +3137,24 @@ export function createControlService(options: ControlServiceOptions = {}) {
       item.state !== "unread" ||
       alertedCard(item) === undefined ||
       cardAlerts.isFor(item, deviceId);
-    const rows = rowsOf(reader, snapshot.items.filter(isShown));
+    const rows = rowsOf(snapshot.items.filter(isShown));
     const items = rows.map(({ row }) => row);
     const unreadCount = inboxEntries(items).filter(isUnreadEntry).length;
     return { rows, snapshot: { ...snapshot, items, unreadCount } };
   }
+  /** Whether all of the owner's devices show this work. */
   const showsTask = (sessionId: string, taskId: string) =>
-    options.conversation?.showsTask(NO_DEVICE, sessionId, taskId) ??
-    (options.hasAskedOnLine?.(sessionId, taskId) || undefined);
-  const shownCalls = (auth: AuthPrincipal, sessionId: string, calls: SessionCall[]) =>
-    options.conversation?.shownCalls(readerOf(auth), sessionId, calls) ?? calls;
+    options.conversation?.has(sessionId) === true ||
+    options.hasAskedOnLine?.(sessionId, taskId) === true;
+  const shownCalls = (sessionId: string, calls: SessionCall[]) =>
+    options.conversation?.shownCalls(sessionId, calls) ?? calls;
   const phonesToWake = () =>
     options.phoneInboxPush ? alertedPhones().filter(({ token }) => token) : [];
   const cardAlerts = new CardAlerts({
     ledger,
     read: openCards,
     isShared: ({ sessionId, taskId, cardId }) =>
-      showsTask(sessionId, taskId) === true || !!ownerOnLine(sessionId, cardId),
+      showsTask(sessionId, taskId) || !!ownerOnLine(sessionId, cardId),
     isOnOlderApp(sessionId) {
       if (ownerOnLine(sessionId)) return false;
       const socket = targetFor(ledger.actionSession(sessionId), false)?.socket;
@@ -3250,11 +3244,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
     // The item stays there for a while once its question is over, and says what became of that.
     const maySee = () => {
       const item = ledger.phoneErrands.currentInboxItem(questionId);
-      return (
-        item?.sessionId === command.sessionId &&
-        isOwnersDevice(reader!.deviceId) &&
-        cardAlerts.mayShow(item, reader!.deviceId)
-      );
+      return item?.sessionId === command.sessionId && isOwnersDevice(reader!.deviceId);
     };
     if (
       !codingInbox ||
@@ -3904,10 +3894,6 @@ export function createControlService(options: ControlServiceOptions = {}) {
       },
       tellCards(sessionIds) {
         ownerCards?.tell(sessionIds);
-        options.onCardsMoved?.([
-          ...pluginApprovals.waitingIn(sessionIds),
-          ...pluginApprovals.asidesIn(sessionIds),
-        ]);
       },
       onError: options.onError,
     });
@@ -5969,8 +5955,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
       }
       const inboxNotifications = "/v1/android/devices/self/inbox-notifications";
       if (url.pathname === `${inboxNotifications}/reply` && request.method === "POST") {
-        if (authenticated.kind !== "device" || !receivesErrands(authenticated.deviceId))
-          return errorResponse("forbidden", "Companion phone required", 403);
+        if (authenticated.kind !== "device" || !receivesInboxNotifications(authenticated.deviceId))
+          return errorResponse("forbidden", "This device does not receive phone errands", 403);
         const body = await readBoundedRequestBody(request, 8192)
           .then(JSON.parse)
           .catch(() => null);
@@ -5997,7 +5983,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             selectedOptionId: option.id,
             singleUseNonce: card.singleUseNonce,
           },
-          () => receivesErrands(authenticated.deviceId),
+          () => receivesInboxNotifications(authenticated.deviceId),
         );
         const winner = result.card?.options.find(({ id }) => id === result.card?.selectedOptionId);
         return privateJson({ status: result.status, answer: winner?.kind });
@@ -6016,7 +6002,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             alertPath === alerts
               ? handoffs.active(recipientId) &&
                 phoneLineControl.deviceRole(recipientId) !== "full_line"
-              : alertedPhones().some(({ deviceId }) => deviceId === recipientId);
+              : receivesInboxNotifications(recipientId);
           if (!receives)
             return errorResponse("forbidden", "This device does not receive phone errands", 403);
         } else {
@@ -8094,7 +8080,6 @@ export function createControlService(options: ControlServiceOptions = {}) {
             });
             // Before the replay, so that a client knows which turns a card stands for.
             for (const call of shownCalls(
-              data.principal,
               init.sessionId,
               options.sessionCalls?.(init.sessionId) ?? [],
             ))
@@ -8867,7 +8852,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             const reader = conversationReader(data);
             if (
               sessionId !== data.sessionId &&
-              !(reader && options.conversation?.call(reader, sessionId, callId))
+              !(reader && options.conversation?.call(sessionId, callId))
             )
               throw new Error("The call belongs to another session");
             if (!data.sessionId || !data.epoch) throw new Error("Control session is incomplete");
@@ -8881,7 +8866,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             if (sessionId === data.sessionId || !reader)
               throw new Error("Only what another leg shows is marked as seen like this");
             // The leg can have been deleted while the owner read it. Then nothing is left to mark.
-            const through = options.conversation?.readThrough(reader, sessionId, throughSequence);
+            const through = options.conversation?.readThrough(sessionId, throughSequence);
             if (through !== undefined) options.onSeen?.(sessionId, through);
             return;
           }
@@ -9346,7 +9331,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
       [...clients.values()].some((data) => {
         if (data.sessionId === sessionId) return true;
         const reader = conversationReader(data);
-        return reader && options.conversation?.readThrough(reader, sessionId, 0) !== undefined;
+        return reader && options.conversation?.has(sessionId);
       }),
     attachments,
     snapshots,
@@ -10027,7 +10012,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             // What is said on the phone line stays out of memory, as it is no leg.
             isCaptured: () =>
               ledger.conversation.has(sessionId) &&
-              !isWithheldFromMemory(ledger, expected) &&
+              !isWithheldFromMemory(ledger, sessionId) &&
               !isTaskKeptOut(ledger.database, sessionId, expected.taskId),
             isCurrent: stillBound,
             claimRetain: () => false,
@@ -10139,7 +10124,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             procedures && !lookup && !ephemeralReplay && isPrivate
               ? procedureWriting(procedures.workspace).bind({
                   isCurrent: ownerBrainCurrent,
-                  isWithheld: () => isWithheldFromMemory(ledger, expected),
+                  isWithheld: () => isWithheldFromMemory(ledger, sessionId),
                   known: knownProcedures,
                   onSaved: (title, isCorrection) =>
                     options.showLearned?.(
@@ -10154,15 +10139,6 @@ export function createControlService(options: ControlServiceOptions = {}) {
                   createOnePasswordToolBinding(options.onePassword, {
                     isCurrent: ownerBrainCurrent,
                     sessionId,
-                    onExcludeFromHindsight: () => {
-                      if (options.excludeSessionFromHindsight) {
-                        return options.excludeSessionFromHindsight(
-                          sessionId,
-                          expected.threadGeneration,
-                        );
-                      }
-                      return options.hindsight === undefined;
-                    },
                     onProtectSecret: (secret) => protectText(secret),
                   }),
                 ]
@@ -11478,7 +11454,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
         if (data.sessionId !== sessionId || data.epoch !== epoch) continue;
         if ((socket as any).readyState !== 1) continue;
         try {
-          for (const shown of shownCalls(data.principal, sessionId, [call]))
+          for (const shown of shownCalls(sessionId, [call]))
             (socket as any).send(sessionCallMessage(sessionId, shown));
         } catch {
           // A socket closing concurrently must not interrupt remaining broadcasts.
@@ -11596,7 +11572,6 @@ export function createControlService(options: ControlServiceOptions = {}) {
     /** Whether the owner's other devices may show a task. Undefined outside of their conversation. */
     showsTask,
     /** Whether only the device that asks may show a card of this task, because of a secret. */
-    isWithheldTask: (sessionId: string, taskId: string) => showsTask(sessionId, taskId) === false,
     /** Snapshot of live in-memory and reminder pending approval cards for WorkGraph projection. */
     pendingApprovalNodes(sessionId: string): WorkGraphApprovalInput[] {
       const target = targetFor(ledger.actionSession(sessionId), false);

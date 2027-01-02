@@ -4,9 +4,6 @@ import { areNamed, type SourceLabel, type Sources } from "@overseer/protocol";
 import { isEligibleEpisodeText } from "./call-episodes.ts";
 import { isPhoneLineSession } from "./conversation-move.ts";
 import { EVENT_TASK, KEEPS_TASK_OUT } from "./main-conversation.ts";
-import { generationsSinceReset, goesOnStill } from "./operator-lanes.ts";
-import { hasSecretRequest } from "./secret-stretches.ts";
-import type { HindsightScope } from "./hindsight-receipts.ts";
 import type { Ledger } from "./ledger.ts";
 
 export type Turn = { role: "user" | "assistant"; text: string; sources: Sources };
@@ -39,21 +36,11 @@ export function mayUsePrivateMemory(
 }
 
 /**
- * Whether a conversation left memory. Only Reset ends that, for all threads that began since the one
- * before. A leg of the main conversation has it on record. The transcript answers for any other session, and for a generation
- * that a Reset has ended: a request for a secret is in it before the secret is read.
+ * Whether nothing of a conversation may be kept: it is being deleted, or its events cannot be read.
+ * A looked-up password does not end its memory. Only the value is left out, by `withoutPasswordsAndKeys`.
  */
-export function isWithheldFromMemory(
-  ledger: Ledger,
-  { sessionId, threadGeneration }: HindsightScope,
-): boolean {
-  const goesOn = goesOnStill(ledger.database, sessionId, threadGeneration);
-  const { from, through } = generationsSinceReset(ledger.database, sessionId, threadGeneration);
-  return (
-    (goesOn ? ledger.conversation.isWithheld(sessionId) : undefined) ??
-    hasSecretRequest(ledger.database, sessionId, from, through)
-  );
-}
+export const isWithheldFromMemory = ({ conversation }: Ledger, sessionId: string): boolean =>
+  conversation.isWithheld(sessionId) === true;
 
 /** Whether the owner has kept this one request out of memory, or anything of it. */
 export const isTaskKeptOut = (database: Database, sessionId: string, taskId: string): boolean =>

@@ -125,8 +125,7 @@ them. What a worker found out comes back with its result, and she decides whethe
 `metadata.from` in the file names the kinds of source a procedure was written from, such as
 `mail` or `web`, and `owner` where it was only you. She sees it when she reads the procedure.
 Keys and tokens are left out of what is saved, and she is told which lines had one, so that
-she can write where it is kept instead. A conversation that is kept out of memory, for example
-because a password was opened in it, saves nothing.
+she can write where it is kept instead. A password that she looked up is left out in the same way.
 
 Tell her to forget how she does something and she puts the procedure away with
 `change_procedure`. She no longer finds it, and it comes back when you ask. One that you
@@ -339,7 +338,7 @@ Use `claude-opus-5-6` for Opus. The key file is the one described [under quietPr
 - **What it needs.** The Sky CUA client on that computer, in `~/.local/bin` or where `SKY_CUA_ROOT` points, a desktop session, and a Brain model that reads pictures. On a Mac, Sky CUA Service needs Screen Recording and Accessibility, and menu commands need its version 0.12.27 or newer.
 - **Who can ask.** You, on your own devices and on your own line. On a call or in a chat with anybody else she does not have it, and nothing that somebody else says or writes counts as your request. A public persona has it only in the app on that same computer.
 - **What she still asks about.** Purchases and destructive actions get the same cards as everywhere else.
-- **Logging in for you.** When what you asked for needs you logged in, she fills in the name, password and one-time code from 1Password, if the website saved in the item is the one in the browser. This needs 1Password set up under Settings, with the vault among the allowed ones. A 1Password service account, which Linux uses, cannot read your Personal vault, so logins for her belong in a shared one. The password goes from 1Password straight into the field: the model never sees it, and the conversation is remembered as usual. If several saved logins fit, she picks the one you meant or asks. On a Mac she still leaves password fields to you in chat and on calls, because Sky CUA refuses them there. Goals that buy or book through Browse can log in on both.
+- **Logging in for you.** When what you asked for needs you logged in, she fills in the name, password and one-time code from 1Password, if the website saved in the item is the one in the browser. This needs 1Password set up under Settings, with the vault among the allowed ones. A 1Password service account, which Linux uses, cannot read your Personal vault, so logins for her belong in a shared one. The password goes from 1Password straight into the field: the model never sees it, and the conversation is remembered as usual. A one-time code goes the same way, but on the desktop the model can read it in the field afterwards, for the minute or so until it is used or expires. If several saved logins fit, she picks the one you meant or asks. On a Mac she still leaves password fields to you in chat and on calls, because Sky CUA refuses them there. Goals that buy or book through Browse can log in on both.
 - **What leaves the computer.** The window image and accessibility labels go to the provider of the session's Brain model. She can read any window the system and Sky CUA expose, including sensitive apps that the typed `/look` picker excludes, and notifications. Close what she should not see, or name the window you want her to inspect.
 
 On a call in the app on that computer, she follows your voice as you speak, as described below. From anywhere else, the work is one tool among her others: two requests take turns, and stopping the request stops it.
@@ -573,7 +572,7 @@ Once you agree that Kate can book for a goal, she can reserve a table or appoint
 
 ### Public web search in owner conversations
 
-On direct owner requests, Brain can use `public_web_search` and `public_web_fetch` for current facts such as a restaurant menu. Search uses Brave when `BRAVE_SEARCH_API_KEY` is set and [OpenAI web search](https://developers.openai.com/api/docs/guides/tools-web-search) with the existing `OPENAI_API_KEY` otherwise. Each OpenAI lookup allows one paid web search plus model tokens. Only the public query goes to the search provider. The reader follows public HTTPS links on request and extracts text from PDFs with PDFKit on macOS or `/usr/bin/pdftotext` on Linux. Scanned pages require another source. The owner is never asked about an address, neither for a page that Kate reads nor for a link that she opens on their device (decided on 26 December 2026).
+On direct owner requests, Brain can use `public_web_search` and `public_web_fetch` for current facts such as a restaurant menu. Search uses Brave when `BRAVE_SEARCH_API_KEY` is set and [OpenAI web search](https://developers.openai.com/api/docs/guides/tools-web-search) with the existing `OPENAI_API_KEY` otherwise. Each OpenAI lookup allows one paid web search plus model tokens. Only the public query goes to the search provider. In the owner's own conversations the reader opens any address that the computer it runs on can reach: `http` as well as `https`, and the home network with its routers, printers and NAS, by address or by a name such as `router` or `nas.local`, also on other ports and with a certificate that a device signed itself. For a page that needs a login or shows nothing without its scripts, Kate goes on in the browser. On a call with somebody else it opens public HTTPS pages only. It extracts text from PDFs with PDFKit on macOS or `/usr/bin/pdftotext` on Linux. Scanned pages require another source. The owner is never asked about an address, neither for a page that Kate reads nor for a link that she opens on their device (decided on 26 December 2026).
 
 A search or an address for the owner can hold anything that they could type themselves, such as a phone number, an email address or a long signed link, and Kate can put an address together from what she read, such as the status page of the flight in a mail (decided on 2 January 2027). Only real credentials are kept back: an access key anywhere, and in a search also a login that stands in an address. In a check that Overseer starts itself while the owner has said nothing since the last reply, she is told in words not to open a link that confirms, cancels or buys something.
 
@@ -1822,11 +1821,13 @@ with a line is saved in several parts, each with the line.
 **Never saved.** This material stays out, and it also stops the capture of Kate's replies for as
 long as her context holds it. On a call that is until you hang up, in Brain chat until Reset:
 
-- passwords and other secrets
 - screen, window and camera observations
 - calls with other people, and public personas
 - turns and sessions you excluded
 - anything whose source is unknown
+
+A password that she looked up is left out of what is saved, and everything else about it is kept. Access
+keys are left out as well.
 
 The raw text of messages, mail, notes and tool results is never saved either, but it does not stop
 the capture. A denied or unavailable read changes nothing. Files you attach are treated the same

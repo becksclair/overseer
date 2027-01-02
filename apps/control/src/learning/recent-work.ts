@@ -1,5 +1,6 @@
 import type { Database } from "bun:sqlite";
 import { joinSources, type Sources } from "@overseer/protocol";
+import { asRemembered } from "../looked-up-passwords.ts";
 import { tableExists } from "../main-conversation.ts";
 import { isBegunByEvent, recordedSources } from "../source-labels.ts";
 import { readProcedureToolName } from "./discovery.ts";
@@ -104,6 +105,12 @@ export function recentWork(database: Database) {
     return isBegunByEvent(database, sessionId, taskId) ? named(sources, "outside") : sources;
   };
 
+  /** Like all that is read back of a conversation, without the passwords that were looked up. */
+  const readBack = (task: Task) => {
+    const sources = sourcesOf(task);
+    return (text: string) => asRemembered(text, task.sessionId, sources);
+  };
+
   /** Her own entries for a request, up to the next one in that thread. */
   const own = database.query<Row, [string, string]>(`
     SELECT e.committed_at AS at, e.payload FROM brain_transcript_entries a
@@ -164,6 +171,7 @@ export function recentWork(database: Database) {
 
   function summaryOf(task: Task, until: string): FinishedWork {
     const { runs, entries } = workOf(task);
+    const clean = readBack(task);
     const results = entries.filter(({ message }) => message.role === "toolResult");
     const opened = entries.flatMap(({ message: { content } }) =>
       typeof content === "string"
@@ -181,7 +189,7 @@ export function recentWork(database: Database) {
       id: task.id,
       at: [task.at, ...ends].toSorted().at(-1)!,
       seconds: Math.round((Date.parse(task.at) - Date.parse(task.startedAt)) / 1000),
-      asked: cut(task.asked, 300),
+      asked: cut(clean(task.asked), 300),
       ended: task.state,
       steps: results.length,
       failedSteps: runs.reduce(
@@ -192,7 +200,7 @@ export function recentWork(database: Database) {
       workers: runs.length,
       opened: [...new Set(opened)],
       worthKeeping: runs.flatMap(({ agentId, startedAt, finishedAt }) =>
-        filed.all(agentId, startedAt, finishedAt).map(({ kept }) => kept),
+        filed.all(agentId, startedAt, finishedAt).map(({ kept }) => clean(kept)),
       ),
     };
   }
@@ -234,12 +242,13 @@ export function recentWork(database: Database) {
     read(id: string, { from = 1, step }: { from?: number; step?: number | undefined } = {}) {
       const task = database.query<Task, [string]>(`${TASKS} AND d.command_id = ?`).get(id);
       if (task && !isOpen(task)) return;
-      const found = task
+      const clean = task && readBack(task);
+      const found = clean
         ? {
-            about: task.asked,
+            about: clean(task.asked),
             sources: sourcesOf(task),
             steps: workOf(task).entries.flatMap(({ at, by, message }) =>
-              textsOf(message).map((text): Step => ({ at, by, text })),
+              textsOf(message).map((text): Step => ({ at, by, text: clean(text) })),
             ),
           }
         : call(id);

@@ -2,6 +2,7 @@ import type { OperatorToolBinding } from "@overseer/operator-contract";
 import { z } from "zod";
 import {
   applyAsyncScrubber,
+  cardsIn,
   scrubPersonalData,
   type AsyncPersonalDataScrubber,
   type PersonalDataScrubOptions,
@@ -741,7 +742,7 @@ export function phoneCalendarList(
   };
 }
 
-/** What goes into the calendar from a call, with the details the owner needs. */
+/** What goes into the calendar from a call, with the codes, PINs and numbers the owner needs. */
 export async function cleanEvent(
   {
     title,
@@ -751,8 +752,9 @@ export async function cleanEvent(
   config: Pick<PaCalendarWriteConfig, "extraSecrets" | "extraScrubber" | "asyncScrubber">,
 ) {
   const { extraSecrets, extraScrubber, asyncScrubber } = config;
+  const reportOf = cardsIn([title, location, notes].join("\n"));
   const scrubbed = async (value: string, controls: RegExp) => {
-    const text = scrubPersonalData(value, { extraSecrets, extraScrubber, matterCodes: [] });
+    const text = scrubPersonalData(value, { extraSecrets, extraScrubber, reportOf });
     const clean = await applyAsyncScrubber(text, asyncScrubber);
     return clean.replace(controls, " ").trim();
   };

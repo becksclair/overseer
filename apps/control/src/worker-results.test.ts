@@ -20,7 +20,7 @@ import { BrainSubagentCoordinator } from "./brain-subagents.ts";
 import { refreshScopedPointers } from "./context-pointer-sources.ts";
 import { whatHoldsThread } from "./continued-thread.ts";
 import { Ledger } from "./ledger.ts";
-import { append, pointerTools, startSession } from "./main-conversation-fixture.ts";
+import { append, beginDeletion, pointerTools, startSession } from "./main-conversation-fixture.ts";
 import { BRAIN_PROJECT_ID } from "./operator-drivers.ts";
 import { PluginApprovals } from "./plugin-approvals.ts";
 import { PluginManager } from "./plugin-manager.ts";
@@ -1982,13 +1982,14 @@ describe("a source still preparing the answer", () => {
     },
   );
 
-  test("a conversation withheld while the worker was down is closed at startup", async () => {
+  test("a conversation being deleted while the worker was down is closed at startup", async () => {
     using clock = stoppedClock();
     const path = ledgerPath();
     const first = session(lookupHandler, { path });
     await first.call("spawn_agent", schedule, 1, "kiln");
     await first.coordinator.close();
-    first.ledger.conversation.withhold(SESSION);
+    startSession(first.ledger, "other");
+    beginDeletion(first.ledger, "other", SESSION);
     const second = workers(lookupHandler, { path });
     second.coordinator.resumeLookups();
     expect(second.coordinator.results.pendingLookups()).toEqual([]);
@@ -2067,10 +2068,7 @@ describe("a source still preparing the answer", () => {
       (await made.call("send_input", { target: read!.agentId, message: "Go buy it" }, 1, "kiln"))
         .kind,
     ).toBe("denied");
-    expect(made.ledger.conversation.has(SESSION)).toBeTrue();
-    made.ledger.conversation.withhold(SESSION);
     await clock.pass(1);
-    expect(made.coordinator.results.pendingLookups()).toEqual([]);
     expect(made.brain.created).toHaveLength(1);
   });
 

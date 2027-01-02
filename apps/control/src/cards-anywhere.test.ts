@@ -26,8 +26,9 @@ import { cardWaitOf } from "./card-waits.ts";
 import { cardScreen } from "./card-screen-fixture.ts";
 import { command, task } from "./brain-driver-fixture.ts";
 import { FakePhoneRealtime, openCall } from "./phone-runtime-fixture.ts";
-import { recordTaskSources } from "./conversation-archive.ts";
 import { saveJobItem, taskOfItem } from "./job-items.ts";
+import { forgetLookedUp, keepLookedUpOut } from "./looked-up-passwords.ts";
+import type { OnePasswordSecretPlane } from "./onepassword-secrets.ts";
 import { noteGone, noteMade } from "./requests.ts";
 import type { OperatorRuntimeOptions } from "./runtime.ts";
 import { recordSources } from "./source-labels.ts";
@@ -799,7 +800,6 @@ describe("work whose card waits", () => {
         .catch((error: unknown) => error);
     const held = await speak("spoken");
     expect(held).toBeInstanceOf(HeldByApproval);
-    expect(held).toMatchObject({ isElsewhere: false });
     // A lasting wish is kept for later, and says why it has not started.
     await speak("lasting", true);
     expect(realtime.outputs.at(-1)?.output).toEqual({ status: "queued_behind_card" });
@@ -812,12 +812,6 @@ describe("work whose card waits", () => {
     expect(briefs.at(-1)).toContain(
       `"Plan the year". It was not said to you on this call. The chat has not started on it, because earlier work is waiting for the owner's approval on a card.`,
     );
-
-    work.ledger.conversation.withhold("mac");
-    recordTaskSources(work.ledger.database, "mac", "task-first", "kept-out");
-    expect(await speak("spoken again")).toMatchObject({ isElsewhere: true });
-    await speak("lasting again", true);
-    expect(realtime.outputs.at(-1)?.output).toEqual({ status: "queued_behind_card_elsewhere" });
   });
 
   test("ends at once when its part becomes a phone call", async () => {
@@ -1760,23 +1754,14 @@ describe("the inbox shows what came of a request as one", () => {
     expect((await onPhone()).items.map((item) => item.itemId)).toEqual([first.itemId]);
   });
 
-  test("and leaves out on a device what it may not see of that", async () => {
-    const { work, store, id, first, save, onMac: mac, onPhone, phone } = await answered(90);
-    const { conversation, database } = work.ledger;
-    conversation.withhold("mac");
-    recordTaskSources(database, "mac", id, [{ kind: "web" }]);
-    await until(async () => (await phone()).length === 1, "the alert for the answer");
-    const secret = save("workers", "The code is 1234.");
-    recordSources(database, "mac", secret.dedupeKey, "kept-out");
-    const card = save("card:lamps", "Is it 1234?", "needs_decision");
-    store.markInboxItemReviewed(card.itemId, "read");
-
-    expect((await mac()).items.map(({ summary }) => summary)).toEqual(
-      expect.arrayContaining(["Is it 1234?", expect.stringContaining(first.summary)]),
-    );
-    expect(await onPhone()).toMatchObject({ items: [{ summary: first.summary }], unreadCount: 1 });
-    // What it may not see does not take the alert for the rest of it away.
-    expect(await phone()).toEqual([`item:${first.itemId}`]);
+  test("and has all of it on each device, whatever it was made from", async () => {
+    const { work, id, save, onMac: mac, onPhone } = await answered();
+    const { database } = work.ledger;
+    const { dedupeKey } = save("workers", "The code is 1234.");
+    for (const source of [id, dedupeKey]) recordSources(database, "mac", source, "kept-out");
+    const { items } = await onPhone();
+    expect(JSON.stringify(items)).toContain("The code is 1234.");
+    expect(items).toEqual((await mac()).items);
   });
 
   test("and says anew how something is that it left, also in an app that has it open", async () => {
@@ -1855,68 +1840,48 @@ describe("a card that is longer than an older app shows", () => {
   });
 });
 
-describe("a card of a part where a secret was opened", () => {
-  test("is not repeated elsewhere once it may tell the secret, says where it can be answered, and is answered there", async () => {
-    const { work, mac, phone } = await devices();
+describe("a card of work that looked up a password", () => {
+  const value = "Tangerine-42";
+  const lookUp: Step = ["op_resolve_secret", { reference: "op://Agents/Netflix/password" }];
+  const onePassword = {
+    hasForegroundToolsConfigured: () => true,
+    async resolveForegroundSecret(reference: string) {
+      keepLookedUpOut({ reference, value });
+      return { reference, vault: "Agents", authMode: "service_account", value };
+    },
+  } as unknown as OnePasswordSecretPlane;
+  afterEach(forgetLookedUp);
+
+  test("is shown and answered on another device, and so is the one of the request after it", async () => {
+    const { work, mac, phone } = await devices({ onePassword });
     const desk = await mac();
     const pocket = await phone();
-    work.ledger.conversation.withhold("mac");
-    const card = await ask(work, desk);
-    // Nothing it was made from is secret, so it is whole here, until its work reads something that is.
-    await pocket.sees(card.approvalId);
-    recordTaskSources(work.ledger.database, "mac", "task-send", "kept-out");
-    await until(() => pocket.shown().withheld.length > 0);
-    const { cardId } = pocket.shown().withheld[0]!;
-    expect(pocket.shown()).toEqual({
-      open: [],
-      withheld: [
-        {
-          sessionId: "mac",
-          cardId: card.approvalId,
-          isConnected: true,
-          device: expect.anything(),
-          language: "en",
-        },
-      ],
-      decided: [],
-    });
-    expect(JSON.stringify(pocket.received("conversation.cards").at(-1))).not.toContain("messenger");
+    await desk.say("netflix", "My Netflix password?", [], [lookUp, { says: `It is ${value}.` }]);
+    expect(work.requests.some(({ text }) => text.includes(value))).toBe(true);
 
-    const { connectionEpoch } = work.ledger.currentSessionConnection("mac")!;
-    const answer = pocket.approval({
-      sessionId: "mac",
-      cardId,
-      taskId: "task-send",
-      connectionEpoch,
-    } as ConversationCard);
-    pocket.elsewhere(answer);
-    expect(await pocket.reply(answer)).toMatchObject({ type: "error" });
-    expect(work.received).toEqual([]);
-
+    const { approvalId } = await ask(work, desk);
     await desk.left();
-    await until(() => pocket.shown().withheld[0]?.isConnected === false);
-    const back = await mac();
-    back.approve(await back.card());
+    const card = await pocket.sees(approvalId);
+    expect(pocket.shown().withheld).toEqual([]);
+    pocket.elsewhere(pocket.approval(card));
     await isDone(work);
     expect(work.received).toEqual([FILE]);
   });
 
-  test.each([
-    ["wherever they have Overseer open", undefined],
-    ["only on this device, due to a secret", "kept-out"],
-  ] as const)("she says on a call that a card is open %s", async (where, sources) => {
+  test("is open wherever they have Overseer open, as she says on a call", async () => {
     const briefs: string[] = [];
     const openAiRealtime = Object.assign(new FakePhoneRealtime(), {
       noteWatch: ({ brief }: { brief: string }) => briefs.push(brief) > 0,
     });
-    const { work, mac, phone } = await devices({ openAiRealtime });
+    const { work, mac, phone } = await devices({ openAiRealtime, onePassword });
     const desk = await mac();
     await phone();
-    work.ledger.conversation.withhold("mac");
+    await desk.say("netflix", "My Netflix password?", [], [lookUp, { says: `It is ${value}.` }]);
     await openCall(work.runtime, "mac", desk.socket.epoch);
-    if (sources) recordTaskSources(work.ledger.database, "mac", "task-send", sources);
     await ask(work, desk);
     await until(() => briefs.some((brief) => brief.startsWith("Waiting for an answer")));
-    expect(briefs.find((brief) => brief.startsWith("Waiting"))).toContain(where);
+    expect(briefs.find((brief) => brief.startsWith("Waiting"))).toContain(
+      "wherever they have Overseer open",
+    );
   });
 });

@@ -159,9 +159,9 @@ describe("moving a v15.25.1 ledger into the main conversation", () => {
           ["kate-only-queued", 0],
           ["kate-pending", 0],
           ["kate-phone", 0],
-          ["kate-private-call", 1],
+          ["kate-private-call", 0],
           ["kate-queued", 0],
-          ["kate-secret", 1],
+          ["kate-secret", 0],
           ["kate-unused", 0],
           // She only showed things in this call. All of it is kept out, and it is still hers.
           ["kate-visual", 0],
@@ -179,6 +179,9 @@ describe("moving a v15.25.1 ledger into the main conversation", () => {
         ["greenhouse shelves", "kate-desktop", "moss green eggshell"],
         ["ferry cello", "kate-phone", "The noon ferry"],
         ["vivero limoneros", "marta-reset", "abre a las diez"],
+        // A secret was opened here, and a call was kept out of memory. Both go on.
+        ["periwinkle safe", "kate-secret", "opens with the code you saved"],
+        ["walnut surprise", "kate-private-call", "stays here"],
         // Only in the middle of the transcript, not in the title or the summary.
         ["eggshell corner", "kate-desktop", "moss green eggshell"],
       ] as const) {
@@ -204,8 +207,6 @@ describe("moving a v15.25.1 ledger into the main conversation", () => {
           [
             "marzipan",
             "telescopio",
-            "periwinkle",
-            "walnut",
             "lanterns",
             "harpsichord",
             "saffron",
@@ -220,8 +221,6 @@ describe("moving a v15.25.1 ledger into the main conversation", () => {
       for (const absent of [
         "marzipan",
         "telescopio",
-        "periwinkle",
-        "walnut",
         "origami",
         "harpsichord",
         "saffron",

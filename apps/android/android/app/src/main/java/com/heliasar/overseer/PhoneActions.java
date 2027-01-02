@@ -80,7 +80,7 @@ final class PhoneActions {
 
     void run(String sessionId, String voiceCallId, int connectionEpoch, PhoneAction action, BooleanSupplier current,
             Consumer<JSObject> reply) {
-        if (LiveCameraPlugin.handles(action) && canOpenActivity()) {
+        if (LiveCameraPlugin.handles(action) && (action.photo().off() || canOpenActivity())) {
             LiveCameraPlugin.photo(sessionId, connectionEpoch, action, current, reply);
             return;
         }

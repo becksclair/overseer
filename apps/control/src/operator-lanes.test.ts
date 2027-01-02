@@ -7,10 +7,7 @@ import { readBtwContextSnapshot } from "./btw-mode.ts";
 import { HindsightSpeech } from "./hindsight-live.ts";
 import { HindsightReceipts } from "./hindsight-receipts.ts";
 import { Ledger, SCHEMA_VERSION } from "./ledger.ts";
-import { OP_RESOLVE_SECRET_TOOL_NAME } from "./onepassword-secrets.ts";
 import { hasOperatorLanes } from "./operator-lanes.ts";
-import { isWithheldFromMemory } from "./private-memory.ts";
-import { HEARD, SecretStretches, type StretchedLeg } from "./secret-stretches.ts";
 
 const directories: string[] = [];
 const ledgers: Ledger[] = [];
@@ -398,43 +395,3 @@ test("a chat that settles keeps its session from being reset, and no other", () 
   expect(busy()).toEqual(["other"]);
   ledger.commitSessionReset(reset(epoch, "reset", 1));
 });
-
-test.each(["work", "chat"] as const)(
-  "a secret that the thread for %s opened keeps out both until a Reset",
-  (lane) => {
-    const ledger = open(databasePath());
-    const epoch = ledger.startSessionConnection("mac", "openai", "desktop");
-    const generations = {
-      work: 1,
-      chat: begin(ledger, steer(epoch, "typed"), "chat"),
-    };
-    ledger.appendTaskEvent("typed", ended("typed"), "completed");
-    const through = ledger.sessionEventSequence("mac");
-    ledger.database
-      .query(`
-        INSERT INTO brain_transcript_entries
-          (voice_session_id, thread_generation, sequence, kind, payload, committed_at)
-        VALUES ('mac', ?, 1, 'message', ?, '2026-07-27T10:00:00.000Z')
-      `)
-      .run(
-        generations[lane],
-        JSON.stringify({
-          message: { content: [{ type: "toolCall", name: OP_RESOLVE_SECRET_TOOL_NAME }] },
-        }),
-      );
-    ledger.commitSessionReset(reset(epoch, "reset", 1));
-    const after = [3, begin(ledger, steer(epoch, "later"), "chat")];
-
-    const withheld = (threadGeneration: number) =>
-      isWithheldFromMemory(ledger, { sessionId: "mac", threadGeneration });
-    expect([generations.work, generations.chat].map(withheld)).toEqual([true, true]);
-    expect(after.map(withheld)).toEqual([false, false]);
-
-    const { heard } = ledger.database
-      .query<Pick<StretchedLeg, "heard">, []>(`SELECT ${HEARD("'mac'")}`)
-      .get()!;
-    expect(
-      new SecretStretches(ledger.database).of({ sessionId: "mac", withheld: 0, cleared: 0, heard }),
-    ).toEqual([expect.objectContaining({ after: 0, through })]);
-  },
-);

@@ -45,18 +45,6 @@ export class LegEvents {
     if (!after) this.#running = { task: undefined };
   }
 
-  /** Whether what was read depends on which call this connection belongs to. */
-  hasMet(connection: string): boolean {
-    return this.#callOf.has(connection);
-  }
-
-  /** All that is left, where `last` is the last event of the leg, whatever kind it is. */
-  rest(last: number): ChatEvent[] {
-    const events = this.next();
-    this.#through = Math.max(this.#through, last);
-    return events;
-  }
-
   /** The events that come next, up to this number of them. */
   next(limit = -1): ChatEvent[] {
     const { sessionId, row: leg } = this.#leg;

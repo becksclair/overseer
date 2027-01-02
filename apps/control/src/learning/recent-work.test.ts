@@ -2,6 +2,7 @@ import { afterEach, expect, test } from "bun:test";
 import { until } from "@overseer/test-support";
 import { seedWork } from "../learning-executor-fixture.ts";
 import { Ledger } from "../ledger.ts";
+import { forgetLookedUp, keepLookedUpOut } from "../looked-up-passwords.ts";
 import { recordSources } from "../source-labels.ts";
 import { startBoundSession } from "../test-support.ts";
 import { WorkerResultStore } from "../worker-results.ts";
@@ -12,7 +13,10 @@ const LONG_AGO = "2020-01-01T00:00:00.000Z";
 const AFTER = "2100-01-01T00:00:00.000Z";
 
 let ledger: Ledger;
-afterEach(() => ledger.close());
+afterEach(() => {
+  ledger.close();
+  forgetLookedUp();
+});
 const open = () => recentWork((ledger = new Ledger(":memory:")).database);
 
 const says = (text: string) => ({ role: "assistant", content: [{ type: "text", text }] });
@@ -151,6 +155,31 @@ test("long work comes in parts, and every step can be read whole", () => {
   expect(seen).toEqual(pages.map((_, i) => i + 1));
   expect(work.read("long")!.steps[0]!.text).toEndWith(`(${pages[0]!.length} characters)`);
   expect(work.read("long", { step: 41 })!.steps).toMatchObject([{ step: 41, text: pages[40] }]);
+});
+
+test("work with a password lookup is there, without the password and the PIN", () => {
+  const work = open();
+  const sessionId = SESSION;
+  keepLookedUpOut({ reference: "op://v/pool/password", value: "Marigold-Kiln-58", sessionId });
+  keepLookedUpOut({ reference: "op://v/pool/pin", value: "4821", sessionId });
+  seedWork(ledger, "pool", "Book lane 4 at the pool");
+  did(
+    "pool",
+    answers("op_resolve_secret", "Marigold-Kiln-58 and 4821"),
+    says("I signed in with Marigold-Kiln-58. Lanes open at 7."),
+  );
+  recordSources(ledger.database, SESSION, "task-pool", [{ kind: "connector", ref: "onepassword" }]);
+  seedWork(ledger, "year", "How many came in 4821 visits?");
+
+  const { tasks } = work.list(LONG_AGO, AFTER);
+  expect(tasks.map(({ asked }) => asked)).toEqual([
+    "Book lane 4 at the pool",
+    "How many came in 4821 visits?",
+  ]);
+  expect(work.read("pool")?.steps.map(({ text }) => text)).toEqual([
+    "op_resolve_secret answers: [password] and [password]",
+    "I signed in with [password]. Lanes open at 7.",
+  ]);
 });
 
 test("what the owner keeps out of memory is not there, and what an app began says so", () => {

@@ -4082,7 +4082,6 @@ test("only the holder can renew an inline layout and the phone re-reads on a cha
   } finally {
     client.socket.close();
     await service.close();
-    conversation.close();
     ledger.close();
   }
 });
@@ -4225,8 +4224,8 @@ test("a device opens and interacts only through a scene marker in its visible co
       [target, "interact", action],
     ]);
 
-    // A secret may be opened while the plugin is reading.
-    beforeReturn = () => ledger.conversation.withhold("desktop");
+    // That part may leave the conversation while the plugin is reading.
+    beforeReturn = () => ledger.conversation.leave("desktop");
     expect((await post(read, { source: other })).status).toBe(403);
     expect((await post(read, { source: other })).status).toBe(403);
     expect((await post(select, { source: other })).status).toBe(403);
@@ -4241,7 +4240,6 @@ test("a device opens and interacts only through a scene marker in its visible co
   } finally {
     inbox.socket.close();
     await service.close();
-    conversation.close();
     ledger.close();
   }
 });

@@ -172,7 +172,13 @@ import {
   chatGptFetch,
   wasTooLongForChatGpt,
 } from "./chatgpt.ts";
-import { EXCLUDE_CAPTURE, SHOWN_RECEIPT, resultDetails, resultSources } from "./source-labels.ts";
+import {
+  EXCLUDE_CAPTURE,
+  PASSWORD_SOURCE,
+  SHOWN_RECEIPT,
+  resultDetails,
+  resultSources,
+} from "./source-labels.ts";
 export {
   claudeBrainCatalog,
   isClaudeBrainModel,
@@ -5266,6 +5272,11 @@ function messageSources(message: AgentMessage): Sources {
 
 type ToolResult = Extract<AgentMessage, { role: "toolResult" }>;
 
+const resultText = ({ content: [first] }: ToolResult) => (first?.type === "text" ? first.text : "");
+
+const readsPasswords = (message: AgentMessage): message is ToolResult =>
+  message.role === "toolResult" && FENCE_OPEN.exec(resultText(message))?.[2] === PASSWORD_SOURCE;
+
 /**
  * What a run says about reading: the call and the request it belongs to, and whether it can open a
  * stub.
@@ -5421,6 +5432,18 @@ export function sourcesBeforeLabels(records: readonly StoredRecord[]): (before: 
     const next = readable.findIndex(({ sequence }) => sequence >= before);
     return drawnOn[next] ?? last;
   };
+}
+
+/**
+ * What an answer drew on by the records of its thread before the given number, where earlier versions
+ * kept it out because of a password lookup. What was kept out for any other reason still is.
+ */
+export function sourcesBesideLookups(
+  records: readonly StoredRecord[],
+): (before: number) => Sources {
+  const drawnOn: Sources[] = [];
+  const last = restore(records, false, (sources) => drawnOn.push(sources), true).drawnOn.current;
+  return (before) => drawnOn[records.findIndex(({ sequence }) => sequence >= before)] ?? last;
 }
 
 /** Older daemons could queue an answer after a connector read or a prompt carrying background,
@@ -6070,11 +6093,18 @@ type Removed = {
   calls?: { id: string; name: string; outcome?: ToolOutcome }[];
   /** The summary says what came of these calls, so only their names are on record. */
   areSummarized?: true;
+  /** Its labels are kept out, and not for a password lookup, as in earlier versions. */
+  staysOut?: true;
   isStopped?: true;
   /** It went on in a new thread, and nobody removed anything. */
   isMoved?: true;
   result?: { id: string; outcome: ToolOutcome };
+  /** What a password lookup gave. It is kept so that it still stays out of what others read. */
+  password?: string;
 };
+
+/** Only a thread that goes on from another one has these names without their results. */
+const PASSWORD_TOOLS: ReadonlySet<string> = new Set(["op_list_items", "op_resolve_secret"]);
 
 /** What the first record of a thread has if it goes on from another one. */
 type Begun = {
@@ -6256,6 +6286,7 @@ export function cutRecords(records: readonly BrainTranscriptRecord[], count: num
           ...(message.role === "toolResult" && {
             result: resultOf(message, record.neverRan === true),
           }),
+          ...(readsPasswords(message) && { password: resultText(message) }),
         };
         return { removed, ownRequest: record.ownRequest };
       }
@@ -6351,6 +6382,7 @@ export function continuedRecords(
       labels: restored.drawnOn.current,
       calls: [...summarized].map((name) => ({ id: "", name })),
       areSummarized: true,
+      ...(restored.drawnOn.current === "kept-out" && { staysOut: true }),
     } satisfies Removed,
     ...(Object.keys(toldBefore).length && { toldBefore }),
   });
@@ -6478,7 +6510,10 @@ function restore(
    * an answer in it would draw on. A prompt that does not say what came with it adds nothing.
    */
   onRecord?: (sources: Sources) => void,
+  /** Those answers have labels, so what is on record as kept out is so for a reason of its own. */
+  hasLabels = false,
 ) {
+  const isBeforeLabels = onRecord !== undefined && !hasLabels;
   const allMessages: AgentMessage[] = [];
   const origins = new Map<AgentMessage, Origin>();
   /**
@@ -6514,9 +6549,17 @@ function restore(
   const stubs = new Map<AgentMessage, AgentMessage>();
   /** What host background and a call's dialogue drew on, by the command of their prompt. */
   const promptSources = new Map<string, Sources>();
+  /**
+   * Earlier versions kept all out of memory that followed a password lookup, also what a call was
+   * told of it and brought back here. Nothing says why that was, so after such a lookup it counts
+   * as outside text. What was kept out before it still is, and so is each result by its own source.
+   */
+  let hadLookup = false;
+  const asRecorded = (sources: Sources): Sources =>
+    hadLookup && !hasLabels && sources === "kept-out" ? [{ kind: "outside" }] : sources;
   const sourcesOf = (commandId: string): Sources =>
-    isHelper || onRecord || eligible.has(commandId)
-      ? (promptSources.get(commandId) ?? (onRecord ? [] : "unknown"))
+    isHelper || isBeforeLabels || eligible.has(commandId)
+      ? asRecorded(promptSources.get(commandId) ?? (isBeforeLabels ? [] : "unknown"))
       : "kept-out";
   const outsideText = new OutsideText();
   /** The request that each prompt belongs to, by its command. */
@@ -6578,10 +6621,11 @@ function restore(
     allMessages.push(message);
     rememberSource(outside, message, nonce);
     drawnOn.add(messageSources(message));
+    hadLookup ||= readsPasswords(message) && message.details === EXCLUDE_CAPTURE;
     if (!own) inFull.add(message, nonce);
     if (typeof commandId !== "string") {
       // A user turn with no receipt has no policy that lets memory keep it.
-      if (message.role === "user" && !onRecord && !isCarried) drawnOn.add("kept-out");
+      if (message.role === "user" && !isBeforeLabels && !isCarried) drawnOn.add("kept-out");
       return;
     }
     promptIds.set(message, [commandId]);
@@ -6620,7 +6664,14 @@ function restore(
     if (removed) {
       traceOwn = payload.ownRequest as string | undefined;
       if (removed.personal) drawnOn.add("kept-out");
-      drawnOn.add(fromStored(removed.labels ?? []));
+      const labels = fromStored(removed.labels ?? []);
+      hadLookup ||=
+        labels === "kept-out" &&
+        !removed.staysOut &&
+        (removed.sources?.includes(PASSWORD_SOURCE) === true ||
+          (removed.areSummarized === true &&
+            removed.calls?.some(({ name }) => PASSWORD_TOOLS.has(name)) === true));
+      drawnOn.add(asRecorded(labels));
       for (const source of removed.sources ?? []) addSource(outsideText.current, source);
       for (const call of (!removed.areSummarized && removed.calls) || [])
         trace.calls.push({ outcome: "unknown", ...call });

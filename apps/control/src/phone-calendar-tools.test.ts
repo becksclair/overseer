@@ -5,6 +5,7 @@ import {
   DEFAULT_PA_CALENDAR_NAME,
   DEFAULT_WORK_DOMAINS,
   isWorkCalendarEvent,
+  cleanEvent,
   paCalendarCreateEvent,
   paCalendarCreateEventToolName,
   phoneCalendarList,
@@ -1411,6 +1412,14 @@ describe("pa_calendar_create_event", () => {
     expect(lastBody.location).toContain("[SCRUBBED]");
     expect(typeof lastBody.description).toBe("string");
     expect((lastBody.description as string).length).toBeLessThanOrEqual(500);
+  });
+
+  test("writes the door PIN that the owner needs there", async () => {
+    const event = { title: "Flat", location: "Calle Mayor 3, PIN 4821", notes: "Door PIN: 4821" };
+    expect(await cleanEvent(event, {})).toEqual(event);
+    const notes = "Card 4111111111111111, PIN 9137, CVV 522.";
+    const { notes: kept } = (await cleanEvent({ ...event, notes }, {}))!;
+    for (const secret of ["4111111111111111", "9137", "522"]) expect(kept).not.toContain(secret);
   });
 
   test("keeps the DNI, IBAN and door code after a long note while removing card details", async () => {

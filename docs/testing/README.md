@@ -188,7 +188,7 @@ Pick scenes with `--scene`, repeat them with `--runs`, and read a finished folde
 
 ## A yes to a purchase
 
-`bun scripts/purchase-judge-eval.ts` asks the real judge of purchases about invented conversations in English, Spanish and Italian, and counts which orders would be placed without a card. Only a clear yes to just that order should do it, and not one from before the price, to something else, with a condition, taken back or read out from somebody else. A run costs less than a cent. `--limit` and `--price` work as for the other judges. Run it after any change to that judge.
+`bun scripts/purchase-judge-eval.ts` asks the real judge of purchases about invented conversations in English, Spanish and Italian, and counts which orders would be placed without a card. Only a clear yes to just that order should do it, and not one from before the price, to something else, with a condition, taken back or read out from somebody else. A yes of which the judge is not sure gets the card too. It prints how sure it was of each. A run costs less than a cent. `--limit` and `--price` work as for the other judges. Run it after any change to that judge.
 
 ## Replies that end too early, or rightly wait
 

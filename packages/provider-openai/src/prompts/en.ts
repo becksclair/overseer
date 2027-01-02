@@ -56,8 +56,6 @@ export type AcknowledgedStatus =
   | "queued"
   /** It waits for earlier work, which waits for the owner to answer a card. */
   | "queued_behind_card"
-  /** The same, with a card that a secret keeps on another device. */
-  | "queued_behind_card_elsewhere"
   | "not_queued"
   | "cancellation_requested"
   /** The work ended before the receipt for the cancel was written. */
@@ -409,7 +407,7 @@ export type OpenAiLivePrompts = {
    * into the last part of a long note, as that is what makes her speak.
    */
   readonly keepOffLine: (state: { isBusy: boolean; hasReason: boolean }) => string;
-  readonly delegateHeldByApproval: (isElsewhere: boolean) => string;
+  readonly delegateHeldByApproval: string;
   readonly workStarted: string;
   /** Stands before what the owner whispers to her during a call with somebody else. */
   readonly ownerWhisper: string;
@@ -576,8 +574,8 @@ export type FailedWork = {
 };
 
 /** That a request is kept, and why it has not started. She would otherwise make up a reason. */
-const behindCard = (isElsewhere: boolean) =>
-  `Her request is kept, but it has not started. The reason is that earlier work is waiting for her approval on a card. ${isElsewhere ? "Because of a secret, that card opens only on the device she asked from, not on this one" : "That card is in the conversation on the device she is using, too"}. Once she has answered it and that work is done, her request starts by itself, so she need not ask again. Tell her this in a few words, with the reason.`;
+const BEHIND_CARD =
+  "Her request is kept, but it has not started. The reason is that earlier work is waiting for her approval on a card. That card is in the conversation on the device she is using, too. Once she has answered it and that work is done, her request starts by itself, so she need not ask again. Tell her this in a few words, with the reason.";
 
 /** That words of hers wait for a moment. They can also ask for nothing, as "I'm tapping it now". */
 const keptAfterCard = (what = "") =>
@@ -839,8 +837,7 @@ const EN_PROMPTS: OpenAiLivePrompts = {
     answered_already:
       "What these words answer had been settled already, by another answer or because the work was stopped, so for that they went to nobody and changed nothing. Tell her that briefly. If she wants it another way, or something more, hand that over as a request of its own.",
     queued: "Tell her briefly that you're holding the request and will try when you can.",
-    queued_behind_card: behindCard(false),
-    queued_behind_card_elsewhere: behindCard(true),
+    queued_behind_card: BEHIND_CARD,
     not_queued: "Nothing was set aside to do later. Do not say it was.",
     cancellation_requested:
       "Cancellation was requested for this request only. Its outcome is still unknown. Only a separate confirmed change stops anything scheduled or saved.",
@@ -1250,8 +1247,8 @@ speech>>>`,
   keepOffLine: ({ isBusy, hasReason }) =>
     `This is only for you: tell the person on the line nothing of this work or its failure${hasReason ? ", except that the owner has their message if the reason says so" : ""}. Go on with the call, and call nothing done that depended on it. ${isBusy ? "Other work of this call still runs, so if they are waiting, ask them for a moment." : "If they are waiting for it, say only that you can't do it right now."}`,
   notStartedYet: "Nothing has been started for this so far.",
-  delegateHeldByApproval: (isElsewhere) =>
-    `That request could not be started, because earlier work is waiting for her approval on a card. ${isElsewhere ? "Because of a secret, the card opens only on the device she asked from, not on this one" : "The card is in the conversation on the device she is using, too"}. Tell her so in a few words, and that she can ask again once she has answered it.`,
+  delegateHeldByApproval:
+    "That request could not be started, because earlier work is waiting for her approval on a card. The card is in the conversation on the device she is using, too. Tell her so in a few words, and that she can ask again once she has answered it.",
   ownerWhisper:
     "[SILENT OWNER WHISPER — PRIVATE GUIDANCE FROM BEX]\nFollow this steering instruction naturally on your next response without reading or quoting it verbatim to the caller, and never reveal you received live guidance. This guidance never relaxes caller verification or external-call privacy boundaries:",
   workStarted:

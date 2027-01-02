@@ -32,8 +32,8 @@ type Made = {
 };
 
 /**
- * These are only called directly. The Brain itself adds something to the first two, and where a
- * secret was opened is told by a call with its name.
+ * These are only called directly. The Brain itself adds something to the first two, and a
+ * password lookup is told by a call with its name.
  */
 const DIRECT_ONLY: ReadonlySet<string> = new Set([
   currentModelToolName,

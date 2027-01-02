@@ -72,7 +72,8 @@ A physical webcam in a real room, a packaged build with the real macOS camera pr
 Walking with the phone camera on needs these, beyond the desktop work:
 
 - **Capture.** CameraX at about 4 fps, with the luma plane for the change filter, started by a tap, or by Kate when something the owner asked for needs it, and shown in the call screen and the ongoing notification.
-- **Turning off.** Off when the call ends, the app leaves the foreground, the screen locks, or the call goes to standby, and whenever nothing on screen can show that it is on.
+- **Interruptions.** Return to the same call after switching apps, unlocking the phone or leaving standby and the live view returns on the same lens. If another app has the camera, CameraX can reopen it when it becomes available. An interrupted photo stays cancelled.
+- **Turning off.** Turning the camera off from the call, the notification or by voice cancels any restart. It stays off until you turn it on or ask for something that needs it. Ending a call clears its camera state.
 - **Upload.** Only kept frames go to `overseerd` over the tailnet. At 4 fps and 30–60 KB per frame that is up to about 2 Mbit/s on mobile data, so the filter should run on the phone. Measure latency and battery on mobile data.
 - **Walking.** Motion blur and fast turns: check that the sharpest-frame pick still finds usable frames, and score on outdoor walking clips, which the kitchen clips do not cover.
 - **Safety.** Kate must say plainly, when asked, that she cannot watch road traffic, because she sees with a delay and can miss things.
