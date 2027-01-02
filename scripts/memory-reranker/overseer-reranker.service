@@ -1,0 +1,17 @@
+[Unit]
+Description=Private Hindsight reranker
+StartLimitIntervalSec=0
+
+[Service]
+WorkingDirectory=%h/.local/share/overseer-reranker
+ExecStart=%h/.local/share/overseer-reranker/venv/bin/python -IB reranker.py model
+Environment=HF_HUB_OFFLINE=1 TOKENIZERS_PARALLELISM=false
+Restart=on-failure
+RestartSec=5
+Nice=15
+CPUWeight=10
+IOWeight=10
+OOMScoreAdjust=500
+
+[Install]
+WantedBy=default.target
