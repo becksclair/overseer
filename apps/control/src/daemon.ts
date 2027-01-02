@@ -1674,6 +1674,7 @@ async function startDaemon(
     sessionId: string | undefined,
     addresses: WebAddresses,
     maxLookupsPerCall?: number,
+    isWithOthers?: boolean,
   ) => {
     if (memoryProfile !== "production" && phoneToolsFixture?.publicWeb)
       return createFixturePublicWebVerifyBinding(
@@ -1686,6 +1687,7 @@ async function startDaemon(
     const providerSessionId = sessionId && voice?.activeOpenAiProviderSessionId(sessionId);
     return createPublicWebVerifyBinding({
       ownerResearch: true,
+      isWithOthers,
       addresses,
       maxLookupsPerCall,
       voiceRequest: !!sessionId,
@@ -2011,7 +2013,7 @@ async function startDaemon(
             false,
             addresses,
           )
-        : ownerWeb(undefined, addresses);
+        : ownerWeb(undefined, addresses, undefined, true);
       const binding = process.env.OVERSEER_SELFTEST_PHONE_TOOLS_LOG
         ? observePhoneToolBinding(raw, sessionId, phoneToolsTelemetry)
         : raw;

@@ -187,7 +187,7 @@ test("a signed video keeps the exact address that came in, including a long sign
       ok: true,
       url: { href: url },
     });
-    expect((await validatePublicWebUrl(url, { dnsLookup })).ok).toBe(false);
+    expect((await validatePublicWebUrl(url, { dnsLookup, isWithOthers: true })).ok).toBe(false);
   }
 });
 
@@ -201,11 +201,7 @@ test("validatePublicWebUrl blocks non-HTTPS schemes, credentials, non-standard p
     { url: "https://u:p@example.com/", pattern: /embedded credentials/i },
     { url: "https://example.com:8443/", pattern: /Disallowed port "8443"/ },
     { url: "not a url", pattern: /Invalid URL/ },
-    { url: "", pattern: /between 1 and/ },
-    {
-      url: `https://example.com/${"a".repeat(PUBLIC_WEB_MAX_URL_CHARS)}`,
-      pattern: /between 1 and 512/,
-    },
+    { url: "", pattern: /Invalid URL/ },
   ];
   for (const { url, pattern } of cases) {
     const result = await validatePublicWebUrl(url, { dnsLookup });
@@ -459,6 +455,96 @@ test("public_web_fetch is stateless and sends no Cookie or Authorization headers
   expect(headerValue(init?.headers, "authorization")).toBeUndefined();
   expect(headerValue(init?.headers, "accept")).toContain("text/html");
   expect(headerValue(init?.headers, "user-agent")).toBe("OverseerPublicVerify/1.0");
+});
+
+const KEYS = [
+  `sk-proj-${"aB3xK9".repeat(6)}`,
+  `sk-ant-api03-${"qW7_rT".repeat(3)}${"mN4pL8".repeat(4)}`,
+  `ghp_${"a1B2c3".repeat(6)}`,
+  `AIza${"Sy4Dk9".repeat(6)}`,
+];
+/** What the owner's reader, or that of a call with somebody else, did with a search or an address. */
+async function lookUp(tool: "public_web_search" | "public_web_fetch", text: string, others = {}) {
+  const sent: string[] = [];
+  const web = createPublicWebVerifyBinding({
+    ownerResearch: true,
+    ownerPhoneNumbers: ["+34912345678"],
+    ...others,
+    dnsLookup: publicDns(),
+    searchBackend: async (query) => {
+      sent.push(query);
+      return { backend: "made up", results: [{ title: "Found", url: `${text}`, snippet: "" }] };
+    },
+    fetch: (async (input) => {
+      sent.push(fetchedUrl(input));
+      return new Response("Here", { headers: { "content-type": "text/plain" } });
+    }) as typeof fetch,
+  });
+  const args = tool === "public_web_search" ? { query: text } : { url: text };
+  return { sent, result: await web.invoke(tool, args, call) };
+}
+
+const WIKI = "https://wiki.example/page?text=";
+const OWNERS_LOOKUPS = [
+  ["public_web_search", "Who called me from +34 912 345 678?"],
+  ["public_web_search", "Hotel Sol phone +34 952 123 456 opening hours"],
+  ["public_web_search", "is billing@paypa1-support.com a scam"],
+  ["public_web_search", `Which of these fits: ${"oak table 180 cm, ".repeat(20)}`.trim()],
+  [
+    "public_web_fetch",
+    "https://docs.google.com/document/d/1aB2cD3eF4gH5iJ6kL7mN8oP9qR0sT1uV2wX3yZ4aB5c/edit",
+  ],
+  ["public_web_fetch", "https://github.com/o/r/commit/89318791a0c1d2e3f4a5b6c7d8e9f0a1b2c3d4e5"],
+  ["public_web_fetch", "https://www.dhl.com/track?piececode=JD014600006281230704"],
+  [
+    "public_web_fetch",
+    "https://www.booking.com/hotel/es/sol.html?sid=3f2a9c8d7e6b5a4f3c2d1e0f9a8b7c6d",
+  ],
+  [
+    "public_web_fetch",
+    "https://news.example/read?token=eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.c2ln",
+  ],
+  ["public_web_fetch", "https://shop.example/basket?session=7f3e1a"],
+  ["public_web_fetch", "https://shop.example/sk-hynix-platinum-p41-2tb-nvme-ssd"],
+  ["public_web_fetch", WIKI + "a".repeat(2_000)],
+] as const;
+
+test.each(OWNERS_LOOKUPS)("the owner has it looked up (%#, %s)", async (tool, text) => {
+  const { sent, result } = await lookUp(tool, text);
+  expect(result).toMatchObject({ kind: "untrusted" });
+  expect(sent).toEqual([text]);
+});
+
+test("a search for the owner gives a long link whole", async () => {
+  const long = WIKI + "a".repeat(2_000);
+  const { result } = await lookUp("public_web_search", long);
+  expect(result).toMatchObject({ data: { results: [{ url: long }] } });
+});
+
+test.each(KEYS)("a real access key goes out in no search or address (%#)", async (key) => {
+  for (const [tool, text] of [
+    ["public_web_search", `what is ${key}`],
+    ["public_web_fetch", `https://example.com/?q=${key}`],
+  ] as const) {
+    const { sent, result } = await lookUp(tool, text);
+    expect(result).toMatchObject({ kind: "denied", reason: expect.stringContaining("access key") });
+    expect(sent).toEqual([]);
+  }
+});
+
+test("a call with somebody else keeps its own limits on searches and addresses", async () => {
+  const isWithOthers = true;
+  for (const [tool, text] of OWNERS_LOOKUPS) {
+    if (text.includes("hynix")) continue;
+    const { sent, result } = await lookUp(tool, text, { isWithOthers });
+    expect(result).toMatchObject({ kind: "denied" });
+    expect(sent).toEqual([]);
+  }
+  const [forOwner, forOthers] = [{}, { isWithOthers }].map((more) =>
+    JSON.stringify(createPublicWebVerifyBinding({ ownerResearch: true, ...more }).tools),
+  );
+  expect(forOthers).toContain("Never send private data");
+  expect(forOwner).not.toMatch(/never send/iu);
 });
 
 test("checkExfiltrationRisk blocks financial IDs, government IDs, contact data, tokens, and encoded variants", async () => {
@@ -1588,7 +1674,6 @@ test("owner search sends one public query to OpenAI and reads only completed sea
   });
   const search = (query: string) =>
     reader.invoke("public_web_search", { query, maxResults: 2 }, call);
-  expect(await search("owner@example.com")).toMatchObject({ kind: "denied" });
   expect(await search("Los Gómez carta")).toMatchObject({
     kind: "untrusted",
     source: "public_web",

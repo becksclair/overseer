@@ -96,6 +96,8 @@ export type PublicWebVerifyOptions = {
   /** Direct owner requests can follow links, page through text and read PDF menus. */
   ownerResearch?: boolean;
   voiceRequest?: boolean;
+  /** For a call with somebody else, which limits what may go into a search or an address. */
+  isWithOthers?: boolean;
   /** Injectable HTTP fetch for deterministic tests (defaults to pinned-IP stateless transport). */
   fetch?: typeof globalThis.fetch;
   /** Injectable DNS resolver for deterministic SSRF/rebinding tests. */
@@ -108,7 +110,7 @@ export type PublicWebVerifyOptions = {
   /** Optional custom search backend override. */
   searchBackend?: PublicWebSearchBackend;
   /**
-   * Optional enrolled owner phone numbers to block from leaving in queries/URLs.
+   * Optional enrolled owner phone numbers to block from leaving in queries/URLs on calls with others.
    *
    * Security note: intentionally does NOT accept a `PassphraseVerifier` or test queries/URLs
    * against the owner's spoken passphrase. In `external_public`, the encrypted passphrase is never
@@ -142,7 +144,12 @@ const publicWebFetchInputSchema = z.strictObject({
   url: z.string().trim().min(1).max(PUBLIC_WEB_MAX_URL_CHARS),
 });
 
-const ownerFetchSchema = publicWebFetchInputSchema.extend({
+/** For the owner an address can be as long as it is. Links in mails and maps often are. */
+const ownerSearchSchema = publicWebSearchInputSchema.extend({
+  query: z.string().trim().min(1),
+});
+const ownerFetchSchema = z.strictObject({
+  url: z.string().trim().min(1),
   offset: z
     .number()
     .int()
@@ -431,6 +438,12 @@ const EMAIL_ADDRESS = /[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/iu;
 const INTERNATIONAL_PHONE = /(?<!\d)\+[1-9](?:[\s().-]?\d){6,14}(?!\d)/u;
 const SECRET_TOKEN_SHAPE =
   /\b(?:op:\/\/[^\s]+|Bearer\s+[\w.~+/=-]{8,}|Basic\s+[A-Za-z0-9+/]{16,}={0,2}|eyJ[\w-]{8,}\.[\w-]{8,}|(?:sk|fw|ek|rk|pk)[-_][\w-]{16,}|gh[opsur]_[A-Za-z0-9]{16,}|github_pat_\w{16,}|(?:AKIA|ASIA)[A-Z0-9]{16}|AIza[\w-]{30,}|xox[abeoprs]-[\w-]{10,}|ops_[A-Za-z0-9+/=_-]{20,}|-----BEGIN [A-Z ]*PRIVATE KEY-----)/iu;
+/**
+ * A real key, by how its issuer begins it. The unbroken run behind that is what a key has and a name does
+ * not, such as `sk-hynix-platinum-p41-2tb`.
+ */
+const ACCESS_KEY =
+  /(?<![\w-])(?:(?:sk[-_]|ek_|rk_|fw_)[\w-]*?(?=[A-Za-z]*\d)[A-Za-z0-9]{16}|gh[opsur]_[A-Za-z0-9]{16}|github_pat_\w{16}|glpat-[\w-]{16}|ops_eyJ|AIza[\w-]{30}|xox[abeoprs]-[\w-]{10})|-----BEGIN [A-Z ]*PRIVATE KEY-----/u;
 const SENSITIVE_QUERY_PARAM =
   /[?&#](?:[\w-]*(?:token|secret|password|passwd|passphrase|api[_-]?key|auth|credential|cookie|session|iban|dni|nie|ssn|card)[\w-]*)=/iu;
 // Unbroken base64/hex-style payload runs (avoids false positives on natural hyphenated English slugs).
@@ -519,7 +532,8 @@ function hasSuspiciousUrlEncodedPayload(trimmedUrl: string): boolean {
 }
 
 /**
- * Checks a search query or URL for structural PII and secret material to prevent blind
+ * For calls with other people. Checks a search query or URL for structural PII and secret material
+ * to prevent blind
  * exfiltration (IBANs, cards, DNI/NIE/SSN, emails, phone numbers, API tokens, `op://`,
  * sensitive query params, encoded data blobs, malformed/nested percent-encoding).
  *
@@ -597,9 +611,28 @@ export async function checkExfiltrationRisk(
   return { safe: true };
 }
 
+/**
+ * Why this may not go out in a search or an address, if so. For the owner only a real access key is
+ * kept back. What they look up is theirs to send, as if they typed it themselves.
+ */
+async function keptBack(
+  input: string,
+  mode: "query" | "url",
+  { isWithOthers, ownerPhoneNumbers }: Pick<UrlCheckOptions, "isWithOthers" | "ownerPhoneNumbers">,
+): Promise<string | undefined> {
+  if (!isWithOthers)
+    return ACCESS_KEY.test(decodeValidPercentEscapes(input).decoded)
+      ? "Blocked: this contains an access key."
+      : undefined;
+  const checked = await checkExfiltrationRisk(input, { mode, ownerPhoneNumbers });
+  return checked.safe ? undefined : checked.reason;
+}
+
 type UrlCheckOptions = {
   dnsLookup?: PublicWebDnsLookup;
   allowHttpForTests?: boolean;
+  /** A call with somebody else, whose limits are stricter than the owner's own. */
+  isWithOthers?: boolean;
   ownerPhoneNumbers?: readonly string[];
   purpose?: "video";
 };
@@ -610,12 +643,6 @@ async function checkUrlOffline(
   options: UrlCheckOptions,
 ): Promise<{ ok: true; url: URL } | { ok: false; reason: string }> {
   const trimmed = rawUrl.trim();
-  if (!trimmed || (options.purpose !== "video" && trimmed.length > PUBLIC_WEB_MAX_URL_CHARS)) {
-    return {
-      ok: false,
-      reason: `URL must be between 1 and ${PUBLIC_WEB_MAX_URL_CHARS} characters.`,
-    };
-  }
 
   let url: URL;
   try {
@@ -649,13 +676,8 @@ async function checkUrlOffline(
   }
 
   // Media hosts routinely sign the path and query, including long token values.
-  if (options.purpose !== "video") {
-    const exfil = await checkExfiltrationRisk(trimmed, {
-      mode: "url",
-      ownerPhoneNumbers: options.ownerPhoneNumbers,
-    });
-    if (!exfil.safe) return { ok: false, reason: exfil.reason };
-  }
+  const reason = options.purpose !== "video" && (await keptBack(trimmed, "url", options));
+  if (reason) return { ok: false, reason };
 
   // Strip fragment after exfiltration inspection so fragments never leave the host.
   url.hash = "";
@@ -1148,7 +1170,7 @@ export function extractPlainTextFromHtml(
       } else {
         destination = undefined;
         const href = parseTagAttributes(html.slice(lt + 1, gt)).href?.trim();
-        if (href && !href.startsWith("#") && href.length <= PUBLIC_WEB_MAX_URL_CHARS) {
+        if (href && !href.startsWith("#")) {
           try {
             const url = new URL(decodeHtmlEntities(href), baseUrl);
             url.hash = "";
@@ -1157,7 +1179,6 @@ export function extractPlainTextFromHtml(
               !url.username &&
               !url.password &&
               !url.port &&
-              url.href.length <= PUBLIC_WEB_MAX_URL_CHARS &&
               !isBlockedHostname(url.hostname)
             ) {
               destination = url.href;
@@ -1693,7 +1714,6 @@ function publicSourceUrl(raw: string) {
     url.username ||
     url.password ||
     url.port ||
-    url.href.length > PUBLIC_WEB_MAX_URL_CHARS ||
     isBlockedHostname(url.hostname)
   )
     return;
@@ -1832,12 +1852,16 @@ export function createPublicWebVerifyBinding(
   const timeoutMs = options.timeoutMs ?? PUBLIC_WEB_DEFAULT_TIMEOUT_MS;
   const maxRedirects = options.maxRedirects ?? PUBLIC_WEB_MAX_REDIRECTS;
   const owner = options.ownerResearch === true;
+  const isWithOthers = !owner || options.isWithOthers === true;
+  const whole = (url: string) =>
+    isWithOthers ? truncateUtf8(url, PUBLIC_WEB_MAX_URL_CHARS).text : url;
   const maxResponseBytes =
     options.maxResponseBytes ?? (owner ? 4 * 1024 * 1024 : PUBLIC_WEB_MAX_RESPONSE_BYTES);
   const voiceAnswer =
     owner && options.voiceRequest
       ? " Live call. Give just the requested fact or a single recommendation with a reason. Keep any essential qualification brief."
       : "";
+  const searchSchema = isWithOthers ? publicWebSearchInputSchema : ownerSearchSchema;
   const fetchSchema = owner ? ownerFetchSchema : publicWebFetchInputSchema;
   type WebPage = {
     text: string;
@@ -1854,6 +1878,7 @@ export function createPublicWebVerifyBinding(
   const urlChecks: UrlCheckOptions = {
     dnsLookup,
     allowHttpForTests: options.allowHttpForTests === true,
+    isWithOthers,
     ownerPhoneNumbers: options.ownerPhoneNumbers,
   };
 
@@ -2077,6 +2102,7 @@ export function createPublicWebVerifyBinding(
     const checked = await validatePublicWebUrl(searchUrl.toString(), {
       dnsLookup,
       allowHttpForTests: false,
+      isWithOthers,
       ownerPhoneNumbers: options.ownerPhoneNumbers,
     });
     if (!checked.ok) return { denied: checked.reason };
@@ -2149,7 +2175,7 @@ export function createPublicWebVerifyBinding(
         }
         results.push({
           title: truncateUtf8(item.title.trim(), 200).text,
-          url: truncateUtf8(item.url.trim(), PUBLIC_WEB_MAX_URL_CHARS).text,
+          url: whole(item.url.trim()),
           snippet:
             typeof item.description === "string"
               ? truncateUtf8(
@@ -2189,17 +2215,19 @@ export function createPublicWebVerifyBinding(
       {
         name: PUBLIC_WEB_SEARCH_TOOL_NAME,
         description: owner
-          ? "Search the public web for current facts. Reuse relevant results already in this conversation for follow-ups unless a refresh is needed. Use the latest corrected public name and locality. For a common business name with no locality in context, ask which town before searching. Start with ONE focused query, then open the official source with public_web_fetch. Search again only for missing information. On a service outage, report the failure and ask for a direct link. Never send private context, personal data or secrets." +
+          ? "Search the public web for current facts. Reuse relevant results already in this conversation for follow-ups unless a refresh is needed. Use the latest corrected public name and locality. For a common business name with no locality in context, ask which town before searching. Start with ONE focused query, then open the official source with public_web_fetch. Search again only for missing information. On a service outage, report the failure and ask for a direct link." +
+            (isWithOthers ? " Never send private context, personal data or secrets." : "") +
             voiceAnswer
           : "Run a stateless, unprivileged public web search to verify public business info (opening hours, addresses, specs). Never pass personal data, phone numbers, emails, IDs, or passphrases.",
-        inputSchema: publicWebSearchInputSchema,
+        inputSchema: searchSchema,
         ...(owner && { publicSubjectField: "query" }),
         validateRawArguments: true as const,
       },
       {
         name: PUBLIC_WEB_FETCH_TOOL_NAME,
         description: owner
-          ? "Read a public HTTPS page or text PDF. For a menu request, follow the official menu link through any overview to the actual dish and price list. Use url with nextOffset as offset for more. Reuse a page you already read. Match the branch, item and price, preserving units and conditions. Omit rankings. Never guess ingredients or prices from an image or missing text. If unavailable, explain briefly and ask for a link or photo. Once this request has read something private of the owner's, such as mail, messages, notes, the calendar, files or memories, an address that you put together or add to is not opened. Use one from a search, an opened page, what you read or the owner's words, exactly as it stands there. After only their calendar, notes, reminders or memories you may add to the end of a page that a search led to or that they named, such as the date and time on a booking page. Searching for the address itself does not help. Never send private data." +
+          ? "Read a public HTTPS page or text PDF. For a menu request, follow the official menu link through any overview to the actual dish and price list. Use url with nextOffset as offset for more. Reuse a page you already read. Match the branch, item and price, preserving units and conditions. Omit rankings. Never guess ingredients or prices from an image or missing text. If unavailable, explain briefly and ask for a link or photo. Once this request has read something private of the owner's, such as mail, messages, notes, the calendar, files or memories, an address that you put together or add to is not opened. Use one from a search, an opened page, what you read or the owner's words, exactly as it stands there. After only their calendar, notes, reminders or memories you may add to the end of a page that a search led to or that they named, such as the date and time on a booking page. Searching for the address itself does not help." +
+            (isWithOthers ? " Never send private data." : "") +
             voiceAnswer
           : "Fetch a public HTTPS webpage with zero cookies or authentication and return bounded plain text to verify public facts mid-call. Private networks, local hosts, and personal data in URLs are blocked.",
         inputSchema: fetchSchema,
@@ -2252,18 +2280,13 @@ export function createPublicWebVerifyBinding(
       if (voiceSearch) searching = true;
       try {
         if (name === PUBLIC_WEB_SEARCH_TOOL_NAME) {
-          const parsed = publicWebSearchInputSchema.safeParse(rawArgs);
+          const parsed = searchSchema.safeParse(rawArgs);
           if (!parsed.success) {
             return { kind: "denied", reason: "Invalid public_web_search arguments." };
           }
           const { query, maxResults = PUBLIC_WEB_MAX_SEARCH_RESULTS } = parsed.data;
-          const exfil = await checkExfiltrationRisk(query, {
-            mode: "query",
-            ownerPhoneNumbers: options.ownerPhoneNumbers,
-          });
-          if (!exfil.safe) {
-            return { kind: "denied", reason: exfil.reason };
-          }
+          const reason = await keptBack(query, "query", urlChecks);
+          if (reason) return { kind: "denied", reason };
           addresses.searched(query);
 
           if (options.searchBackend) {
@@ -2278,7 +2301,7 @@ export function createPublicWebVerifyBinding(
                   backend: out.backend,
                   results: out.results.slice(0, maxResults).map((item) => ({
                     title: truncateUtf8(item.title, 200).text,
-                    url: truncateUtf8(item.url, PUBLIC_WEB_MAX_URL_CHARS).text,
+                    url: whole(item.url),
                     snippet: truncateUtf8(item.snippet, 400).text,
                   })),
                 },
