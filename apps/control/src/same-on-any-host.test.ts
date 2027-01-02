@@ -391,7 +391,12 @@ const ARGUMENTS: Record<string, Arguments> = {
   find_procedures: { task: "Look into it" },
   read_procedure: { name: "look-into-it" },
   change_procedure: { name: "look-into-it", action: "forget" },
-  save_procedure: { name: "look-into-it", description: "Look into it.", procedure: "Look." },
+  save_procedure: {
+    name: "look-into-it",
+    title: "looking into it",
+    description: "Look into it.",
+    procedure: "Look.",
+  },
   op_resolve_secret: { reference: "op://Vault/item/field" },
   search_pointers: { query: "Book" },
   peek_context: { pointerId: "none" },
@@ -469,7 +474,7 @@ const NOTHING_TO_FIND: Record<string, string> = {
   // No other phone is paired, and no phone line is set up.
   send_walking_directions_to_phone: "unavailable",
   place_outbound_phone_errand: "unavailable",
-  read_procedure: "refused: Find it with find_procedures first",
+  read_procedure: "unavailable",
   peek_context: "refused: Context pointer not found or inaccessible in this session.",
   change_request: "refused: Nothing was done. There is no such request",
   stop_request: "refused: Nothing was done. There is no such request",
