@@ -17,6 +17,7 @@ import { objectiveBrowser } from "./objective-browser.ts";
 import { ObjectiveTool } from "./objective-tool.ts";
 import { objectiveLookups } from "./objective-lookups.ts";
 import { allowPurchase } from "./objective-purchase.ts";
+import type { SavedLogins } from "./saved-logins.ts";
 
 const url = "https://stage.example/show";
 const terms = {
@@ -59,12 +60,17 @@ function fixture(
   const purchases = ledger.objectives.purchases;
   const actions: string[] = [];
   const targets: unknown[] = [];
+  const fills: unknown[] = [];
   const tabs: Record<string, unknown>[] = [];
   const bridge: Browse & {
     page: string;
     onClick: () => unknown;
     connected: boolean;
     loseAnswer: boolean;
+    onFill: (args: Record<string, unknown>) => void;
+    /** What the page's own fields take. Any other is plain text, such as a search. */
+    fields: Record<string, "password" | "code">;
+    logins: SavedLogins | undefined;
     navigating?: number;
     whenReady: () => void;
   } = {
@@ -72,6 +78,9 @@ function fixture(
     onClick: () => {},
     connected: true,
     loseAnswer: false,
+    onFill: () => {},
+    fields: { a4: "password", a5: "code" },
+    logins: undefined,
     whenReady: () => {},
     async session<T>(
       _signal: AbortSignal,
@@ -80,6 +89,14 @@ function fixture(
       return work(async (name, args) => {
         actions.push(name);
         if (name === "click" || name === "snapshot" || name === "select") targets.push(args.tab);
+        if (name === "eval") {
+          const wanted = String(args.expression).includes("type=password") ? "password" : "code";
+          return { value: bridge.fields[String(args.ref)] === wanted };
+        }
+        if (name === "fill") {
+          fills.push(args);
+          bridge.onFill(args);
+        }
         if (name === "status") {
           bridge.whenReady();
           return {
@@ -120,6 +137,7 @@ function fixture(
           : { ok: false, reason: "Invalid address" },
       undefined,
       ledger.objectives.bookings,
+      () => bridge.logins,
     );
   const run = (objective: Objective) => {
     const binding = chooseObjectiveTools([offer(objective)], objective);
@@ -156,6 +174,7 @@ function fixture(
     bridge,
     actions,
     targets,
+    fills,
     tabs,
     purchases,
     offer,
@@ -337,6 +356,84 @@ test("a pause while Browse connects wins over an already admitted click", async 
   };
   expect(await invoke(PURCHASE_CARD_TOOL, buy)).toMatchObject({ kind: "denied" });
   expect(actions).not.toContain("click");
+});
+
+const values = {
+  username: "invented@stage.test",
+  password: "Invented-Pw-7731",
+  one_time_code: "",
+};
+const logins: SavedLogins = {
+  list: async () => [
+    { id: "stage", title: "Stage", vault: "Home", websites: [{ url: "https://stage.example" }] },
+    { id: "bank", title: "Bank", vault: "Home", websites: [{ url: "https://bank.test" }] },
+  ],
+  read: async (_login, field) => values[field] || undefined,
+};
+
+test("signs in to read the order that the owner wants watched, without a permission to buy", async () => {
+  const { bridge, initial, run, fills, tabs, actions } = fixture("Watch my order at Stage.");
+  const user = { ref: "a3", login: "username", submit: false, named: true };
+  const password = { ref: "a4", login: "password", submit: true, named: true };
+  expect(await run(initial)("sign_in", user)).toMatchObject({ kind: "denied" });
+  bridge.logins = logins;
+  bridge.onFill = ({ value }) => (bridge.page = `Your order is on its way. ${String(value)}`);
+  const invoke = run(initial);
+
+  expect(await invoke("sign_in", user)).toMatchObject({ kind: "denied" });
+  await invoke("browser_page", { tab: "account", url });
+  expect(tabs).toMatchObject([{ readOnly: false, keepOpen: true }]);
+  expect(await invoke("sign_in", { ...user, named: false })).toMatchObject({ kind: "denied" });
+  expect(await invoke("sign_in", { ...user, savedLogin: "bank" })).toMatchObject({
+    kind: "denied",
+  });
+  expect(fills).toEqual([]);
+
+  expect(await invoke("sign_in", user)).toMatchObject({ kind: "untrusted" });
+  expect(actions).not.toContain("press");
+  const signedIn = JSON.stringify(await invoke("sign_in", password));
+  expect(signedIn).toContain("Your order is on its way.");
+  expect(signedIn).not.toContain(values.password);
+  expect(fills).toMatchObject([{ value: values.username }, { value: values.password }]);
+  expect(actions.filter((name) => name === "press")).toHaveLength(1);
+
+  // Buying keeps its rules.
+  expect(actions).not.toContain("click");
+  expect(await invoke(PURCHASE_CARD_TOOL, buy)).toMatchObject({ kind: "denied" });
+  expect(await invoke("prepare_purchase", { ref: "a5" })).toMatchObject({ kind: "denied" });
+  expect(await invoke("browser_page", { tab: "checkout", url })).toMatchObject({ kind: "denied" });
+});
+
+test("signs in to the shop with the saved login and never reads the password back", async () => {
+  const { bridge, allow, run, fills, tabs } = fixture();
+  bridge.logins = logins;
+  // A page that shows the password shows it to nobody here.
+  bridge.onFill = ({ value }) => (bridge.page = `textbox "Password": ${String(value)}`);
+  const invoke = run(await allow());
+  await invoke("browser_page", { tab: "checkout", url });
+
+  const name = await invoke("prepare_purchase", { ref: "a3", login: "username" });
+  expect(JSON.stringify(name)).toContain(values.username);
+  const password = await invoke("prepare_purchase", { ref: "a4", login: "password" });
+  expect(fills).toMatchObject([{ value: values.username }, { value: values.password }]);
+  expect(JSON.stringify(password)).not.toContain(values.password);
+  expect(JSON.stringify(await invoke("browser_page", { tab: "checkout" }))).not.toContain(
+    values.password,
+  );
+
+  expect(await invoke("prepare_purchase", { ref: "a5", login: "one_time_code" })).toMatchObject({
+    kind: "denied",
+    reason: '"Stage" has no one-time code saved.',
+  });
+  expect(
+    await invoke("prepare_purchase", { ref: "a4", login: "password", savedLogin: "bank" }),
+  ).toMatchObject({ kind: "denied", logins: [{ id: "stage" }] });
+  tabs[0]!.url = "https://stage-example.test/show";
+  await invoke("browser_page", { tab: "checkout" });
+  expect(await invoke("prepare_purchase", { ref: "a4", login: "password" })).toMatchObject({
+    kind: "denied",
+  });
+  expect(fills).toHaveLength(2);
 });
 
 test("the owner can help and the next wake continues in the same checkout tab", async () => {
@@ -1728,4 +1825,32 @@ test("a chat stop leaves the unverified paid table and payment to one goal repor
       reservationNotice: expect.stringContaining("without repeating"),
     },
   });
+});
+
+test("a saved password goes only into a password field, and a code only where one fits", async () => {
+  const { bridge, initial, allow, run, fills } = fixture();
+  bridge.logins = {
+    ...logins,
+    read: async (_login, field) => (field === "one_time_code" ? "481516" : values[field]),
+  };
+  const search = "a9";
+  const inCheckout = run(await allow());
+  await inCheckout("browser_page", { tab: "checkout", url });
+  const reading = run(initial);
+  await reading("browser_page", { tab: "account", url });
+
+  for (const login of ["password", "one_time_code"])
+    for (const ref of [search, login === "password" ? "a5" : "a4"]) {
+      expect(await inCheckout("prepare_purchase", { ref, login })).toMatchObject({
+        kind: "denied",
+      });
+      expect(await reading("sign_in", { ref, login, submit: true, named: true })).toMatchObject({
+        kind: "denied",
+      });
+    }
+  expect(fills).toEqual([]);
+
+  await inCheckout("prepare_purchase", { ref: "a4", login: "password" });
+  await inCheckout("prepare_purchase", { ref: "a5", login: "one_time_code" });
+  expect(fills).toMatchObject([{ value: values.password }, { value: "481516" }]);
 });

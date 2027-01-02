@@ -143,6 +143,7 @@ const SITES: { what: string; pattern: RegExp; within?: RegExp; sites: Site[] }[]
     sites: [
       site("phone-errand-store", 3, ["store", "kept"], "the method, and the health of a device"),
       site("job-items", 5, "kept", "unread, as the callers ask"),
+      site("memory-checks", 1, "kept", "the verdict is saved unread and announced as a job result"),
       site(
         "job-alerts",
         7,
@@ -212,9 +213,9 @@ const SITES: { what: string; pattern: RegExp; within?: RegExp; sites: Site[] }[]
       ),
       site(
         "runtime",
-        2,
+        3,
         ["over", "kept"],
-        "opening hours that `OwnPosts` posted or that are in the inbox instead; another `settle`, of " +
+        "late explorer facts leave the queue when considered or superseded, and opening hours that `OwnPosts` posted or that are in the inbox instead; another `settle`, of " +
           "how much effort a task takes",
       ),
       site("live-context-briefing", 1, "kept", "another `settle`, of a source that loads"),

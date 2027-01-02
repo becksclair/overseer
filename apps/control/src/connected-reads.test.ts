@@ -77,6 +77,20 @@ test("an unmarked tool can be found and delegated, but never invoked as a direct
   expect(called).toBe(false);
 });
 
+test("a name that does not exist is answered with the ones that do", async () => {
+  const read = fixture(() => ({}));
+  expect(await read({ ...request, tool: "find_books" })).toMatchObject({
+    kind: "unavailable",
+    reason: expect.stringMatching(/no tool "find_books".*: find\.$/),
+  });
+  expect(await read({ ...request, tool: "lend" })).toMatchObject({
+    reason: expect.stringMatching(/takes a plugin worker.*: find\.$/),
+  });
+  expect(await read({ ...request, server: "other" })).toMatchObject({
+    reason: expect.stringContaining(`It has: ${id.server}.`),
+  });
+});
+
 test("the list names what the app can change, which a direct read cannot do", async () => {
   let called = false;
   const read = fixture(() => {

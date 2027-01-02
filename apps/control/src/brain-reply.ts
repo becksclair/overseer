@@ -10,7 +10,7 @@ export type OneShotBrain = {
     childId: string,
     model: OperatorModelSelection,
     systemPrompt: string,
-    options?: { admit?: () => boolean },
+    options?: { admit?: () => boolean; onTextDelta?: (delta: string) => void },
   ): Promise<OperatorContract>;
   discard(operator: OperatorContract): Promise<void>;
 };
@@ -25,6 +25,7 @@ export async function brainReply(input: {
   signal: AbortSignal;
   /** Asked right before the prompt goes out. */
   mayAsk?: () => boolean;
+  onTextDelta?: (delta: string) => void;
   usageCall?: OperatorDispatchContext["usageCall"];
 }): Promise<string | undefined> {
   const { brain, childId, signal } = input;
@@ -32,6 +33,7 @@ export async function brainReply(input: {
   try {
     operator = await brain.createEphemeral(childId, input.model, input.systemPrompt, {
       admit: () => !signal.aborted,
+      onTextDelta: input.onTextDelta,
     });
     const events = await operator.events(signal);
     if (input.mayAsk?.() === false) return undefined;
