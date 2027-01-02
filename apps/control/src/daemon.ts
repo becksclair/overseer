@@ -2,7 +2,6 @@ import { PictureSettingsStore } from "./picture-settings.ts";
 import { whatsappServer, startWhatsAppSubscriptions } from "./whatsapp-awareness.ts";
 import { PhoneRecordings } from "./phone-recordings.ts";
 import { WhatsAppAudioReader } from "./whatsapp-audio.ts";
-import { readdirSync } from "node:fs";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { parseEnv } from "node:util";
 import { homedir } from "node:os";
@@ -666,18 +665,8 @@ async function startDaemon(
     signal: shutdown.signal,
     onError: (message) => console.error("Learning configuration", message),
   });
-  const listLearnedProcedures = (): readonly string[] => {
-    if (!daemonLearning.enabled) return [];
-    try {
-      return readdirSync(daemonLearning.library.skillsDirectory, { withFileTypes: true })
-        .filter((entry) => entry.isDirectory() && !entry.name.startsWith("."))
-        .map((entry) => entry.name)
-        .toSorted()
-        .slice(0, 12);
-    } catch {
-      return [];
-    }
-  };
+  const listLearnedProcedures = (): readonly string[] =>
+    daemonLearning.procedureDiscovery?.list().map(({ name }) => name) ?? [];
   const deferredTools = new DeferredToolRegistry();
   let nodeRepl: Record<OperatorLane, NodeReplWorkerPool> | undefined;
   const workGraph = new WorkGraphProjector({
@@ -926,6 +915,7 @@ async function startDaemon(
         (id) => allowPointerIndex?.(id) === true,
       ),
     (threadId) => isThreadAtRest?.(threadId) === true,
+    daemonLearning.procedureDiscovery?.inView,
   );
   // Any subagent left running from a prior crashed/restarted daemon is marked interrupted;
   // idle/completed subagents survive restart and rehydrate lazily on send_input.
@@ -1027,6 +1017,7 @@ async function startDaemon(
   const brainSubagents = new BrainSubagentCoordinator({
     ...(helperRepl.available && { nodeRepl: helperRepl }),
     brain: brain.manager,
+    ...(daemonLearning.enabled && { procedures: daemonLearning.procedureDiscovery }),
     ...(!phoneToolsFixture && { placeSearch: configuredPlaceSearch() }),
     store: ledger.subagents,
     stateStore: ledger.plugins,
