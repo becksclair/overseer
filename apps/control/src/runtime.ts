@@ -251,6 +251,7 @@ import {
 } from "./incoming-call-reports.ts";
 import { desktopTelemetry } from "./desktop-telemetry.ts";
 import { note } from "./diagnostic-note.ts";
+import { memoryRead } from "./memory-read.ts";
 import { withToolDiagnostics } from "./diagnostic-tools.ts";
 import type { SkyDesktop } from "./sky-desktop.ts";
 import { Explorers, type ExplorerRoute } from "./explorers.ts";
@@ -879,6 +880,7 @@ type ActiveTask = TaskDispatch & {
   retried?: boolean;
   /** A partial reply was sent back once already. */
   askedForRest?: boolean;
+  afterAnswer?: ReturnType<Explorers["start"]>["afterAnswer"];
   /** The question the operator is waiting on. */
   question?: {
     requestId: string;
@@ -2106,7 +2108,7 @@ const watchSources = ({ source }: Pick<WatchEventRecord, "source">) =>
   from(source === "connector" ? "connector" : "coding");
 
 /** What was found for a request, and where. Without sources, memory must not keep what uses it. */
-type LabelledText = { text: string; sources: Sources };
+type LabelledText = { text: string; sources: Sources; delivered?: () => void };
 
 /** T3 reads nothing but the words, so what is known of them follows them. */
 const forT3 = (text: string, ...notes: (string | false | undefined)[]) =>
@@ -8620,18 +8622,24 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     options.phoneCalendar?.(id, ledger.phoneLineSettings(), current);
   const operatorAvailabilitySnapshot = () => options.operators.availabilitySnapshot?.();
   /** What she can look up in work that nobody waits for. */
-  const unattendedReads = (sessionId: string, signal: AbortSignal, forOwner = false) =>
+  const unattendedReads = (
+    sessionId: string,
+    signal: AbortSignal,
+    forOwner = false,
+    commandId?: string,
+  ) =>
     ownerReads({ ...options, operatorAvailabilitySnapshot, watchRules, t3Watcher }, ledger, {
       sessionId,
       signal,
       forOwner,
+      commandId,
     });
   const explorers =
     options.explorers && options.backgroundChecksEnabled !== false
       ? new Explorers(
           ledger,
           options.explorers,
-          (id, signal) => unattendedReads(id, signal, true),
+          (id, signal, commandId) => unattendedReads(id, signal, true, commandId),
           (error) => options.onError?.(error),
         )
       : undefined;
@@ -9416,6 +9424,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
               sessionId: claimed.sessionId,
               lane: claimed.lane,
               words: wake?.text ?? claimed.instruction,
+              commandId: claimed.commandId,
               eventId: wake ? claimed.commandId : undefined,
               sources: background?.sources ?? [],
               current: () => !closing && !claimed.cancelledBy && ownerMayRead(),
@@ -9430,6 +9439,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             explored,
           )
         : undefined;
+    if (exploration?.afterAnswer && !wake && !delegated && ledger.isTyped(claimed.commandId))
+      claimed.afterAnswer = exploration.afterAnswer;
     if (!result && initialTrustTier !== "owner" && (lookup || foregroundTools?.lookup)) {
       result = {
         kind: "rejected",
@@ -15628,6 +15639,30 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     slot.endTask(task, settle);
     if (!settle) slot.settled();
     reviewRecovery(task);
+    if (!settle && task.replyText && !task.cancelledBy) {
+      void task
+        .afterAnswer?.(({ text, sources }, current) => {
+          let open = true;
+          ownPosts.offer({
+            id: "explorers:" + task.commandId,
+            sessionId: task.sessionId,
+            about: task.instruction,
+            status: "finished",
+            isRemark: true,
+            isAfterEvent: true,
+            outcome: text,
+            forCall: text,
+            sources,
+            endedAt: new Date().toISOString(),
+            heardBefore: task.replyText,
+            isUntold: () => open && current(),
+            settle: () => {
+              open = false;
+            },
+          });
+        })
+        .catch((error) => options.onError?.(error));
+    }
   }
 
   /** Whether the owner has written something since the last reply to this task, which waits for it. */
@@ -18654,7 +18689,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     call: CallIdentity,
     lane: QuietLane,
     current: () => boolean,
-    { text: brief, sources }: LabelledText,
+    { text: brief, sources, delivered: memoryDelivered }: LabelledText,
     kind: "transcript" | "lookup" | "explorers",
   ) => {
     if (!current()) return;
@@ -18707,7 +18742,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       // It read mail, calendars and the like, and the words of the call itself.
       restsOn: NOTHING,
       isCurrent: current,
-      onSent: noteOnceSent(connection, told, current, onSent),
+      onSent: noteOnceSent(connection, told, current, () => {
+        onSent?.();
+        memoryDelivered?.();
+      }),
     });
   };
 
@@ -18945,6 +18983,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     lane: QuietLane,
     ended: AbortSignal,
   ): Promise<void> => {
+    const finish = memoryRead(call.voiceSessionId, "mid-call");
     const query = said.join("\n").slice(-2_000);
     // She talks on meanwhile, so a slow answer is still worth having.
     const timeout = AbortSignal.timeout(READ_TIMEOUT_MS);
@@ -18965,6 +19004,18 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       });
       recalled.push(...remote);
     }
+    const memoryDelivered = finish(
+      !current() || ended.aborted || recallGrant() !== grant
+        ? "cancelled"
+        : timeout.aborted
+          ? "timeout"
+          : failed
+            ? "failed"
+            : recalled.length
+              ? "found"
+              : "empty",
+      recalled.length,
+    );
     if (!current()) return;
     const { ambient } = openAiConnections.get(call.voiceSessionId) ?? {};
     if (failed && ambient) pruneAmbient(ambient);
@@ -19015,7 +19066,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       voiceSessionId: call.voiceSessionId,
       providerSessionId: call.providerSessionId,
       brief,
-      onSent: noteOnceSent(connection, told, isComing, onSent),
+      onSent: noteOnceSent(connection, told, isComing, () => {
+        onSent?.();
+        memoryDelivered();
+      }),
       isCurrent: () => {
         if (!isComing()) return false;
         if (isClaimed && connection) connection.privateStartup = true;

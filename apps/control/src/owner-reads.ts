@@ -89,7 +89,7 @@ type Options = Pick<
   | "fetchLocalWeather"
 >;
 type Run =
-  | { sessionId: string; signal: AbortSignal; forOwner?: boolean }
+  | { sessionId: string; signal: AbortSignal; forOwner?: boolean; commandId?: string }
   /** A call with somebody else. The owner is not on the line, so it has none of their cards. */
   | { sessionId: string; isCurrent: () => boolean }
   | {
@@ -164,6 +164,7 @@ function independentReads(
   const memory = options.hindsight?.bind({
     scope,
     trigger: "read-only",
+    commandId: scope.dispatchId,
     isCurrent,
     claimRetain: () => false,
   });
@@ -242,7 +243,7 @@ export function ownerReads(options: Options, ledger: Ledger, run: Run): Operator
       : {
           sessionId,
           taskId: sessionId,
-          dispatchId: crypto.randomUUID(),
+          dispatchId: ("commandId" in run && run.commandId) || crypto.randomUUID(),
           ownerId: sessionId,
           connectionEpoch: 0,
           contextEpoch: 0,

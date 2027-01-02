@@ -15,6 +15,7 @@ import {
 } from "./personal-reference-tool.ts";
 import { NOW_FOLLOWUP_NOTE_PATH } from "./now-followup-tool.ts";
 import { AmbientSlots, type AmbientMessage } from "./ambient-context.ts";
+import { addDiagnosticSink, type DiagnosticFields } from "./diagnostic-note.ts";
 import type { HindsightBackgroundItem } from "./hindsight-capture.ts";
 import type { OwnerCardEntries, OwnerCardRefresh } from "./hindsight-collective.ts";
 import {
@@ -1587,4 +1588,47 @@ describe("what a read may change", () => {
     expect(reads).toBe(before);
     expect(sent.map(({ brief }) => brief).join("\n")).not.toContain("Pack 1");
   });
+});
+
+test("call memory reports a cache hit separately and delivery only at the first acknowledgement", async () => {
+  const events: { type: string; fields: DiagnosticFields }[] = [];
+  const stop = addDiagnosticSink({
+    protect() {},
+    record(type, fields) {
+      if (type.startsWith("memory.")) events.push({ type, fields });
+    },
+  });
+  try {
+    const builder = new LiveContextBriefingBuilder({
+      recallHindsight: async () => [{ text: "Ceramics at four" }],
+    });
+    const read = { sessionId: "mock", personaId: "marta", sources: ["recall" as const] };
+    const slots = new AmbientSlots({ locale: "es-ES", send() {} });
+    const first = await builder.prepareOwnerBriefing({ ...read, slots });
+    expect(events).toHaveLength(1);
+    expect(events[0]).toMatchObject({
+      type: "memory.read",
+      fields: {
+        session: "mock",
+        kind: "startup",
+        count: 1,
+        cache: false,
+        status: "found",
+        durationMs: expect.any(Number),
+      },
+    });
+    slots.started(first.included);
+    slots.started(first.included);
+    expect(events).toHaveLength(2);
+    expect(events[1]).toMatchObject({
+      type: "memory.delivered",
+      fields: { request: events[0]!.fields.request, delayMs: expect.any(Number) },
+    });
+    await builder.prepareOwnerBriefing(read);
+    expect(events[2]).toMatchObject({ type: "memory.read", fields: { cache: true } });
+    expect(events[2]!.fields.request).not.toBe(events[0]!.fields.request);
+    expect(JSON.stringify(events)).not.toContain("Ceramics");
+  } finally {
+    stop();
+  }
 });

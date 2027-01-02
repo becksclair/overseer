@@ -3,6 +3,7 @@ import type { SourceLabel } from "@overseer/protocol";
 import { z } from "zod";
 import { CollectiveMemory } from "./hindsight-collective.ts";
 import type { ImportOperation } from "./hindsight-imports.ts";
+import { includeExchange } from "./hindsight-exchange.ts";
 import { OlderCalls } from "./hindsight-older-calls.ts";
 import type { Ledger } from "./ledger.ts";
 import { HindsightSpeech, type OpenCall } from "./hindsight-live.ts";
@@ -17,7 +18,7 @@ import {
   type RetainOutcome,
 } from "./hindsight-receipts.ts";
 import { outdatedRules } from "./hindsight-rules.ts";
-import { withoutNumbers, withoutPasswordsAndKeys } from "./looked-up-passwords.ts";
+import { asRemembered } from "./looked-up-passwords.ts";
 import { isMemorable, type MemorableTurn, type Turn } from "./private-memory.ts";
 
 export type HindsightCaptureRow = { sequence: number; capture: Turn | null };
@@ -30,7 +31,7 @@ export type ReadHindsightCapture = (
 const recallTool = {
   name: "memory_recall",
   description:
-    "Search the owner's long-term memory: what they said in earlier conversations and what was found out for them, such as the people, shops and places in their life, how they deal with each, and what they prefer. When more is true, call again with the same query and the returned continuation. Each continuation works once. A partial result can remain incomplete even when more is false. `heard` marks what was said on a call and written down by speech recognition, so a name in it is spelled by its sound. What the owner said later, by `eventTime`, may correct it. `ownerSaidLater` means that something the owner said after one of these results is still to come, which may correct it. `derived` marks a summary that the memory service wrote. Its `eventTime` is when the newest of its sources was said. `sourceAuthor` names someone else who wrote a memory, or only part of its sources if it has `othersWrotePart`. `rulesRemoved` marks what was said around the time that this many standing rules were saved from it that no longer hold, as they were removed later. With `rulesChanged` they were changed later, and the current list has them as they stand now.",
+    "Search the owner's long-term memory: what they said in earlier conversations and what was found out for them, such as the people, shops and places in their life, how they deal with each, and what they prefer. The numbers in later point to dated entries (entry) from the next three exchanges. Check whether they correct the earlier claim. Distinct results come first, with repeated evidence and the current request available on later pages. When more is true, call again with the same query and the returned continuation. Each continuation works once. A partial result can remain incomplete even when more is false. `heard` marks what was said on a call and written down by speech recognition, so a name in it is spelled by its sound. What the owner said later, by `eventTime`, may correct it. `ownerSaidLater` means that something the owner said after one of these results is still to come, which may correct it. `derived` marks a summary that the memory service wrote. Its `eventTime` is when the newest of its sources was said. `sourceAuthor` names someone else who wrote a memory, or only part of its sources if it has `othersWrotePart`. `rulesRemoved` marks what was said around the time that this many standing rules were saved from it that no longer hold, as they were removed later. With `rulesChanged` they were changed later, and the current list has them as they stand now.",
   risk: "read-only",
   inputSchema: memoryRecallInput,
 } as const;
@@ -53,6 +54,7 @@ export const hindsightToolNames: readonly string[] = [recallTool.name, retainToo
 type Binding = {
   scope: HindsightScope;
   trigger: "user" | "read-only";
+  commandId?: string;
   /** Whether what the owner says goes to memory while capture is on. It can change during a request. */
   isCaptured?: () => boolean;
   isCurrent: () => boolean;
@@ -75,6 +77,9 @@ export type HindsightBackgroundItem = {
   /** Said on a call and written down by speech recognition. */
   heard?: true;
   /** As in `Claim`. */
+  entry?: number;
+  later?: number[];
+  linkedOnly?: true;
   rulesRemoved?: number;
   rulesChanged?: number;
   /** What it drew on outside. What it says of them is their claim. */
@@ -108,7 +113,10 @@ export class HindsightIntegration {
   olderCalls?: OlderCalls;
 
   enableOlderCalls(ledger: Ledger, busy: () => boolean) {
-    if (!(this.memory instanceof CollectiveMemory) || !ledger.conversation.id) return;
+    if (!(this.memory instanceof CollectiveMemory)) return;
+    this.memory.includeExchange = (anchors, commandId) =>
+      includeExchange(ledger, this.receipts, anchors, commandId);
+    if (!ledger.conversation.id) return;
     this.olderCalls = new OlderCalls(
       ledger,
       this.#speech,
@@ -248,11 +256,11 @@ export class HindsightIntegration {
     }
   }
 
-  bind({ scope, trigger, isCaptured, isCurrent, claimRetain }: Binding) {
+  bind({ scope, trigger, isCaptured, isCurrent, claimRetain, commandId }: Binding) {
     const source = { ...scope };
     const collective = this.memory instanceof CollectiveMemory;
     const explicitRetain = trigger === "user" && !collective;
-    const pages = new RecallPages(this.memory);
+    const pages = new RecallPages(this.memory, commandId);
     const savesByItself = () => isCaptured?.() === true && this.captureEnabled && this.#isSaving();
     const recall = {
       ...recallTool,
@@ -413,6 +421,11 @@ export class HindsightIntegration {
         ...(heard && { heard }),
         ...(rulesRemoved && { rulesRemoved }),
         ...(rulesChanged && { rulesChanged }),
+        ...(entry.entry && {
+          entry: entry.entry,
+          later: entry.later,
+          linkedOnly: entry.linkedOnly,
+        }),
         ...(sources.length && { sources }),
       });
     }
@@ -455,12 +468,11 @@ export class HindsightIntegration {
     },
   ): Promise<RetainResult | undefined> {
     let reserved = capture === undefined;
-    const answer = withoutNumbers(content, request.scope.sessionId, () => capture?.sources ?? []);
     let wasReached = false;
     const pending = this.memory
       .retain(
         request.id,
-        { content: withoutPasswordsAndKeys(answer) },
+        { content: asRemembered(content, request.scope.sessionId, capture?.sources ?? []) },
         {
           captureRole: capture?.role,
           sources: capture?.sources,

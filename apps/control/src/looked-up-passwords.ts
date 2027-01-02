@@ -80,6 +80,10 @@ export function withoutNumbers(text: string, sessionId: string, drawnOn: () => S
   return isAnswer ? text.replace(anyOf(known), PASSWORD_LEFT_OUT) : text;
 }
 
+/** A turn of a conversation as memory has it. */
+export const asRemembered = (text: string, sessionId: string, sources: Sources): string =>
+  withoutPasswordsAndKeys(withoutNumbers(text, sessionId, () => sources));
+
 /** For tests. */
 export function forgetLookedUp(): void {
   values.clear();

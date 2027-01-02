@@ -513,6 +513,7 @@ export class BrainSubagentStore {
     return row ? mapSubagent(row) : undefined;
   }
 
+  /** Every worker that is at work, and of the others the latest `limit`. The newest come first. */
   listForSession(
     voiceSessionId: string,
     options: { threadGeneration?: number; includeClosed?: boolean; limit?: number } = {},
@@ -527,13 +528,15 @@ export class BrainSubagentStore {
     if (options.includeClosed === false) {
       clauses.push("status != 'closed'");
     }
-    params.push(limit);
+    const order = "ORDER BY updated_at DESC, created_at DESC";
+    const where = `WHERE ${clauses.join(" AND ")}`;
     return this.#ready()
       .query<SubagentRow, (string | number)[]>(
-        `SELECT * FROM brain_subagents WHERE ${clauses.join(" AND ")}
-         ORDER BY updated_at DESC, created_at DESC LIMIT ?`,
+        `SELECT * FROM brain_subagents ${where} AND (${HELPER_AT_WORK} OR agent_id IN
+           (SELECT agent_id FROM brain_subagents ${where} AND NOT ${HELPER_AT_WORK} ${order} LIMIT ?))
+         ${order}`,
       )
-      .all(...params)
+      .all(...params, ...params, limit)
       .map(mapSubagent);
   }
 

@@ -234,6 +234,44 @@ function expectUpgraded(database: Database) {
   ]);
 }
 
+test("a list has every worker at work, and the latest of the others", () => {
+  using ctx = withSession();
+  const store = ctx.ledger.subagents;
+  const start = (agentId: string, threadGeneration = 1) => {
+    store.create({
+      agentId,
+      voiceSessionId: ctx.sessionId,
+      threadGeneration,
+      agentType: "general",
+      taskName: agentId,
+      plugins: [],
+      model: { instanceId: "fireworks", model: "fixture", options: [] },
+    });
+    store.updateStatus(agentId, "running");
+  };
+  const atWork = Array.from({ length: 8 }, (_, i) => `at-work-${i}`);
+  for (const agentId of atWork) start(agentId);
+  start("of-another-thread", 2);
+  const done = Array.from({ length: 31 }, (_, i) => `done-${i}`);
+  for (const agentId of done) {
+    start(agentId);
+    store.updateStatus(agentId, "completed");
+  }
+  // In one millisecond all have the same time, and then nothing says which is the latest.
+  const database = ctx.ledger.database;
+  for (const [i, agentId] of [...atWork, ...done].entries())
+    database.run("UPDATE brain_subagents SET updated_at = ? WHERE agent_id = ?", [
+      new Date(Date.UTC(2026, 0, 1, 0, 0, i)).toISOString(),
+      agentId,
+    ]);
+
+  const listed = store.listForSession(ctx.sessionId, { threadGeneration: 1 });
+  expect(listed.map(({ agentId }) => agentId)).toEqual([
+    ...done.slice(1).toReversed(),
+    ...atWork.toReversed(),
+  ]);
+});
+
 test("a populated schema 59 ledger upgrades on first use without losing a row or cascading", () => {
   using ctx = withSession();
   seedSchema59(ctx.ledger.database, ctx.sessionId);
