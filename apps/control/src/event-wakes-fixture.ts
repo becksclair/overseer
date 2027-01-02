@@ -3,6 +3,7 @@ import { expect } from "bun:test";
 import { onCleanup } from "./brain-driver-daemon.ts";
 import { MAC, session } from "./chat-lane-fixture.ts";
 import { ConnectorEventDispatcher } from "./connector-event-dispatcher.ts";
+import { CHAT_BURST } from "./event-wakes.ts";
 
 export const BURST = 5_000;
 /** Somebody writes to the owner on WhatsApp. */
@@ -97,9 +98,9 @@ export async function owner(
     );
     await clock.until(() => store.listPendingReceipts().length === 0);
   };
-  /** Lets the burst end and waits for the turns that have begun by then. */
+  /** Lets the burst of an app or of a chat end and waits for the turns that have begun by then. */
   const settle = async (turns: number) => {
-    await clock.pass(BURST);
+    await clock.pass(CHAT_BURST.pause);
     await clock.until(() => ends().length >= turns);
     await clock.pass(1_000);
     expect(ends()).toHaveLength(turns);

@@ -20,6 +20,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { MESSAGE_LOOKUPS } from "../apps/control/src/brain-tool-search.ts";
+import { CHAT_BURST } from "../apps/control/src/event-wakes.ts";
 import { signStandardWebhook } from "../apps/control/src/standard-webhooks.ts";
 import {
   fakeCodexCredentials,
@@ -496,8 +497,8 @@ async function withStandIns() {
   await start();
   await apps.send("inbox", "mail-3", { mailbox: "kate", n: 3 });
   await apps.send("whatsapp.chat_activity", "chat-2", chat);
-  // Longer than a burst, in which something that came twice would have begun its turn.
-  await Bun.sleep(7_000);
+  // Longer than either burst, in which something that came twice would have begun its turn.
+  await Bun.sleep(CHAT_BURST.pause + 2_000);
   check("nothing comes twice", turns().length === 5 && apps.answered.length === 3, turns());
 }
 

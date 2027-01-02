@@ -71,6 +71,7 @@ import { saidPiece } from "./said-reads.ts";
 import {
   eventSources,
   hiddenReplies,
+  orOutside,
   LATER_WORDS_NOT_SHOWN,
   lentSources,
   recordedSources,
@@ -2097,7 +2098,8 @@ export function readConversation(
         joinSources(
           newest.flatMap(({ sessionId, event, role, hidden }) => {
             if (role !== "assistant" || hidden) return [];
-            const sources = eventSources(database, sessionId, [event]);
+            // One old reply from before labels would otherwise keep all that is said now out of memory.
+            const sources = orOutside(eventSources(database, sessionId, [event]));
             return [sessionId === readerId ? sources : lentSources(sources)];
           }),
         ),

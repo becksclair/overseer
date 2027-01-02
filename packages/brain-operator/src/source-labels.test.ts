@@ -15,6 +15,11 @@ test("a tool's own label is more exact than the name in its fence", () => {
   expect(stored("a-new-plugin")).toEqual([{ kind: "connector", ref: "a-new-plugin" }]);
 });
 
+test("what was found from before sources were recorded does not stand for a secret", () => {
+  expect(stored("daemon", { sourceLabels: "unknown" })).toEqual([{ kind: "outside" }]);
+  expect(stored("daemon", { sourceLabels: "kept-out" })).toBe("kept-out");
+});
+
 test("only new observation receipts identify a look, and excluded tools cannot claim it", () => {
   expect(resultSources("sky-cua", SHOWN_RECEIPT)).toEqual([{ kind: "shown" }]);
   expect(resultSources("sky-cua", EXCLUDE_CAPTURE)).toBe("kept-out");

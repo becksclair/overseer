@@ -8,6 +8,7 @@ import { useBrainDaemon } from "./brain-driver-daemon.ts";
 import { task } from "./brain-driver-fixture.ts";
 import { MAC } from "./chat-lane-fixture.ts";
 import { BURST, owner } from "./event-wakes-fixture.ts";
+import { CHAT_BURST } from "./event-wakes.ts";
 import {
   asks,
   passesOnTo,
@@ -97,11 +98,11 @@ test("the same chat in two accounts is two chats", async () => {
   await tell("kate", FRIEND);
   await settle(2);
 
-  expect(wakes().map(({ text }) => text)).toEqual(["Ilo", "Assistant · Ilo"]);
-  const [first, second] = work.requests;
-  expect(first!.text).toContain("Lunch at one?");
-  expect(first!.text).not.toContain("Are you her assistant?");
-  expect(second!.text).toMatch(/\\?"account\\?": \\?"kate\\?"/u);
+  // What is written to her is hers to answer, so she does not wait for more.
+  expect(wakes().map(({ text }) => text)).toEqual(["Assistant · Ilo", "Ilo"]);
+  const [hers, owners] = work.requests;
+  expect(hers!.text).toMatch(/\\?"account\\?": \\?"kate\\?"/u);
+  expect(owners!.text).toContain("Lunch at one?");
   const items = work.ledger.phoneErrands.listInboxItems();
   expect(
     items.map(({ title, whatsappMessage }) => [title, whatsappMessage?.account]),
@@ -124,7 +125,7 @@ test("what the owner writes to her number is a request of theirs, and she answer
 
   // Her answer arrives with the owner, which is no news to anybody.
   await tell("own", US);
-  await clock.pass(2 * BURST);
+  await clock.pass(CHAT_BURST.longest);
   expect(wakes()).toEqual([]);
   expect(work.requests).toHaveLength(1);
   expect(work.ledger.phoneErrands.listInboxItems()).toEqual([]);
@@ -457,7 +458,7 @@ test("a subscription with instructions does not wake her with her own words eith
   await write({ text: "When is high tide?" });
   await sent(["Six."]);
   await tell("own", US);
-  await clock.pass(2 * BURST);
+  await clock.pass(CHAT_BURST.longest);
   expect(wakes()).toEqual([]);
 
   work.follow([NOTHING]);
