@@ -112,7 +112,7 @@ test("without a word on what it may accept, everything that costs more comes bac
   expect(card({ permittedActions: ["booking"] })).toEqual(card());
   expect(card()).toMatchObject({
     "May agree to":
-      "What the goal says. A deposit, a card guarantee, a cancellation charge, an unexpected fee or a replacement comes back to you first.",
+      "Ordinary charges and terms, including cancellation and no-show fees. I ask before paying now, giving a card number, exceeding a limit or accepting a different product.",
     "Spend at most":
       "No amount was set. The price of what the goal says is fine if it is paid there. Anything to pay in advance comes back to you first.",
     Replacements: "Each one comes back to you first.",
@@ -121,28 +121,20 @@ test("without a word on what it may accept, everything that costs more comes bac
     "If they promise to call back and do not": "Up to 2 calls to ask how it stands.",
   });
   expect(card()).not.toContainKey("Of that in fees");
-  // Preferences are for the owner to weigh, so no price is fine without asking.
-  expect(card({ standingPreferences: ["No nuts"] })["Spend at most"]).toBe(
-    "No amount was set. Every price comes back to you first.",
+  expect(card({ standingPreferences: ["No nuts"] })["Spend at most"]).toBe(card()["Spend at most"]);
+  expect(card(POLICY)["May agree to"]).toBe(card(withoutPreferences)["May agree to"]);
+  expect(card({ permittedActions: ["booking"], maxBudgetEur: 60 })).not.toContainKey(
+    "Of that in fees",
   );
-  // The check of an offer accepts neither of these without the owner.
-  for (const policy of [{ ...POLICY, permittedActions: undefined }, POLICY])
-    expect(card(policy)).toMatchObject({
-      "May agree to":
-        "What the goal says. Every price, fee and replacement comes back to you first.",
-      Replacements: "Each one comes back to you first, also these:\nAlmond cake\nLemon cake",
-    });
   // Without a mandate to act, the check of an offer leaves each one to the owner.
   const { standingPreferences: _, ...permitted } = POLICY;
   expect(card(permitted, { action: undefined })).toMatchObject({
     "May agree to": "What the goal says. Every price, fee and replacement comes back to you first.",
   });
-  // An amount that is not set counts as none there.
-  for (const policy of [
-    { permittedActions: ["purchase"] },
-    { permittedActions: ["booking"], maxFeeEur: 5 },
-  ] satisfies PhoneErrandPolicy[])
-    expect(card(policy)["Spend at most"]).toStartWith("Nothing.");
+  expect(card({ permittedActions: ["purchase"] })["Spend at most"]).toStartWith("Nothing.");
+  expect(card({ permittedActions: ["booking"], maxFeeEur: 5 })["Spend at most"]).toBe(
+    card()["Spend at most"],
+  );
 });
 
 test.each(["information", "status"] as const)("a call for %s agrees to nothing", (action) => {

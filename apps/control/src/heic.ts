@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { promisify } from "node:util";
 
 const run = promisify(execFile);
-const LIMITS = { env: {}, timeout: 8_000 };
+const LIMITS = { env: {}, timeout: 120_000 };
 
 /** A still picture in the format that iPhones and many other phones save. */
 export function isHeic(bytes: Uint8Array): boolean {
@@ -33,4 +33,50 @@ export async function heicToJpeg(bytes: Uint8Array): Promise<Uint8Array> {
   } finally {
     await rm(folder, { recursive: true, force: true });
   }
+}
+
+/** The gallery can keep HEIC on systems with a working HEVC encoder. */
+export async function jpegToHeic(bytes: Buffer) {
+  const folder = await mkdtemp(join(tmpdir(), "overseer-heic-"));
+  try {
+    const from = join(folder, "photo.jpg"),
+      to = join(folder, "edited.heic");
+    await writeFile(from, bytes, { mode: 0o600 });
+
+    if (process.platform === "darwin") {
+      await run(
+        "/usr/bin/sips",
+        ["-s", "format", "heic", "-s", "formatOptions", "95", from, "--out", to],
+        LIMITS,
+      );
+    } else await run("/usr/bin/heif-enc", ["-q", "95", from, "-o", to], LIMITS);
+    return await readFile(to);
+  } finally {
+    await rm(folder, { recursive: true, force: true });
+  }
+}
+
+// HEIC stores the tile and grid dimensions as ImageSpatialExtents properties.
+// Read the largest without decoding a camera original on the main thread.
+export function heicPixels(bytes: Buffer) {
+  let pixels = 0;
+  for (
+    let i = bytes.indexOf("ispe");
+    i >= 4 && i + 16 <= bytes.length;
+    i = bytes.indexOf("ispe", i + 4)
+  ) {
+    if (bytes.readUInt32BE(i - 4) === 20)
+      pixels = Math.max(pixels, bytes.readUInt32BE(i + 8) * bytes.readUInt32BE(i + 12));
+  }
+  return pixels;
+}
+
+export function heicGainMap(bytes: Buffer) {
+  // Apple auxiliary type, ISO 21496 tone-map derived image or Adobe gain-map XMP.
+  return (
+    bytes.includes("aux:hdrgainmap") ||
+    bytes.includes("tmap") ||
+    bytes.includes("hdr-gain-map/") ||
+    bytes.includes("urn:iso:std:iso:ts:21496")
+  );
 }

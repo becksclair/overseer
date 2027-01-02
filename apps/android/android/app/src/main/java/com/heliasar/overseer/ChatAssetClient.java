@@ -66,7 +66,8 @@ final class ChatAssetClient extends BridgeWebViewClient {
         if (!request.isForMainFrame() && "GET".equals(request.getMethod()) && path.size() == 2 &&
                 path.get(1).matches("[a-zA-Z0-9_-]+")) {
             try {
-                return credential.chatAsset(path.get(0), path.get(1), request.getRequestHeaders(), isolated);
+                return credential.chatAsset(path.get(0), path.get(1),
+                    uri.getBooleanQueryParameter("original", false) ? null : request.getRequestHeaders(), isolated);
             } catch (Exception error) {
                 // Exception messages can contain private URLs. Only record the failure class.
                 android.util.Log.w("OverseerChat", "Asset unavailable: " + error.getClass().getSimpleName());

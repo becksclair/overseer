@@ -151,6 +151,7 @@ export async function buildBundledDaemon(contents: string, desktopEval = false):
     executable,
     "apps/control/src/main.ts",
     "packages/brain-operator/src/codemode-worker.ts",
+    "apps/control/src/picture-worker.ts",
   ]);
 
   // Only these shipped assets belong in a release. Operator workspaces and credentials are local.

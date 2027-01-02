@@ -196,19 +196,18 @@ test.each(NAMES)("%s shows her the pictures she emitted, in order", async (name)
   for (const said of ["drawn", "Broken", "width", '\\"picture\\"']) expect(last).toContain(said);
 });
 
-test.each(NAMES)(
-  "%s shows her photos of the phone and of apps, and no other source",
-  async (name) => {
-    const at = await brain(name);
-    const photo = await at.draw([picture("RklSU1Q=")], undefined, false, "phone_files");
-    expect(photo.seen.at(-1)).toEqual(["RklSU1Q="]);
-    expect(count(photo.last, "RklSU1Q=")).toBe(1);
-    const sent = await at.draw([picture("QVBQ")], undefined, false, "portable-mcp");
-    expect(sent.seen.at(-1)).toContain("QVBQ");
-    const other = await at.draw([picture("U0VDT05E")], undefined, false, "local-files");
-    expect(other.seen.at(-1)).not.toContain("U0VDT05E");
-  },
-);
+test.each(NAMES)("%s shows her photos from the phone, apps and Picture Studio", async (name) => {
+  const at = await brain(name);
+  const photo = await at.draw([picture("RklSU1Q=")], undefined, false, "phone_files");
+  expect(photo.seen.at(-1)).toEqual(["RklSU1Q="]);
+  expect(count(photo.last, "RklSU1Q=")).toBe(1);
+  const sent = await at.draw([picture("QVBQ")], undefined, false, "portable-mcp");
+  expect(sent.seen.at(-1)).toContain("QVBQ");
+  const studio = await at.draw([picture("U1RVRElP")], undefined, false, "pictures");
+  expect(studio.seen.at(-1)).toContain("U1RVRElP");
+  const other = await at.draw([picture("U0VDT05E")], undefined, false, "local-files");
+  expect(other.seen.at(-1)).not.toContain("U0VDT05E");
+});
 
 test.each(NAMES)("%s gets the newest pictures that a request has room for", async (name) => {
   const at = await brain(name);

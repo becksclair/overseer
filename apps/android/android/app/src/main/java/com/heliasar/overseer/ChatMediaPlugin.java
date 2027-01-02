@@ -52,9 +52,10 @@ public final class ChatMediaPlugin extends Plugin {
 
     @PluginMethod
     public void save(PluginCall call) {
-        run(call, "Not saved.", (title, mime, bytes) -> {
+        run(call, true, "Not saved.", (title, mime, bytes) -> {
             // The gallery takes only pictures and videos. A file of another type is saved all the same.
             boolean gallery = mime.startsWith("image/") || mime.startsWith("video/");
+            if (mime.equals("image/heic") && title.endsWith(".jpg")) title = title.substring(0, title.length() - 4);
             PhoneFiles.save(getContext(), fileName(title, mime), mime, bytes);
             return new JSObject().put("gallery", gallery);
         });
@@ -116,19 +117,19 @@ public final class ChatMediaPlugin extends Plugin {
 
     @PluginMethod
     public void share(PluginCall call) {
-        run(call, "Not shared.", (title, mime, bytes) -> {
+        run(call, false, "Not shared.", (title, mime, bytes) -> {
             Intent send = shareIntent(getContext(), title, mime, bytes);
             getActivity().startActivity(Intent.createChooser(send, null));
             return new JSObject();
         });
     }
 
-    private void run(PluginCall call, String failure, MediaUse use) {
+    private void run(PluginCall call, boolean gallery, String failure, MediaUse use) {
         String url = call.getString("url", "");
         String title = call.getString("title", "");
         io.execute(() -> {
             try {
-                call.resolve(open(url, title, use));
+                call.resolve(open(url, title, gallery, use));
             } catch (Exception error) {
                 // Exception messages can contain private URLs. Only record the failure class.
                 Log.w("OverseerChat", failure + " " + error.getClass().getSimpleName());
@@ -145,7 +146,7 @@ public final class ChatMediaPlugin extends Plugin {
     }
 
     /** Files of the chat come from the computer with the credential of this phone, as in {@link ChatAssetClient}. */
-    private JSObject open(String url, String title, MediaUse use) throws Exception {
+    private JSObject open(String url, String title, boolean gallery, MediaUse use) throws Exception {
         if (url.startsWith("data:")) {
             int comma = url.indexOf(";base64,");
             if (comma < 0) throw new IOException("Unknown data");
@@ -153,7 +154,7 @@ public final class ChatMediaPlugin extends Plugin {
             return use.with(title, url.substring("data:".length(), comma), new ByteArrayInputStream(bytes));
         }
         Uri uri = Uri.parse(url);
-        try (Response response = ChatAssetClient.isAsset(uri) ? asset(uri) : web(url)) {
+        try (Response response = ChatAssetClient.isAsset(uri) ? asset(uri, gallery) : web(url)) {
             return whole(response, title, use);
         }
     }
@@ -188,11 +189,11 @@ public final class ChatMediaPlugin extends Plugin {
         return use.with(title, mime, bytes);
     }
 
-    private Response asset(Uri uri) throws Exception {
+    private Response asset(Uri uri, boolean gallery) throws Exception {
         var path = uri.getPathSegments();
         if (path.size() != 2) throw new IOException("Invalid asset");
         var credential = (SecureCredentialPlugin) bridge.getPlugin("SecureCredential").getInstance();
-        return credential.openChatAsset(path.get(0), path.get(1));
+        return credential.openChatAsset(path.get(0), path.get(1), gallery);
     }
 
     private static Response web(String url) throws IOException {

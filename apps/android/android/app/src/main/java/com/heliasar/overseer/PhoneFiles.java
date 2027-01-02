@@ -64,6 +64,17 @@ final class PhoneFiles {
                 bytes.transferTo(output);
             }
             ContentValues done = new ContentValues();
+            if (place == Place.GALLERY && ("image/jpeg".equals(mime) || "image/heic".equals(mime))) {
+                try (var descriptor = files.openFileDescriptor(file, "r")) {
+                    if (descriptor != null) {
+                        var exif = new android.media.ExifInterface(descriptor.getFileDescriptor());
+                        long taken = exif.getDateTimeOriginal();
+                        if (taken > 0) done.put(MediaStore.MediaColumns.DATE_TAKEN, taken);
+                    }
+                } catch (IOException | RuntimeException ignored) {
+                    // A missing or unreadable tag must not discard the saved photo.
+                }
+            }
             done.put(MediaStore.MediaColumns.IS_PENDING, 0);
             int kept;
             try {
