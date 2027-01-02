@@ -21,7 +21,8 @@ import { allCardWaits } from "./card-waits.ts";
 import { DeferredToolRegistry, OWNER_LOOKUPS } from "./brain-tool-search.ts";
 import { count, MAC, working } from "./chat-lane-fixture.ts";
 import { BURST, dm, friendWrites, now, owner } from "./event-wakes-fixture.ts";
-import { CHAT_BURST, wakePrompt } from "./event-wakes.ts";
+import { CHAT_BURST, TELL_OF_PEOPLE, wakePrompt } from "./event-wakes.ts";
+import type { Ledger } from "./ledger.ts";
 import { saveCall } from "./main-conversation-fixture.ts";
 import { pairedReads, scriptedExplorers } from "./explorers-fixture.ts";
 import { googleCalendarRead } from "./google-calendar-read.ts";
@@ -307,6 +308,79 @@ test("events wait for the end of a call, and then come with all that arrived mea
   for (const n of ["first", "second"]) expect(work.requests.at(-1)!.text).toContain(n);
 });
 
+const posts = (ledger: Ledger) =>
+  ledger
+    .replay(MAC, 0)
+    .events.flatMap((event) => (event.type === "AssistantTurnFinal" ? [event.payload.text] : []));
+
+test("an event ready while the owner waits for an answer gets the exchange before it posts", async () => {
+  using clock = stoppedClock();
+  const { work, typed, wakes, ends, subscribe, deliver, settle } = await owner(clock);
+  const finishWork = work.holdWorkers();
+  work.follow([working("delivery")]);
+  const chat = subscribe({ eventName: "chat.message" });
+  await deliver(chat, "parcel", { ...dm, text: "Your teapot arrived." });
+  await deliver(chat, "place", { ...dm, text: "I left it at the front desk." });
+  await clock.pass(CHAT_BURST.pause);
+  await clock.until(() => work.workers.length === 1);
+
+  const question = "Which door do I use for the dentist?";
+  const answer = "The side entrance.";
+  const waiting = work.holdNextDispatch();
+  work.followInChat([{ says: answer }]);
+  const answered = typed(question, answer);
+  const finishAnswer = await clock.through(waiting);
+  const draft = "The parcel is here.";
+  const news = "Your teapot is at the front desk.";
+  work.follow([{ says: draft }, { says: news }]);
+  finishWork();
+  await clock.until(
+    () => ends().length > 0 || work.ledger.queuedTaskDispatches().some((t) => t.wake),
+  );
+  const before = posts(work.ledger);
+  finishAnswer();
+  await clock.through(answered);
+  await settle(1);
+
+  expect(before).toEqual([]);
+  expect(posts(work.ledger)).toEqual([answer, news]);
+  const reconsidered = work.requests.at(-1)!;
+  for (const text of [
+    question,
+    answer,
+    "teapot",
+    "front desk",
+    draft,
+    "remember 1",
+    TELL_OF_PEOPLE,
+  ])
+    expect(reconsidered.text.includes(text), text).toBe(true);
+  expect(work.notes).toEqual(["remember Note delivery"]);
+  expect(wakes()).toHaveLength(1);
+});
+
+test("in one lane the owner goes first and the event can then end quietly", async () => {
+  using clock = stoppedClock();
+  const { work, connect, subscribe, deliver, settle } = await owner(clock, { isOn: false });
+  const desk = await clock.through(connect());
+  const release = work.holdWorkers();
+  work.follow([working("library")]);
+  await deliver(subscribe(), "loan", { book: "The Winter Garden" });
+  await clock.pass(BURST);
+  await clock.until(() => work.workers.length === 1);
+
+  const words = "I renewed my library books.";
+  await clock.through(desk.leave("renewed", words, []));
+  const answer = "Great, you're all set.";
+  work.follow([{ says: "Your book is due today." }, { says: answer }, NOTHING]);
+  release();
+  await settle(1);
+
+  expect(work.requests.at(-1)!.text.includes(words)).toBe(true);
+  expect(work.requests.at(-1)!.text.includes(answer)).toBe(true);
+  expect(posts(work.ledger)).toEqual([answer]);
+});
+
 test("what the owner types is answered while she is at an event, and an event waits for their answer", async () => {
   using clock = stoppedClock();
   const { work, typed, wakes, ends, subscribe, deliver, settle } = await owner(clock);
@@ -323,9 +397,10 @@ test("what the owner types is answered while she is at an event, and an event wa
   work.followInChat([{ says: "Good morning." }]);
   await clock.through(typed("Good morning", "Good morning."));
   expect([wakes(), ends()].map(({ length }) => length)).toEqual([1, 0]);
-  work.follow([{ says: reply }]);
+  work.follow([{ says: "The plants are fine." }, { says: reply }]);
   release();
   await settle(1);
+  expect(work.requests.at(-1)!.text.includes("Good morning.")).toBe(true);
 
   // She knows in the chat what she said after the event.
   const next = await clock.through(typed("What was that?", "Mail."));
