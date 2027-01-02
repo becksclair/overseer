@@ -108,12 +108,13 @@ export type MacOperation =
     }
   /** Sets only the selection of one focused editor. Counted in UTF-16 code units. */
   | { kind: "select_text"; element_index: number; offset: number; length: number }
-  | { kind: "press_key"; key: string }
+  /** On Linux, `element_index` has the service move the focus to that element first. */
+  | { kind: "press_key"; key: string; element_index?: number }
   /** A command of the app's menu bar, by its position in a list from `menu`. */
   | { kind: "press_menu"; menu_id: string; command: number }
   | { kind: "scroll"; x: number; y: number; direction: "up" | "down" | "left" | "right" }
   | { kind: "set_value"; element_index: number; value: string }
-  | { kind: "type_text"; text: string };
+  | { kind: "type_text"; text: string; element_index?: number };
 /** What one press must change. The service checks that it was not so before. */
 export type SkyEffect =
   | { kind: "window_title"; expected: string }
@@ -305,6 +306,14 @@ const menuSchema = z.object({
       shortcut: z.string().nullish(),
     }),
   ),
+});
+
+const windowStateSchema = z.object({
+  type: z.literal("get_app_state_for_window"),
+  snapshot: z.object({
+    focused_app: z.object({ window_handle: z.string() }),
+    browser_url: z.string().nullish(),
+  }),
 });
 
 const windowsSchema = z.object({
@@ -580,6 +589,7 @@ function linuxActionPayload(
       return {
         ...base,
         action: "press_key",
+        element_index: operation.element_index,
         arguments: { key: operation.key, window_id: wireWindowId, pid: target.pid },
       };
     case "scroll":
@@ -604,6 +614,7 @@ function linuxActionPayload(
       return {
         ...base,
         action: "type_text",
+        element_index: operation.element_index,
         arguments: { text: operation.text, window_id: wireWindowId, pid: target.pid },
       };
     case "select_text":
@@ -741,6 +752,31 @@ export function skyNative(
         display: window.display?.index,
       };
     });
+  }
+
+  /**
+   * The address of the page in this window, as the browser itself reports it. Linux only. It becomes
+   * the service's newest snapshot, so it retires any window observation before it.
+   */
+  async function pageAddress(target: SkyWindow, { signal, isCurrent }: Live) {
+    const stop = AbortSignal.any([signal, AbortSignal.timeout(READ_TIMEOUT_MS)]);
+    const response = await exchange(
+      socketPath,
+      {
+        type: "get_app_state_for_window",
+        target: linuxWindowRef(target),
+        capture_screen: "never",
+      },
+      stop,
+      () => !stop.aborted && isCurrent(),
+      MAX_TREE_BYTES,
+    );
+    const code = refusal(response);
+    if (code) throw new SkyRefusal(code);
+    const { focused_app, browser_url } = windowStateSchema.parse(response).snapshot;
+    return focused_app.window_handle === wireWindowId(target)
+      ? (browser_url ?? undefined)
+      : undefined;
   }
 
   /** Becomes the service's newest snapshot, so it retires any window observation before it. */
@@ -1207,6 +1243,7 @@ export function skyNative(
 
   return {
     listWindows,
+    pageAddress,
     screen,
     capture,
     menu,

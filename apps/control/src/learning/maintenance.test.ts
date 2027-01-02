@@ -21,7 +21,7 @@ import {
   restoreSkill,
   rollbackSkill,
 } from "./maintenance.ts";
-import { listSkills, MAX_SKILL_REVISIONS, readSkill, sha256, writeSkill } from "./skill.ts";
+import { listSkills, readSkill, sha256, writeSkill } from "./skill.ts";
 
 const directories: string[] = [];
 
@@ -204,7 +204,7 @@ test("tracks revisions automatically, captures manual learned edits, and rolls b
   ).rejects.toMatchObject({ code: "invalid" });
 });
 
-test("rejects tampered revisions and prunes history to MAX_SKILL_REVISIONS", async () => {
+test("keeps every version, and rejects one that was tampered with", async () => {
   const root = tempDir();
   let current = await writeSkill(
     root,
@@ -212,7 +212,7 @@ test("rejects tampered revisions and prunes history to MAX_SKILL_REVISIONS", asy
     learned("bounded-skill", "Step 0"),
     "absent",
   );
-  for (let i = 1; i <= MAX_SKILL_REVISIONS + 5; i++) {
+  for (let i = 1; i <= 25; i++) {
     current = await writeSkill(
       root,
       "bounded-skill",
@@ -221,9 +221,9 @@ test("rejects tampered revisions and prunes history to MAX_SKILL_REVISIONS", asy
     );
   }
   const revisions = await listSkillRevisions(root, "bounded-skill");
-  expect(revisions).toHaveLength(MAX_SKILL_REVISIONS);
-  expect(revisions[0]!.revision).toBe(7);
-  expect(revisions.at(-1)!.revision).toBe(MAX_SKILL_REVISIONS + 6);
+  expect(revisions.map(({ revision }) => revision)).toEqual(
+    Array.from({ length: 26 }, (_, i) => i + 1),
+  );
 
   // Tamper with an earlier revision file on disk; readSkillRevision and rollback reject it.
   const target = revisions[0]!;

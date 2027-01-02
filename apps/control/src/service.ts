@@ -97,6 +97,21 @@ import {
 import { CallCalendarInbox } from "./call-calendar-inbox.ts";
 import { type CallCalendarRead, callCalendarTool } from "./call-calendars.ts";
 import type { CameraSettingsRecord } from "./camera-settings.ts";
+import type { PhotoFramingNotes } from "./camera-framing.ts";
+import {
+  callCameraTools,
+  finishPhoto,
+  finishPhotoTool,
+  PhotoProofs,
+  phonePhotoTools,
+  PROOF_MAX_BYTES,
+  takePhoto,
+  takePhotoTool,
+  usePhoneCamera,
+  usePhoneCameraTool,
+  type PhotoLink,
+} from "./phone-photos.ts";
+import { cameraReport, type PhotoAction } from "./photo-wire.ts";
 import { PhoneLinePassphraseStore, validatePhoneLinePassphrase } from "./phone-line-passphrase.ts";
 import {
   restaurantRehearsalSchema,
@@ -199,10 +214,9 @@ import {
   ReminderNotFoundError,
 } from "./reminders.ts";
 import {
-  LEARNING_CUTOVER_RUNBOOK,
   LEARNING_EXECUTOR,
   LEARNING_ROUTINE_TITLE,
-  learningRoutineAction,
+  LEARNING_ROUTINE_ACTION,
 } from "./learning-routine.ts";
 import { objectiveTool, type ObjectiveTool } from "./objective-tool.ts";
 import { ObjectiveWakes, type ObjectiveRunner } from "./objective-wakes.ts";
@@ -364,8 +378,6 @@ import {
 } from "./daemon-tool-policy.ts";
 import { currentWeather } from "./current-weather.ts";
 import type { callWeatherData, fetchLocalWeather } from "./local-weather.ts";
-import { bindBrainEvidence } from "./learning/brain-evidence.ts";
-import { bindBrainLearningTools, type PreviousTask } from "./learning/brain-learning-tools.ts";
 import {
   changeProcedureToolName,
   findProceduresToolName,
@@ -634,6 +646,8 @@ type SocketData = {
   objectiveWatch?: ListWatch;
   callCalendar?: CallCalendarInbox;
   intentActions?: boolean;
+  /** Its camera takes photos for her. */
+  photoActions?: boolean;
   desktopSnapshotActions?: boolean;
   actionApprovalCards?: boolean;
   pluginApprovalCards?: boolean;
@@ -1092,6 +1106,14 @@ export type ControlServiceOptions = {
     files: readonly string[],
     signal?: AbortSignal,
   ) => Promise<ShowFilesResult>;
+  /** The same for a picture that is at hand already. */
+  showPicture?: (
+    task: { sessionId: string; taskId: string; onLine: boolean },
+    picture: { name: string; mime: string; bytes: Uint8Array },
+    signal?: AbortSignal,
+  ) => Promise<ShowFilesResult>;
+  /** Hears how people stand while a photo is set up, and tells the voice. */
+  photoFraming?: Pick<PhotoFramingNotes, "expect" | "report">;
   /** Saves files to a phone of the owner's. */
   saveToPhone?: (
     task: { sessionId: string; taskId: string; onLine: boolean },
@@ -1750,6 +1772,7 @@ function describeConversationDevice(
     hasIntents: true,
     reachesPhone: true,
   },
+  takesPhotos = false,
 ): string {
   const prompts = controlPrompts(locale);
   if (owner !== "desktop" && owner !== "android")
@@ -1772,7 +1795,8 @@ function describeConversationDevice(
         : prompts.directionsDefault;
   const fallback = reachesPhone ? prompts.phoneFallback : "";
   const intents = hasIntents ? prompts.androidIntents : "";
-  return `${identity} ${directions}${fallback}${prompts.nearbyPlaces}${intents}${owner === "desktop" ? prompts.desktopOpenConfirm : ""}`;
+  const photos = takesPhotos ? prompts.phonePhotos : "";
+  return `${identity} ${directions}${fallback}${prompts.nearbyPlaces}${intents}${photos}${owner === "desktop" ? prompts.desktopOpenConfirm : ""}`;
 }
 
 // Only device-authenticated calls can bind a logical call to an Android call service.
@@ -1939,6 +1963,14 @@ const cardIn = <Card>(
     if (card) return card;
   }
 };
+
+const seenByPhone = (data: object) =>
+  ({
+    kind: "untrusted",
+    source: "phone_files",
+    data,
+    sourceLabels: [{ kind: "files" }],
+  }) as const;
 
 export function createControlService(options: ControlServiceOptions = {}) {
   const ownerClock = options.ownerClock ?? new OwnerClock();
@@ -2714,10 +2746,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
    * Whether the session is the owner's own and the Brain has it, on any of their devices. A public
    * persona has this only in the desktop app.
    */
-  const hasOwnersBrain = (sessionId: string, publicOnlyHere = false) =>
+  const hasOwnersBrain = (sessionId: string) =>
     isOwnersSession(sessionId) &&
     ledger.operatorGeneration(sessionId)?.driver === "brain" &&
-    (mayUsePrivateMemory(ledger, sessionId, false) || hasDesktop(sessionId, publicOnlyHere));
+    (mayUsePrivateMemory(ledger, sessionId, false) || hasDesktop(sessionId, false));
   function ownsCompanion(data: SocketData): boolean {
     return data.sessionChannel !== "phone_call" && ownsControlSession(data);
   }
@@ -3414,6 +3446,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
       mayUsePrivateMemory(ledger, sessionId)
         ? undefined
         : { hasIntents: client?.intentActions === true, reachesPhone: false },
+      client?.photoActions === true,
     );
   }
   async function callLocality(
@@ -3633,6 +3666,88 @@ export function createControlService(options: ControlServiceOptions = {}) {
       return { ...sent, device: "paired_phone" };
     },
   });
+  const photoProofs = new PhotoProofs();
+  /** Sessions whose app takes photos, also while its connection is away for a moment. */
+  const photoSessions = new Set<string>();
+  /** The app on the phone that this call is on. Only its camera can be worked. */
+  const photoLink = (sessionId: string): PhotoLink | undefined => {
+    const { socket } = targetFor(ledger.actionSession(sessionId)) ?? {};
+    const app = socket?.data;
+    if (!socket || !app?.photoActions || app.principal.kind !== "device") return;
+    return {
+      device: app.principal.deviceId,
+      connection: socket,
+      send: (action) => sendAction(socket, action),
+    };
+  };
+  /** Any paired phone finishes a photo of its own, also while its app is closed. */
+  const finishesPhoto =
+    (device: string, { sessionId, reachesPhone, signal }: ScreenAsker) =>
+    async (action: PhotoAction): Promise<PhoneResult> => {
+      const own = photoLink(sessionId);
+      if (own?.device === device) return own.send(action);
+      if (!reachesPhone) return NO_PHONE;
+      const open = connectedPhone(
+        false,
+        (data) => data.photoActions === true && phoneAppOf(data).deviceId === device,
+      );
+      if (open) return sendAction(open, action);
+      const woken = await options.phoneFiles?.act(action, {
+        sessionId,
+        device,
+        ...(signal && { signal }),
+      });
+      return (
+        woken ?? { status: "unavailable", message: "Overseer on this phone is too old for it." }
+      );
+    };
+  async function photograph(
+    name: string,
+    args: unknown,
+    { asker, taskId }: { asker: ScreenAsker; taskId: string },
+  ) {
+    const { sessionId, signal, onLine } = asker;
+    const step = {
+      link: () => photoLink(sessionId),
+      expects: (upload: string) => options.photoFraming?.expect(sessionId, upload),
+      ...(signal && { signal }),
+    };
+    const read = <Input>(tool: { inputSchema: z.ZodType<Input> }) => {
+      const input = tool.inputSchema.safeParse(args);
+      if (!input.success) throw new Refused(z.prettifyError(input.error));
+      return input.data;
+    };
+    try {
+      if (name === usePhoneCameraTool.name)
+        return seenByPhone(await usePhoneCamera(read(usePhoneCameraTool), step));
+      if (name === takePhotoTool.name)
+        return seenByPhone(await takePhoto(read(takePhotoTool), photoProofs, step));
+      const input = read(finishPhotoTool);
+      const device = deviceOf(input.photo);
+      if (!device) throw new Refused("This is no reference to a photo on a phone.");
+      const {
+        file,
+        seen: bytes,
+        ...result
+      } = await finishPhoto(input, device, photoProofs, finishesPhoto(device, asker));
+      const shown =
+        bytes &&
+        (await options.showPicture?.(
+          { sessionId, taskId, onLine },
+          { name: file.name, mime: "image/jpeg", bytes },
+          signal,
+        ));
+      return seenByPhone({
+        ...result,
+        shown: shown?.kind === "untrusted",
+        ...(shown?.kind === "untrusted" && { onScreen: shown.data.onScreen }),
+      });
+    } catch (error) {
+      if (signal?.aborted) return { kind: "denied", reason: REQUEST_OVER.reason };
+      if (error instanceof Refused) return { kind: "denied", reason: error.message };
+      throw error;
+    }
+  }
   /** Where a command for this asker runs, and the way there. */
   const commandsFor = ({ sessionId, onLine, signal, isActive }: ScreenAsker) => ({
     choose(wanted: { name?: string } | { id: string }) {
@@ -5234,14 +5349,12 @@ export function createControlService(options: ControlServiceOptions = {}) {
             const { cron, timezone } = stringFields(body, ["cron", "timezone"]);
             if (cron === undefined || timezone === undefined)
               throw new Error("cron and timezone are required");
-            const action = learningRoutineAction(body.limit);
             if (step === "preview")
               return json({
                 preview: {
                   routine,
-                  action,
+                  action: LEARNING_ROUTINE_ACTION,
                   slots: reminders.upcomingSlots(cron, timezone, 3),
-                  runbook: LEARNING_CUTOVER_RUNBOOK,
                 },
               });
             const { clientRequestId } = stringFields(body, ["clientRequestId"]);
@@ -5250,7 +5363,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
               title: LEARNING_ROUTINE_TITLE,
               cron,
               timezone,
-              action,
+              action: LEARNING_ROUTINE_ACTION,
               clientRequestId,
             });
             return json(staged, staged.created ? 201 : 200);
@@ -5265,10 +5378,6 @@ export function createControlService(options: ControlServiceOptions = {}) {
               routine: reminders.pauseRoutine(routine.id, body.revision, body.acknowledgeRun),
             });
           }
-          if (body.quiesced !== true)
-            throw new Error(
-              "quiesced must be true: disable the old learning schedule and confirm no review is queued or running first",
-            );
           reminders.enableRoutine(routine.id, body.revision, undefined, true);
           return json({ routine: reminders.executorRoutine(LEARNING_EXECUTOR) });
         } catch (error) {
@@ -5777,6 +5886,22 @@ export function createControlService(options: ControlServiceOptions = {}) {
             ? new Response(null, { status: 204 })
             : isOver();
         }
+      }
+      const proofMatch = /^\/v1\/phone-photos\/([a-f0-9-]{36})\/(\w{1,16})$/.exec(url.pathname);
+      if (proofMatch && request.method === "POST") {
+        if (authenticated.kind !== "device" || !handoffs.active(authenticated.deviceId))
+          return errorResponse("forbidden", "Active Android device authorization required", 403);
+        const [, id = "", name = ""] = proofMatch;
+        const { deviceId } = authenticated;
+        if (!photoProofs.awaits(deviceId, id, name))
+          return errorResponse("not_found", "Nobody waits for this any more", 404);
+        photoProofs.receive(
+          deviceId,
+          id,
+          name,
+          await readBoundedRequestBytes(request, PROOF_MAX_BYTES),
+        );
+        return new Response(null, { status: 204 });
       }
       const handoffMatch =
         /^\/v1\/android\/devices\/self\/handoffs(?:\/([a-f0-9-]{36})(\/ack)?)?$/.exec(url.pathname);
@@ -7789,6 +7914,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
             ) {
               data.actionProvider = init.provider;
               data.intentActions = init.owner === "android" && value.intentActions === 1;
+              data.photoActions = init.owner === "android" && value.photoActions === 1;
+              if (data.photoActions) photoSessions.add(init.sessionId);
             }
             if (data.principal.kind === "device") {
               const { deviceId } = data.principal;
@@ -8087,6 +8214,17 @@ export function createControlService(options: ControlServiceOptions = {}) {
           if (value?.type === "phone.result") {
             if (data.actionProvider || data.callLocality || data.desktopSnapshotActions)
               phoneActions.receive(socket, value);
+            return;
+          }
+          if (typeof value?.type === "string" && value.type.startsWith("camera.")) {
+            const { data: report } = cameraReport.safeParse(value);
+            if (
+              report &&
+              data.photoActions &&
+              value.sessionId === data.sessionId &&
+              value.connectionEpoch === data.epoch
+            )
+              options.photoFraming?.report(value.sessionId, report);
             return;
           }
           if (value?.type === "device.time_zone") {
@@ -9206,9 +9344,6 @@ export function createControlService(options: ControlServiceOptions = {}) {
     /** The owner still holds this dispatch, on the Brain and on any of their devices. */
     isOwnersRequest: (expected: DaemonToolScope) =>
       heldByAsker(expected) && hasOwnersBrain(expected.sessionId),
-    /** The same, and what it shows may become a procedure. */
-    mayLearnFrom: (expected: DaemonToolScope) =>
-      heldByAsker(expected) && hasOwnersBrain(expected.sessionId, true),
     checkingNow: () => objectiveWakes?.checkingNow() ?? [],
     checkingObjective: (id: string) => objectiveWakes?.isChecking(id) ?? false,
     bindOperatorTools(
@@ -9246,8 +9381,6 @@ export function createControlService(options: ControlServiceOptions = {}) {
         ownRequest?: () => OwnRequest | undefined;
         /** For what the owner typed while they are on a call that a device shares its calendar with. */
         callCalendar?: CallCalendarRead | undefined;
-        /** Present only for an eligible typed owner dispatch. */
-        previousTask?: PreviousTask | undefined;
         /**
          * Present for a job the owner delegated on their own voice call. Hanging up ends the call,
          * not the job, so what needs neither the call nor a screen stays usable for it.
@@ -10035,12 +10168,6 @@ export function createControlService(options: ControlServiceOptions = {}) {
                     ),
                 })
               : undefined,
-            procedures && !lookup && !ephemeralReplay && bindOptions?.previousTask
-              ? onlyThere(
-                  "It corrects the record of typed requests, and nothing from a call is in it.",
-                  bindBrainLearningTools(ownerBrainCurrent, bindOptions.previousTask),
-                )
-              : undefined,
             ...(!ephemeralReplay && options.onePassword?.hasForegroundToolsConfigured()
               ? [
                   createOnePasswordToolBinding(options.onePassword, {
@@ -10096,6 +10223,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           phoneFileReadNames.has(name) ||
           name === saveToPhone.name ||
           name === runOnPhoneTool.name ||
+          phonePhotoTools.some((tool) => tool.name === name) ||
           name === saveAppointment.name ||
           name === removeAppointment.name ||
           name === googleDriveReadToolName ||
@@ -10194,6 +10322,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
         ownerRequest && isPrivate && options.phoneFiles?.isThere() !== false
           ? options.saveToPhone
           : undefined;
+      const phoneCamera = ownCall && photoSessions.has(sessionId);
+      const finishesPhotos =
+        ownerRequest && (phoneCamera || (isPrivate && options.phoneFiles?.isThere() === true));
       const runsOnPhone = ownerRequest && isPrivate && options.phoneFiles?.runsCommands() === true;
       const appointments = ownerRequest && isPrivate ? options.phoneAppointments : undefined;
       const lookAtScreen =
@@ -10681,6 +10812,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
           ...(placesTool ? [placesTool] : []),
           ...(studio ? pictureTools : []),
           ...(showFiles ? [showInConversation] : []),
+          ...(onlyThere("It works the camera of the phone that the call is on.", {
+            tools: phoneCamera ? callCameraTools : [],
+          })?.tools ?? []),
+          ...(finishesPhotos ? [finishPhotoTool] : []),
           ...(savesToPhone ? [saveToPhone] : []),
           ...(runsOnPhone ? [runOnPhoneTool] : []),
           ...(appointments ? [appointments.saveTool(), removeAppointment] : []),
@@ -10826,6 +10961,18 @@ export function createControlService(options: ControlServiceOptions = {}) {
             const { taskId } = expected;
             const asked = { sessionId, taskId, onLine: unlocked };
             return showFiles(asked, input.data.files, call.signal);
+          }
+          if (
+            finishesPhotos &&
+            phonePhotoTools.some(
+              (tool) => tool.name === name && (phoneCamera || tool === finishPhotoTool),
+            )
+          ) {
+            if (!jobContinues()) return denied;
+            return photograph(name, args, {
+              asker: { ...askerFor(call.signal), isActive: jobContinues },
+              taskId: expected.taskId,
+            });
           }
           if (savesToPhone && name === saveToPhone.name) {
             const input = saveToPhone.inputSchema.safeParse(args);
@@ -11183,13 +11330,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
       // to external_phone / owner_locked immediately denies all owner tools.
       const onThisLine = (tools: OperatorToolBinding) =>
         readPhoneContext ? externalPhoneToolPolicy.wrapBinding(tools, readPhoneContext) : tools;
-      // A selected lookup is personal, so nothing from its turn is evidence for a procedure.
-      const ownBinding =
-        procedures && !lookup
-          ? bindBrainEvidence(ledger.database, expected, registry, ownerBrainCurrent)
-          : registry;
-      const inScript = onThisLine({ tools: ownBinding.tools, invoke: noted(ownBinding.invoke) });
-      const finalBinding = sessionTools.wrap(ownBinding, (name, args, call, kept) => {
+      const inScript = onThisLine({ tools: registry.tools, invoke: noted(registry.invoke) });
+      const finalBinding = sessionTools.wrap(registry, (name, args, call, kept) => {
         readSources = joinSources([readSources, kept]);
         return inScript.invoke(name, args, call);
       });

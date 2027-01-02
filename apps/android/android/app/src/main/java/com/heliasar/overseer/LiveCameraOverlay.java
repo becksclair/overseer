@@ -5,6 +5,7 @@ import android.app.Activity;
 import android.content.Context;
 import android.content.res.ColorStateList;
 import android.graphics.Color;
+import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.util.TypedValue;
 import android.view.Gravity;
@@ -40,6 +41,8 @@ final class LiveCameraOverlay {
     private final PreviewView previewView;
     private final OwnerTrackView trackView;
     private final TextView badge;
+    private TextView count;
+    private View flash;
     private ViewGroup parent;
     private View.OnLayoutChangeListener parentLayoutListener;
     private boolean detachedNotified;
@@ -153,6 +156,7 @@ final class LiveCameraOverlay {
         }
 
         LiveCameraOverlay overlay = new LiveCameraOverlay(card, preview, trackView, badge, root);
+        overlay.addCount(activity, density);
         overlay.setFacing(initialFacing, false);
         View.OnLayoutChangeListener layoutListener = (v, l, t, r, b, ol, ot, or, ob) -> {
             if (!card.hasPlaced || l != ol || t != ot || r != or || b != ob) {
@@ -215,6 +219,60 @@ final class LiveCameraOverlay {
         trackView.clear();
     }
 
+    private void addCount(Activity activity, float density) {
+        // Under the badge and the buttons, which stay in reach.
+        int front = container.indexOfChild(badge);
+        flash = new View(activity);
+        flash.setBackgroundColor(Color.WHITE);
+        flash.setAlpha(0f);
+        container.addView(flash, front, new FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        count = new TextView(activity);
+        count.setTextColor(Color.WHITE);
+        count.setTextSize(TypedValue.COMPLEX_UNIT_SP, 190f);
+        count.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        count.setShadowLayer(18 * density, 0, 2 * density, Color.parseColor("#B3000000"));
+        count.setGravity(Gravity.CENTER);
+        count.setVisibility(View.GONE);
+        container.addView(count, front + 1, new FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+    }
+
+    /** As large as the screen allows in the shape of the picture, and the screen stays on for people who stand back. */
+    void enlarge() {
+        container.setKeepScreenOn(true);
+        container.enlarge(true);
+    }
+
+    void shrink() {
+        container.setKeepScreenOn(false);
+        container.enlarge(false);
+    }
+
+    /** The seconds to go. Zero hides them. */
+    void count(int left) {
+        count.setVisibility(left > 0 ? View.VISIBLE : View.GONE);
+        if (left <= 0) return;
+        count.setText(String.valueOf(left));
+        count.setScaleX(1.25f);
+        count.setScaleY(1.25f);
+        count.animate().scaleX(1f).scaleY(1f).setDuration(260L).setInterpolator(new DecelerateInterpolator()).start();
+    }
+
+    /** The screen can stay in portrait while the phone lies on its side. The number stands upright for the people. */
+    void turnCount(PhotoLevel level) {
+        int screen = container.getDisplay() == null ? 0 : container.getDisplay().getRotation();
+        int turns = level == null ? 0 : Math.floorMod(level.surfaceRotation() - screen, 4);
+        count.setRotation(turns * 90f);
+    }
+
+    void flash() {
+        count(0);
+        flash.animate().cancel();
+        flash.setAlpha(0.9f);
+        flash.animate().alpha(0f).setDuration(350L).start();
+    }
+
     void detach() {
         detachedNotified = true;
         clearOwnerTrack();
@@ -234,8 +292,11 @@ final class LiveCameraOverlay {
         private static final long SNAP_DURATION_MS = 360L;
 
         private final ViewGroup host;
-        private final int cardWidthPx;
-        private final int cardHeightPx;
+        private final int smallWidthPx;
+        private final int smallHeightPx;
+        private int cardWidthPx;
+        private int cardHeightPx;
+        private boolean enlarged;
         private final float horizontalMarginPx;
         private final float topMarginPx;
         private final float bottomMarginPx;
@@ -264,8 +325,8 @@ final class LiveCameraOverlay {
         ) {
             super(context);
             this.host = host;
-            this.cardWidthPx = cardWidthPx;
-            this.cardHeightPx = cardHeightPx;
+            this.smallWidthPx = this.cardWidthPx = cardWidthPx;
+            this.smallHeightPx = this.cardHeightPx = cardHeightPx;
             this.horizontalMarginPx = 14f * density;
             this.topMarginPx = 64f * density;
             this.bottomMarginPx = 92f * density;
@@ -278,6 +339,35 @@ final class LiveCameraOverlay {
             int shadowTint = Color.rgb(0x0B, 0x07, 0x16);
             setOutlineAmbientShadowColor(shadowTint);
             setOutlineSpotShadowColor(shadowTint);
+        }
+
+        void enlarge(boolean next) {
+            enlarged = next;
+            resize();
+            positionAtSnappedCorner(false);
+        }
+
+        /** The controls of the call keep their place above and below. */
+        private void resize() {
+            int width = smallWidthPx, height = smallHeightPx;
+            if (enlarged && host.getWidth() > 0) {
+                WindowInsetsCompat insets = ViewCompat.getRootWindowInsets(host);
+                Insets bars = insets == null ? Insets.NONE
+                    : insets.getInsets(WindowInsetsCompat.Type.systemBars() | WindowInsetsCompat.Type.displayCutout());
+                float roomX = host.getWidth() - bars.left - bars.right - 2 * horizontalMarginPx;
+                float roomY = host.getHeight() - bars.top - bars.bottom - topMarginPx - bottomMarginPx;
+                // The camera sees 4:3, upright or lying like the screen.
+                float shape = host.getWidth() > host.getHeight() ? 4f / 3 : 3f / 4;
+                width = Math.max(width, Math.round(Math.min(roomX, roomY * shape)));
+                height = Math.round(width / shape);
+            }
+            if (width == cardWidthPx && height == cardHeightPx) return;
+            cardWidthPx = width;
+            cardHeightPx = height;
+            ViewGroup.LayoutParams size = getLayoutParams();
+            size.width = width;
+            size.height = height;
+            setLayoutParams(size);
         }
 
         void setControlsContainer(View controlsContainer) {
@@ -293,6 +383,7 @@ final class LiveCameraOverlay {
         void positionAtSnappedCorner(boolean animated) {
             if (dragging || host.getWidth() <= 0 || host.getHeight() <= 0) return;
             hasPlaced = true;
+            resize();
             LiveCameraOverlaySnap.Bounds bounds = currentSnapBounds();
             LiveCameraOverlaySnap.Point target = LiveCameraOverlaySnap.originFor(snappedCorner, bounds);
             if (animated) {

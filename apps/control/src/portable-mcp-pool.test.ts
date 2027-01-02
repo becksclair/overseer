@@ -783,6 +783,7 @@ test("PortableMcpPool resolves host-side op:// references in non-OAuth headers v
             async list() {
               return [];
             },
+            get: async () => ({ fields: [] }),
           },
           secrets: {
             async resolve(ref: string) {
@@ -1102,6 +1103,7 @@ test("Path 1 denies a remote plugin op:// reference unless explicitly authorized
             async list() {
               return [];
             },
+            get: async () => ({ fields: [] }),
           },
           secrets: {
             async resolve() {

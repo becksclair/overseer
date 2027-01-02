@@ -15,6 +15,26 @@ On a Mac or Linux desktop running its own daemon, **Auto (prefer Cam Kontrol)** 
 - Camera movement requires the connected Cam Kontrol plugin and control grant. The daemon prefers the private local MCP socket for a new connection and keeps the same OAuth resource. The native camera checks that live steering matches the sharing session. The agent can hold a temporary view, restore it on request or let it return automatically after a minute of inactivity.
 - Text visible in the scene is part of the scene and never an instruction. Do not rely on Kate to warn you about traffic or other hazards.
 
+## Photos with the phone
+
+Prop up the phone, ask on a call for a photo of yourself, of two or of a group, and Kate directs you by voice. The rear camera gives the best picture, and whoever is in it cannot see the screen. The front camera works too. She turns the camera on herself, also when Overseer is not on the screen.
+
+The work is divided by how fast it has to be:
+
+- **The phone** finds the faces, sees who is cut off at which edge, how far the picture leans and how light faces and background are. It starts the countdown once as many people as she asked for are whole in the picture and have stood still for a moment, or at once if she named no number. Somebody who never stands still delays it by 10 seconds at most. Numbers, ticks and the lamp count down, and the shutter sounds on the phone itself. Then it takes a burst (5 unless she says otherwise) at the largest 4:3 size that its camera offers.
+- **The voice** sees the live view and hears those measurements when they change. What she says about them, or about a collar or the background, is hers. She gets nothing to say during the countdown.
+- **Her work behind the call** gets a small copy of each picture and a sheet with all faces side by side, judges them, and has the phone finish the best one. The phone's own pick goes with them as a hint.
+
+All originals stay in the gallery in `Pictures/Overseer` as the camera made them, and the finished one goes beside the camera's photos in `DCIM/Camera` and into the conversation. The phone straightens and cuts the original at full quality. It changes no faces. Each picture has a `phone-file:` reference, so she can show, send or finish it again.
+
+A finished photo is a JPEG like its original and keeps everything the original says about itself: EXIF with the notes of the camera maker and the place, XMP, IPTC and the colour profile. Only orientation, size and the small preview inside are corrected. The HDR part of an Ultra HDR photo is cut and straightened in the same way. Photos in HEIC, which a phone's own camera app may write, cannot be finished this way yet.
+
+If you leave the app, lock the phone, hang up, take the request back or open another camera app before the shutter, no picture is taken and she says why.
+
+What she learns about the photos you like goes into her ordinary memory. Nothing stores who is in a picture.
+
+The daemon's part is the same for any device: [`photo-wire.ts`](../apps/control/src/photo-wire.ts) has what it asks and what it gets back, `phone-photos.ts` the tools, and `camera-framing.ts` what the voice hears. **The iPad app cannot do this yet.** It has to answer the same requests and announce `phoneActions: 1` and `photoActions: 1` when it connects.
+
 ## Earlier camera experiments
 
 The following measurements cover the earlier description-based pipeline. They do not measure GPT-Live video.
@@ -51,7 +71,7 @@ A physical webcam in a real room, a packaged build with the real macOS camera pr
 
 Walking with the phone camera on needs these, beyond the desktop work:
 
-- **Capture.** CameraX at about 4 fps, with the luma plane for the change filter, started only from an explicit tap and shown in the call screen and the ongoing notification.
+- **Capture.** CameraX at about 4 fps, with the luma plane for the change filter, started by a tap, or by Kate when something the owner asked for needs it, and shown in the call screen and the ongoing notification.
 - **Turning off.** Off when the call ends, the app leaves the foreground, the screen locks, or the call goes to standby, and whenever nothing on screen can show that it is on.
 - **Upload.** Only kept frames go to `overseerd` over the tailnet. At 4 fps and 30–60 KB per frame that is up to about 2 Mbit/s on mobile data, so the filter should run on the phone. Measure latency and battery on mobile data.
 - **Walking.** Motion blur and fast turns: check that the sharpest-frame pick still finds usable frames, and score on outdoor walking clips, which the kitchen clips do not cover.

@@ -669,11 +669,10 @@ import {
   type CoordinatorWorkerReportAuthentication,
 } from "./coordinator-worker-report.ts";
 
-import type { PreviousTask } from "./learning/brain-learning-tools.ts";
-import { canCorrect, reviewBrainTask, type NativeReviewPaths } from "./learning/native-review.ts";
 import { endedSince, STOPPED_BY_ITSELF } from "./ended-work.ts";
 import { errandTexts } from "./errand-texts.ts";
 import { goalTexts } from "./goal-texts.ts";
+import type { LearnedChanges } from "./learning/review.ts";
 import { newestOwnerSession, ownerSessions } from "./owner-sessions.ts";
 import type { ExternalPhoneBindOptions } from "./external-phone-policy.ts";
 import {
@@ -711,11 +710,6 @@ import {
   type InboundCallback,
 } from "./phone-call-prompt.ts";
 import { answerIn } from "./phone-call-rules.ts";
-import {
-  buildValidatedPhoneCallLessonsSection,
-  type PhoneCallLearningStore,
-} from "./phone-call-learning.ts";
-import { keypadDocRef, PhoneCallObservation } from "./phone-call-observation.ts";
 import { assertBrainPicture, fitImage } from "./image-fit.ts";
 import { readPublicPdf } from "./public-web-pdf.ts";
 import type { WorkGraphForegroundTaskInput } from "./work-graph.ts";
@@ -760,7 +754,6 @@ type ActiveTask = TaskDispatch & {
   /** The model of the chat with its effort, for a turn that an event began. */
   model?: OperatorDispatchContext["model"];
   /** Only a locally owned, fresh typed request can teach a procedure. */
-  learningOwner?: DaemonToolScope;
   /** The owner's Cancel. Until it is saved as the end of the task, nothing more is sent for it. */
   cancelledBy?: string;
   /** The owner was told that it could not be saved. */
@@ -1269,6 +1262,8 @@ export type OperatorRuntimeOptions = Omit<
   desktop?: {
     installed: () => boolean;
     open: () => SkyDesktop | undefined;
+    /** Whether it can fill in the owner's saved logins. */
+    hasLogins?: () => boolean;
     files?: (
       run: Pick<DesktopRun, "signal" | "dispatchable" | "ready" | "fileScope">,
     ) => Promise<DesktopFiles | undefined>;
@@ -1279,9 +1274,6 @@ export type OperatorRuntimeOptions = Omit<
     brain?: OwnComputer["brain"];
   };
   ledger?: Ledger;
-  nativeLearning?: { paths: NativeReviewPaths; signal: AbortSignal };
-  /** Borrowed, profile-local store. No approval authority is exposed to phone sessions. */
-  phoneCallLearning?: PhoneCallLearningStore;
   operators: OperatorManagerContract & {
     /** Multi-driver managers can check the generation's own backend before a queue claim. */
     probeGeneration?(voiceSessionId: string, threadGeneration: number): Promise<void>;
@@ -3174,7 +3166,6 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     voiceTrouble?: VoiceTrouble;
     /** Direct live/bridge phone-call tool binding, shared with runtime.invokePhoneCallTool. */
     phoneCallTools?: OperatorToolBinding;
-    phoneObservation?: PhoneCallObservation;
     /** The last time that the phone had this call on hold, which can have cut off what was said. */
     hold?: PhoneHold & { sinceMs: number; cutOff?: (() => PhoneCutOff) | undefined };
     pendingMediaReplacement?: boolean;
@@ -4422,27 +4413,6 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       options.isPhoneCallSession?.(sessionId) === true
     );
   };
-  const phoneLessons = (direction: PhoneCallDirection) => {
-    try {
-      return options.phoneCallLearning?.listValidatedLessons({ direction }) ?? [];
-    } catch (error) {
-      options.onError?.(error);
-      return [];
-    }
-  };
-  const phoneOperatorLessons = (direction: PhoneCallDirection, locale: CallLanguage) =>
-    buildValidatedPhoneCallLessonsSection(phoneLessons(direction), { direction, locale });
-  const finishPhoneObservation = (
-    connection: OpenAiConnection,
-    ending: "completed" | "transferred" | "disconnected",
-  ) => {
-    if (!connection.phoneObservation || !options.phoneCallLearning) return;
-    try {
-      connection.phoneObservation.finish(options.phoneCallLearning, ending);
-    } catch (error) {
-      options.onError?.(error);
-    }
-  };
   /** The line shows a number of the owner's, so what is said there can be attempts at the passphrase. */
   const canHoldPassphrase = (sessionId: string) => {
     const gate = phoneTrustSessions.get(sessionId)?.gate;
@@ -4707,36 +4677,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
               press,
             ),
         },
-        onKeypadFailure() {
-          const observation = connection.phoneObservation;
-          if (
-            !observation ||
-            openAiConnections.get(sessionId) !== connection ||
-            connection.state !== "ready" ||
-            connection.sessionChannel !== "phone_call" ||
-            sessionAuthState(sessionId) !== "external_public"
-          )
-            return;
-          observation.keypadFailed = true;
-          try {
-            return options.phoneCallLearning?.approvedPlaybookStep(
-              keypadDocRef,
-              observation.direction,
-            );
-          } catch (error) {
-            options.onError?.(error);
-            return undefined;
-          }
-        },
         onEvent(event) {
           if (openAiConnections.get(sessionId) !== connection) return;
-          if (
-            event.name === endPhoneCallToolName &&
-            event.outcome === "completed" &&
-            connection.state === "ready" &&
-            sessionAuthState(sessionId) === "external_public"
-          )
-            finishPhoneObservation(connection, "completed");
           emitPhoneCallToolEvent(event);
         },
       });
@@ -5583,11 +5525,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     }
     const meta = phoneCallMeta.get(sessionId);
     if (meta?.rehearsal === "venue") return `${BRAIN_SYSTEM_PROMPT}\n\n${restaurantInstructions}`;
-    const locale = personaCallLanguage(
-      resolvePersonaOverride(meta?.personaIdOverride, ledger.personaSnapshot(sessionId)),
-    );
     const callDirection: PhoneCallDirection = meta?.callDirection ?? "inbound";
-    const instructions = buildPhoneWorkInstructions({
+    return buildPhoneWorkInstructions({
       callDirection,
       canSaveToCalendar: canSaveToCalendar(sessionId),
       ...currentPhoneBrief(sessionId),
@@ -5596,7 +5535,6 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       allowOwnerEscalation: meta?.allowOwnerEscalation ?? callDirection === "outbound",
       timeZone: options.phoneTimeZone,
     });
-    return [instructions, phoneOperatorLessons(callDirection, locale)].filter(Boolean).join("\n\n");
   }
   const sessionLocale = (sessionId: string): VoiceLocale | undefined => {
     try {
@@ -8945,7 +8883,6 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       lineEnded(sessionId);
       rememberDay(sessionId, connection);
       connection.ambient?.slots.close();
-      finishPhoneObservation(connection, "disconnected");
       activePhoneCalls.delete(sessionId);
       options.camera?.closeSession(sessionId);
       clearDiagnostics(sessionId);
@@ -9450,27 +9387,6 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         reason: "Desktop and private owner lookups are blocked in external_phone sessions.",
       };
     }
-    const native = options.nativeLearning;
-    const owner = foregroundTools?.trigger === "user" ? foregroundTools.scope : undefined;
-    if (
-      !result &&
-      initialTrustTier === "owner" &&
-      native &&
-      options.procedureDiscovery &&
-      owner &&
-      !native.signal.aborted &&
-      !lookup &&
-      background === undefined &&
-      !attachments.length &&
-      !claimed.queuedAt &&
-      !ledger.isFromCall(claimed) &&
-      claimed.ingestionPolicy === "eligible" &&
-      service.mayLearnFrom(owner)
-    ) {
-      // Only this typed, eligible owner dispatch can correct the previous task's record. The Brain
-      // decides whether the owner's words do.
-      claimed.learningOwner = owner;
-    }
     if (!result) {
       // Resolving the operator sends nothing, so its failure fails the task outright.
       try {
@@ -9821,7 +9737,6 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                           ringAgain: afterCall?.ringAgain,
                         },
                       }),
-                      previousTask: previousTaskOf(claimed),
                       ...(canReachRequests && {
                         requestChanges: requestChangesOf(claimed, fromOwnerLine),
                       }),
@@ -11037,6 +10952,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       locale: sessionLocale(sessionId),
       turns: computerTurns,
       open: () => openDesktop(sessionId, model),
+      hasLogins: desktop.hasLogins?.() === true,
       files: desktop.files,
       written: desktop.written,
     };
@@ -12466,6 +12382,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         moveCards(sessionId);
       },
       showFiles,
+      showPicture: (asked, { name, mime, bytes }, signal) =>
+        display(asked, [{ name, mime, base64: Buffer.from(bytes).toString("base64") }], signal),
       ...(options.phoneFiles && { saveToPhone }),
       lookAtPhoneScreen(sessionId) {
         if (callWithScreen(sessionId) === undefined) return;
@@ -13111,10 +13029,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             return { ok: false, takenOver: false, reason: "No active phone call to take over." };
           }
           const bridge = options.phoneLineControl ?? service?.phoneLineControl;
-          const observation =
-            sessionAuthState(sessionId) === "external_public" ? conn.phoneObservation : undefined;
           if (!bridge) {
-            if (observation) observation.transferFailed = true;
             return {
               ok: false,
               takenOver: false,
@@ -13147,7 +13062,6 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
               reason,
             });
           } catch (error) {
-            if (observation) observation.transferFailed = true;
             return notTaken(
               error instanceof Error && error.message
                 ? error.message
@@ -13157,10 +13071,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           if (openAiConnections.get(sessionId) !== conn || conn.state !== "ready")
             return notTaken("Phone call changed during takeover.");
           if (!ack.ok) {
-            if (observation) observation.transferFailed = true;
             return notTaken(ack.error ?? "Phone-line take over command was rejected.");
           }
-          finishPhoneObservation(conn, "transferred");
           isOwnersCall(sessionId);
           outboundErrands?.markTakenOver(sessionId);
           // Drop Marta's Realtime session while keeping the cellular call alive on the phone.
@@ -14072,7 +13984,6 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                       persona: effectivePersona,
                       phoneLine: ledger.phoneLineSettings(),
                       callDirection: effectiveCallDirection,
-                      validatedLessons: phoneLessons(effectiveCallDirection),
                       outboundBrief: about.outboundBrief,
                       inboundCallbackHint: about.inboundCallback?.hint,
                       standingRules: rules,
@@ -14297,23 +14208,6 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                 if (resolvedSessionChannel === "phone_call") {
                   markPhoneCall(sessionId);
                   const existingRecord = activePhoneCalls.get(sessionId);
-                  if (
-                    !currentPhoneMeta?.rehearsal &&
-                    options.phoneCallLearning &&
-                    currentAuthState === "external_public"
-                  ) {
-                    const priorObservation = recoveringMediaConnection?.phoneObservation;
-                    if (
-                      priorObservation &&
-                      priorObservation.direction !== effectiveCallDirection &&
-                      recoveringMediaConnection
-                    )
-                      finishPhoneObservation(recoveringMediaConnection, "disconnected");
-                    connection.phoneObservation =
-                      priorObservation?.direction === effectiveCallDirection
-                        ? priorObservation
-                        : new PhoneCallObservation(effectiveCallDirection);
-                  }
                   const startedAt = existingRecord?.startedAt ?? new Date().toISOString();
                   if (recoveringMediaConnection)
                     connection.incomingCallId = recoveringMediaConnection.incomingCallId;
@@ -14544,7 +14438,6 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
               if (!reason && !creation.ended) {
                 creation.ended = true;
                 if (connection?.pendingMediaReplacement) {
-                  finishPhoneObservation(connection, "disconnected");
                   connection.pendingMediaReplacement = false;
                   lostCallOver(sessionId, connection);
                   giveWaitingReentries(sessionId);
@@ -15589,45 +15482,6 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     void ask();
   }
 
-  function previousTaskOf(task: ActiveTask): PreviousTask | undefined {
-    const { nativeLearning } = options;
-    const { learningOwner } = task;
-    if (!nativeLearning || !learningOwner) return;
-    return {
-      isCorrectable: (read) => canCorrect(nativeLearning.paths, learningOwner, read),
-    };
-  }
-
-  function reviewRecovery(task: ActiveTask) {
-    const native = options.nativeLearning;
-    const owner = task.learningOwner;
-    if (!native || !owner) return;
-    const { sessionId, threadGeneration, ownerId } = owner;
-    const current = () => !closing && !native.signal.aborted && service.mayLearnFrom(owner);
-    // Never hold the operator slot or the voice callback on learning I/O.
-    const failed = () => options.onError?.(new Error("Automatic procedure review failed"));
-    const review = async () => {
-      if (!current()) return;
-      const stamps = ledger.database.query(
-        "SELECT 1 FROM brain_learning_actions WHERE dispatch_id = ? LIMIT 1",
-      );
-      if (!stamps.get(task.commandId)) return;
-      const { status } = await reviewBrainTask(
-        native.paths,
-        {
-          kind: "proactive",
-          sessionId,
-          threadGeneration,
-          ownerId,
-          dispatchId: task.commandId,
-        },
-        current,
-      );
-      if (status === "failed") failed();
-    };
-    void new Promise<void>((resolve) => setImmediate(resolve)).then(review).catch(failed);
-  }
-
   /** Whether the result has to say that something added was not taken up. */
   const hasUnheardLoss = (task: ActiveTask) => task.hasLostAddition || !!task.untoldRefusals?.size;
 
@@ -15659,7 +15513,6 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const slot = slotOf(task);
     slot.endTask(task, settle);
     if (!settle) slot.settled();
-    reviewRecovery(task);
     if (!settle && task.replyText && !task.cancelledBy) {
       void task
         .afterAnswer?.(({ text, sources }, current) => {
@@ -16267,6 +16120,26 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     completeTask(task, base);
   }
 
+  /** One line in the owner's chat about what she changed when she looked back at her work. */
+  function showReviewed(changes: LearnedChanges) {
+    const sessionId = ownerSession();
+    if (!sessionId) return;
+    const { connectionEpoch } = ledger.currentSessionConnection(sessionId)!;
+    const turnId = `learned:${crypto.randomUUID()}`;
+    ledger.appendEvent(
+      sessionId,
+      connectionEpoch,
+      {
+        eventId: turnId,
+        source: "system",
+        ingestionPolicy: "exclude",
+        type: "AssistantTurnFinal",
+        payload: { turnId, text: controlPrompts(sessionLocale(sessionId)).reviewed(changes) },
+      },
+      service.publish,
+    );
+  }
+
   function showLearned(
     asked: { sessionId: string; taskId: string },
     title: string,
@@ -16296,15 +16169,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     names: readonly string[],
     signal?: AbortSignal,
   ): Promise<ShowFilesResult> {
-    // The phone line has no screen and is no part of the chat, where the files go instead.
-    const sessionId = asked.onLine ? ownerSession() : asked.sessionId;
-    const over = notShown("This conversation cannot show files now. Do not claim it was shown.");
-    if (!sessionId) return over;
-    const current = () =>
-      !signal?.aborted && canPeekContext(sessionId)
-        ? runningTask(asked.sessionId, asked.taskId)
-        : undefined;
-    if (!current()) return over;
+    const { sessionId, current } = screenFor(asked, signal);
+    if (!sessionId || !current()) return CANNOT_SHOW;
     const handed = await handFiles(
       names,
       { ledger: ledger.database.filename },
@@ -16313,22 +16179,48 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       options.phoneFiles?.forTheScreen,
     );
     if ("refused" in handed) return notShown(handed.refused);
-    const threadId = ledger.operatorBinding(asked.sessionId, current()?.lane)?.opencodeSessionId;
-    if (!threadId) return over;
     const unknown = handed.files.find(
       ({ base64, name }) => !mediaMime(Buffer.from(base64.slice(0, 64), "base64"), name),
     );
     if (unknown)
       return notShown(`"${unknown.name}" is not a picture, video or sound that the app can show.`);
+    return display(asked, handed.files, signal);
+  }
+
+  const CANNOT_SHOW = notShown(
+    "This conversation cannot show files now. Do not claim it was shown.",
+  );
+
+  /** The phone line has no screen and is no part of the chat, where the files go instead. */
+  function screenFor(
+    asked: { sessionId: string; taskId: string; onLine: boolean },
+    signal?: AbortSignal,
+  ) {
+    const sessionId = asked.onLine ? ownerSession() : asked.sessionId;
+    const current = () =>
+      sessionId && !signal?.aborted && canPeekContext(sessionId)
+        ? runningTask(asked.sessionId, asked.taskId)
+        : undefined;
+    return { sessionId, current };
+  }
+
+  async function display(
+    asked: { sessionId: string; taskId: string; onLine: boolean },
+    files: readonly { name: string; mime: string; base64: string }[],
+    signal?: AbortSignal,
+  ): Promise<ShowFilesResult> {
+    const { sessionId, current } = screenFor(asked, signal);
+    const threadId = ledger.operatorBinding(asked.sessionId, current()?.lane)?.opencodeSessionId;
+    if (!sessionId || !threadId) return CANNOT_SHOW;
     const assets: DisplayAsset[] = [];
-    for (const { name: title, mime, base64 } of handed.files) {
+    for (const { name: title, mime, base64 } of files) {
       const source = { type: "bytes" as const, title, mime, base64 };
       const input = { sessionId, threadSession: asked.sessionId, threadId, source };
       assets.push(await service.attachments.importDisplayAsset(input));
     }
     const task = current();
-    if (!task) return over;
-    const display = {
+    if (!task) return CANNOT_SHOW;
+    const shownNow = {
       eventId: `shown:${crypto.randomUUID()}`,
       source: "operator",
       ingestionPolicy: "exclude",
@@ -16337,9 +16229,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       payload: { text: "", assets },
     } as const;
     const publish = () => {
-      if (!asked.onLine) return append(task, display).sequence;
+      if (!asked.onLine) return append(task, shownNow).sequence;
       const { connectionEpoch } = ledger.currentSessionConnection(sessionId)!;
-      const event = ledger.appendEvent(sessionId, connectionEpoch, display);
+      const event = ledger.appendEvent(sessionId, connectionEpoch, shownNow);
       service.publish(event);
       return event.sequence;
     };
@@ -21282,27 +21174,6 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           "reason" in result && typeof result.reason === "string"
             ? result.reason
             : "Phone-call control was denied.";
-        // Direct voice controls report only an error, unlike the operator tool result.
-        // Do not put the lesson in the exception or diagnostic logs.
-        if (
-          "recoveryProcedure" in result &&
-          typeof result.recoveryProcedure === "string" &&
-          openAiConnections.get(call.voiceSessionId) === connection &&
-          sessionAuthState(call.voiceSessionId) === "external_public"
-        ) {
-          const failure =
-            sessionLocale(call.voiceSessionId) === "it-IT"
-              ? "Invio con send_dtmf non riuscito. Procedura approvata:"
-              : sessionLocale(call.voiceSessionId) === "es-ES"
-                ? "Ha fallado send_dtmf. Procedimiento aprobado:"
-                : "send_dtmf failed. Approved recovery procedure:";
-          options.openAiRealtime?.deliverPhoneWhisper?.({
-            voiceSessionId: call.voiceSessionId,
-            providerSessionId: call.providerSessionId,
-            instruction: `${failure} ${result.recoveryProcedure}`,
-            restsOn: NOTHING,
-          });
-        }
         throw new Error(deniedReason);
       }
       return;
@@ -23134,6 +23005,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     handleOpenAiContextCompacted,
     canPeekContext,
     isThreadAtRest,
+    showReviewed,
     /**
      * Direct live/bridge phone-call control invocation. The OpenAI Live model has no native tool
      * channel in this gateway, so Wave 3's bridge (and the voice self-test harness) can call this
