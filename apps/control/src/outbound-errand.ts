@@ -7020,7 +7020,9 @@ export class OutboundErrandOrchestrator {
           rawInput.targetLanguage === "auto" ? languageHint : rawInput.targetLanguage,
         );
       if (phone && !isEnrolledOwnerNumber(phone, ownerNumbers)) {
-        const verified = hit.source === "obsidian" || hit.source === "places_web";
+        const verified =
+          hit.source === "obsidian" ||
+          (hit.source === "places_web" && !hit.tags?.includes("public_web"));
         (verified ? verifiedNumbers : otherNumbers).add(phone);
       }
       if (hit.snippet && evidenceSummary.length < MAX_EVIDENCE_ITEMS) {

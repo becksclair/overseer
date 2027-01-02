@@ -5477,6 +5477,37 @@ describe("Wave 4A security and correctness regressions", () => {
     );
   });
 
+  test("when Places has no number, the owner's note wins over a different web listing", async () => {
+    const control = new FakePhoneLineControl();
+    const venueName = "Kebab El Sol";
+    const orchestrator = createOrchestrator({
+      getPhoneLineSettings: () => makeSettings(),
+      phoneLineControl: control,
+      researchSources: {
+        obsidian: async () => [
+          { source: "obsidian", venueName, phoneNumber: KEBAB_NUMBER, snippet: venueName },
+        ],
+        places_web: createPlacesWebResearchSource({
+          googlePlacesApiKey: "test-places-key",
+          fetchImpl: (async () =>
+            Response.json({
+              places: [{ displayName: { text: venueName } }],
+            })) as unknown as typeof fetch,
+          publicWebSearch: async () => [
+            { title: venueName, url: "https://listing.test/kebab", snippet: "Tel. +34919876543" },
+          ],
+        }),
+      },
+      deliverOwnerChat: async () => makeChatDelivery({ sessionId: "owner" }),
+    });
+    const result = await orchestrator.executeOutboundErrand("owner", {
+      goal: "Ask about hours",
+      venueName,
+    });
+    expect(result.status).toBe("dialing");
+    expect(control.placeCalls).toEqual([KEBAB_NUMBER]);
+  });
+
   test("one matching venue page is enough to place the call", async () => {
     const venueNumber = "+34919876543";
     const singleWebControl = new FakePhoneLineControl();
