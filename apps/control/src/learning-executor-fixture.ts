@@ -92,6 +92,7 @@ export function scheduleLearning(ledger: Ledger, tandems?: RoutineTandems): stri
 type ReviewTurn = {
   calls?: { name: string; args?: object }[];
   text?: string;
+  usage?: object;
 };
 
 /** Script a Codex conversation or choose each step from Pi's actual tool results. */
@@ -131,7 +132,7 @@ export function reviewProvider(
           { type: "response.output_item.done", output_index, item },
         );
       });
-      const usage = { input_tokens: 10, output_tokens: 5, total_tokens: 15 };
+      const { usage = { input_tokens: 10, output_tokens: 5, total_tokens: 15 } } = turn;
       events.push({
         type: "response.completed",
         response: { id: `resp_${id}`, status: "completed", usage },
