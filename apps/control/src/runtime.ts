@@ -21981,6 +21981,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       role: "user" | "assistant";
       text: string;
       startMs: number;
+      endMs?: number | undefined;
       visual?: boolean;
       shown?: true;
       analysis?: boolean;
@@ -22066,6 +22067,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           turnId,
           text,
           ...(turn.spokenOver && { spokenOver: true }),
+          ...(turn.role === "assistant" && turn.endMs !== undefined && { endMs: turn.endMs }),
           ...(turn.afterHiddenQuestion && {
             afterHiddenQuestion: true,
             ...(turn.hiddenBefore && {
@@ -22120,6 +22122,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     role: "user" | "assistant";
     text: string;
     startMs: number;
+    endMs?: number | undefined;
     visual?: boolean;
     analysis?: boolean;
     spokenOver?: true;
@@ -22791,6 +22794,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       role: "user" | "assistant";
       text: string;
       startMs: number;
+      endMs?: number | undefined;
       visual?: boolean;
       shown?: true;
       analysis?: boolean;
@@ -22814,6 +22818,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       role: "user" | "assistant";
       text: string;
       startMs: number;
+      endMs?: number | undefined;
       visual?: boolean;
       shown?: true;
       analysis?: boolean;
