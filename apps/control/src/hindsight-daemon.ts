@@ -68,6 +68,7 @@ export function startLedgerCapture(
   openCall: (sessionId: string) => OpenCall | undefined = () => undefined,
   foregroundBusy: () => boolean = () => false,
 ) {
+  hindsight.personaName = (sessionId) => ledger.personaSnapshot(sessionId).displayName;
   const stop = startHindsightCapture({
     database: ledger.database,
     feed: ledger.brainTranscripts,

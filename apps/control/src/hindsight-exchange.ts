@@ -41,7 +41,10 @@ export function includeExchange(
   `)
     .all(JSON.stringify([...wanted]), destination);
 
-  const groups = new Map<string, { entries: Row[]; indices: Map<string, number> }>();
+  const groups = new Map<
+    string,
+    { entries: Row[]; indices: Map<string, number>; persona: string }
+  >();
   const linked = new Map<string, Claim[]>();
   const current = new Set<string>();
   for (const { sessionId, threadGeneration, request, document } of saved) {
@@ -70,7 +73,7 @@ export function includeExchange(
           i,
         ]),
       );
-      group = { entries, indices };
+      group = { entries, indices, persona: ledger.personaSnapshot(sessionId).displayName };
       groups.set(key, group);
     }
     const { entries, indices } = group;
@@ -101,6 +104,8 @@ export function includeExchange(
         break;
       const savedTurn = known.get(receipt.documentId) ?? {
         sourceRole: turn.role,
+        speaker: turn.role === "user" ? "Bex" : group.persona,
+        listener: turn.role === "user" ? group.persona : "Bex",
         eventTime: row.at,
         text: asRemembered(turn.text, sessionId, turn.sources ?? []),
         sources: turn.sources,

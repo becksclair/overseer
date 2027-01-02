@@ -6,6 +6,7 @@ import type { SourceLabel } from "@overseer/protocol";
 import { until } from "@overseer/test-support";
 import { developmentCollective } from "./brain-driver-fixture.ts";
 import { brainThreadId } from "./brain-transcript-store.ts";
+import { readStatement } from "./hindsight-collective.ts";
 import { configureHindsight, startLedgerCapture } from "./hindsight-daemon.ts";
 import { HindsightSpeech } from "./hindsight-live.ts";
 import { lookUp } from "./conversation-fixture.ts";
@@ -41,7 +42,7 @@ const configure = () =>
   )!;
 const generation = (sessionId: string) => ledger.operatorGeneration(sessionId)!.threadGeneration;
 const scopeOf = (sessionId: string) => ({ sessionId, threadGeneration: generation(sessionId) });
-const sent = () => bank.records.map(({ text }) => text).toSorted();
+const sent = () => bank.records.map((r) => readStatement(r.text, r).text).toSorted();
 
 /** Opens the ledger as the next daemon would, and follows what waits in it. */
 function restart() {

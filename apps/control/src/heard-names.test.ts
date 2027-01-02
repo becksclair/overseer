@@ -433,6 +433,28 @@ const texts = (
   options: Parameters<typeof formatHindsightMemories>[1],
 ) => formatHindsightMemories(items, { timeZone: "UTC", ...options }).map(({ text }) => text);
 
+test("a full call brief keeps a claim with its correction or skips both for the next hit", () => {
+  const first = { entry: 1, text: "The studio is open." };
+  const old = { entry: 2, text: "Class on Monday.", later: [4] };
+  const next = { entry: 3, text: "Take clay." };
+  const correction = { entry: 4, text: "No, Thursday instead.", sourceRole: "user" as const };
+  const items = [first, old, next, correction];
+  const withRoomFor = (...rows: { text: string }[]) => {
+    const maxBytes = Buffer.byteLength(rows.map(({ text }) => `- (memory) ${text}`).join("\n"));
+    return texts(items, { maxItems: 3, maxBytes });
+  };
+  expect(withRoomFor(...items)).toEqual([
+    "(memory) The studio is open.",
+    "(memory) Class on Monday.",
+    "(memory) No, Thursday instead.",
+    "(memory) Take clay.",
+  ]);
+  expect(withRoomFor(first, old, next)).toEqual([
+    "(memory) The studio is open.",
+    "(memory) Take clay.",
+  ]);
+});
+
 test("on a call, only the best matches count, and what was told before is not replaced by a worse one", () => {
   const items = [...memories, { text: "Bex likes tea", domain: "relationship:kate" }];
   const [first] = texts(items, { maxItems: 1 });
@@ -600,18 +622,25 @@ test("on a call, a sign before or after a number makes it another number", () =>
 
 test("on a call, a very long memory is told in parts, and says so until the last one", () => {
   const long = Array.from({ length: 900 }, (_, id) => `Sentence ${id} is about the garden.`);
-  const item = { text: long.join(" ") };
+  const item = { speaker: "Renata", listener: "Bex", text: long.join(" ") };
   const other = { text: "The lamp is green. ".repeat(130).trim() };
   const tell = teller();
-  expect(tell([item])).toEqual([expect.stringContaining("(memory; cut short, there is more) ")]);
+  expect(tell([item])).toEqual([
+    expect.stringContaining("(memory; Renata → Bex; cut short, there is more) "),
+  ]);
   // Beside a better match it waits, however little that one is.
   expect(tell([{ text: "Bex likes tea" }, item])).toEqual(["(memory) Bex likes tea"]);
 
   const parts: string[] = [];
-  for (let told = tell([item, other]); told.length; told = tell([item])) parts.push(told[0]!);
+  for (let told = tell([item, other]); told.length; told = tell([item])) {
+    expect(told[0]).toStartWith(`(memory; Renata → Bex; part ${parts.length + 1} of `);
+    parts.push(told[0]!);
+  }
   expect(parts.length).toBeGreaterThan(5);
   for (const [index, part] of parts.entries()) {
-    expect(part).toStartWith(`(memory; part ${index + 1} of ${parts.length}) Sentence `);
+    expect(part).toStartWith(
+      `(memory; Renata → Bex; part ${index + 1} of ${parts.length}) Sentence `,
+    );
     expect(Buffer.byteLength(part)).toBeLessThan(4_100);
   }
   expect(parts.map((part) => part.slice(part.indexOf(") ") + 2)).join(" ")).toBe(item.text);

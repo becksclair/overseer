@@ -4,6 +4,7 @@ import {
   collectiveSettings,
   type CollectiveFetch,
 } from "../apps/control/src/hindsight-collective.ts";
+import { seedTestMemory } from "./seed-test-memory.ts";
 import { checkClaims } from "./check-claim-memory.ts";
 
 const environment = {
@@ -59,7 +60,7 @@ function service(derive: (record: Record) => string[] = () => [], card?: string)
   };
   const check = (save: boolean) =>
     checkClaims(collectiveSettings(environment, "development")!, { id: "run1", save, transport });
-  return { check, memories };
+  return { check, memories, transport };
 }
 const failed = (findings: Awaited<ReturnType<typeof checkClaims>>) =>
   findings.filter(({ ok }) => ok === false).map(({ check }) => check);
@@ -110,4 +111,51 @@ test("it does nothing without a bank", async () => {
     expect(String(run.stderr)).toContain("Nothing was sent.");
     expect(String(run.stdout)).toBe("");
   }
+});
+
+test("a scripted check refuses production before contacting the service", async () => {
+  const dev = collectiveSettings(environment, "development")!;
+  for (const wrong of [{ profile: "production" as const }, { peer: "kate" }]) {
+    let attempts = 0;
+    await expect(
+      checkClaims(
+        { ...dev, ...wrong },
+        {
+          id: "fixture",
+          save: true,
+          transport: async () => {
+            attempts++;
+            throw Error("transport");
+          },
+        },
+      ),
+    ).rejects.toThrow("kate-dev");
+    expect(attempts).toBe(0);
+  }
+});
+
+test("a setup uses only development grants and requires their confirmed identity before writing", async () => {
+  const { memories, transport } = service();
+  const production = Object.fromEntries(
+    Object.entries(environment).map(([k, v]) => [k.replace("_DEV_", "_PRODUCTION_"), v + "-prod"]),
+  );
+  await expect(seedTestMemory(production, "Kate", "user", "Invented", transport)).rejects.toThrow(
+    "kate-dev",
+  );
+  const wrong: CollectiveFetch = async (url, init) =>
+    url.endsWith("/identity")
+      ? Response.json({
+          role: "capture",
+          peer_id: "kate",
+          scope: "production",
+          bank_id: "synthetic",
+          private_only: true,
+        })
+      : transport(url, init);
+  await expect(seedTestMemory(environment, "Kate", "user", "Invented", wrong)).rejects.toThrow();
+  expect(memories).toEqual([]);
+  await seedTestMemory({ ...production, ...environment }, "Marta", "user", "Invented", transport);
+  expect(memories).toHaveLength(1);
+  expect(memories[0]).toContain("Bex told Marta: Invented");
+  expect(memories[0]).toContain('"owner":"kate-dev"');
 });

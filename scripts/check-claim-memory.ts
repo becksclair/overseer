@@ -10,9 +10,9 @@
  * It takes the bank from OVERSEER_HINDSIGHT_DEV_* and does nothing without all six of them. The
  * service derives some memories later, so read again after a while. What it saves stays in the bank.
  */
+import { testMemory } from "./seed-test-memory.ts";
 import { claimLine } from "../apps/control/src/claim-line.ts";
 import {
-  CollectiveMemory,
   collectiveSettings,
   type CollectiveFetch,
 } from "../apps/control/src/hindsight-collective.ts";
@@ -77,7 +77,7 @@ export async function checkClaims(
   settings: Settings,
   { id, save, transport = fetch }: { id: string; save: boolean; transport?: CollectiveFetch },
 ): Promise<Finding[]> {
-  const memory = new CollectiveMemory(settings, transport);
+  const memory = testMemory(settings, transport);
   const findings: Finding[] = [];
   const report = (check: string, ok: boolean | undefined, detail: string) =>
     void findings.push({ check, ok, detail });
