@@ -28,7 +28,7 @@ type Shown = { talk: EarlierTurn[]; message: { text: string; asked_change?: stri
  * Stands for the model behind the check. Of a draft it says that the message is the latest one if it
  * stands in the last reply that shows one, or if that reply's draft with `change` made is the message.
  */
-function checking(change: (draft: string) => string = (draft) => draft) {
+function checking(change = (draft: string) => draft, readsAlone = true) {
   const shown: Shown[] = [];
   /** Requests that were judged from the owner's words alone. */
   const alone: string[] = [];
@@ -51,6 +51,7 @@ function checking(change: (draft: string) => string = (draft) => draft) {
       const given = JSON.parse(input[0].content[0].text);
       const isAgain = format.format.schema.required.includes("again");
       const reply = { ...answer(given), ...(isAgain && { again: "yes" }) };
+      if (!readsAlone && "owner_said" in given) return new Response(null, { status: 503 });
       return Response.json({
         status: "completed",
         output: [{ content: [{ type: "output_text", text: JSON.stringify(reply) }] }],
@@ -67,8 +68,8 @@ const sends = (words: string, stated: Partial<StatedMessage> = {}): Step => {
 };
 
 /** The owner's desktop app, with what shows whether a card came. */
-async function chat(change?: (draft: string) => string) {
-  const check = checking(change);
+async function chat(change?: (draft: string) => string, readsAlone?: boolean) {
+  const check = checking(change, readsAlone);
   const { work, ...at } = await session({ judgeAskedMessage: check.judge });
   work.ledger.plugins.knownRecipients.add("messenger", "nora", NORA);
   const owner = await at.owner();
@@ -135,6 +136,12 @@ test.each([true, false])(
     expect([...new Set(at.alone)]).toEqual(isStated ? [] : ["Yes, off you go"]);
   },
 );
+
+test("a no to the draft holds even if the check of the owner's own words gives no answer", async () => {
+  const at = await chat((draft) => `${draft} Not this one.`, false);
+  await at.says("What could I answer Nora?", [{ says: draftOf(text) }]);
+  await at.getsCard("Hm, maybe", [sends(text, { accepted_draft: undefined })]);
+});
 
 test("a draft that she read out on a call goes out on the owner's word", async () => {
   const at = await chat();

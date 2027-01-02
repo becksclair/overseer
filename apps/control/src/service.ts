@@ -10253,7 +10253,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
                 : answer;
             };
             const verdicts = await Promise.all(questions.map(ask));
-            const verdict = verdicts.find((one) => one === "aligned") ?? verdicts[0];
+            // A "no" counts for more than a check that did not answer.
+            const verdict = verdicts.find((one) => one === "aligned") ?? verdicts.find(Boolean);
             if (!stillCurrent()) continue;
             // Nothing speaks against a first message, so only a "no" to it holds it back.
             if (verdict === "aligned" || (mayGoUnanswered && !verdict)) return stillCurrent;
