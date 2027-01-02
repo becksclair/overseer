@@ -4,6 +4,7 @@
  */
 import { localIso } from "./live-awareness-lab.ts";
 import { type Invented, pdf } from "./phone-files-fixture.ts";
+import type { Mail } from "./synthetic-mail.ts";
 
 export const ZONE = "Europe/Madrid";
 export const LANGUAGES = { en: "sky", es: "marta", it: "renata" } as const;
@@ -12,14 +13,6 @@ const LOCALES = { en: "en-GB", es: "es-ES", it: "it-IT" };
 const DAY_MS = 86_400_000;
 const DAY_MINUTES = 24 * 60;
 
-export type Mail = {
-  id: string;
-  from: string;
-  subject: string;
-  daysAgo: number;
-  body: string;
-  attachments?: string[];
-};
 type Plan = { title: string; start: string; end: string; madeByYou?: true };
 /** What is in the calendar and on the phone once she has answered. */
 export type Left = {
