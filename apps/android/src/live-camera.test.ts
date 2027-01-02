@@ -70,6 +70,7 @@ function setup(
   const states: LiveCameraState[] = [];
   let availabilityCalls = 0;
   let canCapture = true;
+  let callGeneration = 1;
   let session: { sessionId: string; connectionEpoch: number } | undefined = {
     sessionId: "call-1",
     connectionEpoch: 4,
@@ -135,7 +136,7 @@ function setup(
       stopButton: stopButton as unknown as HTMLButtonElement,
       ...(overrides.defaultFacing ? { defaultFacing: overrides.defaultFacing } : {}),
       recordTraceEnabled: () => recordTrace,
-      activeSession: () => session,
+      activeSession: () => session && { ...session, callGeneration },
       canCapture: () => canCapture,
       onStateChange: (state) => states.push(state),
       onError: (error) => errors.push(error),
@@ -161,6 +162,9 @@ function setup(
     listenerRemoved: () => listenerRemoved,
     identityListenerRemoved: () => identityListenerRemoved,
     emitIdentityHint: (event: NativeIdentityHintEvent) => onIdentityHint?.(event),
+    newCall() {
+      callGeneration++;
+    },
     setCanCapture(value: boolean) {
       canCapture = value;
     },
@@ -323,11 +327,13 @@ test("lifecycle hooks stop idempotently with their reasons and hide the toggle o
   await controls.onStandby();
   expect(stops).toEqual(["call_ended", "standby"]);
 
-  await startCamera();
+  await controls.syncAvailability();
+  expect(indicator.hidden).toBe(false);
   await controls.onForegroundLost();
   expect(stops).toEqual(["call_ended", "standby", "backgrounded"]);
 
-  await startCamera();
+  await controls.syncAvailability();
+  expect(indicator.hidden).toBe(false);
   await controls.onDisconnected();
   expect(stops).toEqual(["call_ended", "standby", "backgrounded", "disconnected"]);
   expect(toggleButton.hidden).toBe(true);
@@ -337,6 +343,75 @@ test("lifecycle hooks stop idempotently with their reasons and hide the toggle o
 
   await controls.stop();
   expect(stops.length).toBe(4);
+});
+
+test("returning to the call restores the last lens, including one the assistant opened", async () => {
+  const { controls, emitState, indicator, starts, setSession, setCanCapture, toggleButton } =
+    setup();
+  await controls.syncAvailability();
+  emitState({ active: true, facing: "user", startedBy: "assistant" });
+  emitState({ active: false, facing: "user", reason: "screen_locked" });
+  expect(indicator.hidden).toBe(true);
+  setCanCapture(false);
+  await controls.syncAvailability();
+  expect(starts).toHaveLength(0);
+
+  setCanCapture(true);
+  setSession({ sessionId: "call-1", connectionEpoch: 5 });
+  await controls.syncAvailability();
+  expect(starts).toEqual([
+    { sessionId: "call-1", connectionEpoch: 5, facing: "user", recordTrace: false },
+  ]);
+  expect(indicator.hidden).toBe(false);
+
+  emitState({ active: false, facing: "user", reason: "backgrounded" });
+  await controls.syncAvailability();
+  expect(starts).toHaveLength(2);
+  await click(toggleButton);
+  await controls.onForegroundLost();
+  await controls.syncAvailability();
+  expect(indicator.hidden).toBe(true);
+  expect(starts).toHaveLength(2);
+});
+
+test("a reconnect while the screen is still locked leaves the restart for unlock", async () => {
+  const { controls, emitState, setStart, indicator, errors } = setup();
+  await controls.syncAvailability();
+  emitState({ active: true, facing: "user", startedBy: "assistant" });
+  emitState({ active: false, facing: "user", reason: "screen_locked" });
+  await controls.onDisconnected();
+  setStart(async () => {
+    throw Object.assign(new Error("locked"), { code: "NOT_FOREGROUND" });
+  });
+  await controls.syncAvailability();
+  expect(indicator.hidden).toBe(true);
+  expect(errors).toEqual([]);
+
+  setStart(async ({ facing }) => ({ active: true, facing }));
+  await controls.syncAvailability();
+  expect(indicator.hidden).toBe(false);
+  expect(controls.currentState().facing).toBe("user");
+});
+
+test("a paused camera never follows the next call or overrides a stop", async () => {
+  const { controls, emitState, starts, newCall } = setup();
+  await controls.syncAvailability();
+  const pause = () => {
+    emitState({ active: true, facing: "user", startedBy: "assistant" });
+    emitState({ active: false, facing: "user", reason: "backgrounded" });
+  };
+  pause();
+  newCall();
+  await controls.syncAvailability();
+  pause();
+  await controls.onCallEnded();
+  await controls.syncAvailability();
+  for (const reason of ["assistant", "notification", "user"]) {
+    pause();
+    emitState({ active: false, facing: "user", reason });
+    await controls.syncAvailability();
+  }
+  expect(starts).toHaveLength(0);
 });
 
 test("native state events immediately clear the live UI, and dispose removes listeners", async () => {

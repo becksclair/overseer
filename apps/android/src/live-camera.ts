@@ -75,10 +75,8 @@ export type NativeLiveCamera = {
 
 const bridge = registerPlugin<NativeLiveCamera>("LiveCamera");
 
-function isUnimplementedPluginError(error: unknown): boolean {
-  if (!error || typeof error !== "object") return false;
-  const code = (error as { code?: unknown }).code;
-  return code === "UNIMPLEMENTED";
+function pluginErrorCode(error: unknown) {
+  return error && typeof error === "object" && "code" in error ? error.code : undefined;
 }
 
 export function createLiveCameraControls(
@@ -90,7 +88,9 @@ export function createLiveCameraControls(
     stopButton: HTMLButtonElement;
     defaultFacing?: CameraFacing;
     recordTraceEnabled?: () => boolean;
-    activeSession: () => { sessionId: string; connectionEpoch: number } | undefined;
+    activeSession: () =>
+      | { sessionId: string; connectionEpoch: number; callGeneration?: number }
+      | undefined;
     canCapture: () => boolean;
     onStateChange?: (state: LiveCameraState) => void;
     onAvailabilityChange?: (availability: { available: boolean }) => void;
@@ -114,6 +114,8 @@ export function createLiveCameraControls(
   let listenerHandle: PluginListenerHandle | undefined;
   let identityListenerHandle: PluginListenerHandle | undefined;
 
+  // The socket can change on return. Only the same phone call gets its camera back.
+  let interruptedCall: number | undefined;
   let captureSession: ReturnType<typeof options.activeSession>;
   let matcher: MobileOwnerIdentityMatcher | undefined;
 
@@ -198,7 +200,8 @@ export function createLiveCameraControls(
     if (!next.active || next.cameraId !== state.cameraId || next.facing !== state.facing) {
       disposeMatcher();
     }
-    if (!next.active) captureSession = undefined;
+    if (next.active) interruptedCall = undefined;
+    else captureSession = undefined;
     state = {
       ...next,
       facing: next.facing ?? defaultFacing,
@@ -218,11 +221,15 @@ export function createLiveCameraControls(
     }
   }
 
-  async function startFromTap() {
+  async function start(resuming = false) {
     if (disposed || busy || active || starting) return;
     if (!available || !options.canCapture()) return;
     const session = options.activeSession();
     if (!session) return;
+    if (resuming && session.callGeneration !== interruptedCall) {
+      interruptedCall = undefined;
+      return;
+    }
     const token = ++operationToken;
     busy = true;
     busyToken = token;
@@ -251,7 +258,7 @@ export function createLiveCameraControls(
           try {
             await native.stop({ reason: pendingStopReason ?? "cancelled" });
           } catch (error) {
-            if (!isUnimplementedPluginError(error)) report(error);
+            if (pluginErrorCode(error) !== "UNIMPLEMENTED") report(error);
           }
         }
         return;
@@ -262,6 +269,9 @@ export function createLiveCameraControls(
       if (!disposed && token === operationToken) {
         starting = false;
         applyState({ ...state, active: false, recordingTrace: false });
+        // A reconnect or a wake from standby can precede Android bringing the app back.
+        if (resuming && pluginErrorCode(error) === "NOT_FOREGROUND") return;
+        interruptedCall = undefined;
         report(error);
       }
     } finally {
@@ -287,8 +297,22 @@ export function createLiveCameraControls(
     }
   }
 
+  function rememberInterruption(reason?: string) {
+    if (
+      reason === "backgrounded" ||
+      reason === "screen_locked" ||
+      reason === "standby" ||
+      reason === "disconnected"
+    ) {
+      if (active) interruptedCall = captureSession?.callGeneration;
+    } else {
+      interruptedCall = undefined;
+    }
+  }
+
   async function stop(reason?: string): Promise<void> {
     if (disposed) return;
+    rememberInterruption(reason);
     const wasActive = active;
     const wasStarting = starting;
     const token = ++operationToken;
@@ -311,7 +335,7 @@ export function createLiveCameraControls(
     try {
       await native.stop(reason ? { reason } : undefined);
     } catch (error) {
-      if (!isUnimplementedPluginError(error)) report(error);
+      if (pluginErrorCode(error) !== "UNIMPLEMENTED") report(error);
     } finally {
       if (operationToken === token) {
         busy = false;
@@ -323,6 +347,7 @@ export function createLiveCameraControls(
   function handleNativeState(next: LiveCameraState) {
     if (disposed) return;
     if (next.active === false) {
+      rememberInterruption(next.reason);
       operationToken++;
       starting = false;
       busy = false;
@@ -360,7 +385,7 @@ export function createLiveCameraControls(
       }
       identityListenerHandle = identityHandle;
     } catch (error) {
-      if (!isUnimplementedPluginError(error)) report(error);
+      if (pluginErrorCode(error) !== "UNIMPLEMENTED") report(error);
     }
   }
 
@@ -382,6 +407,7 @@ export function createLiveCameraControls(
       render();
       options.onAvailabilityChange?.({ available });
       if (!available && (active || starting)) await stop("unavailable");
+      if (available && interruptedCall !== undefined) await start(true);
     } catch (error) {
       if (disposed || token !== availabilityToken) return;
       available = false;
@@ -389,13 +415,13 @@ export function createLiveCameraControls(
       render();
       options.onAvailabilityChange?.({ available });
       if (active || starting) await stop("unavailable");
-      if (!isUnimplementedPluginError(error)) report(error);
+      if (pluginErrorCode(error) !== "UNIMPLEMENTED") report(error);
     }
   }
 
   function onToggleClick() {
     if (busy || disposed) return;
-    const task = active ? stop("user") : startFromTap();
+    const task = active ? stop("user") : start();
     void task.catch(options.onError);
   }
 
