@@ -102,6 +102,7 @@ describe("standing errand policy", () => {
     );
     expect(
       authorized({
+        booking: { fits: true, payment: "none" },
         totalEur: 70,
         fees: [
           { description: "Delivery", amountEur: 6.4 },
@@ -146,7 +147,32 @@ describe("standing errand policy", () => {
     expect(authorized({ ...offer, booking: { fits: false, payment: "none" } }, limits)).toBe(false);
   });
 
-  test("a budget alone never authorizes a commitment", () => {
+  test("Book a table, up to €60 a head.", () => {
+    const offer = {
+      action: "booking" as const,
+      totalEur: null,
+      fees: [{ description: "Cover", amountEur: 2 }],
+      otherTerms: ["90-minute table"],
+      booking: { fits: true, payment: "none" as const },
+    };
+    const limits = { permittedActions: undefined, maxBudgetEur: 60, maxFeeEur: undefined };
+    expect(authorized(offer, limits)).toBe(true);
+    expect(authorized(offer, { ...limits, permittedActions: ["booking"] })).toBe(true);
+    expect(authorized(offer, { ...limits, permittedActions: [] })).toBe(false);
+    expect(authorized(offer, { ...limits, maxBudgetEur: 1 })).toBe(false);
+    expect(
+      authorized({ ...offer, booking: { ...offer.booking, total: 61, currency: "EUR" } }, limits),
+    ).toBe(false);
+    expect(authorized({ ...offer, action: "purchase" }, { maxBudgetEur: 60 })).toBe(false);
+  });
+
+  test("a deposit listed only as a fee has no authority for payment", () => {
+    const fees = [{ description: "Deposit", amountEur: 2 }];
+    expect(authorized({ fees })).toBe(false);
+    expect(authorized({ fees, action: "booking" }, { permittedActions: ["booking"] })).toBe(false);
+  });
+
+  test("a budget alone never authorizes a purchase", () => {
     expect(authorized({}, { permittedActions: undefined })).toBe(false);
     expect(authorized({}, { permittedActions: [] })).toBe(false);
     expect(authorized({ action: "booking" })).toBe(false);
@@ -273,7 +299,13 @@ describe("standing errand policy", () => {
       }),
     ).toBe(false);
     expect(
-      authorized({ fees: [{ description: "Delivery", amountEur: 5 }] }, { maxFeeEur: undefined }),
+      authorized(
+        {
+          booking: { fits: true, payment: "none" },
+          fees: [{ description: "Delivery", amountEur: 5 }],
+        },
+        { maxFeeEur: undefined },
+      ),
     ).toBe(true);
   });
 

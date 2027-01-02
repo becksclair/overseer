@@ -231,23 +231,39 @@ export function authorizeProposalByStandingPolicy(input: {
   if (!proposal) return escalate("No structured proposal was submitted.");
   if (mandateAction !== "transaction")
     return escalate("The errand does not authorize a commitment.");
-  if (!policy?.permittedActions?.includes(proposal.action))
-    return escalate("The standing policy does not permit this action.");
-
   const { booking } = proposal;
+  const fitsBooking = proposal.action === "booking" && booking?.fits && booking.payment === "none";
+  if (!policy) return escalate("There is no standing policy.");
+  const permitted =
+    policy.permittedActions?.includes(proposal.action) ??
+    (fitsBooking && policy.maxBudgetEur !== undefined);
+  if (!permitted) return escalate("The standing policy does not permit this action.");
+
   if (booking && (!booking.fits || booking.payment !== "none"))
     return escalate("The offer changes the request or needs payment or a card.");
-  if ((proposal.otherTerms.length || policy.standingPreferences?.length) && !booking)
+  if (
+    (proposal.fees.length || proposal.otherTerms.length || policy.standingPreferences?.length) &&
+    !booking
+  )
     return escalate("The caller has not established that the terms fit the request.");
 
   const fees = proposal.fees.reduce((sum, fee) => sum + toCents(fee.amountEur), 0);
   if (policy.maxFeeEur !== undefined && fees > toCents(policy.maxFeeEur))
     return escalate("The fees exceed the fee limit.");
-  if (proposal.totalEur !== null && fees > toCents(proposal.totalEur))
+  if (
+    booking?.total !== undefined &&
+    ((booking.currency !== undefined && booking.currency !== "EUR") ||
+      (booking.currency === undefined && proposal.totalEur === null) ||
+      (proposal.totalEur !== null && proposal.totalEur !== booking.total))
+  )
+    return escalate("The stated total is unclear.");
+  const total = proposal.totalEur ?? booking?.total;
+  if (total !== undefined && fees > toCents(total))
     return escalate("The itemized fees exceed the stated total.");
   if (policy.maxBudgetEur !== undefined || proposal.action === "purchase") {
-    if (proposal.totalEur === null) return escalate("The full price is unknown.");
-    if (toCents(proposal.totalEur) > toCents(policy.maxBudgetEur ?? 0))
+    if (proposal.totalEur === null && !fitsBooking) return escalate("The full price is unknown.");
+    const knownCost = total === undefined ? fees : toCents(total);
+    if (knownCost > toCents(policy.maxBudgetEur ?? 0))
       return escalate("The total exceeds the budget.");
   }
 

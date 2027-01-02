@@ -7497,7 +7497,7 @@ export class OutboundErrandOrchestrator {
    * Real owner-escalation coordinator wired to `daemon.ts`'s `onOwnerEscalation`:
    * - Only active owner-initiated outbound errands may ask the owner.
    * - Standing policy check: a transaction errand may accept a complete structured proposal when
-   *   `policy.permittedActions` covers it and every term is within limits. Summary and question
+   *   the mandate and policy cover it and every term is within limits. Summary and question
    *   text never grant authority.
    * - Out-of-policy changes create a durable `PhoneDecisionCard` + `owner_decision` inbox item
    *   and deliver via Channel 1 (`overseer_owner_chat`) or Channel 2 (`owner_phone_callback`).
