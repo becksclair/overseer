@@ -10559,7 +10559,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           ...(showFiles ? [showInConversation] : []),
           ...(savesToPhone ? [saveToPhone] : []),
           ...(runsOnPhone ? [runOnPhoneTool] : []),
-          ...(appointments ? [saveAppointment, removeAppointment] : []),
+          ...(appointments ? [appointments.saveTool(), removeAppointment] : []),
           ...(lookAtScreen ? [lookAtPhoneScreen] : []),
           ...(memory?.tools ?? []),
           ...ownerTools.flatMap((group) => group?.tools ?? []),
