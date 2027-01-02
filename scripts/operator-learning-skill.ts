@@ -251,7 +251,7 @@ function formatCliError(error: unknown): string {
  * Execute one operator-learning-skill CLI invocation and return its output text. Exported for
  * deterministic offline testing.
  */
-export async function runSkillCli(
+async function runSkillCli(
   argv: string[],
   {
     env = process.env,

@@ -4,7 +4,8 @@ import { type ConnectedApps, LIST_PLUGINS_TOOL_NAME, notListedOf } from "./brain
 import { LIST_CONNECTED_READS } from "./connected-reads.ts";
 import { combineOperatorToolBindings } from "./external-phone-policy.ts";
 import { applyAsyncScrubber, type AsyncPersonalDataScrubber } from "./personal-data-scrubber.ts";
-import { holdsPrivate, mayOpenUngiven, noteAddresses, sourcesRead } from "./private-reads.ts";
+import { PROCEDURE_SOURCE } from "./learning/discovery.ts";
+import { holdsPrivate, isAsWritten, mayOpenUngiven, sourcesRead } from "./private-reads.ts";
 import { PUBLIC_WEB_FETCH_TOOL_NAME, type WebAddresses } from "./public-web-verify.ts";
 import { pluginSources } from "./source-labels.ts";
 
@@ -72,8 +73,8 @@ const APP_LISTS = new Set([LIST_CONNECTED_READS, LIST_PLUGINS_TOOL_NAME]);
 const drawnOn = new WeakMap<WebAddresses, Sources>();
 
 /**
- * All tools of a call with somebody else. What any of them read decides, as in the typed chat, which
- * address she may have opened afterwards.
+ * All tools of a call with somebody else. What any of them read decides which address she may have
+ * opened afterwards.
  */
 export function followAddresses(
   tools: OperatorToolBinding,
@@ -92,7 +93,7 @@ export function followAddresses(
         (name === PUBLIC_WEB_FETCH_TOOL_NAME || (name === "watch_video" && url !== undefined)) &&
         // The next part of a page that is here already asks nobody for anything.
         offset === undefined &&
-        !addresses.isGiven(address, "") &&
+        !addresses.isGiven(address) &&
         !mayOpenUngiven(address, read, addresses)
       )
         return { kind: "denied", reason: HER_ADDRESS };
@@ -100,10 +101,12 @@ export function followAddresses(
 
       const result = await tools.invoke(name, args, call);
       const outside = outsideResult(result);
-      if (outside) {
+      // It says how a task is done. What she learned it from is not in it, whatever that was.
+      if (outside?.source === PROCEDURE_SOURCE) addresses.learned(outside.data);
+      else if (outside) {
         const now = drawnOn.get(addresses) ?? [];
         drawnOn.set(addresses, joinSources([now, sourcesRead(outside)]));
-        noteAddresses(addresses, name, outside);
+        if (isAsWritten(name, outside.source)) addresses.read(outside.data);
       }
       return result;
     },

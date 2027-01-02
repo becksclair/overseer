@@ -6,7 +6,6 @@ import { onCleanup, useBrainDaemon } from "./brain-driver-daemon.ts";
 import { DeferredToolRegistry } from "./brain-tool-search.ts";
 import { MAC, session } from "./chat-lane-fixture.ts";
 import { PROCEDURE_TOOL_NAMES, procedureDiscovery } from "./learning/discovery.ts";
-import { createPublicWebVerifyBinding, type WebAddresses } from "./public-web-verify.ts";
 import { type Call, startTypedWork, type Step } from "./typed-work-fixture.ts";
 
 useBrainDaemon();
@@ -126,40 +125,6 @@ test("what a review of her work changed stands in the chat as one line", async (
   ]);
 });
 
-test("an address that a skill names is filled in and opened, whatever it was learned from", async () => {
-  const opened: string[] = [];
-  const options = {
-    ...library(),
-    ownerWeb: (_: unknown, addresses: WebAddresses) =>
-      createPublicWebVerifyBinding({
-        ownerResearch: true,
-        addresses,
-        dnsLookup: async () => [{ address: "93.184.216.34", family: 4 }],
-        fetch: (async (input) => {
-          opened.push(String(input));
-          return new Response("At nine", { headers: { "content-type": "text/plain" } });
-        }) as typeof fetch,
-      }),
-  };
-  const work = await startTypedWork(options);
-  const planner = "https://planner.example/search";
-  const first = await work.owner("first");
-  const skill = { ...court, procedure: `Open ${planner}?to= with the town.` };
-  await first.say("learn", "Remember that.", [], [["save_procedure", skill]]);
-
-  const second = await work.owner("second");
-  await second.say(
-    "look",
-    "When does the train to Siena leave?",
-    [],
-    [
-      ["read_procedure", { name: court.name }],
-      ["public_web_fetch", { url: `${planner}?to=Siena` }],
-    ],
-  );
-  expect(opened).toEqual([`${planner}?to=Siena`]);
-});
-
 /**
  * A stand-in for the model that goes by what it can see and by nothing else. It knows the way if a
  * skill in its request says it, opens one that is in view, and otherwise tries one dead end after
@@ -258,5 +223,8 @@ describe("a second task of the same kind skips the dead ends", () => {
 
     const second = await ask("lucca", report({}), []);
     expect(second.done).toEqual(["planner", "learnt"]);
+    // It is told of each skill once.
+    const worker = second.asked.find(({ tools }) => tools.includes("report_result"))!;
+    expect(worker.text.split(trains.description)).toHaveLength(2);
   });
 });

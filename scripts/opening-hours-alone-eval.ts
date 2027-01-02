@@ -27,7 +27,6 @@ import { ObjectiveWakes } from "../apps/control/src/objective-wakes.ts";
 import type { NamedPlaceSearch } from "../apps/control/src/phone-places.ts";
 import { PortableMcpGrants } from "../apps/control/src/portable-mcp-grants.ts";
 import { PortableMcpPool } from "../apps/control/src/portable-mcp-pool.ts";
-import type { WebAddresses } from "../apps/control/src/public-web-verify.ts";
 import { currentOwner } from "../apps/control/src/routine-transcripts.ts";
 import { FIND_FILES_TOOL_NAME, READ_FILE_TOOL_NAME } from "../apps/control/src/worker-files.ts";
 import { ANTHROPIC_PROVIDER, BrainOperatorManager } from "../packages/brain-operator/src/index.ts";
@@ -176,8 +175,8 @@ function worldOf(calls: Called[]) {
     });
     return found;
   };
-  const web = (addresses: WebAddresses, maxLookupsPerCall: number) => {
-    const binding = publicWeb({ addresses, maxLookupsPerCall });
+  const web = (maxLookupsPerCall: number) => {
+    const binding = publicWeb({ maxLookupsPerCall });
     return {
       ...binding,
       invoke: (name, args, call) => noted(name, args, () => binding.invoke(name, args, call)),

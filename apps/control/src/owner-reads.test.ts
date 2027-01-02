@@ -262,7 +262,7 @@ async function everyRead(more: Partial<ControlServiceOptions> = {}) {
   const stop = new AbortController();
   const run = chooseObjectiveTools(
     objectiveLookups({
-      web: () => all.ownerWeb!({} as never, {} as never)!,
+      web: () => all.ownerWeb!(undefined),
       search: async () => [],
       reads: (sessionId, signal) => ownerReads(all, control.ledger, { sessionId, signal }),
     })({ id: "run" }, stop.signal),

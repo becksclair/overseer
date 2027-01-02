@@ -126,9 +126,6 @@ async function everything(from: From) {
           afterCall: { ownerHolds: () => true, jobRuns: () => jobActive },
         }),
         ...(from === "voice call" && { askOwner: () => true }),
-        ...(from === "computer" && {
-          previousTask: { isCorrectable: noted("correct", true) },
-        }),
         ...((from === "computer" || line) && {
           objectives: new ObjectiveTool(
             service.ledger,

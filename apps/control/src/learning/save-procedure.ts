@@ -3,7 +3,7 @@ import { areNamed, type Sources } from "@overseer/protocol";
 import { existsSync } from "node:fs";
 import { mkdir } from "node:fs/promises";
 import { z } from "zod";
-import { withoutTokens } from "../context-pointers.ts";
+import { withoutSecrets } from "../diagnostic-sanitize.ts";
 import {
   changeProcedureToolName,
   frontmatterOf,
@@ -194,9 +194,9 @@ export function procedureWriting(workspace: string) {
           }
         }
 
-        const description = withoutTokens(input.description);
-        const procedure = withoutTokens(input.procedure);
-        const title = withoutTokens(input.title).replace(/\s+/g, " ");
+        const description = withoutSecrets(input.description);
+        const procedure = withoutSecrets(input.procedure);
+        const title = withoutSecrets(input.title).replace(/\s+/g, " ");
         const from = originOf(sources, before);
         const content = written({ name: input.name, description, title, from, procedure });
         if (Buffer.byteLength(content) > MAX_PROCEDURE_BYTES)
@@ -222,7 +222,7 @@ export function procedureWriting(workspace: string) {
           name: input.name,
           ...(leftOut.length && {
             leftOut,
-            next: "These lines held a key or token, which was not saved. Save it again with where it is kept, if the task needs it.",
+            next: "These lines held a password, key or token, which was not saved. Save it again with where it is kept, if the task needs it.",
           }),
         };
       }

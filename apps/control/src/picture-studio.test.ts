@@ -8,7 +8,7 @@ import { PNG } from "pngjs";
 import { toolService } from "./control-service-fixture.ts";
 import { picturePath, pictureFile } from "./picture-files.ts";
 import { decodesHeic, HEIC_PHOTO, phonePhoto, sharp } from "./photo-fixture.ts";
-import { compareFaces, paddedFace } from "./picture-faces.ts";
+import { compareFaces, paddedFace, ownerNumber } from "./picture-faces.ts";
 import { blend, correct, maskedInput, upright } from "./picture-pixels.ts";
 import { pictureModels, renderPicture, undersized, type Render } from "./picture-provider.ts";
 import { makePicture } from "./picture-render.ts";
@@ -202,6 +202,11 @@ test("local adjustments and one-to-one face checks retain each person separately
   const first = { x: 0.25, y: 0.5, vector: new Float32Array([1, 0]) },
     second = { ...first, x: 0.75, vector: new Float32Array([0, 1]) };
   const faces = { vectors: [first, second], faint: 0 };
+  expect(ownerNumber(faces, [0, 1])).toBe(2);
+  expect(ownerNumber(faces, [1, 1])).toBeNull();
+  expect(ownerNumber(faces, [-1, 0])).toBeNull();
+  const intentional = { ...first, vector: new Float32Array([0.79, Math.sqrt(1 - 0.79 ** 2)]) };
+  expect(compareFaces(faces, { vectors: [intentional, second], faint: 0 }).warning).toBeUndefined();
   expect(compareFaces(faces, { ...faces, vectors: [second, first] }).warning).toBeUndefined();
   expect(compareFaces(faces, { ...faces, vectors: [first] }).warning).toContain("face");
   expect(
@@ -235,6 +240,7 @@ test("the bundled guides, settings API and chat defaults agree, with credentials
     quality: "max",
     googleSize: "8K",
     googleKey: "test-fixture",
+    retouchStyle: "Warm daylight",
   });
   expect(response.status).toBe(200);
   expect(await response.text()).not.toContain("test-fixture");
@@ -247,9 +253,14 @@ test("the bundled guides, settings API and chat defaults agree, with credentials
   });
   const bound = control.offered("pictures");
   expect(bound.tools.map((t) => t.name)).toContain("edit_pictures");
+  expect(
+    await bound.invoke("picture_settings", { guide: "retouch" }, { toolCallId: "style" }),
+  ).toMatchObject({
+    data: { settings: { retouchStyle: "Warm daylight" } },
+  });
   const changed = await bound.invoke(
     "picture_settings",
-    { defaults: { create: "google" }, guide: "retouch" },
+    { defaults: { create: "google", retouchStyle: "Cooler shadows" }, guide: "retouch" },
     { toolCallId: "save" },
   );
   expect(changed).toMatchObject({ data: { settings: { create: "google", quality: "max" } } });
@@ -257,6 +268,7 @@ test("the bundled guides, settings API and chat defaults agree, with credentials
     create: "google",
     edit: "google",
     google: true,
+    retouchStyle: "Cooler shadows",
     googleSize: "8K",
   });
 });
@@ -830,3 +842,82 @@ test("a uniform patch that erases a detected face fails before saving", async ()
   ).rejects.toThrow("face");
   expect(await Bun.file(path).exists()).toBe(false);
 });
+
+test("a dark grainy wall matches along every side while the retouched centre stays lighter", async () => {
+  const size = 600;
+  const wall = PNG.sync.read(png(size, size));
+  const redraw = PNG.sync.read(png(size, size));
+  const inside = (x: number, y: number) => (x - size / 2) ** 2 + (y - size / 2) ** 2 < 64 ** 2;
+  for (let y = 0; y < size; y++)
+    for (let x = 0; x < size; x++) {
+      const grain = ((x * 17 + y * 23 + x * y) % 11) - 5;
+      const value = 40 + Math.floor(x / 20) + Math.floor(y / 30) + grain;
+      for (let k = 0; k < 3; k++) {
+        const p = 4 * (y * size + x) + k;
+        wall.data[p] = value;
+        const tint = Math.round((k === 0 ? y - 300 : x - 300) / (k === 1 ? 17 : 9));
+        redraw.data[p] = value + tint + (inside(x, y) ? 25 : 0);
+      }
+    }
+  const source = PNG.sync.write(wall);
+  const { region } = await maskedInput(source, mask, false);
+  const result = PNG.sync.read(await blend(source, PNG.sync.write(redraw), region));
+  let worst = 0;
+  let error = 0;
+  for (let y = 150; y < 450; y++)
+    for (let x = 150; x < 450; x++) {
+      for (let k = 0; k < 3; k++) {
+        const p = 4 * (y * size + x) + k;
+        const residual = Math.abs(result.data[p]! - wall.data[p]! - (inside(x, y) ? 25 : 0));
+        worst = Math.max(worst, residual);
+        error += residual;
+      }
+    }
+  expect(worst).toBeLessThanOrEqual(2);
+  expect(error / (300 * 300 * 3)).toBeLessThan(0.5);
+});
+
+for (const provider of ["google", "openai"] as const) {
+  test(
+    provider + " regional edits exclude every pixel inside a neighbour's overlapping box",
+    async () => {
+      const path = join(directory(), "copy.png");
+      const boxes = [
+        { xMin: 0.1, xMax: 0.55, yMin: 0.2, yMax: 0.8 },
+        { xMin: 0.4, xMax: 0.85, yMin: 0.2, yMax: 0.8 },
+      ];
+      const regions = boxes.map((box) => Object.assign(paddedFace(box, boxes), { box }));
+      const source = png(200, 200);
+      const patch = PNG.sync.read(source);
+      for (let y = 60; y < 140; y++)
+        for (let x = 45; x < 140; x++) patch.data[4 * (y * 200 + x)] = 200;
+      await makePicture(
+        {
+          path,
+          provider,
+          prompt: "Retouch",
+          key: "test",
+          source,
+          references: [],
+          mask: { faces: [1] },
+          models: [],
+        },
+        async (_, request) => {
+          if (provider === "google")
+            expect(
+              JSON.parse(String(request.body)).input.map((v: { type: string }) => v.type),
+            ).toEqual(["image", "image", "text"]);
+          else expect((request.body as FormData).has("markup")).toBe(true);
+          return answer(provider, PNG.sync.write(patch));
+        },
+        async () => regions,
+      );
+      const result = PNG.sync.read(Buffer.from(await Bun.file(path).bytes()));
+      expect(result.data[4 * (100 * 200 + 60)]).toBeGreaterThan(140);
+      let changed = 0;
+      for (let y = 40; y < 160; y++)
+        for (let x = 80; x < 170; x++) if (result.data[4 * (y * 200 + x)] !== 60) changed++;
+      expect(changed).toBe(0);
+    },
+  );
+}
