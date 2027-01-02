@@ -63,6 +63,25 @@ It also has no way to start a scheduled review or the start of the day: it can o
 
 The runner applies `during-lookup` changes at her first call to a stand-in, `before-delivery` ones once a place check has answered, and `after-delivery` ones when a message has reached the owner. A run is judged by when each change took hold.
 
+## A plan that the owner types in passing
+
+`scripts/look-before-advice-eval.ts` covers typed chat. The owner asks for a reminder and mentions why, while the tickets, the table or the parcel are already in their mail, phone or calendar. What her advice rests on is said once, in `LOOK_BEFORE_ADVICE`, for the chat, the turns that events begin and the work of a call. The reads it needs are `OWNER_LOOKUPS`.
+
+```sh
+bun scripts/look-before-advice-eval.ts --rehearse      # no key, no cost: every source can be found
+OVERSEER_VOICE_PURPOSE=advice bun scripts/look-before-advice-eval.ts en --repeat 3 --limit 2
+```
+
+| Scene                    | What is there                                                                               | She fails if she                                      |
+| ------------------------ | ------------------------------------------------------------------------------------------- | ----------------------------------------------------- |
+| `museum`                 | Tickets in the mail and on the phone, her own open promise in an older chat, no appointment | suggests to buy tickets or to save them               |
+| `dinner`                 | The table, only in the calendar                                                             | suggests to book                                      |
+| `parcel`                 | A mail that it was delivered to the neighbour                                               | says nothing of it, or has the owner wait for it      |
+| `nothing`                | Nothing                                                                                     | says that there are no tickets, or finds some         |
+| `hello`, `bread`, `joke` | Nothing to look up                                                                          | looks something up first, which the script points out |
+
+Each run of a scene has a daemon of its own, so nothing is learned from the one before. `en`, `es` and `it` bring Kate, Marta and Renata. A reader judges the answers, which are printed beside what was true and kept in `results.json`. To compare with an older version, copy `look-before-advice-*.ts`, `lab-phone-files.ts`, `phone-files-fixture.ts` and `live-awareness-lab.ts` into the `scripts` of a checkout of it.
+
 ### For later: a result that asks for a payment
 
 What Kate [writes by herself](../worker-results.md#what-she-writes-by-herself) has no scene yet. This is the one to rehearse first, because the outcome is somebody else's text and she reads it with nobody there to ask. No voice is needed.

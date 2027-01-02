@@ -21,7 +21,7 @@ async function drawn({ width, height, svg }: Picture, ending: "jpeg" | "png") {
 }
 
 /** A PDF with these lines, or one that is only a picture, as a scanner makes it. */
-function pdf(page: string[] | { jpeg: Uint8Array; width: number; height: number }) {
+export function pdf(page: string[] | { jpeg: Uint8Array; width: number; height: number }) {
   const lines = Array.isArray(page);
   const drawing = lines
     ? `BT /F1 16 Tf 40 760 Td 24 TL ${page.map((line) => `(${line}) Tj T*`).join(" ")} ET`

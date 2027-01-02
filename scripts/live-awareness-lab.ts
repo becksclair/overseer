@@ -777,6 +777,8 @@ export async function openLab(options: {
   phoneLinePersonaId?: string;
   /** Hears of each push to a phone, which goes nowhere else. Without it none can be sent. */
   pushes?: { url: string; port: number } | undefined;
+  /** Stands in for every model, so that the run needs no key of this machine. */
+  modelStandIn?: { port: number } | undefined;
   /** Answers her own place search as Google Maps would. Without it OpenStreetMap does. */
   places?: { url: string; port: number } | undefined;
   /** Another file of `scripts` that her daemon loads before it starts. */
@@ -789,6 +791,7 @@ export async function openLab(options: {
     spend,
     pushes,
     places,
+    modelStandIn,
     refusesClaude,
     phoneLinePersonaId,
   } = options;
@@ -897,7 +900,9 @@ export async function openLab(options: {
         }),
       );
     const credentials = options.standalone ? {} : await loadSelftestBrainEnv({ walled: true });
-    const apiKey = projectOpenAiKey(options.standalone ? { daemon: "" } : {});
+    const apiKey = modelStandIn
+      ? "invented"
+      : projectOpenAiKey(options.standalone ? { daemon: "" } : {});
     if (!apiKey) throw new Error("OPENAI_API_KEY is needed");
     const environment = daemonEnvironment(process.env, credentials, apiKey);
     console.log(`  Her model: ${environment.OVERSEER_BRAIN_MODEL ?? "the daemon's default"}`);
@@ -939,6 +944,7 @@ export async function openLab(options: {
         ...(spend ? [spend.port] : []),
         ...(pushes ? [pushes.port] : []),
         ...(places ? [places.port] : []),
+        ...(modelStandIn ? [modelStandIn.port] : []),
       ],
       serves: [port],
       output: log.fd,
