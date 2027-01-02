@@ -325,7 +325,9 @@ test.each(["computer", "phone app", "voice call", "unlocked", "handed over"] as 
     const name = "book-the-court";
     const description = "Book the tennis court on the club's page.";
     const procedure = "Open the page of the week first. The day page shows no free hours.";
-    expect(await invoke("save_procedure", { name, description, procedure })).toMatchObject({
+    expect(
+      await invoke("save_procedure", { name, title: "the court", description, procedure }),
+    ).toMatchObject({
       status: "saved",
     });
     expect(await invoke("find_procedures", { task: "tennis court" })).toMatchObject({

@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { temporaryDirectories, until } from "../packages/test-support/src/index.ts";
 import {
   appOffer,
+  assistantPage,
   calendarState,
   checkReleaseInstall,
   CommandFailed,
@@ -350,6 +351,15 @@ test("declines only the app's own offers of a first launch", () => {
   }
   const calendar = parseScreen(node({ text: "Share your calendar?" }) + button);
   expect(appOffer(calendar)).toBeUndefined();
+});
+
+test("knows Android's assistant page from a page of the app", () => {
+  const title = node({ text: "Default digital assistant app", package: "com.android.settings" });
+  expect(assistantPage(parseScreen(title))).toBe(true);
+  expect(assistantPage(parseScreen(title.replace("android.settings", "heliasar.overseer")))).toBe(
+    false,
+  );
+  expect(assistantPage(parseScreen(title.replace("Default ", "")))).toBe(false);
 });
 
 test("finds a button by name on Android 16 and 17", () => {
