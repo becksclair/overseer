@@ -86,7 +86,7 @@ export function adviceWorld(language: Language) {
     }).format(Date.now() + inDays * DAY_MS);
   const day = (inDays: number) => dayAt(inDays);
   const date = (inDays: number) => dayAt(inDays, { day: "numeric", month: "long" });
-  const [museum, dinner, festival, bike, concert] = [4, 3, 5, 8, 10];
+  const [museum, dinner, festival, bike, concert] = [4, 3, 5, 9, 10];
 
   const mail: Mail[] = [
     {
