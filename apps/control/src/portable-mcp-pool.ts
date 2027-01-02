@@ -14,7 +14,10 @@ import {
 } from "@modelcontextprotocol/sdk/types.js";
 import { CfWorkerJsonSchemaValidator } from "@modelcontextprotocol/sdk/validation/cfworker";
 import type { OutgoingMessage, Sources } from "@overseer/protocol";
+import { createWriteStream } from "node:fs";
+import { writeFile } from "node:fs/promises";
 import { validateHeaderValue } from "node:http";
+import { pipeline } from "node:stream/promises";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import { actionDetails, actionReviewOf, type ActionDetails } from "./action-review.ts";
@@ -351,6 +354,7 @@ type PooledConnection = {
   events: PortableMcpEventDescriptor[];
   client: Client;
   transport: StdioClientTransport | StreamableHTTPClientTransport;
+  download?: (uri: string, path: string, signal?: AbortSignal) => Promise<boolean>;
   stagedCleanup?: () => Promise<void>;
   idleTimer?: ReturnType<typeof setTimeout>;
   /** Calls that are running, which nothing but a lost connection may end. */
@@ -721,6 +725,8 @@ export type PortableMcpCallOutcome = {
   text: string;
   /** The first embedded file, only when the caller asked for it. */
   file?: Uint8Array;
+  /** A file was delivered to saveFileTo, without returning its bytes. */
+  fileSaved?: boolean;
   /** The pictures in the answer, only when the caller asked for them. */
   images?: ResultPicture[];
   isError: boolean;
@@ -750,6 +756,8 @@ function extractToolFile(content: unknown): Uint8Array | undefined {
   for (const item of content) {
     if (item?.type === "resource" && typeof item.resource?.blob === "string")
       return Buffer.from(item.resource.blob, "base64");
+    if (item?.type === "image" && item.mimeType === "image/gif" && typeof item.data === "string")
+      return Buffer.from(item.data, "base64");
   }
   return undefined;
 }
@@ -1532,6 +1540,7 @@ export class PortableMcpPool {
       timeoutMs?: number;
       authorize?: PortableMcpCallAuthorization;
       includeFile?: boolean;
+      saveFileTo?: string;
       includeResources?: boolean;
       includeImages?: boolean;
     } = {},
@@ -1557,6 +1566,8 @@ export class PortableMcpPool {
       readOnlyOnly?: boolean;
       /** Return an embedded file. Off by default so its bytes never reach a model. */
       includeFile?: boolean;
+      /** Save the embedded file or stream the connector's resource link to this path. */
+      saveFileTo?: string;
       includeResources?: boolean;
       /** Return the pictures for a model to see, never as part of the text, and the text of a PDF. */
       includeImages?: boolean;
@@ -2156,14 +2167,26 @@ export class PortableMcpPool {
         : opened?.documents.length
           ? { ...(isPlainRecord(plain) ? plain : { result: plain }), documents: opened.documents }
           : plain;
-      const file = options.includeFile ? extractToolFile(result.content) : undefined;
+      const file =
+        options.includeFile || options.saveFileTo ? extractToolFile(result.content) : undefined;
+      let fileSaved = false;
+      if (options.saveFileTo && !result.isError) {
+        if (file) {
+          await writeFile(options.saveFileTo, file, { signal });
+          fileSaved = true;
+        } else if (conn.download && Array.isArray(result.content)) {
+          const link = result.content.find((item) => item.type === "resource_link");
+          if (link) fileSaved = await conn.download(link.uri, options.saveFileTo, signal);
+        }
+      }
       return {
         trust: "untrusted",
         ...withoutHandedBytes(
           { data, text: result.isError && onError ? `${text}\n${onError}` : text },
           files,
         ),
-        ...(file && { file }),
+        ...(options.includeFile && file && { file }),
+        ...(fileSaved && { fileSaved }),
         ...(opened?.images.length && { images: opened.images }),
         isError: result.isError === true,
         durationMs,
@@ -2534,6 +2557,7 @@ export class PortableMcpPool {
     );
 
     let transport: StdioClientTransport | StreamableHTTPClientTransport | undefined;
+    let download: PooledConnection["download"];
     let actsAs: string;
     let dirtyCatalog = false;
     let sniffedInitialize = false;
@@ -2601,6 +2625,24 @@ export class PortableMcpPool {
         }
         actsAs = fingerprint([authProvider?.usedSignIn ?? null, resolvedHeaders]);
         const serverUrl = new URL(target.url);
+        // Reuse the connection's sign-in. A file transfer lasts beyond the RPC deadline.
+        const get = authProvider
+          ? renewExpiredSignIn(authProvider, target.url, this.#fetch)
+          : this.#fetch;
+        download = async (uri, path, signal) => {
+          const url = URL.parse(uri, serverUrl);
+          if (!url || url.origin !== serverUrl.origin) return false;
+          const headers = new Headers(resolvedHeaders);
+          const tokens = await authProvider?.tokens();
+          if (tokens) headers.set("authorization", `Bearer ${tokens.access_token}`);
+          const response = await get(url, { headers, signal, redirect: "error" });
+          if (!response.ok || !response.body) {
+            await response.body?.cancel();
+            throw new PortableMcpError(`Attachment download failed (HTTP ${response.status}).`);
+          }
+          await pipeline(response.body, createWriteStream(path), { signal });
+          return true;
+        };
         const fetchUnlessStopped: FetchLike = (resource, init) => {
           // A sign-in is renewed through here too, and other calls need that.
           if (String(resource) === serverUrl.href) holdBackIfStopped(init);
@@ -2695,6 +2737,7 @@ export class PortableMcpPool {
         events: initialEvents,
         client,
         transport,
+        ...(download && { download }),
         stagedCleanup: staged?.cleanup,
         calls: 0,
         cards: 0,

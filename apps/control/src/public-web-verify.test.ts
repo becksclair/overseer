@@ -176,6 +176,21 @@ test("isBlockedHostname blocks localhost, internal suffixes, metadata hosts, and
   expect(isBlockedHostname("93.184.216.34")).toBe(false);
 });
 
+test("a signed video keeps the exact address that came in, including a long signature", async () => {
+  const dnsLookup = publicDns();
+  for (const token of ["abcd", "a".repeat(5000)]) {
+    const url = `https://media.example.com/movie.mp4?token=${token}&sig=A%2Fb%3D`;
+    const addresses = new WebAddresses();
+    addresses.read({ link: url });
+    expect(addresses.isRead(url)).toBe(true);
+    expect(await validatePublicWebUrl(url, { dnsLookup, purpose: "video" })).toMatchObject({
+      ok: true,
+      url: { href: url },
+    });
+    expect((await validatePublicWebUrl(url, { dnsLookup })).ok).toBe(false);
+  }
+});
+
 test("validatePublicWebUrl blocks non-HTTPS schemes, credentials, non-standard ports, and malformed URLs", async () => {
   const dnsLookup = publicDns();
   const cases: Array<{ url: string; pattern: RegExp }> = [

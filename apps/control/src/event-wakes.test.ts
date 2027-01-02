@@ -25,6 +25,7 @@ import { CHAT_BURST, wakePrompt } from "./event-wakes.ts";
 import { saveCall } from "./main-conversation-fixture.ts";
 import { googleCalendarRead } from "./google-calendar-read.ts";
 import { configureObsidianRead } from "./obsidian-read.ts";
+import { FakePhoneLines } from "./phone-runtime-fixture.ts";
 import { everyTool } from "./every-tool-fixture.ts";
 import { recordedSources, recordSources, REPLY_NOT_SHOWN } from "./source-labels.ts";
 import { CARDS, type Step, waitsAgain, write } from "./typed-work-fixture.ts";
@@ -175,35 +176,118 @@ test("a turn that a restart cut off goes on with its tools", async () => {
   expect(ends()[0]!.type).toBe("TaskCompleted");
 });
 
-test("what the owner asks on a call while she is at an event comes right after it", async () => {
-  using clock = stoppedClock();
-  const { work, begin, realtime, subscribe, deliver, ends } = await owner(clock);
-  const release = work.holdWorkers();
-  work.follow([
-    ["spawn_agent", { task_name: "Mail", message: "Note ferns", plugins: ["messenger"] }],
-    { says: reply },
-  ]);
-  await deliver(subscribe(), "one", { mailbox: "kate" });
-  await clock.pass(BURST);
-  await clock.until(() => work.workers.length === 1);
+test.each([true, false])(
+  "a call beside an unfinished event can use a free chat lane (enabled: %s)",
+  async (isOn) => {
+    using clock = stoppedClock();
+    const { work, begin, realtime, subscribe, deliver, ends } = await owner(clock, { isOn });
+    const release = work.holdWorkers();
+    work.follow([
+      ["spawn_agent", { task_name: "Mail", message: "Note ferns", plugins: ["messenger"] }],
+      { says: reply },
+    ]);
+    await deliver(subscribe(), "one", { mailbox: "kate" });
+    await clock.pass(BURST);
+    await clock.until(() => work.workers.length === 1);
 
-  await clock.through(begin());
-  await clock.through(
-    work.runtime.handleOpenAiFunctionCall({
-      voiceSessionId: MAC,
-      providerSessionId: `rtc_${MAC}`,
-      providerCallId: "asked",
-      name: "delegate_to_operator",
-      instruction: "Find the opening hours",
-    }),
-  );
-  expect(realtime.outputs.at(-1)!.output).toMatchObject({ status: "queued_after_work" });
-  work.follow([{ says: "Open until six." }]);
-  release();
-  await clock.until(() => outcomes(work.ledger, MAC).length === 2);
-  expect(ends()).toHaveLength(1);
-  expect(work.requests.at(-1)!.text).toContain("Find the opening hours");
-});
+    await clock.through(begin());
+    if (isOn) work.followInChat([{ says: "Open until six." }]);
+    await clock.through(
+      work.runtime.handleOpenAiFunctionCall({
+        voiceSessionId: MAC,
+        providerSessionId: `rtc_${MAC}`,
+        providerCallId: "asked",
+        name: "delegate_to_operator",
+        instruction: "Find the opening hours",
+      }),
+    );
+    if (isOn) {
+      await clock.until(() =>
+        realtime.outputs.some(({ output }) => JSON.stringify(output).includes("Open until six.")),
+      );
+      expect(ends()).toHaveLength(0);
+    } else {
+      expect(realtime.outputs.at(-1)!.output).toMatchObject({ status: "queued_after_work" });
+      work.follow([{ says: "Open until six." }]);
+    }
+    release();
+    await clock.until(() => outcomes(work.ledger, MAC).length === 2);
+    expect(ends()).toHaveLength(1);
+    expect(work.requests.some(({ text }) => text.includes("Find the opening hours"))).toBe(true);
+  },
+);
+
+test.each(["request finishes first", "event finishes first", "owner calls back"])(
+  "spoken requests keep their order when the %s",
+  async (scenario) => {
+    using clock = stoppedClock();
+    const { work, begin, subscribe, deliver, ends } = await owner(clock, {
+      realtime: new FakePhoneLines(),
+    });
+    const finishEvent = work.holdWorkers();
+    work.follow([working("Mail"), { says: reply }]);
+    await deliver(subscribe(), "one", { mailbox: "kate" });
+    await clock.pass(BURST);
+    await clock.until(() => work.workers.length === 1);
+    const { hangUp } = await clock.through(begin());
+
+    const finishRequest = work.holdWorkers();
+    let providerSessionId = "line-1";
+    const order: string[] = [];
+    const ask = async (instruction: string) => {
+      const providerCallId = crypto.randomUUID();
+      await clock.through(
+        work.runtime.handleOpenAiFunctionCall({
+          voiceSessionId: MAC,
+          providerSessionId,
+          providerCallId,
+          name: "delegate_to_operator",
+          instruction,
+        }),
+      );
+      order.push(
+        work.ledger.delegationForProviderCall(MAC, providerSessionId, providerCallId)!.taskId,
+      );
+    };
+    const completed = () =>
+      outcomes(work.ledger, MAC).filter(({ taskId }) => order.includes(taskId!));
+    work.followInChat([
+      working("Reservation"),
+      { says: "Booked for eight." },
+      { says: "Done." },
+      { says: "Corrected." },
+    ]);
+    try {
+      await ask("Book a table");
+      await clock.until(() => work.workers.length === 2);
+      if (scenario === "request finishes first") {
+        await ask("Tell Ilo I am late");
+        finishRequest();
+        await clock.until(() => completed().length > 0);
+        await ask("No, tell Ilo I am on time");
+      } else {
+        finishEvent();
+        await clock.until(() => ends().length === 1);
+        if (scenario === "owner calls back") {
+          await clock.through(hangUp());
+          await clock.through(begin());
+          providerSessionId = "line-2";
+        }
+        await ask("Text Ilo the time of the table");
+        expect(work.ledger.queuedTaskDispatches().map(({ taskId }) => taskId)).toEqual([order[1]!]);
+        finishRequest();
+      }
+      await clock.until(() => completed().some(({ taskId }) => taskId === order.at(-1)));
+      expect(completed().map(({ type, taskId }) => [type, taskId])).toEqual(
+        order.map((id) => ["TaskCompleted", id]),
+      );
+    } finally {
+      finishRequest();
+      finishEvent();
+    }
+    await clock.until(() => ends().length === 1);
+  },
+);
 
 test("events wait for the end of a call, and then come with all that arrived meanwhile", async () => {
   using clock = stoppedClock();
@@ -835,6 +919,48 @@ test("an event is no word of the owner's, so a message to a person still needs t
   expect(notes()).toEqual([expect.objectContaining({ taskId, type: "TaskProgress" })]);
 });
 
+test("the inbox has the video before her one turn for it, its caption and the next message", async () => {
+  using clock = stoppedClock();
+  let next = false;
+  const { work, subscribe, deliver, settle, wakes } = await owner(clock, {
+    whatsappRead: async () => {
+      const common = { chat_id: "friend", from_me: false, time: now() };
+      const message = next
+        ? { id: "note", kind: "text", text: "They can hold it until Friday." }
+        : {
+            id: "movie",
+            kind: "video",
+            text: "Here it is!",
+            attachment: { id: "bike-film", mime_type: "video/mp4", duration_seconds: 12 },
+          };
+      return {
+        chats: [{ id: "friend", kind: "direct", name: "Nela" }],
+        messages: [{ ...common, ...message }],
+      };
+    },
+  });
+  const chats = subscribe({ plugin: "whatsapp-mcp", eventName: "whatsapp.chat_activity" });
+  work.follow([{ says: "Nela sent the bike. They can hold it until Friday." }]);
+  await deliver(chats, "video", dm);
+  expect(work.ledger.phoneErrands.listInboxItems()).toMatchObject([
+    { kind: "whatsapp", summary: "Here it is!" },
+  ]);
+  expect(wakes()).toHaveLength(0);
+  next = true;
+  await deliver(chats, "note", dm);
+  await settle(1);
+  expect(wakes()).toHaveLength(1);
+  for (const detail of [
+    "watch_video",
+    "Here it is!",
+    "bike-film",
+    "video/mp4",
+    "duration_seconds",
+    "They can hold it until Friday.",
+  ])
+    expect(work.requests[0]!.text).toContain(detail);
+});
+
 test("a WhatsApp message wakes her with its words, once however often its chat is announced", async () => {
   using clock = stoppedClock();
   const friend = friendWrites();
@@ -1013,6 +1139,7 @@ test("what people write has her look with all that a message brought before, and
         ...OWNER_LOOKUPS,
         "public_web_search",
         "public_web_fetch",
+        "watch_video",
         "find_nearby_place",
         "read_errand_lists",
         "list_reminders",

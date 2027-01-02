@@ -101,6 +101,7 @@ export type LabMessage = {
   fromMe?: true;
   /** A PNG that was sent in place of words. */
   picture?: Uint8Array;
+  video?: Uint8Array;
 };
 export type LabMemory = { text: string; domain: "relationship" | "private" };
 
@@ -205,15 +206,18 @@ export function whatsappAnswer(
   args: Record<string, unknown>,
 ) {
   const wanted = chats.filter(({ id }) => args.chat_id === undefined || id === args.chat_id);
-  const wire = ({ id, chat, text, time, fromMe, picture }: LabMessage) => ({
+  const wire = ({ id, chat, text, time, fromMe, picture, video }: LabMessage) => ({
     id,
     chat_id: chat,
-    text: picture ? undefined : text,
+    text: picture || video ? undefined : text,
+    ...(video && {
+      attachment: { id, kind: "video", mime_type: "video/mp4", duration_seconds: 8 },
+    }),
     ...(picture && { attachment: { id, mime_type: "image/png" } }),
     from_me: fromMe ?? false,
     ...(fromMe && { origin: "connector", send_outcome: "accepted" }),
     time,
-    kind: picture ? "image" : "text",
+    kind: video ? "video" : picture ? "image" : "text",
   });
   if (tool === "search_messages") {
     const since = Date.parse(String(args.since ?? "")) || 0;
@@ -855,6 +859,7 @@ export async function openLab(options: {
     }));
     const lookups = heldSearch((tool, args) => whatsappAnswer(day.chats, messages, tool, args));
     const whatsapp = syntheticWhatsApp(lookups.answer, {
+      videoOf: (id) => messages.find((message) => message.id === id)?.video,
       pictureOf: (id) => messages.find((message) => message.id === id)?.picture,
       drafts: day.sends && day.chats,
       refuses: day.refuses,
@@ -1388,11 +1393,17 @@ export async function openLab(options: {
         shareCalendar?.();
       },
       /** With a picture, the words are only what it shows, and no message has them. */
-      async receive(chat: string, text: string, what: string, picture?: Uint8Array) {
+      async receive(
+        chat: string,
+        text: string,
+        what: string,
+        picture?: Uint8Array,
+        video?: Uint8Array,
+      ) {
         const time = new Date().toISOString();
         const message = { id: crypto.randomUUID(), chat, text, unread: true, time };
-        messages.push({ ...message, ...(picture && { picture }) });
-        changed("whatsapp", what, picture ? [] : [[text]]);
+        messages.push({ ...message, ...(picture && { picture }), ...(video && { video }) });
+        changed("whatsapp", what, picture || video ? [] : [[text]]);
         await whatsapp.announce(day.chats.find(({ id }) => id === chat)!);
       },
       /** The sender edits a message that was already delivered. The connector does not announce it. */

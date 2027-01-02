@@ -252,7 +252,7 @@ export function ownerReads(options: Options, ledger: Ledger, run: Run): Operator
     options.phoneTexts?.bind(isCurrent),
     options.phoneContacts?.bind(isCurrent),
     options.phoneFiles?.bind(isCurrent, sessionId),
-    ...(options.ownerConnections?.(isCurrent) ?? []),
+    ...(options.ownerConnections?.(isCurrent, sessionId) ?? []),
     ...("scope" in run
       ? [run.callCalendar?.bind(isCurrent)]
       : independentReads(options, ledger, scope, isCurrent)),

@@ -48,6 +48,7 @@ export const whatsappMessageSchema = z.object({
     .object({
       id: id.optional(),
       filename: z.string().optional(),
+      mime_type: z.string().optional(),
       duration_seconds: z.number().nonnegative().optional(),
       voice_note: z.boolean().optional(),
     })
@@ -84,6 +85,7 @@ export type WhatsAppUpdate = {
   labels?: (language: VoiceLocale) => { title: string; summary: string };
   key: string;
   whatsappMessage?: { chatId: string; messageId: string; account?: string };
+  attachment?: Message["attachment"] & { kind: string };
   whatsappAudio?: WhatsAppAudio;
   sentText?: string;
   quoted?: boolean;
@@ -166,6 +168,7 @@ function describe(
       messageId: m.id,
       ...(account && { account: account.id }),
     },
+    ...(m.attachment && { attachment: { ...m.attachment, kind: m.kind } }),
     whatsappAudio: messageAudio(m),
     time: m.time,
   };

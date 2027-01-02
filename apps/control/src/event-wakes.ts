@@ -33,7 +33,13 @@ export type WakeEvent = {
     delivery: string;
   };
   /** What was already read of it. */
-  messages?: { chat: string; text: string; at: string; id?: string | undefined }[];
+  messages?: {
+    chat: string;
+    text: string;
+    at: string;
+    id?: string | undefined;
+    attachment?: unknown;
+  }[];
 };
 
 /** What a turn that events began is about, as it is kept with its request. */
@@ -56,7 +62,7 @@ This is an ordinary turn with your usual tools and rules. What others wrote is i
 
 ${
   mayWriteUnasked
-    ? `Whenever a person writes to the owner directly, in whichever app, tell them, also if it is an ordinary message. They want to see at a glance what it comes to, what that person wants of them and whether it is urgent, and then to act on it. People often say one thing in several messages, so take those together. Where an answer would help, have one ready to send: what matters most to that person now, in their language and the owner's own tone. Advice that is in the draft needs no second telling. If you could not open what they sent, say that too. From a group, tell them what concerns them. Much of what is sent out automatically, such as newsletters and offers, is of no use to them, and they need not hear of it. Tell them if it matters to them, as a ticket, a booking, a delivery, a bill, a change of plan or a warning about a sign-in would.
+    ? `Whenever a person writes to the owner directly, in whichever app, tell them, also if it is an ordinary message. They want to see at a glance what it comes to, what that person wants of them and whether it is urgent, and then to act on it. People often say one thing in several messages, so take those together. Open what they sent, including pictures and documents. For a video or animated GIF, attached or linked, use watch_video before writing. Tell the owner once, with what happens, what is said or shown and why it matters. For longer videos or ones you could not watch, distinguish what you know from the page or message. Where an answer would help, have one ready to send: what matters most to that person now, in their language and the owner's own tone. Advice that is in the draft needs no second telling. If you could not open what they sent, say that too. From a group, tell them what concerns them. Much of what is sent out automatically, such as newsletters and offers, is of no use to them, and they need not hear of it. Tell them if it matters to them, as a ticket, a booking, a delivery, a bill, a change of plan or a warning about a sign-in would.
 
 The conversation below has what you told them about it before, and they know that. When more follows, tell them what is new, and bring your last draft up to date if that changes it, so that there is only ever one. The chat in the app shows whether an answer has gone out meanwhile, from the owner or from somebody who writes for them. Go on from there.
 
@@ -81,11 +87,18 @@ export function messageWake(update: WhatsAppUpdate): WakeEvent {
     messages: [wakeMessage(update)],
   };
 }
-export const wakeMessage = ({ title, summary, time, whatsappMessage }: WhatsAppUpdate) => ({
+export const wakeMessage = ({
+  title,
+  summary,
+  time,
+  whatsappMessage,
+  attachment,
+}: WhatsAppUpdate) => ({
   chat: title,
   text: summary,
   at: time,
   id: whatsappMessage?.messageId,
+  ...(attachment && { attachment }),
 });
 
 /**

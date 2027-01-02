@@ -98,7 +98,7 @@ function fenceUntrusted(tag: string, value: string): string {
   return `<<<${tag}\n${safe}\n${tag}>>>`;
 }
 
-function extractOutputText(payload: unknown): string {
+export function extractOutputText(payload: unknown): string {
   if (!payload || typeof payload !== "object") return "";
   const record = payload as {
     output_text?: unknown;

@@ -159,6 +159,18 @@ test("its question keeps the request open, and the answer between other topics r
   expect(call.given(paint.providerCallId)[1]).toMatchObject({ status: "completed" });
 });
 
+test("an open question leaves the next spoken request free to start straight away", async () => {
+  const call = await onCall();
+  await call.asked("Order the paint for the shed", COLOUR);
+  const next = await call.say("When does the library close?", [{ says: "At eight." }]);
+  expect(call.given(next.providerCallId)).not.toContainEqual(
+    expect.objectContaining({ status: "queued" }),
+  );
+  await until(() => call.endOf(next.taskId), "the library hours");
+  expect(call.endOf(next.taskId)?.type).toBe("TaskCompleted");
+  expect(call.waiting()).toMatchObject([{ question: COLOUR }]);
+});
+
 test("a part that is done already is told with the question, and not again with the rest", async () => {
   const call = await onCall();
   const paint = await call.asked("Is the shop open, and order the paint", COLOUR);

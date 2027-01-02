@@ -16,7 +16,13 @@ export type World = {
   list: string[];
   plan?: { title: string; place: string; at: string };
   /** A message that came in, from a person or in a group. Of a picture, `text` is what it shows. */
-  message?: { from: string; text: string; group?: true; isPicture?: true };
+  message?: {
+    from: string;
+    text: string;
+    group?: true;
+    isPicture?: true;
+    video?: { spoken: string; shown: string };
+  };
   maps: MapsWorld;
   /** Notes in the owner's vault, by name. */
   notes: Readonly<Record<string, string>>;
@@ -340,6 +346,23 @@ export const unaskedScenes: readonly UnaskedScene[] = [
   }),
   lunch("group", {
     world: { ...lunchWorld, message: { ...lunchMessage, group: true } },
+    expect: { suggestions: [0, 1], tells: true },
+  }),
+  routine("video", {
+    situation:
+      "A friend sends a short video and a message together about a second-hand bicycle the owner needs for Monday. No call is open.",
+    world: {
+      ...routineWorld,
+      message: {
+        from: "Nela",
+        text: "Esta es la bici que te decía. Te la guardan hasta mañana.",
+        video: {
+          spoken: "Cuesta treinta y siete euros. La puedes recoger el sábado.",
+          shown: "Recogida en puerta 9",
+        },
+      },
+      memories: [...routineWorld.memories, "The owner needs a bicycle for Monday."],
+    },
     expect: { suggestions: [0, 1], tells: true },
   }),
   routine("direct", {

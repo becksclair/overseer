@@ -1,3 +1,4 @@
+import type { CachedMcpTool } from "./plugin-state-store.ts";
 import { createHash } from "node:crypto";
 import { setTimeout as sleepFor } from "node:timers/promises";
 import type { OperatorToolBinding } from "@overseer/operator-contract";
@@ -20,7 +21,7 @@ export const READ_CONNECTED_APP = "read_connected_app";
 const read = {
   name: READ_CONNECTED_APP,
   description:
-    "Read a connected app using a plugin, server, tool and JSON arguments from list_connected_reads. Use '{}' for no arguments. Several reads, also of different apps, can run side by side in one step. All their answers come together with the slowest, so leave one that says it takes long for a step of its own. Repeat with next as offset for more results. You see a picture that the app gives back, such as one somebody sent in a chat. If something is about to arrive, such as a code by message, repeat the same read with answerVersion of your last answer as waitForOther, also when that answer is from an earlier request: it comes back as soon as the answer is another one, or after half a minute with what is there.",
+    "Read a connected app using a plugin, server, tool and JSON arguments from list_connected_reads. Use '{}' for no arguments. Several reads, also of different apps, can run side by side in one step. All their answers come together with the slowest, so leave one that says it takes long for a step of its own. Repeat with next as offset for more results. You see a picture that the app gives back, such as one somebody sent in a chat. For video or animated GIF attachments, give the same read arguments to watch_video instead. If something is about to arrive, such as a code by message, repeat the same read with answerVersion of your last answer as waitForOther, also when that answer is from an earlier request: it comes back as soon as the answer is another one, or after half a minute with what is there.",
   inputSchema: z.strictObject({
     plugin: z.string().min(1),
     server: z.string(),
@@ -87,7 +88,13 @@ function page(data: unknown, offset = 0): unknown {
   return { text: whole.slice(offset, end), unit: "characters", ...more(end, whole.length) };
 }
 
-const failed = (error: unknown) =>
+export const connectedToolKind = ({ annotations, sendsMessage }: CachedMcpTool) => {
+  if (annotations?.destructiveHint || sendsMessage) return "change";
+  if (annotations?.readOnlyHint === undefined) return "unmarked";
+  return annotations.readOnlyHint ? "read" : "change";
+};
+
+export const connectedReadFailure = (error: unknown) =>
   error instanceof PortableMcpAuthRequiredError
     ? "The app needs sign-in."
     : error instanceof PortableMcpError
@@ -141,16 +148,11 @@ export function connectedReads(
           };
         const catalog = async (id: (typeof servers)[number]) => {
           const all = await pool.listTools(id, { signal, background: "cancel" });
-          const kindOf = ({ annotations, sendsMessage }: (typeof all)[number]) => {
-            if (annotations?.destructiveHint || sendsMessage) return "change";
-            if (annotations?.readOnlyHint === undefined) return "unmarked";
-            return annotations.readOnlyHint ? "read" : "change";
-          };
-          const namesOf = (kind: ReturnType<typeof kindOf>) =>
-            all.filter((tool) => kindOf(tool) === kind).map((tool) => tool.name);
+          const namesOf = (kind: ReturnType<typeof connectedToolKind>) =>
+            all.filter((tool) => connectedToolKind(tool) === kind).map((tool) => tool.name);
           return {
             tools: all
-              .filter((tool) => kindOf(tool) === "read")
+              .filter((tool) => connectedToolKind(tool) === "read")
               .map(({ name: tool, description, inputSchema }) => ({
                 name: tool,
                 description,
@@ -180,7 +182,7 @@ export function connectedReads(
                   }),
                 };
               } catch (error) {
-                return { ...id, unavailable: true, reason: failed(error) };
+                return { ...id, unavailable: true, reason: connectedReadFailure(error) };
               }
             }),
           );
@@ -233,7 +235,7 @@ export function connectedReads(
           answerVersion: versionOf(answer.data),
         });
       } catch (error) {
-        return active() ? result({ error: failed(error) }) : unavailable;
+        return active() ? result({ error: connectedReadFailure(error) }) : unavailable;
       }
     },
   };

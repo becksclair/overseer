@@ -321,6 +321,7 @@ const LOOKS = [
   "search_pointers",
   "session_plan_read",
   "tool_search",
+  "watch_video",
 ];
 
 /**

@@ -46,9 +46,11 @@ function buildMockMcpServer() {
   );
   server.registerTool(
     "voice_memo",
-    { inputSchema: {}, annotations: { readOnlyHint: true } },
-    async () => ({
-      content: [{ type: "resource", resource: { uri: "memo://1", blob: "T2dnUw==" } }],
+    { inputSchema: { gif: z.boolean().optional() }, annotations: { readOnlyHint: true } },
+    async ({ gif }) => ({
+      content: gif
+        ? [{ type: "image", mimeType: "image/gif", data: Buffer.from("GIF89a").toString("base64") }]
+        : [{ type: "resource", resource: { uri: "memo://1", blob: "T2dnUw==" } }],
     }),
   );
   server.registerTool(
@@ -303,6 +305,13 @@ test("PortableMcpPool connects lazily, filters app_only tools, caches catalog, r
     // A file only comes back when the caller asks for it.
     const memo = await pool.callReadOnlyTool(id, "voice_memo", {}, { includeFile: true });
     expect(Buffer.from(memo.file!).toString()).toBe("OggS");
+    const animation = await pool.callReadOnlyTool(
+      id,
+      "voice_memo",
+      { gif: true },
+      { includeFile: true },
+    );
+    expect(Buffer.from(animation.file!).toString()).toBe("GIF89a");
     expect(await pool.callReadOnlyTool(id, "voice_memo", {})).not.toHaveProperty("file");
 
     // App-only tool cannot be invoked directly.
@@ -512,6 +521,14 @@ test("PortableMcpPool enforces OAuth Bearer auth, raises PortableMcpAuthRequired
         }
         return Response.json({ error: "unsupported_grant_type" }, { status: 400 });
       }
+      if (url.pathname === "/mcp/videos/personal/clip") {
+        if (
+          req.method !== "GET" ||
+          req.headers.get("authorization") !== `Bearer ${activeAccessToken}`
+        )
+          return new Response(null, { status: 401 });
+        return new Response("movie", { headers: { "content-type": "video/mp4" } });
+      }
       if (url.pathname === "/mcp") {
         if (req.headers.get("authorization") !== `Bearer ${activeAccessToken}`) {
           if ((await req.text()).includes("attic")) await retrying.promise;
@@ -532,6 +549,21 @@ test("PortableMcpPool enforces OAuth Bearer auth, raises PortableMcpAuthRequired
             },
           });
           const mcp = buildMockMcpServer();
+          mcp.registerTool(
+            "attachment",
+            { annotations: { readOnlyHint: true, openWorldHint: true } },
+            async () => ({
+              content: [
+                {
+                  type: "resource_link",
+                  uri: `${origin}/mcp/videos/personal/clip`,
+                  name: "original.mp4",
+                  mimeType: "video/mp4",
+                  size: 5,
+                },
+              ],
+            }),
+          );
           await mcp.connect(transport);
         }
         if (refreshCount === 2) {
@@ -620,6 +652,12 @@ test("PortableMcpPool enforces OAuth Bearer auth, raises PortableMcpAuthRequired
     const result2 = await pool.callTool(id, "now_playing", { room: "patio" });
     expect(result2.text).toContain("patio");
     expect(refreshCount).toBe(1);
+
+    const saveFileTo = join(root, "film.mp4");
+    const movie = await pool.callReadOnlyTool(id, "attachment", {}, { saveFileTo });
+    expect(movie.fileSaved).toBe(true);
+    expect(movie.file).toBeUndefined();
+    expect(await Bun.file(saveFileTo).text()).toBe("movie");
 
     // Calls that meet the expired token together share one refresh, so none reuses a spent token.
     // One of them hears that its token expired only after the refresh, while another is retrying.
