@@ -4,7 +4,7 @@ import { AndroidScreenCapture } from "./android-screen.ts";
 
 ownClock();
 
-test("an offer lasts until the phone withdraws it or it is used, not for a time of its own", async () => {
+test("an offer lasts until the phone withdraws it", async () => {
   const sent: string[] = [];
   const socket = {
     send(message: string) {

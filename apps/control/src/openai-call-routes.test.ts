@@ -816,7 +816,7 @@ test("a refusal of background checks fails closed and logs once until a check su
   local.answer("insufficient_quota");
   expect(await classify({ dialogue: [{ role: "user", text: "Check the tide" }] })).toBe("unsure");
   expect(
-    (await vision.inspect({ question: "What is there?", snapshots: [], screenText: "Tides" })).ok,
+    (await vision.inspect({ question: "What is there?", snapshots: [], selectedText: "Tides" })).ok,
   ).toBe(false);
   local.answer("unfamiliar_code");
   const screen = createScreenJudge(options);

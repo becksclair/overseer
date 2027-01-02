@@ -589,7 +589,8 @@ export const ES_ES_CONTROL_PROMPTS: ControlPrompts = {
     `Conviene volver a pedirlo dentro de ${seconds < 120 ? `${seconds} s` : `unos ${Math.ceil(seconds / 60)} minutos`}`,
   usableFrom: (time) => `Se podrá volver a usar a partir de esta fecha: ${time}`,
   visualUnavailable: "La inspección visual no está disponible ahora mismo.",
-  visualNoScreenText: "No he podido leer ningún texto en esa pantalla.",
+  visualNoScreenText:
+    "Android no proporcionó ninguna imagen y no pude leer el texto. Android oculta las ventanas protegidas.",
   visualDesktopRequired:
     "Necesito Sky CUA y un modelo Brain en este ordenador para mirar tu pantalla.",
   visualNoDesktopConnection:

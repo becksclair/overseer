@@ -31,6 +31,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.function.BooleanSupplier;
 import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
@@ -39,8 +40,8 @@ import org.json.JSONObject;
  * Presents already-validated owner PhoneInbox entries as Android notifications. Each shows who wrote
  * and what, as the daemon worded it, and Android brings it to the owner's watch as well.
  * The open app syncs its full snapshot. While it is closed, {@link HandoffWorker} fetches what the
- * phone has not shown yet. Intents carry only opaque action tokens; consuming a token never
- * performs the action, it only tells the foreground UI what to focus or confirm. The tokens and
+ * phone has not shown yet. Intents carry only opaque action tokens; only direct Yes and No actions
+ * answer an errand, while taps on the body or a review action open the app. The tokens and
  * the opaque IDs they lead to are stored, so a tap still works after the process has ended.
  * Whether the lock screen shows the text is the owner's choice in Android's own settings.
  */
@@ -284,6 +285,11 @@ public final class PhoneInboxNotifications {
     private static boolean post(
         Context context, NotificationManager manager, Candidate candidate, boolean silent
     ) {
+        return post(context, manager, candidate, silent, null);
+    }
+
+    private static boolean post(Context context, NotificationManager manager, Candidate candidate,
+                                boolean silent, String retry) {
         long remaining = candidate.expiresAtMs - System.currentTimeMillis();
         if (remaining <= 0L) return false;
         LinkedHashMap<Action, String> tokens = newTokens(candidate);
@@ -294,7 +300,7 @@ public final class PhoneInboxNotifications {
 
             NotificationCompat.Builder builder = new NotificationCompat.Builder(context, CHANNEL_ID)
                 .setSmallIcon(R.drawable.ic_voice_call)
-                .setContentTitle(title(candidate, language))
+                .setContentTitle(retry == null ? title(candidate, language) : retry)
                 .setContentText(oneLine(body(candidate, language)))
                 .setStyle(new NotificationCompat.BigTextStyle().bigText(body(candidate, language)))
                 .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
@@ -324,7 +330,13 @@ public final class PhoneInboxNotifications {
 
             if (candidate.expiresAtMs != NEVER) builder.setTimeoutAfter(remaining);
             for (Action action : candidate.actions) {
-                PendingIntent pendingIntent = actionPendingIntent(context, tokens.get(action));
+                String token = tokens.get(action);
+                boolean direct = direct(candidate.cardId, action);
+                PendingIntent pendingIntent = direct ? PendingIntent.getBroadcast(context, 0,
+                    new Intent(context, PhoneInboxReplyReceiver.class)
+                        .setIdentifier(token).addFlags(Intent.FLAG_RECEIVER_FOREGROUND)
+                        .putExtra(EXTRA_ACTION_TOKEN, token), PENDING_INTENT_FLAGS)
+                    : actionPendingIntent(context, token);
                 builder.addAction(new NotificationCompat.Action.Builder(
                     R.drawable.ic_voice_call, actionLabel(action, language), pendingIntent
                 ).build());
@@ -340,6 +352,69 @@ public final class PhoneInboxNotifications {
             manager.cancel(candidate.notificationTag, NOTIFICATION_ID);
             Log.w(TAG, "Unable to post private inbox notification");
             return false;
+        }
+    }
+
+    private static boolean direct(String cardId, Action action) {
+        return cardId != null && cardId.startsWith("quick_") && (action == Action.YES || action == Action.NO);
+    }
+
+    /** Keep the original actions live on failure. The daemon settles competing taps across devices. */
+    static void answer(Context context, String token, PhoneInboxReplyReceiver.Send send, BooleanSupplier current) {
+        Tracker.Target target;
+        Candidate card;
+        synchronized (LOCK) {
+            restore(context);
+            target = TRACKER.targets.get(token);
+            if (target == null || !direct(target.cardId, target.action)) return;
+            Tracker.Entry entry = TRACKER.entries.get(target.entryKey);
+            if (entry == null || entry.closed || entry.answering || entry.expiresAtMs <= System.currentTimeMillis()) return;
+            entry.answering = true;
+            card = entry.candidate();
+        }
+        var language = CallPersona.language(context);
+        String receipt = null;
+        try {
+            var result = send.reply(new JSONObject().put("cardId", target.cardId)
+                .put("revision", target.revision).put("choice", target.action.wireName)
+                .put("clientRequestId", token));
+            receipt = switch (result.getString("status")) {
+                case "accepted", "already_answered" -> switch (result.optString("answer")) {
+                    case "yes" -> language.text("Answered Yes", "Respuesta: Sí", "Risposta: Sì");
+                    case "no" -> language.text("Answered No", "Respuesta: No", "Risposta: No");
+                    default -> language.text("Already answered", "Ya respondida", "Già risposto");
+                };
+                case "expired", "stale", "not_found" ->
+                    language.text("Question closed", "Pregunta cerrada", "Domanda chiusa");
+                default -> null;
+            };
+        } catch (Exception unavailable) {
+            // A lost response can mean the first answer already won. Retrying asks for that receipt.
+        }
+        synchronized (LOCK) {
+            Tracker.Entry entry = TRACKER.entries.get(target.entryKey);
+            if (entry != null) entry.answering = false;
+            if (!current.getAsBoolean()) return;
+            NotificationManager manager = context.getSystemService(NotificationManager.class);
+            if (receipt == null) {
+                if (entry == null || entry.closed || TRACKER.targets.get(token) != target) return;
+                String retry = language.text("Answer not confirmed. Tap again.", "Respuesta sin confirmar. Vuelve a pulsar.",
+                    "Risposta non confermata. Tocca di nuovo.");
+                TRACKER.remove(card.key);
+                post(context, manager, card, true, retry);
+            } else {
+                // A concurrent inbox refresh may already have taken down the question.
+                TRACKER.remove(card.key);
+                TRACKER.apply(TRACKER.beginRead());
+                manager.cancel(card.notificationTag, NOTIFICATION_ID);
+                String question = body(card, language);
+                manager.notify(card.notificationTag, NOTIFICATION_ID + 2,
+                    new NotificationCompat.Builder(context, CHANNEL_ID).setSmallIcon(R.drawable.ic_voice_call)
+                        .setContentTitle(receipt).setContentText(oneLine(question))
+                        .setStyle(new NotificationCompat.BigTextStyle().bigText(question))
+                        .setSilent(true).setAutoCancel(true).build());
+            }
+            save(context);
         }
     }
 
@@ -751,6 +826,7 @@ public final class PhoneInboxNotifications {
             boolean closed;
             /** The owner tapped it in this process, and the app is about to open it. */
             boolean opening;
+            boolean answering;
             /** This process posted it. Android may not list it as active yet. */
             boolean posted;
 

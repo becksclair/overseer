@@ -1320,7 +1320,8 @@ test("phone offers remain exclusive even if the desktop callback is configured",
   ).toBe(true);
   f.speak("What does this mean?", "phone");
   await Bun.sleep(30);
-  expect(f.reads[0]?.androidScreen).toBe(offer);
+  expect(f.reads).toHaveLength(0);
+  expect(f.work.at(-1)?.name).toBe("delegate_to_operator");
   expect(f.judged[0]?.desktopMode).toBeUndefined();
   expect(f.phases).toEqual([]);
   expect(f.actions).toEqual([]);
@@ -1349,9 +1350,8 @@ test("with the computer in use, an offered phone screen takes only the turns tha
   f.state.classify = async ({ onOfferedScreen }) => (onOfferedScreen?.("yes"), "visual");
   f.speak("What does the booking on my phone cost?", "phone");
   await Bun.sleep(30);
-  expect(f.reads.map(({ androidScreen, desktopMode }) => [androidScreen, desktopMode])).toEqual([
-    [offer, undefined],
-  ]);
+  expect(f.reads).toHaveLength(0);
+  expect(f.work.at(-1)?.name).toBe("delegate_to_operator");
   expect(f.phases.map(({ phase }) => phase)).not.toContain("cancel");
   expect(f.result(f.actions[0]!, "Notes is open.")).toBe(true);
   expect(reads).toBe(0);
