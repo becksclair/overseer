@@ -563,7 +563,7 @@ describe("the trace of what was done", () => {
 
 test("what it learned stays out of memory, and its request still asks for the owner's consent", async () => {
   startSession(ledger, "third");
-  const outside = saveCall(ledger, "third", "orchard", { trusted: false });
+  const outside = saveCall(ledger, "third", "orchard", { trusted: false, sources: null });
   await peek(share());
   await peek({ pointer: outside });
   const request = `prompt-${prompts}`;
