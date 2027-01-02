@@ -209,13 +209,19 @@ describe("typed work while the owner is away", () => {
   );
 });
 
+const OTHER_PHONE = PHONE.replace(/f$/u, "e");
+
 /** A request that waits until another app covers Overseer. The phone still answers when it is woken. */
 async function covered(
   instruction: string,
   answer: (query: PhoneQuery) => object,
-  /** Another phone of theirs. Then the app on this one is from before it could run commands. */
-  other?: string,
+  /**
+   * They ask from a device that cannot run commands, and have a phone that can. Its app is from
+   * before, or it has not told the daemon anything about itself yet.
+   */
+  from?: { kind: "phone" | "ipad"; isNew: boolean },
 ) {
+  const other = from && OTHER_PHONE;
   let files!: PhoneFiles;
   const access = { photos: "on", files: "on" } as const;
   const share = (device: string) =>
@@ -228,12 +234,15 @@ async function covered(
     return files;
   });
   if (other) enrollPhone(away.ledger, other, "b".repeat(43));
-  for (const phone of other ? [PHONE, other] : [PHONE]) {
+  const known = from?.isNew ? [] : [PHONE];
+  for (const phone of other ? [...known, other] : known) {
     new AndroidHandoffs(away.ledger.database).register(phone, phone);
     share(phone);
   }
-  const actions = { phoneActions: 1, intentActions: 1 };
-  const owner = await away.work.owner(away.sessionId, PHONE, actions);
+  const owner = await away.work.owner(away.sessionId, PHONE, {
+    ...(from?.kind !== "ipad" && { phoneActions: 1, intentActions: 1 }),
+    ...(from && { callDevice: { kind: from.kind, name: "Device" } }),
+  });
   const finish = away.keepBusy();
   owner.socket.send({
     ...task(away.sessionId, owner.socket.epoch, "first", "Plan the week"),
@@ -310,11 +319,14 @@ test("a script runs on the phone while the app is away, and its job is looked at
     expect(told).toContain(part);
 });
 
-test("a script for the phone they asked from never runs on another one", async () => {
-  const other = PHONE.replace(/f$/u, "e");
+test.each([
+  { kind: "phone", isNew: false, runs: false },
+  { kind: "phone", isNew: true, runs: false },
+  { kind: "ipad", isNew: true, runs: true },
+] as const)("a script runs on another phone only if they ask from none: %p", async (from) => {
   const asked: PhoneQuery[] = [];
   const { uses } = await covered(
-    "Delete the duplicates on this phone",
+    "Delete the duplicates on my phone",
     (query) => {
       asked.push(query);
       return {
@@ -322,11 +334,11 @@ test("a script for the phone they asked from never runs on another one", async (
         result: { status: "ran", stdout: "finished 0\n1 0\n0 0\n\n0 0\n\n" },
       };
     },
-    other,
+    from,
   );
   const told = await uses([["run_on_phone", { script: "rm /sdcard/DCIM/2.jpg" }]]);
-  expect(asked).toEqual([]);
-  expect(told).toContain("updated and opened");
+  expect(asked).toHaveLength(from.runs ? 1 : 0);
+  expect(told).toContain(from.runs ? `phone-job:${OTHER_PHONE}/` : "updated and opened");
 });
 
 test("a script whose phone gave up waiting is looked at before it runs again", async () => {

@@ -891,18 +891,6 @@ test("a public persona has none of it", async () => {
   expect(s.pushes).toEqual([]);
 });
 
-/** A device of the owner that shares no files and that no push can wake. */
-function pairAnother({ ledger }: ReturnType<typeof phones>, displayName: string) {
-  const deviceId = crypto.randomUUID();
-  const { payload } = ledger.createAndroidEnrollmentTicket({
-    origin: "https://fixture.invalid",
-    displayName,
-  });
-  const { ticket } = JSON.parse(payload);
-  ledger.enrollAndroidDevice({ ticket, deviceId, credential: "c".repeat(43), displayName });
-  return deviceId;
-}
-
 test("only a phone whose app knows how to run commands is asked to", async () => {
   const f = phones();
   expect(f.reader.runsCommands()).toBe(false);
@@ -913,8 +901,6 @@ test("only a phone whose app knows how to run commands is asked to", async () =>
   expect(f.reader.runsCommands()).toBe(true);
   // From a computer, an iPad or a watch it is the one that can, also if they used the older one last.
   expect(f.reader.forCommands({})).toMatchObject({ id: f.red, name: "Red phone" });
-  const ipad = pairAnother(f, "iPad");
-  expect(f.reader.forCommands({}, "chat", ipad)).toMatchObject({ id: f.red });
   // The phone that they ask from stays the one that is meant.
   expect(() => f.reader.forCommands({}, "chat", f.blue)).toThrow(
     /"Blue phone".*updated and opened/u,

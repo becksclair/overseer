@@ -450,8 +450,8 @@ export class PhoneFiles {
 
   /**
    * Where to run a command: on this phone, or on the one that the owner asks from, even if it cannot.
-   * A command for it can do harm on another one. If they ask from something else, it is the one they
-   * were on last that can.
+   * A command for it can do harm on another one. If they ask from no phone, it is the one they were
+   * on last that can.
    */
   forCommands(
     wanted: { name?: string } | { id: string },
@@ -464,10 +464,7 @@ export class PhoneFiles {
       if (!phone) throw new Refused("The phone of this job is not paired any more.");
       return phone;
     }
-    // An iPad or a watch shares no files, and no push wakes it.
-    const asking = phones.find(
-      ({ id, files, token }) => id === askedFrom && (files !== null || token !== null),
-    );
+    const asking = phones.find(({ id }) => id === askedFrom);
     if (wanted.name || !asking)
       return this.#choose(wanted.name, sessionId, canRunCommands, NO_COMMANDS);
     if (canRunCommands(asking)) return asking;

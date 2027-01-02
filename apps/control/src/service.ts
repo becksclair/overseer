@@ -3451,6 +3451,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
   }
   /** What the app on each phone could do when it was last here. Only a public persona depends on it. */
   const deviceSupport = new Map<string, "none" | "actions" | "intents">();
+  /** What each session was last used from, also after the app closed. A watch uses its phone's pairing. */
+  const sessionKinds = new Map<string, CallDevice["kind"]>();
   /** The app on a phone of theirs, never the device that carries the public line. */
   const isOwnerPhone = (deviceId: string) => phoneLineControl.deviceRole(deviceId) !== "full_line";
   function connectedPhone(
@@ -3637,13 +3639,13 @@ export function createControlService(options: ControlServiceOptions = {}) {
   });
   /** Where a command for this asker runs, and the way there. */
   const commandsFor = ({ sessionId, onLine, signal, isActive }: ScreenAsker) => ({
-    // The line of the assistant is on a phone where the owner is not.
-    choose: (wanted: { name?: string } | { id: string }) =>
-      options.phoneFiles!.forCommands(
-        wanted,
-        sessionId,
-        onLine ? undefined : ledger.sessionDeviceId(sessionId),
-      ),
+    choose(wanted: { name?: string } | { id: string }) {
+      // The line of the assistant is on a phone where the owner is not. A device that never said what
+      // it is counts as a phone, because a command on the wrong one can do harm.
+      const isOnPhone = !onLine && !["ipad", "watch"].includes(sessionKinds.get(sessionId) ?? "");
+      const askedFrom = isOnPhone ? ledger.sessionDeviceId(sessionId) : undefined;
+      return options.phoneFiles!.forCommands(wanted, sessionId, askedFrom);
+    },
     async send(device: string, command: PhoneCommand): Promise<PhoneResult> {
       const open = connectedPhone(true, (data) => phoneAppOf(data).deviceId === device);
       const told = open && (await sendAction(open, command));
@@ -7587,6 +7589,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
               init.owner,
               init.provider === "openai" && !!voiceCallId,
             );
+            if (data.callDevice) sessionKinds.set(init.sessionId, data.callDevice.kind);
             ownerClock.seenIn(data.callDevice?.timeZone);
             data.actionApprovalCards = value.actionApprovalCards === 1;
             data.pluginApprovalCards = data.actionApprovalCards && value.pluginApprovalCards === 1;
