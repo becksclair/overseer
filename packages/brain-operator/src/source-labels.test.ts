@@ -23,13 +23,19 @@ test("what was found from before sources were recorded does not stand for a secr
 test("only new observation receipts identify a look, and excluded tools cannot claim it", () => {
   expect(resultSources("sky-cua", SHOWN_RECEIPT)).toEqual([{ kind: "shown" }]);
   expect(resultSources("sky-cua", EXCLUDE_CAPTURE)).toBe("kept-out");
-  for (const source of ["sky-cua", "onepassword", "phone_caller", "unknown"]) {
+  for (const source of ["sky-cua", "phone_caller", "unknown"]) {
     expect(stored(source)).toBe("kept-out");
     expect(stored(source, { sourceLabels: [] })).toBe("kept-out");
     expect(resultSources(source, { sourceLabels: [] })).toBe("kept-out");
   }
   expect(stored("daemon", { privateContext: true })).toBe("kept-out");
   expect(stored("a-new-plugin", { preserveCapture: false })).toBe("kept-out");
+});
+
+test("a password lookup does not end what memory keeps, also one that an earlier version marked", () => {
+  const sources = [{ kind: "connector" as const, ref: "onepassword" }];
+  expect(stored("onepassword")).toEqual(sources);
+  expect(resultSources("onepassword", EXCLUDE_CAPTURE)).toEqual(sources);
 });
 
 test("a stored memory with the name of its author is their words", () => {

@@ -357,15 +357,9 @@ export class AcknowledgementFailed extends Error {
   }
 }
 
-/**
- * The operator is held by other work, which waits for the owner to answer a card. It is open on every
- * device of theirs, or `isElsewhere` only on another one than this call's, because of a secret.
- */
+/** The operator is held by other work, which waits for the owner to answer a card. */
 export class HeldByApproval extends Error {
-  constructor(
-    taskId: string,
-    readonly isElsewhere = false,
-  ) {
+  constructor(taskId: string) {
     super(`Operator is waiting for an approval of task ${taskId}`);
   }
 }
@@ -2209,7 +2203,6 @@ const OF_THE_WORK = new Set<unknown>(["steered", "finishing", "retrying"]);
 const KEPT_FOR_LATER: ReadonlySet<unknown> = new Set<AcknowledgedStatus>([
   "queued",
   "queued_behind_card",
-  "queued_behind_card_elsewhere",
   "queued_after_card",
   "queued_after_work",
 ]);
@@ -11624,7 +11617,7 @@ export class OpenAiLiveGateway {
       if (isRequest)
         text =
           error instanceof HeldByApproval
-            ? delegateHeldByApproval(error.isElsewhere)
+            ? delegateHeldByApproval
             : delegateFailed(error instanceof HeldByWork);
       // With what goes on at hand, she takes none of it for what came to nothing.
       const note: HeldNote = { text, about: source, saysState: isRequest };
@@ -14698,11 +14691,7 @@ export class OpenAiLiveGateway {
       }
     } else if (output.status === "queued" && this.isExternalPhone(call))
       deliver("commentary", prompts.callWorkWaits);
-    else if (
-      output.status === "queued" ||
-      output.status === "queued_behind_card" ||
-      output.status === "queued_behind_card_elsewhere"
-    )
+    else if (output.status === "queued" || output.status === "queued_behind_card")
       deliver("commentary", prompts.acknowledged[output.status]);
     else if (output.status === "queued_after_card") {
       const [what = ""] = this.namedRequests(call, spoken(output.what).replace(/\s+/gu, " "));

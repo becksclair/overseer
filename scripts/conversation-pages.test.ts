@@ -109,7 +109,7 @@ test.each([
           .values() as [string, string][]
       ).map(([sessionId, callId]) => ({
         sessionId,
-        call: conversation.call({}, sessionId, callId)!,
+        call: conversation.call(sessionId, callId)!,
       }));
       expect(allCalls.length).toBeGreaterThan(3);
       expect(chat(fromPages, calls)).toEqual(chat(fromReplay, allCalls));

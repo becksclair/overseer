@@ -129,23 +129,25 @@ describe("a request that is typed during a call", () => {
   test.each([
     ["draws on something private", "kept-out", {}],
     ["is kept out of memory", MAIL, { ingestionPolicy: "exclude" }],
-  ] as const)("gives her no words of one that %s", async (_why, sources, more) => {
-    const c = await typing(sources as Sources, more);
-    try {
-      const tag = voiceNoteTag("voice-1");
-      operatorReply(c.operator, "reply", `The ferry leaves.\n<${tag}>Ferry at nine.</${tag}>`);
-      operatorFinish(c.operator, "end");
-      await c.ended();
-      expect(c.ending()).toMatchObject([{ sources: [] }]);
-      expect(c.ending()[0]!.brief).toContain("The chat has written back there");
-      expect(c.ending()[0]!.brief).not.toMatch(/ferry/iu);
-      // As it comes in there are only their own words, unless it is private from the start.
-      if (more !== undefined && "ingestionPolicy" in more)
-        expect(c.given()[0]!.brief).not.toMatch(/ferry/iu);
-    } finally {
-      await c.close();
-    }
-  });
+  ] as const)(
+    "gives her the words of one that %s, and not what came of it",
+    async (_why, sources, more) => {
+      const c = await typing(sources as Sources, more);
+      try {
+        const tag = voiceNoteTag("voice-1");
+        operatorReply(c.operator, "reply", `The ferry leaves.\n<${tag}>Ferry at nine.</${tag}>`);
+        operatorFinish(c.operator, "end");
+        await c.ended();
+        expect(c.ending()).toMatchObject([{ sources: [] }]);
+        expect(c.ending()[0]!.brief).toContain("The chat has written back there");
+        expect(c.ending()[0]!.brief).not.toMatch(/leaves|nine/u);
+        for (const [note] of [c.given(), c.ending()])
+          expect(note!.brief).toContain("Find the ferry");
+      } finally {
+        await c.close();
+      }
+    },
+  );
 
   test("reaches her once if it ends while a new call is starting", async () => {
     const c = await typing();

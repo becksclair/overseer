@@ -48,6 +48,23 @@ export function skipSpeech(database: Database, sessionId: string | null = null) 
     .run(sessionId);
 }
 
+/** Goes back to what was said since a time, in a session whose speech was saved before. */
+export function resumeSpeech(database: Database, sessionId: string, at: string) {
+  if (!tableExists(database, "hindsight_speech_turns")) return;
+  database
+    .query(`
+      WITH said AS (
+        SELECT ifnull(max(sequence), 0) AS through FROM session_events
+        WHERE session_id = ?1 AND created_at < ?2)
+      UPDATE ${POSITIONS} SET user_through = min(user_through, said.through),
+        assistant_through = min(assistant_through, said.through)
+      FROM said WHERE session_id = ?1 AND EXISTS (
+        SELECT 1 FROM hindsight_speech_turns JOIN hindsight_retain_receipts USING (request_id)
+        WHERE session_id = ?1)
+    `)
+    .run(sessionId, at);
+}
+
 /**
  * The call that a session is on. While `isSettled` is false, some of its turns can still turn out to
  * be about the screen or not.

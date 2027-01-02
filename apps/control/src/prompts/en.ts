@@ -105,14 +105,12 @@ export interface ControlPrompts {
   readonly watchedUpdateBrief: (source: string, kind: string, detail: string) => string;
   /**
    * State of an approval card, for a voice model that cannot see it. Every device of the owner with
-   * the app open shows it, or because of a secret just the one that asked. `keptTo` says whether
-   * the call is on that one. `openUntil` is when it closes by itself. `toSay`: worded for her to say
+   * the app open shows it. `openUntil` is when it closes by itself. `toSay`: worded for her to say
    * once they are not speaking, when what the owner approved did not come about. With "new card",
    * another one for the same is up by then.
    */
   readonly approvalCardBrief: (
     change: PluginApprovalChange & {
-      keptTo?: "this device" | "another device";
       /** Its request was answered while the card was still up. */
       hasEnded?: boolean;
       openUntil?: string;
@@ -122,19 +120,19 @@ export interface ControlPrompts {
   /** That a card still waits for them, as something that they are to hear. */
   readonly cardStillWaits: (change: PluginApprovalChange) => string;
   /**
-   * That a request has come in the chat. Without `request` its words are private. `isBehindCard`:
-   * it has not started, because earlier work waits for the owner to answer a card.
+   * That a request has come in the chat, in the owner's own words. `isBehindCard`: it has not
+   * started, because earlier work waits for the owner to answer a card.
    */
   readonly typedBrief: (typed: {
     askedOn?: AskedOn;
-    request?: string;
+    request: string;
     isBehindCard?: boolean;
   }) => string;
-  /** What came of a request from the chat. Without `request` its words are private. */
+  /** What came of a request from the chat. */
   readonly endingBrief: (ending: {
     /** Set if it was asked for on another device. */
     askedOn?: AskedOn & { isSpoken: boolean };
-    request?: string;
+    request: string;
     status: "completed" | "failed" | "cancelled";
     summary?: string;
     message?: string;
@@ -163,7 +161,7 @@ export interface ControlPrompts {
   readonly phoneOffHold: (seconds: number, cutOff?: PhoneCutOff) => string;
   /** Some time after that nobody speaks. It is given to her as something to act on. */
   readonly phoneLineSilent: string;
-  /** Takes the place of such a brief if what became of the thing since is private. */
+  /** Takes the place of such a brief if nothing may be said of what became of the thing since. */
   readonly doneNoLongerHolds: string;
   /** What the message on a waiting card says. Each part is on one line, behind its label. */
   readonly approvalCardText: (change: PluginApprovalChange, message: MessageOnCard) => string;
@@ -642,7 +640,7 @@ export const EN_CONTROL_PROMPTS: ControlPrompts = {
   watchedUpdateBrief: (source, kind, detail) => `Watched ${source} update (${kind}): ${detail}`,
   approvalCardBrief: (change, toSay) => {
     const write = (saysLast: boolean) => (plugin: string, name: string) => {
-      const { sendsMessage, state, keptTo, isAsked, hasEnded, openUntil } = change;
+      const { sendsMessage, state, isAsked, hasEnded, openUntil } = change;
       const isIn = hasEnded
         ? "comes by itself, on this call or in the chat: the request itself was answered before"
         : "is in the task's result";
@@ -680,7 +678,7 @@ export const EN_CONTROL_PROMPTS: ControlPrompts = {
       }
       switch (state) {
         case "waiting":
-          return `Waiting for an answer: an approval card with ${subject}, in full, is open ${keptTo ? `only on ${keptTo === "this device" ? keptTo : "the device that asked"}, due to a secret` : "wherever they have Overseer open"}. ${nothing}. Only its buttons approve it, not a spoken yes.${openUntil ? ` Left alone, it stays open until ${openUntil} and then closes by itself, with nothing ${did} through it.` : change.staysOpen ? " It stays open until they answer it, however long that takes." : ""}${before} You hear of an answer at once${change.mayRepeat ? ", so a tap they speak of was not on this one" : `. Until then nothing is known to be ${did}, ${saysTapped}`}.`;
+          return `Waiting for an answer: an approval card with ${subject}, in full, is open wherever they have Overseer open. ${nothing}. Only its buttons approve it, not a spoken yes.${openUntil ? ` Left alone, it stays open until ${openUntil} and then closes by itself, with nothing ${did} through it.` : change.staysOpen ? " It stays open until they answer it, however long that takes." : ""}${before} You hear of an answer at once${change.mayRepeat ? ", so a tap they speak of was not on this one" : `. Until then nothing is known to be ${did}, ${saysTapped}`}.`;
         case "approved":
           return `The owner approved the card with ${subject}. It is under way and whether it worked is not known yet.${before} ${once}`;
         case "done":
@@ -711,8 +709,8 @@ export const EN_CONTROL_PROMPTS: ControlPrompts = {
     return withQuotedNames([change.plugin, namedOn(change)], ...waysToWrite(write));
   },
   typedBrief: ({ askedOn, request, isBehindCard }) => {
-    return withQuotedNames([askedOn?.name ?? "", request ?? ""], (device, quoted) => {
-      return `This is only for you to know, for when they come to it. The owner has just typed a request ${whereAsked(askedOn, device)}${request === undefined ? ", about something private" : `: ${quoted}`}. It was not said to you on this call. ${isBehindCard ? "The chat has not started on it, because earlier work is waiting for the owner's approval on a card. It starts by itself once they have answered that card and that work is done, and then writes its answer there." : "The chat is writing its answer there."} It does not have all that you were given for this call. What it writes is told to you here.`;
+    return withQuotedNames([askedOn?.name ?? "", request], (device, quoted) => {
+      return `This is only for you to know, for when they come to it. The owner has just typed a request ${whereAsked(askedOn, device)}: ${quoted}. It was not said to you on this call. ${isBehindCard ? "The chat has not started on it, because earlier work is waiting for the owner's approval on a card. It starts by itself once they have answered that card and that work is done, and then writes its answer there." : "The chat is writing its answer there."} It does not have all that you were given for this call. What it writes is told to you here.`;
     });
   },
   endingBrief: ({
@@ -729,12 +727,10 @@ export const EN_CONTROL_PROMPTS: ControlPrompts = {
   }) => {
     const isSpoken = askedOn?.isSpoken === true;
     const asked = isSpoken ? "said by the owner on a call" : "typed by the owner";
-    const what = withQuotedNames([askedOn?.name ?? "", request ?? ""], (device, quoted) => {
-      const where = whereAsked(askedOn, device);
-      return request === undefined
-        ? `A request, ${asked} ${where}, about something private,`
-        : `The request ${quoted}, ${asked} ${where},`;
-    });
+    const what = withQuotedNames(
+      [askedOn?.name ?? "", request],
+      (device, quoted) => `The request ${quoted}, ${asked} ${whereAsked(askedOn, device)},`,
+    );
     // What was said on another call has no answer in its chat that they surely saw.
     const isRead = isSpoken
       ? "Nobody knows whether they have heard that."
@@ -796,7 +792,7 @@ export const EN_CONTROL_PROMPTS: ControlPrompts = {
   phoneLineSilent:
     "The line is open and quiet right now, and whoever is on it can hear you. It was on hold a moment ago, so a goodbye from around then may not have reached them, and nothing has ended the call.",
   doneNoLongerHolds:
-    "One of the things that you were told on this call as already done has been changed or removed since. What became of it belongs to something private, so you are not told which one it is or how it stands. Before you say how any of them stands, have it looked up, or say that it may have changed.",
+    "One of the things that you were told on this call as already done has been changed or removed since. Which one it is, and how it stands now, is not known here. Before you say how any of them stands, have it looked up, or say that it may have changed.",
   approvalCardText: ({ plugin, to }, message) =>
     [
       withQuotedNames(

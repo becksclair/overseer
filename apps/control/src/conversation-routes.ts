@@ -95,7 +95,7 @@ export async function handleConversationRoute({
     if (match === "updates") {
       const { after } = readParameters(url, ["after"]);
       if (!after) throw new RequestError("after is missing");
-      return await sendHistory(request, conversation.updates(reader, after), authorized);
+      return await sendHistory(request, conversation.updates(after), authorized);
     }
     const { before, limit } = readParameters(url, ["before", "limit"]);
     return await sendHistory(

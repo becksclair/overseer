@@ -1411,21 +1411,6 @@ describe("a reminder that another of their requests changed since", () => {
     expect(finished()).toMatchObject([{ ...RESULT, saved: expect.stringContaining("19:00") }]);
   });
 
-  test("is not told if the other devices may not show that request", async () => {
-    const { ledger, finished } = await changedByAnother();
-    ledger.conversation.withhold("mac");
-    expect(finished()[0]).toHaveProperty("saved");
-    const { id } = ledger.database
-      .query<{ id: string }, []>(
-        `SELECT event_id AS id FROM session_events
-         WHERE session_id = 'mac' AND event_type LIKE 'Assistant%' ORDER BY sequence DESC`,
-      )
-      .get()!;
-    recordSources(ledger.database, "mac", id, "kept-out");
-    expect(finished()).toMatchObject([RESULT]);
-    expect(finished()[0]).not.toHaveProperty("saved");
-  });
-
   test("is not told if something private is behind the change, and an account is not named elsewhere", async () => {
     const { ledger, finished } = await changedByAnother();
     for (const [sessionId, sources] of [

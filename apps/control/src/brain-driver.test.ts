@@ -3663,9 +3663,8 @@ describe("brain driver", () => {
       const quote = first.userBlocks.find((block) => block.includes("locker lilac"));
       expect(quote).toContain('source="transcript"');
       expect(quote).toContain(pointer.pointerId);
-      expect(quote).not.toMatch(
-        /locker private|locker unrelated|health appointment|\b657821\b|snowy orchard/,
-      );
+      expect(quote).toContain("My OTP is 657821.");
+      expect(quote).not.toMatch(/locker private|locker unrelated|health appointment|snowy orchard/);
       const history = JSON.stringify(ledger.brainTranscripts.transcripts.load(sessionId + "/1"));
       expect(history).toContain(question);
       expect(history).not.toContain("locker lilac");

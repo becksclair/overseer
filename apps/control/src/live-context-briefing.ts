@@ -46,9 +46,11 @@ import { obsidianReadNoteToolName, type ObsidianReadBinding } from "./obsidian-r
 import {
   applyAsyncScrubber,
   type AsyncPersonalDataScrubber,
+  cardsIn,
   countFrontMatterLines,
   findClosedFenceLineIndices,
   scrubPersonalData,
+  stripForbiddenMarkdownSections,
 } from "./personal-data-scrubber.ts";
 import {
   CREDENTIAL_SECTIONS,
@@ -677,12 +679,15 @@ function takeEntriesWithinBytes(
   return kept.slice(0, kept.findLastIndex(({ source }) => source) + 1);
 }
 
+/**
+ * A note of the owner's with its codes and numbers, without credentials and card details. Each section
+ * is read alone, so that a card in one does not take the short code of a door out of another.
+ */
 function standingText(markdown: string) {
-  return scrubPersonalData(markdown, {
-    matterCodes: [],
-    forbiddenSections: CREDENTIAL_SECTIONS,
-    stripForbiddenSections: true,
-  });
+  return stripForbiddenMarkdownSections(markdown, CREDENTIAL_SECTIONS)
+    .text.split(/^(?=#{1,6}[ \t])/mu)
+    .map((section) => scrubPersonalData(section, { reportOf: cardsIn(section) }))
+    .join("");
 }
 
 export function summarizePersonalReference(rawMarkdown: string): string[] {
@@ -2001,7 +2006,10 @@ export class LiveContextBriefingBuilder {
     )
       return found(cached.value);
 
-    const binding = source.bind(() => !signal.aborted);
+    const isCurrent = () => !signal.aborted;
+    const binding = reference
+      ? this.sources.personalReference?.()?.bind(isCurrent, { isOwner: true })
+      : source.bind(isCurrent);
     const result = await binding?.invoke(
       reference ? readPersonalReferenceToolName : obsidianReadNoteToolName,
       reference ? {} : { path },

@@ -2,7 +2,7 @@ import type { Database } from "bun:sqlite";
 import { areNamed, joinSources, type Sources } from "@overseer/protocol";
 import { ownCardsOf } from "./approved-cards.ts";
 import { isUnanswered, type UnansweredCard, type WorkerCard } from "./brain-subagent-store.ts";
-import { scrubPointerText } from "./context-pointers.ts";
+import { scrubOwnerPointerText } from "./context-pointers.ts";
 import { EVENT_TASK, tableExists } from "./main-conversation.ts";
 import { clockIn } from "./owner-clock.ts";
 import { type OwnerCard, ownerCardBrief } from "./plugin-approvals.ts";
@@ -186,12 +186,12 @@ function doneByOverseer(database: Database, sessionId: string, taskId: string, i
     const became = BECAME[state];
     if (!became) return [];
     const what = {
-      message: isNamed ? `the message to ${quotedLabel(scrubPointerText(name))}` : "a message",
+      message: isNamed ? `the message to ${quotedLabel(scrubOwnerPointerText(name))}` : "a message",
       reminder: isNamed
-        ? `the new reminder ${quotedLabel(scrubPointerText(name))}`
+        ? `the new reminder ${quotedLabel(scrubOwnerPointerText(name))}`
         : "a new reminder",
       rule: isNamed
-        ? `the removal of the watch rule ${quotedLabel(scrubPointerText(name))}`
+        ? `the removal of the watch rule ${quotedLabel(scrubOwnerPointerText(name))}`
         : "the removal of a watch rule",
     }[kind];
     return `The owner approved ${what} on a card. ${became}`;

@@ -10,6 +10,7 @@ import { brainThreadId } from "./brain-transcript-store.ts";
 import { passage } from "./explorer-sweep.ts";
 import { Ledger } from "./ledger.ts";
 import { currentThread } from "./operator-lanes.ts";
+import { keepLookedUpOut } from "./looked-up-passwords.ts";
 import { limitCall } from "./call-limits.ts";
 import { outcomes, useBrainDaemon } from "./brain-driver-daemon.ts";
 import type { HindsightIntegration } from "./hindsight-capture.ts";
@@ -309,6 +310,34 @@ test("a summary has the marks of what it was made from, and every reader is told
   );
   expect(say("es-ES")).toContain("se cambió después, y la lista actual la recoge");
   await work.stop();
+});
+
+test("what follows a memory comes back without the password that was looked up", async () => {
+  const service = memoryService();
+  let hindsight!: HindsightIntegration;
+  const work = await startTypedWork((ledger) => ({
+    hindsight: (hindsight = configured(ledger, service)),
+  }));
+  const owner = await work.owner(MAC, undefined, { ...CARDS, chatApprovalCards: 1 });
+  keepLookedUpOut({ reference: "op://v/kiln/password", value: "Marigold-Kiln-58" });
+  await owner.say(
+    "ask",
+    "How do I open the kiln planner?",
+    [],
+    [{ says: "Sign in with Marigold-Kiln-58 and open the week." }],
+  );
+  const stop = startLedgerCapture(work.ledger, hindsight, fail);
+  try {
+    await until(() => service.items.length === 2);
+    service.items.pop();
+    const found = await hindsight.recallBackground("kiln");
+    expect(found.map(({ text }) => text)).toEqual([
+      "How do I open the kiln planner?",
+      "Sign in with [password] and open the week.",
+    ]);
+  } finally {
+    await stop();
+  }
 });
 
 for (const isOn of [true, false])

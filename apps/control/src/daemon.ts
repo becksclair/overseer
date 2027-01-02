@@ -1950,8 +1950,8 @@ async function startDaemon(
       personalReference
         ? {
             briefingRevision: () => personalReference!.briefingRevision(),
-            bind: (isCurrent) => {
-              const bound = personalReference?.bind(isCurrent);
+            bind: (isCurrent, reader) => {
+              const bound = personalReference?.bind(isCurrent, reader);
               return bound && process.env.OVERSEER_SELFTEST_PHONE_TOOLS_LOG
                 ? observePhoneToolBinding(bound, sessionId ?? "phone-call", phoneToolsTelemetry)
                 : bound;
@@ -2124,11 +2124,7 @@ async function startDaemon(
       await pluginMcpPool.evictAll();
       await pluginManager.notifyChanged().catch(() => undefined);
     },
-    // The runtime has withheld the conversation. A secret is read only if that is on record.
-    excludeSessionFromHindsight: (sessionId, threadGeneration) =>
-      isWithheldFromMemory(ledger, { sessionId, threadGeneration }),
-    isSessionExcludedFromHindsight: (sessionId, threadGeneration) =>
-      isWithheldFromMemory(ledger, { sessionId, threadGeneration }),
+    isSessionExcludedFromHindsight: (sessionId) => isWithheldFromMemory(ledger, sessionId),
     judgePurchase: createPurchaseJudge(decisions),
     judgeAskedMessage,
     portableRead: portableMcp?.configuredPortableMcpRead(

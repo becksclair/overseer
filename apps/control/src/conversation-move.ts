@@ -17,7 +17,6 @@ import {
   tableExists,
   type WorkKind,
 } from "./main-conversation.ts";
-import { hasSecretRequest } from "./secret-stretches.ts";
 
 /** A pointer table from before the conversation refuses the archive's kind, so it is replaced. */
 function widenContextPointers(database: Database): void {
@@ -98,28 +97,15 @@ function lastCleared(database: Database, sessionId: string): Boundary {
     : { clearedAt: "", throughSequence: 0, generation: 1 };
 }
 
-/** Whether the session left memory since, or is being deleted. The daemon kept no list of these. */
-function isWithheld(database: Database, sessionId: string, since: Boundary): boolean {
-  const deleting = database
+/** Whether the session is being deleted. The daemon kept no list of these. */
+const isBeingDeleted = (database: Database, sessionId: string): boolean =>
+  database
     .query(`
       SELECT 1 FROM deletion_operation_sessions s JOIN deletion_operations o
         USING (deletion_operation_id)
       WHERE s.session_id = ? AND o.state <> 'finalized' LIMIT 1
     `)
-    .get(sessionId);
-  if (deleting) return true;
-
-  const privateCall =
-    tableExists(database, "call_records") &&
-    database
-      .query(
-        "SELECT 1 FROM call_records WHERE voice_session_id = ? AND private = 1 AND started_at > ?",
-      )
-      .get(sessionId, since.clearedAt);
-  if (privateCall) return true;
-
-  return hasSecretRequest(database, sessionId, since.generation);
-}
+    .get(sessionId) !== null;
 
 type Span = { taskId: string; begun: string; ended: string | null };
 const isOpen = ({ begun, ended }: Span, at: string) =>
@@ -312,7 +298,7 @@ export function moveToMainConversation(database: Database, now: string): string[
     conversation.join(sessionId, "archived_session", now, last);
     if (boundary.clearedAt)
       conversation.clear(sessionId, boundary.throughSequence, boundary.clearedAt);
-    if (isWithheld(database, sessionId, boundary)) conversation.withhold(sessionId);
+    if (isBeingDeleted(database, sessionId)) conversation.withhold(sessionId);
     linkEarlierWork(database, sessionId);
     if (!writeArchive(database, sessionId)) unreadable.push(sessionId);
   }
