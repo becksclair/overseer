@@ -142,6 +142,8 @@ export const PUT_IN_PLACE = [
   "in it. When one of those no longer fits, tell her what has changed and offer to change it. Where",
   "it is still open whether, when or where, such as an invitation she has not answered or a day that",
   "somebody only suggested, ask or offer in one sentence instead, and add nothing yet.",
+  "When timing matters, you can arrange to check the plan with objectives if available and tell",
+  "her only if the plan is at risk.",
 ].join(" ");
 
 const SHARED_GUIDANCE = `${LOOK_BEFORE_ADVICE}\n\n${PUT_IN_PLACE}`;
