@@ -339,6 +339,8 @@ type NativeBridge = {
   transcribeDictation(options: { base64: string; type: string; seconds: number }): Promise<unknown>;
   /** Android only. */
   readAloud(options: ReadAloudRequest): Promise<unknown>;
+  memoryCheck(request?: { requestId: string; focus: string }): Promise<unknown>;
+  openExternalUrl(options: { url: string }): Promise<void>;
   getOwnWriting(): Promise<unknown>;
   putOwnWriting(options: import("@overseer/protocol").OwnWritingUpdate): Promise<unknown>;
   getPhoneLineSettings(): Promise<PhoneLineSettings>;
@@ -1851,7 +1853,11 @@ if (isAndroid) {
   );
   watchSetting.addEventListener("click", lookAtWatch);
 } else watchSetting.remove();
-mountSettingsWorkspace(settingsPanel, () => voiceCall.phase === "active");
+mountSettingsWorkspace(settingsPanel, () => voiceCall.phase === "active", {
+  language: () => ownCards.language(),
+  memoryCheck: (body) => Native.memoryCheck(body),
+  openThread: (url) => Native.openExternalUrl({ url }),
+});
 const pausedReminders = mountPausedReminders($("#paused-reminders-root"), {
   language: () => ownCards.language(),
   resume: (reminderId, revision) =>

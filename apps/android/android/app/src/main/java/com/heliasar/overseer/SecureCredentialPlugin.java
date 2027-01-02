@@ -2145,6 +2145,16 @@ public class SecureCredentialPlugin extends Plugin {
         runHttp(call, "/v1/settings/pictures", "PUT", call.getData());
     }
 
+    @PluginMethod public void memoryCheck(PluginCall call) {
+        String path = "/v1/settings/memory-check";
+        if (call.getString("requestId") == null) {
+            runHttp(call, path, "GET", null);
+            return;
+        }
+        runHttp(call, Clients.REPORT.dispatcher().executorService(), device ->
+            executeRequest(Clients.REPORT, device, path, "POST", call.getData(), null));
+    }
+
     @PluginMethod public void getOwnWriting(PluginCall call) {
         runHttp(call, "/v1/settings/own-writing", "GET", null);
     }

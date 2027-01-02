@@ -150,6 +150,11 @@ export async function everyTool(onCleanup: (cleanup: () => unknown) => void) {
           }).bind(scope, current),
       },
       procedureDiscovery: procedureDiscovery(directory),
+      launchProblemReport: noted("check_memory_and_skills", {
+        threadId: "check",
+        link: "https://t3.example/threads/local/check",
+      }),
+      pointerInspector: { readThreadActivity: never },
       t3Watcher: new T3ThreadWatcher({
         inspector: {
           listThreads: noted("list_t3_threads", { threads: [] }),

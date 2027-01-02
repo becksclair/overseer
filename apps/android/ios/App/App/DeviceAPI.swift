@@ -171,6 +171,9 @@ enum DeviceAPI {
         "personaId": try call.required("personaId"),
         "voice": try call.required("voice"),
       ]
+    case "memoryCheck":
+      path = "/v1/settings/memory-check"
+      if call.getString("requestId") != nil { method = "POST" }
     case "getOwnWriting", "putOwnWriting":
       path = "/v1/settings/own-writing"
       if call.methodName == "putOwnWriting" { method = "PUT" }

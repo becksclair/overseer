@@ -1478,3 +1478,38 @@
     forced-color-adjust: none;
   }
 }
+
+[data-settings-page="memory"] .memory-check {
+  gap: 10px;
+}
+:root[data-settings-page] :is(.settings-panel, #settings-panel) .memory-check label {
+  border-bottom: none;
+  padding: 6px 0 0;
+  min-height: 0;
+}
+.memory-check input[type="text"] {
+  width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+  padding: 12px;
+  color: var(--halo-ink);
+  background: transparent;
+  border: 1px solid var(--halo-line);
+  border-radius: 10px;
+  font: inherit;
+}
+.memory-check .ui-button {
+  justify-self: start;
+  min-height: 44px;
+}
+.memory-check a {
+  color: var(--halo-ink);
+  text-decoration: underline;
+  white-space: nowrap;
+}
+.memory-check [role="status"] {
+  margin-top: 6px;
+}
+.memory-check time {
+  margin-right: 0.4em;
+}
