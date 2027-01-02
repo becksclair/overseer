@@ -8,6 +8,8 @@ import { another, type ObjectiveBookings } from "./objective-bookings.ts";
 import type { ObjectivePurchases } from "./objective-purchase-store.ts";
 import { askToBuyTool, objectiveOrder } from "./purchase.ts";
 import { validatePublicWebUrl } from "./public-web-verify.ts";
+import { mapText } from "./diagnostic-tools.ts";
+import { findLogin, loginFields, readLogin, type SavedLogins } from "./saved-logins.ts";
 
 const READ = "browser_page";
 const PREPARE = "prepare_purchase";
@@ -43,7 +45,19 @@ const prepare = z.strictObject({
     .string()
     .optional()
     .describe(
-      "Fill a field instead of clicking. Never supply payment details, passwords or codes.",
+      "Fill a field instead of clicking. Never supply payment details, passwords or codes. Use login for a saved password.",
+    ),
+  login: z
+    .enum(loginFields)
+    .optional()
+    .describe(
+      "Fill this field from the login that the owner saved in 1Password for this website. You see that it was filled in, never the password. / Rellena este campo con los datos guardados en 1Password para esta web. Verás que se ha rellenado, nunca la contraseña.",
+    ),
+  savedLogin: z
+    .string()
+    .optional()
+    .describe(
+      "Omit it first. If several saved logins belong to the website, the id of the one to use. / Solo si hay varios guardados para esta web: el id del que corresponda.",
     ),
   option: z
     .string()
@@ -154,6 +168,7 @@ export function objectiveBrowser(
   validate: typeof validatePublicWebUrl = validatePublicWebUrl,
   onSeen?: (current: Objective) => void,
   bookings?: ObjectiveBookings,
+  savedLogins?: () => SavedLogins | undefined,
 ): ObjectiveToolOffer {
   const { id } = objective;
   const prefix = `objective-${id}-`;
@@ -183,6 +198,12 @@ export function objectiveBrowser(
   let revision = objective.revision;
   let observed: string[] = [];
   let busy = false;
+  /** Passwords and codes filled in so far. A page can show them again, and they are left out of it. */
+  const filled = new Set<string>();
+  const withoutFilled = <T>(seen: T) =>
+    mapText(seen, (text) =>
+      [...filled].reduce((rest, value) => rest.replaceAll(value, "[filled in]"), text),
+    ) as T;
   const tools = [
     tool(
       READ,
@@ -193,7 +214,7 @@ export function objectiveBrowser(
       ...tool(
         PREPARE,
         prepareSchema,
-        `Only to prepare this purchase in checkout. Click a non-binding control or fill a field. For the binding click use ${PAY} instead. Never solve or bypass human checks, sign in, or enter card details. Ask the owner in chat right away. / Prepara la compra sin confirmarla. Deja los datos de pago, el inicio de sesión y las comprobaciones humanas en manos de quien te lo pidió.`,
+        `Only to prepare this purchase in checkout. Click a non-binding control or fill a field. For the binding click use ${PAY} instead. Sign in with login where the page asks for it. Never solve or bypass human checks or enter card details. Ask the owner in chat right away, also if no saved login fits. / Prepara la compra sin confirmarla. Inicia sesión con login si la página lo pide. Deja los datos de pago y las comprobaciones humanas en manos de quien te lo pidió, y pregúntale si no hay datos guardados para esa web.`,
       ),
       withoutSecrets: askToBuyTool.withoutSecrets,
     },
@@ -209,7 +230,7 @@ export function objectiveBrowser(
       ...tool(
         PREPARE_BOOKING,
         prepareBooking,
-        "Prepare this reservation in checkout using non-binding controls only. Use book_on_page to commit. Ask the owner for logins, card details and human checks, never bypass them. / Prepara la reserva en checkout sin confirmarla. Usa book_on_page para reservar. Deja el inicio de sesión, la tarjeta y las comprobaciones humanas en manos de quien te lo pidió. Nunca los eludas.",
+        "Prepare this reservation in checkout using non-binding controls only. Use book_on_page to commit. Sign in with login where the page asks for it. Ask the owner for card details, human checks and a login that is not saved, never bypass them. / Prepara la reserva en checkout sin confirmarla. Usa book_on_page para reservar. Inicia sesión con login si la página lo pide. Deja la tarjeta, las comprobaciones humanas y los datos de acceso que no estén guardados en manos de quien te lo pidió. Nunca los eludas.",
       ),
       withoutSecrets: askToBuyTool.withoutSecrets,
     },
@@ -301,7 +322,7 @@ export function objectiveBrowser(
             const tabs = await inspectBrowse(callBrowser, browser);
             const send: typeof callBrowser = async (action, input) => {
               try {
-                return await callBrowser(action, input);
+                return withoutFilled(await callBrowser(action, input));
               } catch (error) {
                 if (signal.aborted) throw error;
                 const view =
@@ -314,8 +335,8 @@ export function objectiveBrowser(
                       )
                     : undefined;
                 throw new ActionFailed(
-                  error instanceof Error ? error.message : String(error),
-                  view,
+                  withoutFilled(error instanceof Error ? error.message : String(error)),
+                  withoutFilled(view),
                 );
               }
             };
@@ -472,7 +493,31 @@ export function objectiveBrowser(
                 "Read the intended checkout tab with browser_page and check the exact site.",
               );
             const goal = { ...objective, revision };
-            const prepareControl = async ({ ref, value, option }: z.output<typeof prepare>) => {
+            const prepareControl = async ({
+              ref,
+              login,
+              savedLogin,
+              option,
+              ...input
+            }: z.output<typeof prepare>) => {
+              let { value } = input;
+              if (login) {
+                const logins = savedLogins?.();
+                if (!logins)
+                  return denied("1Password is not set up here. Ask the owner to sign in.");
+                const found = await findLogin(logins, url ?? "", savedLogin);
+                if (found.kind === "refused") return { ...found, kind: "denied" };
+                const read = await readLogin(logins, found.login, login);
+                if ("reason" in read) return denied(read.reason);
+                // The page can have moved on while 1Password was read.
+                const now = (await inspectBrowse(callBrowser, browser)).find((row) =>
+                  typeof target === "number" ? row.tab === target : row.id === target,
+                );
+                if (!now?.url || URL.parse(now.url)?.origin !== URL.parse(url!)?.origin)
+                  return denied("The page changed. Read it again before you sign in.");
+                value = read.value;
+                if (login !== "username") filled.add(value);
+              }
               const action =
                 option !== undefined
                   ? await send("select", { tab: target, ref, values: option })

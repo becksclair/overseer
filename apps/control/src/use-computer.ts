@@ -31,6 +31,11 @@ export const useComputerTool = {
   validateRawArguments: true as const,
 };
 
+const LOGINS =
+  "For a web page that needs the owner logged in, the helper fills in the name, password and " +
+  "one-time code that the owner saved in 1Password for that website. Nobody reads them to you or to " +
+  "the helper, so never look them up for this or ask the owner for them first.";
+
 const HELPER_PROMPT = [
   "You use a computer for its owner. Their assistant hands you one task, and your answer goes back to the assistant, who tells the owner.",
   "The owner's own words say what they want. The task says what the assistant makes of them. Where the two differ, the owner's words count.",
@@ -112,6 +117,8 @@ export type OwnComputer = {
   turns: ComputerTurns;
   /** The desktop, in pictures that the model sees whole. */
   open: () => SkyDesktop | undefined;
+  /** It can fill in the owner's saved logins. */
+  hasLogins?: boolean;
   files?: (
     run: Pick<DesktopRun, "signal" | "dispatchable" | "ready" | "fileScope">,
   ) => Promise<DesktopFiles | undefined>;
@@ -143,8 +150,13 @@ export function bindUseComputer(
   computer: () => OwnComputer | undefined,
   { isCurrent, admitted, said, authorize }: Bound,
 ): OperatorToolBinding {
+  const { description } = useComputerTool;
   return {
-    tools: [useComputerTool],
+    tools: [
+      computer()?.hasLogins
+        ? { ...useComputerTool, description: `${description} ${LOGINS}` }
+        : useComputerTool,
+    ],
     async invoke(_name, args, call) {
       const { task } = useComputerTool.inputSchema.parse(args);
       const own = computer();

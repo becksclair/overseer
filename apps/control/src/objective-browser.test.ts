@@ -10,6 +10,7 @@ import { objectiveBrowser } from "./objective-browser.ts";
 import { ObjectiveTool } from "./objective-tool.ts";
 import { objectiveLookups } from "./objective-lookups.ts";
 import { allowPurchase } from "./objective-purchase.ts";
+import type { SavedLogins } from "./saved-logins.ts";
 
 const url = "https://stage.example/show";
 const terms = {
@@ -52,12 +53,15 @@ function fixture(
   const purchases = ledger.objectives.purchases;
   const actions: string[] = [];
   const targets: unknown[] = [];
+  const fills: unknown[] = [];
   const tabs: Record<string, unknown>[] = [];
   const bridge: Browse & {
     page: string;
     onClick: () => unknown;
     connected: boolean;
     loseAnswer: boolean;
+    onFill: (args: Record<string, unknown>) => void;
+    logins: SavedLogins | undefined;
     navigating?: number;
     whenReady: () => void;
   } = {
@@ -65,6 +69,8 @@ function fixture(
     onClick: () => {},
     connected: true,
     loseAnswer: false,
+    onFill: () => {},
+    logins: undefined,
     whenReady: () => {},
     async session<T>(
       _signal: AbortSignal,
@@ -73,6 +79,10 @@ function fixture(
       return work(async (name, args) => {
         actions.push(name);
         if (name === "click" || name === "snapshot" || name === "select") targets.push(args.tab);
+        if (name === "fill") {
+          fills.push(args);
+          bridge.onFill(args);
+        }
         if (name === "status") {
           bridge.whenReady();
           return {
@@ -113,6 +123,7 @@ function fixture(
           : { ok: false, reason: "Invalid address" },
       undefined,
       ledger.objectives.bookings,
+      () => bridge.logins,
     );
   const run = (objective: Objective) => {
     const binding = chooseObjectiveTools([offer(objective)], objective);
@@ -149,6 +160,7 @@ function fixture(
     bridge,
     actions,
     targets,
+    fills,
     tabs,
     purchases,
     offer,
@@ -272,6 +284,49 @@ test("a pause while Browse connects wins over an already admitted click", async 
   };
   expect(await invoke(PURCHASE_CARD_TOOL, buy)).toMatchObject({ kind: "denied" });
   expect(actions).not.toContain("click");
+});
+
+test("signs in to the shop with the saved login and never reads the password back", async () => {
+  const { bridge, allow, run, fills, tabs } = fixture();
+  const values = {
+    username: "invented@stage.test",
+    password: "Invented-Pw-7731",
+    one_time_code: "",
+  };
+  bridge.logins = {
+    list: async () => [
+      { id: "stage", title: "Stage", vault: "Home", websites: [{ url: "https://stage.example" }] },
+      { id: "bank", title: "Bank", vault: "Home", websites: [{ url: "https://bank.test" }] },
+    ],
+    read: async (_login, field) => values[field] || undefined,
+  };
+  // A page that shows the password shows it to nobody here.
+  bridge.onFill = ({ value }) => (bridge.page = `textbox "Password": ${String(value)}`);
+  const invoke = run(await allow());
+  await invoke("browser_page", { tab: "checkout", url });
+
+  const name = await invoke("prepare_purchase", { ref: "a3", login: "username" });
+  expect(JSON.stringify(name)).toContain(values.username);
+  const password = await invoke("prepare_purchase", { ref: "a4", login: "password" });
+  expect(fills).toMatchObject([{ value: values.username }, { value: values.password }]);
+  expect(JSON.stringify(password)).not.toContain(values.password);
+  expect(JSON.stringify(await invoke("browser_page", { tab: "checkout" }))).not.toContain(
+    values.password,
+  );
+
+  expect(await invoke("prepare_purchase", { ref: "a5", login: "one_time_code" })).toMatchObject({
+    kind: "denied",
+    reason: '"Stage" has no one-time code saved.',
+  });
+  expect(
+    await invoke("prepare_purchase", { ref: "a4", login: "password", savedLogin: "bank" }),
+  ).toMatchObject({ kind: "denied", logins: [{ id: "stage" }] });
+  tabs[0]!.url = "https://stage-example.test/show";
+  await invoke("browser_page", { tab: "checkout" });
+  expect(await invoke("prepare_purchase", { ref: "a4", login: "password" })).toMatchObject({
+    kind: "denied",
+  });
+  expect(fills).toHaveLength(2);
 });
 
 test("the owner can help and the next wake continues in the same checkout tab", async () => {

@@ -1267,6 +1267,8 @@ export type OperatorRuntimeOptions = Omit<
   desktop?: {
     installed: () => boolean;
     open: () => SkyDesktop | undefined;
+    /** Whether it can fill in the owner's saved logins. */
+    hasLogins?: () => boolean;
     files?: (
       run: Pick<DesktopRun, "signal" | "dispatchable" | "ready" | "fileScope">,
     ) => Promise<DesktopFiles | undefined>;
@@ -11019,6 +11021,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       locale: sessionLocale(sessionId),
       turns: computerTurns,
       open: () => openDesktop(sessionId, model),
+      hasLogins: desktop.hasLogins?.() === true,
       files: desktop.files,
       written: desktop.written,
     };

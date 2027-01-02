@@ -26,6 +26,7 @@ import { lookupEvidence, previewLookups } from "./objective-evidence.ts";
 import { OBJECTIVE_LOOKUPS as CALLS, type objectiveLookups } from "./objective-lookups.ts";
 import { PUBLIC_WEB_FETCH_TOOL_NAME, publicPageFingerprint } from "./public-web-verify.ts";
 import type { Browse } from "./objective-browse.ts";
+import type { SavedLogins } from "./saved-logins.ts";
 import type { ObjectiveMessages } from "./objective-messages.ts";
 import type { ObjectivePurchases } from "./objective-purchase-store.ts";
 import { bookingReports } from "./objective-bookings.ts";
@@ -105,7 +106,7 @@ Lee las condiciones en la conversación que dio lugar al acuerdo. Tus respuestas
 
 const buying = `If orderOnly is true, just check the previous payment, even on a paused or ended objective. Never resume the errand or attempt another order. Report the outcome with finish_check. If still unclear, tell the owner once what they can do and choose next.at if the shop suggests when to check again. Otherwise checks will gradually slow down. If the bank confirms no order or charge, choose the next look for a still-authorized purchase. Never send the same warning twice.
 
-For a paid booking by message the same purchase terms apply. Use message_booking_receipt to check and record the result in that chat. For online orders use the owner's browser. Check that the shop and account are ready before the sale, enter any waiting room early and keep the checkout tab across checks. Never refresh the queue. Choose the next check in time for the sale or countdown. If the owner needs to sign in, solve a human check or confirm with the bank, don't bypass it. Immediately finish with a message naming the step, tab and deadline and wait for their answer. Resume in the same tab.
+For a paid booking by message the same purchase terms apply. Use message_booking_receipt to check and record the result in that chat. For online orders use the owner's browser. Check that the shop and account are ready before the sale, enter any waiting room early and keep the checkout tab across checks. Never refresh the queue. Choose the next check in time for the sale or countdown. Sign in with the owner's saved login where the shop asks for it. If no saved login fits, or the owner needs to solve a human check or confirm with the bank, don't bypass it. Immediately finish with a message naming the step, tab and deadline and wait for their answer. Resume in the same tab.
 Judge whether this exact offer, seller, delivery and commitments fit the owner's confirmed terms. Include any renewal or recurring charge when judging whether they agreed to the commitment. If it fits, buy it yourself now, without asking again. For a reservation, use book_on_page when offered, also for a deposit or guarantee under both permissions. For other purchases only the purchase tool makes the binding click. For anything outside those terms, discuss options privately and wait. If checkout broke off or purchase is checking, inspect the existing checkout or order history first, without refreshing or clicking again. Record the outcome with purchase_outcome. Missing from a list proves nothing. Only certain failure frees the permission for another offer within the agreed limits. If still uncertain, stop and ask. If bought, report it and never buy again. If a late receipt shows another order, correct the earlier attempt and tell the owner about both immediately.`;
 
 export type ObjectiveBrain = Pick<
@@ -116,6 +117,8 @@ export type ObjectiveBrain = Pick<
   /** Read for each run, because the owner can pick another one in Settings meanwhile. */
   model: () => OperatorModelSelection;
   browse?: Browse | undefined;
+  /** The owner's logins from their password manager. */
+  savedLogins?: (() => SavedLogins | undefined) | undefined;
 };
 
 type Options = Pick<ObjectiveBrain, "brain" | "model" | "nodeRepl"> & {
