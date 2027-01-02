@@ -7,6 +7,7 @@ import {
 
 /** One call to a tool, as a script has the model make it. */
 export const toolCall = (name: string, args: object) => ({ name, args: JSON.stringify(args) });
+export const mailTool = (tool: string) => "fastmail-mcp/fastmail-mcp/" + tool;
 export const mailCall = (tool: string, args: object) =>
   toolCall("read_connected_app", {
     plugin: "fastmail-mcp",

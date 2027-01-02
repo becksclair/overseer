@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { until } from "@overseer/test-support";
 import { stoppedClock } from "@overseer/test-support/clock";
 import { onCleanup, useBrainDaemon } from "./brain-driver-daemon.ts";
+import { makeFakeBrainFactory } from "./brain-subagents-fixture.ts";
 import { count, MAC, session } from "./chat-lane-fixture.ts";
 import { connectedReads } from "./connected-reads.ts";
 import { inventedRecords, pairedReads, scriptedExplorers } from "./explorers-fixture.ts";
@@ -205,6 +206,58 @@ test("large findings show the matching passage, its extent and how to get the re
   expect(count(block, "repeat the read for the rest")).toBe(6);
   expect(block.length).toBeLessThan(19000);
 });
+
+for (const calendarMs of [2250, 2500])
+  test(`two seconds of planning and a ${calendarMs} ms calendar put the theatre in the first prompt`, async () => {
+    using clock = stoppedClock();
+    const reads = pairedReads(async (i) => {
+      if (i === 1) return "Ana suggests dinner at eight.";
+      await Bun.sleep(calendarMs);
+      return "Theatre at eight on Saturday";
+    });
+    const planner = makeFakeBrainFactory(async () => {
+      await Bun.sleep(2000);
+      return JSON.stringify([["mail"], ["phone"]]);
+    });
+    reads.explorers.brain = { createEphemeral: planner.createSubagent, discard: planner.discard };
+    const { typed } = await session(reads);
+    const answer = typed(
+      "Ana asks me to dinner on Saturday evening. Should I say yes?",
+      "You have the theatre.",
+    );
+    await clock.until(() => planner.created.length === 1);
+    await clock.skip(2000);
+    await clock.pass(200);
+    await clock.skip(calendarMs - 2200);
+    const prompt = await clock.through(answer);
+    expect(prompt).toContain("Ana suggests dinner at eight.");
+    expect(prompt).toContain("Theatre at eight on Saturday");
+    expect(reads.started).toBe(2);
+  });
+
+for (const failed of [false, true])
+  test(`a phone that just ${failed ? "failed" : "timed out"} is retried without holding the next reply`, async () => {
+    using clock = stoppedClock();
+    const reconnect = Promise.withResolvers<void>();
+    const reads = pairedReads(async (i) => {
+      if (i % 2) return "Mail " + i;
+      if (i === 2 && failed) throw new Error("Offline");
+      await reconnect.promise;
+      return "Phone " + i;
+    });
+    const { typed, work } = await session(reads);
+    const first = typed("Are the tickets here?", "They came by mail.");
+    await clock.until(() => reads.started === 2);
+    if (!failed) await clock.skip(5000);
+    await clock.through(first);
+    const second = typed("And the returns?", "They came too.");
+    await clock.until(() => reads.started === 4);
+    // Keep time stopped. The foreground must start without another timeout.
+    await until(() => work.requests.length === 2);
+    const prompt = await clock.through(second);
+    expect(prompt).toContain("Mail 3");
+    reconnect.resolve();
+  });
 
 test("after the wait the first reply has the evidence already read and the next gets the late finding", async () => {
   using clock = stoppedClock();
@@ -506,7 +559,7 @@ for (const late of ["phone", "judgment", "call work"]) {
       await clock.skip(1400);
     } else if (late === "phone") {
       await clock.until(() => reads.explorers.runs === 1);
-      await clock.pass(200);
+      await clock.skip(5000);
     }
     await clock.until(() => work.requests.length === 1);
     expect(work.requests[0]!.text).not.toContain("East door at 10:15");

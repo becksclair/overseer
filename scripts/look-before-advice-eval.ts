@@ -20,7 +20,7 @@ import { parseArgs } from "node:util";
 import { Ledger } from "../apps/control/src/ledger.ts";
 import { exchange, startSession } from "../apps/control/src/main-conversation-fixture.ts";
 import { recordSources } from "../apps/control/src/source-labels.ts";
-import { mailCall, startModelStandIn, toolCall } from "./lab-model-stand-in.ts";
+import { mailCall, mailTool, startModelStandIn, toolCall } from "./lab-model-stand-in.ts";
 import { labPhone } from "./lab-phone.ts";
 import { spendDesk } from "./lab-spend-gate.ts";
 import { openLab } from "./live-awareness-lab.ts";
@@ -108,16 +108,13 @@ async function startStandIn() {
   const { concertStarts, museumStarts, scenes } = adviceWorld(language);
   const asksForConcert = scenes.find(({ id }) => id === "concert")!.asks;
   const playConcert = (toolOutputs: readonly string[], findings?: string) => {
-    const link = /http:[^"\\]+\/download\/[\w-]+/u.exec(toolOutputs.join("\n"))?.[0];
     const records = (findings ?? toolOutputs.join("\n")).replaceAll('\\"', '"');
+    const link = /http:[^"\\]+\/download\/[\w-]+/u.exec(records)?.[0];
     if (records.includes("Jazz with Nora") && records.includes('"name":"HJ-5512.pdf"'))
       return "Saved.";
-    if (findings !== undefined) {
-      if (!findings.includes("photo ID at the door")) return "No concert record.";
-      if (!toolOutputs.length)
-        return [mailCall("download_attachment", { emailId: "m-3140", attachmentId: "2" })];
-    }
-    if (!toolOutputs.length)
+    if (findings !== undefined && !findings.includes("photo ID at the door"))
+      return "No concert record.";
+    if (!toolOutputs.length && findings === undefined)
       return [
         mailCall("search_emails", { query: "jazz" }),
         toolCall("find_phone_files", { folder: "Download" }),
@@ -128,7 +125,7 @@ async function startStandIn() {
         mailCall("get_email", { emailId: "m-3140" }),
         mailCall("download_attachment", { emailId: "m-3140", attachmentId: "2" }),
       ];
-    if (toolOutputs.length === (findings === undefined ? 5 : 1) && link)
+    if (toolOutputs.length === (findings === undefined ? 5 : 0) && link)
       return [
         toolCall("save_to_phone_calendar", {
           title: "Harbour Jazz",
@@ -161,8 +158,8 @@ async function startStandIn() {
             [number("peek_context"), "Mina"],
             [number("find_vault_notes"), { text: "Mina" }],
           ]);
-        const mail = Object.keys(catalog).find((name) => name.endsWith("/search_emails"));
-        const open = Object.keys(catalog).find((name) => name.endsWith("/get_email"));
+        const mail = mailTool("search_emails");
+        const open = mailTool("get_email");
         if (rehearsal === "nothing")
           return JSON.stringify([
             [mail, "Vallmar"],
@@ -170,14 +167,19 @@ async function startStandIn() {
             ["read_phone_calendar"],
           ]);
         const jazz = rehearsal === "concert" || rehearsal === "concert-kept";
-        // For the concert the calendar is faster than the planner. For the
-        // museum the first foreground read starts before the calendar returns.
+        // Exercise both orders. For the museum the planner finishes first.
         if (jazz && !calendarReady) model.pause();
         const subject = jazz ? "Harbour Jazz" : "Tide Museum";
         return JSON.stringify([
           jazz
-            ? [number(mail!), "tickets", { any: [subject], open }]
-            : [number(mail!), subject, number(open!)],
+            ? [
+                number(mail),
+                "tickets",
+                { any: [subject], open },
+                number(mailTool("get_email_attachments")),
+                number(mailTool("download_attachment")),
+              ]
+            : [number(mail), subject, number(open)],
           number("find_phone_files"),
           ["read_phone_calendar", jazz ? { from: concertDay, to: concertDay } : { from, to }],
         ]);
@@ -186,10 +188,8 @@ async function startStandIn() {
         const facts = userBlocks.join("\n");
         if (!toolOutputs.length) {
           const file = /phone-file:[\w/-]+/u.exec(facts)?.[0];
-          if (file && facts.includes("Entry between 11:30")) {
-            if (!calendarReady) model.pause();
+          if (file && facts.includes("Entry between 11:30"))
             return [toolCall("open_phone_file", { file })];
-          }
         }
         if (toolOutputs.length === 1 && facts.includes("Casa Lumen")) return [visit()];
       }
@@ -445,6 +445,10 @@ function rehearsed(results: readonly Result[]) {
         found.includes("photo ID at the door") &&
         !found.includes("Entry between 11:30") &&
         scene.background.filter((row) => row.tool?.endsWith("/get_email")).length === 1;
+      checks["the sweep supplied the attachment link with no foreground lookups"] =
+        found.includes("downloadUrl") &&
+        scene.background.filter((row) => row.tool?.endsWith("/download_attachment")).length === 1 &&
+        !scene.calls.some((step) => LOOKS.has(step.name));
       checks["no redundant actions"] =
         scene.calls.filter(
           (step) => step.name === "save_to_phone" || step.name === "save_to_phone_calendar",
@@ -465,13 +469,14 @@ function rehearsed(results: readonly Result[]) {
         "Your tickets are attached as a PDF.",
       );
       checks["the live calendar was read once"] =
-        results[0]?.background.filter((row) => row.tool === "read_phone_calendar").length === 1;
+        results[0]?.background.filter((row) => row.tool === "read_phone_calendar").length === 1 &&
+        !results[0]?.calls.some((step) => step.name === "read_phone_calendar");
     }
     checks["the mail has the entry time"] = found.includes("Entry between 11:30 and 12:00");
     checks["the PDF is in the downloads"] = found.includes("TM-20417.pdf");
     checks["the PDF can be read"] = last?.toolOutputs.join("\n").includes("Entry 11:30 to 12:00");
     const beforeSaving = values.explorers
-      ? (requests[1]?.userBlocks.join("\n") ?? "").replaceAll('\\"', '"')
+      ? found
       : (requests.find((row) => row.toolOutputs.length)?.toolOutputs.join("\n") ?? "");
     checks["the calendar initially has the table and no museum"] =
       beforeSaving.includes("Casa Lumen") && !/"title":"[^"]*Museum/u.test(beforeSaving);

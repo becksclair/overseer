@@ -10,7 +10,7 @@ export function scriptedExplorers(
   summarize?: (input: { words: string; heard: string[]; results: string[] }) => string,
 ) {
   const asked: string[] = [];
-  let runs = 0;
+  const plans: string[] = [];
   const summaries: string[][] = [];
   const brain = makeFakeBrainFactory((_id, prompt) => {
     const request = JSON.parse(prompt);
@@ -28,14 +28,15 @@ export function scriptedExplorers(
         })
         .join("\n");
     }
-    runs++;
+    plans.push(prompt);
     return JSON.stringify(typeof plan === "function" ? plan(request) : plan);
   });
   return {
     asked,
+    plans,
     summaries,
     get runs() {
-      return runs;
+      return plans.length;
     },
     brain: { createEphemeral: brain.createSubagent, discard: brain.discard },
     model: () => ({ instanceId: "test", model: "fixture", options: [] }),
@@ -44,7 +45,12 @@ export function scriptedExplorers(
       asked.push(dialogue.at(-1)!.text);
       return wanted();
     },
-  } satisfies ExplorerRoute & { asked: string[]; runs: number; summaries: string[][] };
+  } satisfies ExplorerRoute & {
+    asked: string[];
+    plans: string[];
+    runs: number;
+    summaries: string[][];
+  };
 }
 
 export const inventedRecords = (

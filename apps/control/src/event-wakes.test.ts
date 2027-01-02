@@ -1217,7 +1217,7 @@ test("late mail findings skip later events and reach the next conversation once"
     await settle(i);
     expect(work.requests.at(-1)!.text).not.toContain("RZ-118");
   }
-  expect(reads.explorers.asked.at(-1)).not.toContain("RZ-118");
+  expect(reads.explorers.plans.at(-1)).not.toContain("RZ-118");
   look = false;
   for (const words of ["What's the pickup code?", "And the address?"]) {
     const prompt = await clock.through(typed(words, "Here it is."));
@@ -1246,61 +1246,62 @@ test("an isolated event prompt does not mark its findings as seen by later call 
   expect(count(later, "NP-129")).toBe(1);
 });
 
-test("readers can check the same lists and calendars for messages, groups and other events", async () => {
-  using clock = stoppedClock();
-  const vault = mkdtempSync(join(tmpdir(), "event-facts-"));
-  const explorers = scriptedExplorers([
-    ["read_errand_lists", {}],
-    ["calendar_list_upcoming", {}],
-    ["read_phone_calendar", {}],
-  ]);
-  onCleanup(() => rmSync(vault, { recursive: true }));
-  const list = (text: string) => writeFileSync(join(vault, "Groceries.md"), text);
-  list("- [ ] fennel");
-  const notes = await configureObsidianRead(vault, () => {});
-  onCleanup(() => notes![Symbol.dispose]());
-  const friend = friendWrites();
-  const { work, subscribe, deliver, settle } = await owner(clock, {
-    whatsappRead: friend.whatsappRead,
-    explorers,
-    dashboardRead: () => notes,
-    googleCalendarRead: googleCalendarRead("team@example.invalid", async () => ({
-      structuredContent: { summary: "Pottery", events: [] },
-    })),
-    phoneReadings: {
-      currentLocation: async () => undefined,
-      bind: () => ({
-        tools: [{ name: "read_phone_calendar", description: "", inputSchema: z.strictObject({}) }],
-        async invoke() {
-          throw new Error("Out of reach");
-        },
-      }),
-    } as never,
+for (const available of [true, false])
+  test(`messages, groups and other events always get the lists and both calendars (planner available: ${available})`, async () => {
+    using clock = stoppedClock();
+    const vault = mkdtempSync(join(tmpdir(), "event-facts-"));
+    const explorers = scriptedExplorers([], () => false);
+    onCleanup(() => rmSync(vault, { recursive: true }));
+    const list = (text: string) => writeFileSync(join(vault, "Groceries.md"), text);
+    list("- [ ] fennel");
+    const notes = await configureObsidianRead(vault, () => {});
+    onCleanup(() => notes![Symbol.dispose]());
+    const friend = friendWrites();
+    const { work, subscribe, deliver, settle } = await owner(clock, {
+      whatsappRead: friend.whatsappRead,
+      explorers: { ...explorers, available: async () => available },
+      dashboardRead: () => notes,
+      googleCalendarRead: googleCalendarRead("team@example.invalid", async () => ({
+        structuredContent: { summary: "Pottery", events: [] },
+      })),
+      phoneReadings: {
+        currentLocation: async () => undefined,
+        bind: () => ({
+          tools: [
+            { name: "read_phone_calendar", description: "", inputSchema: z.strictObject({}) },
+          ],
+          async invoke() {
+            throw new Error("Out of reach");
+          },
+        }),
+      } as never,
+    });
+    const whatsapp = subscribe({ plugin: "whatsapp-mcp", eventName: "whatsapp.chat_activity" });
+    work.follow([NOTHING, NOTHING, NOTHING]);
+    await deliver(whatsapp, "one", dm);
+    list("- [ ] oat milk");
+    await settle(1);
+    const [asked] = work.requests;
+    expect(asked!.text).toContain("oat milk");
+    expect(asked!.text).not.toContain("fennel");
+    expect(asked!.text).toContain("Pottery");
+    expect(asked!.text).toMatch(/read_phone_calendar\W+args\W+result\W+kind\W+unavailable/u);
+
+    await deliver(whatsapp, "two", { ...dm, chat_id: "rowers", chat_kind: "group" });
+    await settle(2);
+    expect(work.requests.at(-1)!.text).toContain("oat milk");
+
+    await deliver(subscribe(), "three", { mailbox: "kate" });
+    await settle(3);
+    const other = work.requests.at(-1)!;
+    expect(other.text).toContain("mailbox");
+    expect(other.text).toContain("oat milk");
+    expect(other.text).toContain("Pottery");
+    expect(explorers.asked).toHaveLength(0);
+    expect(explorers.plans).toHaveLength(available ? 3 : 0);
+    if (available) expect(explorers.plans.at(-1)).toContain("mailbox");
+    expect(other.tools).toContain("calendar_list_upcoming");
   });
-  const whatsapp = subscribe({ plugin: "whatsapp-mcp", eventName: "whatsapp.chat_activity" });
-  work.follow([NOTHING, NOTHING, NOTHING]);
-  await deliver(whatsapp, "one", dm);
-  list("- [ ] oat milk");
-  await settle(1);
-  const [asked] = work.requests;
-  expect(asked!.text).toContain("oat milk");
-  expect(asked!.text).not.toContain("fennel");
-  expect(asked!.text).toContain("Pottery");
-  expect(asked!.text).toMatch(/read_phone_calendar\W+args\W+result\W+kind\W+unavailable/u);
-
-  await deliver(whatsapp, "two", { ...dm, chat_id: "rowers", chat_kind: "group" });
-  await settle(2);
-  expect(work.requests.at(-1)!.text).toContain("oat milk");
-
-  await deliver(subscribe(), "three", { mailbox: "kate" });
-  await settle(3);
-  const other = work.requests.at(-1)!;
-  expect(other.text).toContain("mailbox");
-  expect(other.text).toContain("oat milk");
-  expect(other.text).toContain("Pottery");
-  expect(explorers.asked.at(-1)).toContain("mailbox");
-  expect(other.tools).toContain("calendar_list_upcoming");
-});
 
 test("what people write has her look with all that a message brought before, and so do typed words", async () => {
   using clock = stoppedClock();

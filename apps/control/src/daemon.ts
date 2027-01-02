@@ -2174,8 +2174,8 @@ async function startDaemon(
     backgroundChecksEnabled: process.env.OVERSEER_BACKGROUND_CHECKS !== "0",
     explorers: {
       ...unattended,
-      // If the subscription cannot run a reader, there is no decision to pay for.
-      judge: async (...args) => !(await unavailable(explorerModel)) && judgeBackground(...args),
+      available: async () => !(await unavailable(explorerModel)),
+      judge: judgeBackground,
       model: () => explorerModel,
     },
     backgroundReads: brainBackgroundReads(

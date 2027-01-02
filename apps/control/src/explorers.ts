@@ -33,6 +33,7 @@ import { conversationOf, readConversation } from "./said-elsewhere.ts";
 
 export type ExplorerRoute = Pick<ObjectiveBrain, "brain" | "model" | "web" | "search"> & {
   judge: BackgroundJudge;
+  available?: () => Promise<boolean>;
 };
 
 type Finding = { text: string; sources: Sources };
@@ -57,11 +58,14 @@ type Turn = {
   tell?: (finding: Finding) => void;
   heard?: Set<string>;
   tracking?: Map<Search, number>;
-  ready?: () => void;
+  waiting?: { reads: Map<string, string>; ready: () => void };
 };
 
 // This is a wait for the first reply. A slow read can still help after that.
 const WAIT_MS = 5_000;
+// Retry on every relevant turn, but give a recently unreachable source a
+// minute to recover before another answer waits for it. Success resets this.
+const RETRY_IN_BACKGROUND_MS = 60_000;
 // A slow decision should not hold a greeting for the whole sweep.
 const DECISION_WAIT_MS = 1_200;
 
@@ -77,6 +81,7 @@ type Search = {
 type Conversation = {
   stop: AbortController;
   searches: Search[];
+  failedAt: Map<string, number>;
   readingSpeech?: boolean;
   nextSpoken?: { turn: Turn; began: number };
   spoken: number;
@@ -206,6 +211,7 @@ export class Explorers {
     const state: Conversation = this.#conversations.get(id) ?? {
       stop: new AbortController(),
       searches: [],
+      failedAt: new Map(),
       spoken: 0,
       lastWanted: 0,
     };
@@ -215,7 +221,8 @@ export class Explorers {
     const received = new Set<string>();
     const ready = Promise.withResolvers<void>();
     turn.tracking = tracking;
-    turn.ready = ready.resolve;
+    const blocking = new Map<string, string>();
+    if (!turn.tell) turn.waiting = { reads: blocking, ready: ready.resolve };
     const read = (told?: readonly unknown[], nonce?: string) => {
       if (state.stop.signal.aborted || !turn.current()) return;
       for (const search of state.searches)
@@ -271,7 +278,10 @@ export class Explorers {
       .then((wanted) =>
         wanted ? untilAborted(Promise.race([done, ready.promise]), deadline) : undefined,
       )
-      .catch(() => undefined);
+      .catch(() => {
+        if (deadline.aborted)
+          for (const name of blocking.values()) state.failedAt.set(name, Date.now());
+      });
     return { wait, read, update };
   }
 
@@ -295,7 +305,8 @@ export class Explorers {
   }
 
   async #judge(turn: Turn, state: Conversation) {
-    if (turn.judged) return true;
+    if (turn.eventId || turn.judged) return true;
+    if (this.route.available && !(await this.route.available())) return false;
     const began = Date.now();
     const { lines } = readConversation(this.ledger.database, turn.sessionId);
     const context = {
@@ -389,58 +400,76 @@ export class Explorers {
             ]);
         });
     };
-    let firstRead: ReturnType<typeof setTimeout> | undefined;
     const add = (finding: Evidence) => {
       active.results.push(finding);
-      // Allow the other fast reads, including opened hits, to arrive together.
-      if (!finding.failure && turn.ready && !turn.tell) firstRead ??= setTimeout(turn.ready, 150);
       if (!turn.tell) return;
       waiting.set(finding.id, finding);
       // Group simultaneous reads without waiting for a slow phone.
       flush ??= setTimeout(speak, 50);
     };
     try {
-      const { catalog, plan, missing, open } = await sweepCatalog(tools, signal, sessionId);
+      const { catalog, plan, missing, open, defaults } = await sweepCatalog(
+        tools,
+        signal,
+        sessionId,
+      );
       if (!current()) return;
       for (const reason of missing) add({ id: reason, text: reason, failure: reason, sources: [] });
-      const started = Date.now();
-      const reply = await ask(sweepPrompt, {
-        catalog,
-        lines,
-        earlier: earlier?.text,
-        words,
-        now: active.started,
-      });
-      if (!reply || !current()) return;
-      const reads = plan(reply);
-      note("explorers.planned", {
-        session: sessionId,
-        ms: Date.now() - started,
-        reads: reads.length,
-      });
+      let planning = true;
       const backgroundSources = joinSources([sources(), turn.sources, earlier?.sources ?? []]);
       const run = new Set<string>();
+      const readyIfRetrying = () => {
+        if (!planning && turn.waiting && !turn.waiting.reads.size && active.pending.size)
+          turn.waiting.ready();
+      };
       const look = async (read: SweepRead): Promise<void> => {
-        const pending = JSON.stringify({ name: read.name, args: read.args });
+        const pending = JSON.stringify({ name: read.name, args: read.args, filter: read.filter });
         if (run.has(pending) || !current()) return;
         run.add(pending);
         active.pending.add(pending);
+        const startedAt = Date.now();
+        const failed = state.failedAt.get(read.name);
+        if (failed === undefined || startedAt - failed >= RETRY_IN_BACKGROUND_MS)
+          turn.waiting?.reads.set(pending, read.name);
         const { hits, ...result } = await readFinding(read);
         active.pending.delete(pending);
+        turn.waiting?.reads.delete(pending);
         if (!current()) return;
+        if (result.failure || Date.now() - startedAt >= WAIT_MS)
+          state.failedAt.set(read.name, Date.now());
+        else state.failedAt.delete(read.name);
         add({ ...result, sources: joinSources([backgroundSources, result.sources]) });
-        const target = read.filter?.open;
-        if (target)
-          await Promise.all(
-            hits.map((hit) => {
-              const next = open(read.name, target, hit);
-              if (next) return look(next);
-            }),
-          );
+        const opened = hits.flatMap((hit) => open(read, hit)).map(look);
+        readyIfRetrying();
+        await Promise.all(opened);
       };
-      await Promise.all(reads.map(look));
+      // App events always get what can be read immediately, including the
+      // lists and calendars, even when the planner is offline or still busy.
+      const startedReads = turn.eventId ? defaults().map(look) : [];
+      const started = Date.now();
+      try {
+        if (turn.eventId && this.route.available && !(await this.route.available())) return;
+        const reply = await ask(sweepPrompt, {
+          catalog,
+          lines,
+          earlier: earlier?.text,
+          words,
+          now: active.started,
+        });
+        if (!reply || !current()) return;
+        const reads = plan(reply);
+        note("explorers.planned", {
+          session: sessionId,
+          ms: Date.now() - started,
+          reads: reads.length,
+        });
+        startedReads.push(...reads.map(look));
+      } finally {
+        planning = false;
+        readyIfRetrying();
+        await Promise.all(startedReads);
+      }
     } finally {
-      clearTimeout(firstRead);
       speak();
       active.done = true;
       const findings = active.results.length;
