@@ -1,3 +1,4 @@
+import { picturePath } from "./picture-files.ts";
 import { createHash } from "node:crypto";
 import { constants } from "node:fs";
 import { open, realpath } from "node:fs/promises";
@@ -294,6 +295,14 @@ export async function sessionAssetResponse(
     .get(sessionId, id);
   let file: Blob | undefined = generated?.html ? themedDocument(generated.html) : undefined;
   let metadata: { mime: string; size: number } | null = generated;
+  const picture = picturePath(spool, sessionId, id);
+  if (picture) {
+    const preview = images && range === null && (await Bun.file(picture + ".webp").exists());
+    const stored = Bun.file(preview ? picture + ".webp" : picture);
+    file = stored;
+    if (!(await stored.exists())) return new Response(null, { status: 404 });
+    metadata = { mime: preview ? "image/webp" : "image/png", size: file.size };
+  }
   if (!metadata) {
     const record = ledger.attachmentRecord(id);
     if (record?.sessionId !== sessionId || !record.boundCommandId)
@@ -304,7 +313,7 @@ export async function sessionAssetResponse(
     file = uploaded;
     metadata = { mime: record.mime, size: record.sizeBytes };
   }
-  const display = range === null && metadata.mime === "image/png" ? images : undefined;
+  const display = !picture && range === null && metadata.mime === "image/png" ? images : undefined;
   const copy = display?.get(id);
   const mime = copy?.type ?? metadata.mime;
   const webpTag = `W/"${id}.webp"`;

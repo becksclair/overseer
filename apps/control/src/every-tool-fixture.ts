@@ -18,6 +18,7 @@ import { procedureDiscovery } from "./learning/discovery.ts";
 import type { Ledger } from "./ledger.ts";
 import { NodeReplWorkerPool } from "./node-repl-worker.ts";
 import { configureObsidianRead } from "./obsidian-read.ts";
+import { PictureSettingsStore } from "./picture-settings.ts";
 import { ownerFiles } from "./owner-reads.ts";
 import { saveAppointment } from "./phone-appointments.ts";
 import { bindPhoneCallTools } from "./phone-call-tools.ts";
@@ -195,6 +196,7 @@ export async function everyTool(onCleanup: (cleanup: () => unknown) => void) {
         open: () => (reached.push("computer"), skyDesktop(fakeMac().native)),
       }),
       showFiles: noted("files"),
+      pictureSettings: new PictureSettingsStore(directory, ""),
       saveToPhone: noted("save"),
       phoneFiles: {
         bind: () => recorded([]),

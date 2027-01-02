@@ -2132,8 +2132,16 @@ public class SecureCredentialPlugin extends Plugin {
         runHttp(call, "/v1/settings/worker-profiles", "GET", null);
     }
 
+    @PluginMethod public void getPictures(PluginCall call) {
+        runHttp(call, "/v1/settings/pictures", "GET", null);
+    }
+
     @PluginMethod public void putWorkerProfiles(PluginCall call) {
         runHttp(call, "/v1/settings/worker-profiles", "PUT", call.getData());
+    }
+
+    @PluginMethod public void putPictures(PluginCall call) {
+        runHttp(call, "/v1/settings/pictures", "PUT", call.getData());
     }
 
     @PluginMethod public void getOwnWriting(PluginCall call) {

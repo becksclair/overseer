@@ -44,7 +44,7 @@ import {
 import { NO_PHONE_SCREEN, PHONE_SCREEN_SHARED, type PhoneScreenAnswer } from "./phone-screen.ts";
 import { Refused } from "./closed-places.ts";
 import type { SaveToPhone } from "./phone-files.ts";
-import { handFiles } from "./worker-files.ts";
+import { handFiles, handOverFailure, readOriginal } from "./worker-files.ts";
 import { chooseLeg } from "./conversation-leg.ts";
 import { ConversationReader } from "./conversation-reader.ts";
 import type { UnsettledCall } from "./conversation-snapshot.ts";
@@ -16240,19 +16240,28 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const uploads = asked.onLine ? ownerSession() : asked.sessionId;
     if (!phoneFiles || !runningTask(asked.sessionId, asked.taskId))
       return { kind: "denied", reason: "Nothing was saved. This request has ended." };
-    const handed = await handFiles(
-      names,
-      { ledger: ledger.database.filename },
-      signal,
-      async (id) => (uploads ? service.attachments.submitted(uploads, id, true) : undefined),
-      phoneFiles.handOver,
-    );
-    if ("refused" in handed)
-      return { kind: "denied", reason: `Nothing was saved. ${handed.refused}` };
-    const files = handed.files.map(({ name, mime, base64 }) => {
-      const bytes = Buffer.from(base64, "base64");
-      return { name, mime: mediaMime(bytes, name) ?? mime, bytes };
-    });
+    const files = [];
+    for (const name of names) {
+      try {
+        const {
+          name: filename,
+          mime,
+          bytes,
+        } = await readOriginal(
+          name,
+          { ledger: ledger.database.filename },
+          signal,
+          async (id) =>
+            uploads
+              ? service.attachments.submitted(uploads, id, true, Number.MAX_SAFE_INTEGER)
+              : undefined,
+          phoneFiles.handOver,
+        );
+        files.push({ name: filename, mime: mediaMime(bytes, filename) ?? mime, bytes });
+      } catch (error) {
+        return { kind: "denied", reason: "Nothing was saved. " + handOverFailure(name, error) };
+      }
+    }
     if (signal?.aborted || !runningTask(asked.sessionId, asked.taskId))
       return { kind: "denied", reason: "Nothing was saved. This request has ended." };
     try {

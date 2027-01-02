@@ -20,7 +20,10 @@ export function registerChatAssets(
     const range = request.headers.get("range");
     if (range) headers.set("range", range);
     // Chromium advertises WebP on image loads. Save, share and copy use net.fetch.
-    else if (request.headers.get("accept")?.split(",").includes("image/webp"))
+    else if (
+      !url.searchParams.has("original") &&
+      request.headers.get("accept")?.split(",").includes("image/webp")
+    )
       headers.set("X-Overseer-Display", "webp");
     const upstream = await fetch(
       new URL(

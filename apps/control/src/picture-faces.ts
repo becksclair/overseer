@@ -1,0 +1,96 @@
+import { cosineSimilarity, warpFaceCrop112 } from "@overseer/camera-vision";
+import { brighten, finderInput, FINDER_SIZE, readFaces } from "@overseer/camera-vision/face-finder";
+import * as ort from "onnxruntime-web/wasm";
+import wasm from "onnxruntime-web/ort-wasm-simd-threaded.wasm" with { type: "file" };
+import { PNG } from "pngjs";
+import yunet from "../../desktop/assets/face_detection_yunet_2023mar.onnx" with { type: "file" };
+
+const load = async (path: string) =>
+  ort.InferenceSession.create(await Bun.file(path).bytes(), { logSeverityLevel: 3 });
+async function models(paths: string[]) {
+  ort.env.logLevel = "error";
+  ort.env.wasm.numThreads = 1;
+  ort.env.wasm.wasmBinary = await Bun.file(wasm).arrayBuffer();
+  const finder = await load(yunet);
+  let sface: ort.InferenceSession | undefined;
+  return async (bytes: Buffer) => {
+    const { width, height, data } = PNG.sync.read(
+      await new Bun.Image(bytes).resize(FINDER_SIZE, FINDER_SIZE, { fit: "inside" }).png().buffer(),
+    );
+    const pixels = new Uint8ClampedArray(data.buffer, data.byteOffset, data.length);
+    brighten(pixels);
+    const input = new ort.Tensor("float32", finderInput(pixels, width, height), [
+      1,
+      3,
+      FINDER_SIZE,
+      FINDER_SIZE,
+    ]);
+    const output = await finder.run({ input });
+    const { faces, faint } = readFaces(
+      output as Record<string, { data: Float32Array }>,
+      width,
+      height,
+      Infinity,
+    );
+    const vectors = [];
+    for (const { transform, faceBox } of faces) {
+      if (!sface) {
+        for (const path of paths)
+          if (await Bun.file(path).exists()) {
+            sface = await load(path);
+            break;
+          }
+        if (!sface) throw new Error("SFace is missing on this computer.");
+      }
+      const crop = warpFaceCrop112(pixels, width, height, transform, { normalize: "raw" });
+      const result = await sface.run({
+        [sface.inputNames[0]!]: new ort.Tensor("float32", crop, [1, 3, 112, 112]),
+      });
+      vectors.push({
+        vector: result[sface.outputNames[0]!]!.data as Float32Array,
+        x: (faceBox.xMin + faceBox.xMax) / 2,
+        y: (faceBox.yMin + faceBox.yMax) / 2,
+      });
+    }
+    return { vectors, faint: faint.length };
+  };
+}
+
+let detector: ReturnType<typeof models> | undefined;
+
+// Same subjects scored 0.87–0.99 after flipping, relighting and JPEG compression.
+// Comparing one person's crop with the other's scored -0.02. Warn well before the lower same-person score.
+const LIKENESS = 0.6;
+type Faces = { vectors: { x: number; y: number; vector: Float32Array }[]; faint: number };
+export function compareFaces(before: Faces, after: Faces) {
+  const remaining = new Set(after.vectors);
+  const scores = before.vectors.map((face) => {
+    const distance = (other: typeof face) => Math.hypot(face.x - other.x, face.y - other.y);
+    const nearest = Array.from(remaining).toSorted((a, b) => distance(a) - distance(b))[0];
+    if (!nearest) return null;
+    remaining.delete(nearest);
+    return cosineSimilarity(face.vector, nearest.vector);
+  });
+  const drift =
+    remaining.size > 0 || scores.some((score) => score === null || !(score >= LIKENESS));
+  const warning = drift
+    ? "A face may have changed, disappeared or been added. Compare with the original."
+    : before.faint || after.faint
+      ? "Some faint faces could not be checked."
+      : !scores.length
+        ? "No faces detected."
+        : undefined;
+  return { scores, warning };
+}
+export async function checkFaces(before: Buffer, after: Buffer, paths: string[]) {
+  try {
+    const detect = await (detector ??= models(paths));
+    return compareFaces(await detect(before), await detect(after));
+  } catch (error) {
+    return {
+      warning:
+        "Face comparison unavailable. " +
+        (error instanceof Error ? error.message : "Check the models."),
+    };
+  }
+}

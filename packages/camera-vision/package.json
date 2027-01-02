@@ -3,6 +3,7 @@
   "private": true,
   "type": "module",
   "exports": {
+    "./face-finder": "./src/face-finder.ts",
     ".": "./src/index.ts"
   },
   "scripts": {

@@ -1,4 +1,11 @@
-export type Panel = "settings" | "history" | "plugins" | "standing" | "workers" | "usage";
+export type Panel =
+  | "settings"
+  | "history"
+  | "plugins"
+  | "standing"
+  | "pictures"
+  | "workers"
+  | "usage";
 
 export function setPanel(panel?: Panel) {
   if (panel) document.documentElement.dataset.panel = panel;

@@ -1,3 +1,4 @@
+import { pictureFile } from "./picture-files.ts";
 import { createHash, randomUUID } from "node:crypto";
 import { linkSync, renameSync } from "node:fs";
 import { lstat, open, mkdir, readFile, readdir, rm, statfs, writeFile } from "node:fs/promises";
@@ -473,7 +474,9 @@ export class AttachmentStore {
    * A file the owner sent with a message of this session. A HEIC photo comes as the JPEG that apps
    * and models can show, or as the owner's own file if the caller wants it `asSent`.
    */
-  async submitted(sessionId: string, id: string, asSent = false) {
+  async submitted(sessionId: string, id: string, asSent = false, limit = MAX_FILE_BYTES) {
+    const picture = await pictureFile(this.root, sessionId, id);
+    if (picture) return picture;
     const record = await this.submittedPath(sessionId, id);
     if (!record) return;
     const { filename, mime } = record;
@@ -485,7 +488,7 @@ export class AttachmentStore {
         return { ...original(filename), bytes };
       }
     // Only the worker bridge needs a buffer. Check its existing limit before allocating one.
-    assertSize(record.sizeBytes, MAX_FILE_BYTES);
+    assertSize(record.sizeBytes, limit);
     return { filename, mime, bytes: await this.bytes(record) };
   }
 
