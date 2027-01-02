@@ -1,5 +1,6 @@
 import { execFile } from "node:child_process";
 import { isAbsolute } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
 import { promisify } from "node:util";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
@@ -13,8 +14,18 @@ export type Browse = {
   ) => Promise<T>;
 };
 
-/** The shared relay keeps tabs between calls. A short-lived client owns no profile or credentials. */
-export function localBrowse(env = process.env): Browse | undefined {
+/** A browser that restores many tabs can take this long until its extension connects. */
+const CONNECT_MS = 30_000;
+const CONNECT_POLL_MS = 500;
+
+/**
+ * The shared relay keeps tabs between calls. A short-lived client owns no profile or credentials.
+ * `open` starts the owner's browser when the chosen one isn't connected.
+ */
+export function localBrowse(
+  env = process.env,
+  open?: (signal: AbortSignal) => Promise<boolean>,
+): Browse | undefined {
   const selected = env.OVERSEER_BROWSE_ID?.trim();
   const command = env.OVERSEER_BROWSE_BINARY || "browse";
   if (!Bun.which(command, { PATH: env.PATH ?? "" })) return;
@@ -42,7 +53,7 @@ export function localBrowse(env = process.env): Browse | undefined {
       });
       try {
         await client.connect(transport, { signal });
-        return await work(async (name, args) => {
+        const call: BrowseCall = async (name, args) => {
           signal.throwIfAborted();
           const result = await client.callTool({ name, arguments: args }, undefined, { signal });
 
@@ -54,7 +65,9 @@ export function localBrowse(env = process.env): Browse | undefined {
           if (name !== "snapshot" && result.structuredContent) return result.structuredContent;
           if (text === undefined) throw new Error("No Browse reply");
           return name === "snapshot" ? text : JSON.parse(text);
-        }, browser);
+        };
+        if (open) await connected(call, browser, () => open(signal), signal);
+        return await work(call, browser);
       } finally {
         await client.close();
       }
@@ -87,12 +100,28 @@ const status = z.object({
   ),
 });
 
+/** Opens the browser once if it isn't connected, and gives its extension time to report back. */
+export async function connected(
+  call: BrowseCall,
+  browser: string,
+  open: () => Promise<boolean>,
+  signal: AbortSignal,
+  { waitMs = CONNECT_MS, pollMs = CONNECT_POLL_MS } = {},
+) {
+  const isConnected = async () => hasBrowser(status.parse(await call("status", {})), browser);
+  if ((await isConnected()) || !(await open())) return;
+  const until = Date.now() + waitMs;
+  while (!(await isConnected()) && Date.now() < until) await sleep(pollMs, undefined, { signal });
+}
+
+const hasBrowser = ({ extension }: z.infer<typeof status>, browser: string) =>
+  extension.browsers.some((row) => row.id === browser && row.connected);
+
 /** Neither the default browser nor the titles and contents of other tabs go to the model. */
 export async function inspectBrowse(call: BrowseCall, browser: string) {
-  const { extension, tabs } = status.parse(await call("status", {}));
-  if (!extension.browsers.some((row) => row.id === browser && row.connected))
-    throw new Error("The selected browser isn't connected");
-  return tabs.filter((row) => row.browser === browser && !row.lent);
+  const now = status.parse(await call("status", {}));
+  if (!hasBrowser(now, browser)) throw new Error("The selected browser isn't connected");
+  return now.tabs.filter((row) => row.browser === browser && !row.lent);
 }
 
 export async function browserReady(browse: Browse | undefined, signal: AbortSignal) {

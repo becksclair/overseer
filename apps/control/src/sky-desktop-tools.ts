@@ -39,10 +39,10 @@ const optionalText = (max: number) =>
 
 const textUnits = z.int().min(0).max(1_000_000).nullish();
 
-const bundleId = z
+const appId = z
   .string()
   .max(255)
-  .regex(/^[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)+$/);
+  .regex(/^[A-Za-z0-9_][A-Za-z0-9._-]*$/);
 
 // Distinct intent for a control that stayed visible after a delivered input.
 // Local to the operator and host. Never forwarded to the input service.
@@ -150,7 +150,7 @@ const schemas = {
     pid: z.int32().positive(),
     window_id: z.uint32().positive(),
   }),
-  desktop_launch_app: z.strictObject({ bundle_id: bundleId }),
+  desktop_launch_app: z.strictObject({ bundle_id: appId }),
   desktop_click: z
     .strictObject({
       observation,
@@ -291,7 +291,8 @@ const descriptions: Record<SkyDesktopToolName, string> = {
     "usually asks for more in a dialog.",
   desktop_activate_window: "Bring one listed window to the front, select it and observe it.",
   desktop_launch_app:
-    "Open an installed app by bundle ID, or reuse it if running. The owner may have this off.",
+    "Open an installed app, or reuse it if running. Its bundle_id is the bundle ID on a Mac and the " +
+    "name of its desktop entry on Linux, such as org.kde.kcalc. The owner may have this off.",
   desktop_click: "Click a point or an element. Returns a new observation and what visibly changed.",
   desktop_move: "Move the pointer to a point or an element, for hover effects.",
   desktop_drag:

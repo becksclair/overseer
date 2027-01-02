@@ -342,6 +342,10 @@ const reasons: Record<string, string> = {
       ? "The desktop session has not granted the desktop service the permission this needs."
       : "macOS has not granted the desktop service the permission this needs.",
   MacosAppLaunchDisabled: "The owner has not enabled opening apps in the desktop service.",
+  ApplicationNotFound: "No installed app has this ID.",
+  ApplicationUnsupported:
+    "This app has no window of its own to open, for example a terminal program.",
+  ApplicationLaunchFailed: "The system could not start this app.",
   DesktopBusy: "Another desktop request is running.",
   InvalidRequest: "The desktop service does not accept this input.",
   AccessibilityCoverageLimited:
@@ -421,26 +425,35 @@ export function createSkyDesktop(
   ownHome = env.HOME ?? homedir(),
   browser?: string,
 ): SkyDesktop | undefined {
+  const native = installedService(env, ownHome);
+  // Only a Mac has one menu bar outside the windows.
+  return native && skyDesktop(native, { menus: process.platform === "darwin", browser });
+}
+
+/** Opens an installed app outside a desktop task, or finds it running. */
+export async function openInstalledApp(id: string, signal: AbortSignal, env = process.env) {
+  const opened = await installedService(env)?.launch(id, {
+    signal,
+    isCurrent: () => !signal.aborted,
+  });
+  return opened?.kind === "confirmed";
+}
+
+function installedService(env: NodeJS.ProcessEnv, ownHome = env.HOME ?? homedir()) {
   const { path: client, home, isInstalled } = skyCuaClient(env, ownHome);
   if (!isInstalled) return;
   const socket = resolveSkyCuaSocketPath(env, home);
-  return skyDesktop(
-    skyNative(socket, async (signal) => {
-      // The installed client starts the signed service. No permission prompt and no setup.
-      const { stdout } = await promisify(execFile)(client, ["health"], {
-        env: skyCuaClientEnv(home, env),
-        cwd: "/",
-        signal,
-        timeout: 25_000,
-        maxBuffer: 256 * 1024,
-      });
-      z.object({ ok: z.literal(true), service_socket: z.literal(socket) }).parse(
-        JSON.parse(stdout),
-      );
-    }),
-    // Only a Mac has one menu bar outside the windows.
-    { menus: process.platform === "darwin", browser },
-  );
+  return skyNative(socket, async (signal) => {
+    // The installed client starts the signed service. No permission prompt and no setup.
+    const { stdout } = await promisify(execFile)(client, ["health"], {
+      env: skyCuaClientEnv(home, env),
+      cwd: "/",
+      signal,
+      timeout: 25_000,
+      maxBuffer: 256 * 1024,
+    });
+    z.object({ ok: z.literal(true), service_socket: z.literal(socket) }).parse(JSON.parse(stdout));
+  });
 }
 
 export function skyDesktop(
@@ -1139,9 +1152,7 @@ export function skyDesktop(
     const pid = target?.pid ?? (completed ? outcome.pid : undefined);
     const windows = await list(live).catch(() => []);
     const owned = windows.filter((window) =>
-      launch
-        ? window.pid === pid && window.appId.toLowerCase() === call.args.bundle_id.toLowerCase()
-        : sameWindow(window, target!),
+      launch ? window.pid === pid : sameWindow(window, target!),
     );
     const window =
       owned.find(({ focused }) => focused) ?? (owned.length === 1 ? owned[0] : undefined);
@@ -2719,7 +2730,7 @@ function describe({ pid, windowId, appId, app, title, focused, hidden, display }
 }
 
 const webBrowser = (id: string) =>
-  `For websites use ${id}, the default browser of this computer, even if another one is in front or looks alike. If it has several profiles, use the owner's personal one. Use another browser or profile only when the owner means that one.`;
+  `For websites use ${id}, the default browser of this computer, even if another one is in front or looks alike. If it isn't open, open it with desktop_launch_app. If it has several profiles, use the owner's personal one. Use another browser or profile only when the owner means that one.`;
 
 /** Windows that accompany another result, with a count of those that do not fit. */
 function attached(windows: SkyWindow[]) {

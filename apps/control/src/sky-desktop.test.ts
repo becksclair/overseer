@@ -2233,6 +2233,28 @@ describe("app control", () => {
     });
   });
 
+  test("opens a Linux app by its desktop entry, whatever ID its window reports", async () => {
+    const asked: unknown[] = [];
+    const native = nativeDriver();
+    const now = { signal: new AbortController().signal, isCurrent: () => true };
+    const opened = { ...(await native.listWindows(now))[0]!, pid: 50, appId: "Window-Class" };
+    desktop.dispose();
+    replaceDesktop(
+      driver({
+        ...native,
+        listWindows: async () => [opened],
+        async launch(id) {
+          asked.push(id);
+          return { kind: "confirmed", codes: [], pid: 50 } as const;
+        },
+      }),
+    );
+    expect(
+      await invoke("desktop_launch_app", { bundle_id: "example-browser-nightly" }),
+    ).toMatchObject({ effect: "verified", proof: { kind: "app_window" } });
+    expect(asked).toEqual(["example-browser-nightly"]);
+  });
+
   test("launches by bundle ID and observes the app's window", async () => {
     service.act = () => {
       service.windows.unshift({
@@ -2244,7 +2266,7 @@ describe("app control", () => {
         focused: false,
         hidden: false,
       });
-      return { type: "launch_application", pid: 50, diagnostics: [] };
+      return { type: "launch_application", pid: 50, frontmost: true };
     };
     expect(await invoke("desktop_launch_app", { bundle_id: "com.example.Clock" })).toMatchObject({
       effect: "verified",
@@ -2256,9 +2278,15 @@ describe("app control", () => {
       kind: "refused",
       code: "MacosAppLaunchDisabled",
     });
-    expect(await invoke("desktop_launch_app", { bundle_id: "/bin/ls" })).toMatchObject({
-      code: "InvalidArguments",
+    service.act = () => ({ type: "error", code: "ApplicationNotFound", message: "Private" });
+    expect(await invoke("desktop_launch_app", { bundle_id: "missing-app" })).toMatchObject({
+      kind: "refused",
+      code: "ApplicationNotFound",
     });
+    for (const bundle_id of ["/bin/ls", "-x", "a b"])
+      expect(await invoke("desktop_launch_app", { bundle_id })).toMatchObject({
+        code: "InvalidArguments",
+      });
   });
 });
 

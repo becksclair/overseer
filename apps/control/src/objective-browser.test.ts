@@ -4,7 +4,13 @@ import { Ledger } from "./ledger.ts";
 import { append, exchange, startSession } from "./main-conversation-fixture.ts";
 import { ThreadObjectives } from "./objective-access.ts";
 import { chooseObjectiveTools } from "./objective-authority.ts";
-import { browserReady, onlyPairing, type Browse, type BrowseCall } from "./objective-browse.ts";
+import {
+  browserReady,
+  connected,
+  onlyPairing,
+  type Browse,
+  type BrowseCall,
+} from "./objective-browse.ts";
 import { ObjectiveBookings } from "./objective-bookings.ts";
 import { objectiveBrowser } from "./objective-browser.ts";
 import { ObjectiveTool } from "./objective-tool.ts";
@@ -164,6 +170,37 @@ test("no default profile and no fallback when the chosen browser is offline", as
   const { bridge } = fixture();
   bridge.connected = false;
   expect(await browserReady(bridge, new AbortController().signal)).toBe(false);
+});
+
+test("a closed browser is opened once, and its extension gets time to connect", async () => {
+  let opened = 0;
+  let looks = 0;
+  const row = { id: "personal", connected: false };
+  const call: BrowseCall = async () => {
+    if (++looks === 3) row.connected = true;
+    return { extension: { browsers: [row] }, tabs: [] };
+  };
+  const ready = (answer = true, waitMs = 1_000) =>
+    connected(
+      call,
+      "personal",
+      async () => {
+        opened++;
+        return answer;
+      },
+      new AbortController().signal,
+      { waitMs, pollMs: 1 },
+    );
+  await ready();
+  expect([opened, looks]).toEqual([1, 3]);
+  await ready();
+  expect([opened, looks]).toEqual([1, 4]);
+
+  row.connected = false;
+  await ready(false);
+  expect([opened, looks]).toEqual([2, 5]);
+  await ready(true, 0);
+  expect([opened, looks]).toEqual([3, 7]);
 });
 
 test("a page, tool title or assistant message cannot supply a purchase turn", async () => {
