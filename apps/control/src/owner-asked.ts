@@ -343,7 +343,16 @@ function senderOf({ from }: Record<string, unknown>): Listed | undefined {
   return [from].flat().length === 1 ? peopleIn(from)[0] : undefined;
 }
 
-type Mail = { plugin: string; from: Listed; to: Listed[]; cc: Listed[]; subject: string };
+type Mail = {
+  plugin: string;
+  from: Listed;
+  to: Listed[];
+  cc: Listed[];
+  subject: string;
+  /** When it came, in words. */
+  at?: string | undefined;
+  thread?: string | undefined;
+};
 const everyoneOn = ({ from, to, cc }: Mail) =>
   [from, ...to, ...cc].map(({ address }) => addressKey(address));
 
@@ -368,12 +377,14 @@ const inWords = (name: string | undefined, address: string) =>
 
 /**
  * How an email reaches everybody, and who was on the mails that it can answer, if more than one
- * person gets it. `calledBy` has the name that was shown to be theirs, by their address.
+ * person gets it. `calledBy` has the name that was shown to be theirs, by their address, and
+ * `answered` is the thread that the draft goes on.
  */
 function howItGoes(
   message: OutgoingMessage,
   mails: readonly Mail[],
   calledBy: ReadonlyMap<string, string>,
+  answered: string | undefined,
 ): Pick<Beside, "recipients" | "thread"> {
   if ("kind" in message) return {};
   const { from, to, cc, bcc } = message;
@@ -387,7 +398,13 @@ function howItGoes(
     );
   const thread = new Map(
     mails.map((mail) => {
-      const on = { from: others([mail.from])[0], to: others(mail.to), cc: others(mail.cc) };
+      const on = {
+        ...(mail.at && { at: mail.at }),
+        from: others([mail.from])[0],
+        to: others(mail.to),
+        cc: others(mail.cc),
+        ...(answered && mail.thread === answered && { is_answered: true as const }),
+      };
       return [canonicalJson(on), on];
     }),
   );
@@ -483,7 +500,14 @@ type Beside = {
   /** Who gets an email that goes to more than one person, and how. */
   recipients?: { to: string[]; cc?: string[]; bcc?: string[] };
   /** Everyone but the owner on each mail that it can answer, as the plugin shows them. */
-  thread?: { from: string | undefined; to: string[]; cc: string[] }[];
+  thread?: {
+    at?: string;
+    from: string | undefined;
+    to: string[];
+    cc: string[];
+    /** The draft goes on the thread of this one. */
+    is_answered?: true;
+  }[];
   subject?: string;
   files?: string[];
   answers?: { sender: string; text: string };
@@ -778,6 +802,8 @@ export class AskedByOwner {
   /** Lists that go on where they were last read to, by what reads on. */
   readonly #unread = new Map<string, ChatList>();
   readonly #mails: Mail[] = [];
+  /** The thread that a draft goes on, by its plugin and ID. */
+  readonly #draftThreads = new Map<string, string>();
   /** What else the worker looked into, by the texts that it passed: of a chat that is its ID. */
   readonly #lookedInto = new Set<string>();
   /** The groups of which it was told that they are not clear yet. */
@@ -788,7 +814,15 @@ export class AskedByOwner {
     /** What the request itself leaves in doubt by the time a message is ready. */
     readonly doubt: AskedDoubt,
     private readonly known: KnownRecipients,
+    private readonly timeZone?: string,
   ) {}
+
+  /** What a plugin answered to any call, which can name the thread of a draft. */
+  sawDraft(plugin: string, answer: unknown): void {
+    const { draftId, threadId } = record(answer) ?? {};
+    const [draft, thread] = [textIn(draftId), textIn(threadId)];
+    if (draft && thread) this.#draftThreads.set(`${plugin} ${draft}`, thread);
+  }
 
   /** What a plugin answered to a call that only reads. */
   saw(plugin: string, tool: string, args: unknown, answer: unknown): void {
@@ -825,7 +859,10 @@ export class AskedByOwner {
       for (const mail of entriesIn(data, "emails")) {
         const from = senderOf(mail);
         const [to, cc] = [peopleIn(mail.to), peopleIn(mail.cc)];
-        if (from) this.#mails.push({ plugin, from, to, cc, subject: textIn(mail.subject) ?? "" });
+        const subject = textIn(mail.subject) ?? "";
+        const at = timeInWords(textIn(mail.receivedAt) ?? "", this.timeZone);
+        const thread = textIn(mail.threadId);
+        if (from) this.#mails.push({ plugin, from, to, cc, subject, at, thread });
       }
     else
       for (const value of Object.values(record(args) ?? {}))
@@ -849,7 +886,7 @@ export class AskedByOwner {
 
   /** When no statement came along, propose only what a checked draft could prove. A name
    * supplied by a worker is never evidence. The judge must still find the request itself. */
-  #draft(message: OutgoingMessage, plugin: string): Match {
+  #draft(message: OutgoingMessage, plugin: string, thread?: string): Match {
     const { text } = message;
     const subject = !("kind" in message) && { subject: message.subject };
     if ("kind" in message && message.recipient.kind !== "person")
@@ -865,7 +902,7 @@ export class AskedByOwner {
     const [{ recipient: to, ...first }, ...others] = named as [Named, ...Named[]];
     const also = others.length && { also_to: others.map(({ recipient }) => recipient) };
     const stated = { to, ...first, text, ...subject, ...also };
-    const { asked, differs } = this.#compare(stated, message, plugin);
+    const { asked, differs } = this.#compare(stated, message, plugin, thread);
     if (differs) return { differs };
     return {
       asked: also ? { ...asked!, beside: { ...asked!.beside, also_to: others } } : asked!,
@@ -907,12 +944,14 @@ export class AskedByOwner {
     return { recipient: address };
   }
 
-  match(message: OutgoingMessage, plugin: string): Match {
+  /** `args` are those of the call that sends it. */
+  match(message: OutgoingMessage, plugin: string, args: Record<string, unknown> = {}): Match {
     const { messages } = this.asked;
-    if (!messages?.length) return this.#draft(message, plugin);
+    const thread = this.#draftThreads.get(`${plugin} ${textIn(args.draftId)}`);
+    if (!messages?.length) return this.#draft(message, plugin, thread);
     const said = messages.filter(({ text }) => words(message.text) === words(text));
     if (!said.length) return { differs: DOUBTS.otherWords };
-    const tried = said.map((asked) => this.#compare(asked, message, plugin));
+    const tried = said.map((asked) => this.#compare(asked, message, plugin, thread));
     const exact = tried.find(({ differs }) => !differs);
     if (exact) return exact;
     // With the same words for several people, nothing says for which of them this one is.
@@ -979,6 +1018,7 @@ export class AskedByOwner {
     stated: StatedMessage & { listedAs?: string },
     message: OutgoingMessage,
     plugin: string,
+    thread?: string,
   ): Match {
     const asked = (beside: Beside = {}, by: StatedMessage = stated): ProposedMessage => {
       const files = message.attachments.map(({ name }) => name);
@@ -1050,7 +1090,7 @@ export class AskedByOwner {
       }
     }
     const mails = this.#thread(message, plugin);
-    const goesTo = howItGoes(message, mails, calledBy);
+    const goesTo = howItGoes(message, mails, calledBy, thread);
     const onThread = new Set(mails.flatMap(everyoneOn));
     // Nobody has to be named in an answer to everybody. Who judges it sees who is on the mail.
     if (

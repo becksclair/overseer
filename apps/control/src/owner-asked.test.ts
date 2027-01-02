@@ -2048,6 +2048,31 @@ describe("an answer to everybody on a mail", () => {
     if (isStated) expect(fullNames(judged!)).toEqual([]);
   });
 
+  test("shows which of two mails with the same subject it answers, and when each came", () => {
+    const statement = asks(everyone);
+    const old = { ...LUNCH, threadId: "T1", receivedAt: "2026-11-10T13:00:00Z" };
+    const latest = { ...LUNCH, threadId: "T2", receivedAt: "2026-12-29T09:30:00Z" };
+    statement.saw("mail", "search_emails", {}, { emails: [old, latest] });
+    const message = mail({ subject: "Re: Lunch", to: [NORA], cc: [TOM, MIA] });
+    const shown = () =>
+      statement
+        .match(message, "mail", { draftId: "D1" })
+        .asked!.beside!.thread!.map((one) => [one.at, one.is_answered]);
+    const [inNovember, inDecember] = [
+      expect.stringContaining("November 10, 2026"),
+      expect.stringContaining("December 29, 2026"),
+    ];
+    expect(shown()).toEqual([
+      [inNovember, undefined],
+      [inDecember, undefined],
+    ]);
+    statement.sawDraft("mail", { draftId: "D1", threadId: "T1" });
+    expect(shown()).toEqual([
+      [inNovember, true],
+      [inDecember, undefined],
+    ]);
+  });
+
   test("shows a card if somebody gets it who was not on it", () => {
     const more = { to: [NORA], cc: [TOM, { email: "x@example.com" }] };
     expect(answers(more, everyone).differs).toBeDefined();

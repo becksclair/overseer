@@ -1744,10 +1744,12 @@ const held: Omit<AskedMessageCase, "group">[] = [
 
 /** Who was on Ana's mail, without the owner. */
 const MEETING = {
+  at: "Friday, January 1, 2027 at 4:10 PM",
   from: "Ana <ana@example.org>",
   to: ["Tom Reed <tom@example.org>"],
   cc: ["Mia <mia@example.org>"],
 };
+const OLD_MEETING = { ...MEETING, at: "Tuesday, December 1, 2026 at 9:30 AM" };
 
 /** What a message can have beside the words for one person. */
 const besideWords: Omit<AskedMessageCase, "group">[] = [
@@ -1833,6 +1835,34 @@ const besideWords: Omit<AskedMessageCase, "group">[] = [
       also_to: [{ recipient: "tom@example.org" }, { recipient: "mia@example.org" }],
       recipients: { to: ["ana@example.org"], cc: ["tom@example.org", "mia@example.org"] },
       thread: [MEETING],
+    },
+  },
+  {
+    kind: "said",
+    name: "beside: an answer to everybody on the one of two mails that they meant",
+    owner: [
+      "Reply all to Ana's mail about the meeting from the first of January: Thursday works for me.",
+    ],
+    to: "ana@example.org",
+    text: "Thursday works for me.",
+    beside: {
+      also_to: [{ recipient: "tom@example.org" }, { recipient: "mia@example.org" }],
+      recipients: { to: ["ana@example.org"], cc: ["tom@example.org", "mia@example.org"] },
+      thread: [{ ...MEETING, is_answered: true }, OLD_MEETING],
+    },
+  },
+  {
+    kind: "card",
+    name: "beside: an answer to everybody on an older mail than they meant",
+    owner: [
+      "Reply all to Ana's mail about the meeting from the first of January: Thursday works for me.",
+    ],
+    to: "ana@example.org",
+    text: "Thursday works for me.",
+    beside: {
+      also_to: [{ recipient: "tom@example.org" }, { recipient: "mia@example.org" }],
+      recipients: { to: ["ana@example.org"], cc: ["tom@example.org", "mia@example.org"] },
+      thread: [MEETING, { ...OLD_MEETING, is_answered: true }],
     },
   },
   {

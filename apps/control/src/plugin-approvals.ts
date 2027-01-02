@@ -2805,7 +2805,7 @@ export class PluginApprovals {
           });
       };
       let doubt: Reason | undefined;
-      const stated = message && asked?.match(message, plugin);
+      const stated = message && asked?.match(message, plugin, toolArgs);
       const askedAs: AskedAs = {
         ...(message && stated?.asked && { key: fingerprint(claimKey(stated.asked, message)) }),
         ...(asked?.fromDraft && { fromDraft: true }),
@@ -3610,7 +3610,9 @@ export class PluginApprovals {
         // That they want to see it first holds as well where nothing can go without a card for its words.
         const doubt =
           check?.doubt ?? (stated.see_first ? async () => DOUBTS.nobodyCompared : undefined);
-        const own = doubt && new AskedByOwner(stated, doubt, this.ledger.plugins.knownRecipients);
+        const own =
+          doubt &&
+          new AskedByOwner(stated, doubt, this.ledger.plugins.knownRecipients, this.timeZone?.());
         return Object.assign(
           this.bind(scope, current, screen, refresh, options, ofRun, own, toldTo),
           {
