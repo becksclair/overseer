@@ -1817,6 +1817,7 @@ class BrainOperator implements OperatorContract {
   readonly #untrusted = new Map<string, ReadonlySet<string>>();
   /** Whose outside text a tool call has to answer for. */
   #outsideText = new OutsideText();
+  #replyGuidance: OperatorDispatchContext["replyGuidance"];
   #standingInstructions: OperatorDispatchContext["standingInstructions"];
   #backgroundUpdate: OperatorDispatchContext["backgroundUpdate"];
   #backgroundNotes: AgentMessage[] = [];
@@ -2185,6 +2186,7 @@ class BrainOperator implements OperatorContract {
           ownContext,
           alsoAbout,
           context?.backgroundUpdate,
+          context?.replyGuidance,
         ),
       );
       this.#dispatching = result.catch(() => undefined);
@@ -2358,6 +2360,7 @@ class BrainOperator implements OperatorContract {
     ownContext?: OperatorDispatchContext["ownContext"],
     alsoAbout?: OperatorDispatchContext["alsoAbout"],
     backgroundUpdate?: OperatorDispatchContext["backgroundUpdate"],
+    replyGuidance?: OperatorDispatchContext["replyGuidance"],
   ): Promise<OperatorResult> {
     const { commandId } = action;
     if (this.#closed) return { kind: "rejected", commandId, reason: "brain thread is closed" };
@@ -2671,6 +2674,7 @@ class BrainOperator implements OperatorContract {
           reading,
           ...(alsoAbout && { alsoAbout }),
           ...(effectiveTrustTier === "owner" && backgroundUpdate && { backgroundUpdate }),
+          ...(effectiveTrustTier === "owner" && replyGuidance && { replyGuidance }),
           ...(standingInstructions && { standingInstructions }),
           ...(effectiveTrustTier === "owner" && isChat && { isChat }),
           ...(own && { route: own }),
@@ -2824,6 +2828,7 @@ class BrainOperator implements OperatorContract {
     reading,
     alsoAbout = [],
     backgroundUpdate,
+    replyGuidance,
   }: Batch) {
     this.#route = route;
     const first = messages[0]!;
@@ -2840,6 +2845,7 @@ class BrainOperator implements OperatorContract {
     if (!request) this.#stub(this.#inFull.begin(reading));
     this.#answering.clear();
     for (const message of messages) this.#answering.add(this.#requests.get(message)!);
+    this.#replyGuidance = replyGuidance;
     this.#standingInstructions = standingInstructions;
     this.#backgroundUpdate = backgroundUpdate;
     this.#isChat = isChat;
@@ -3044,12 +3050,14 @@ class BrainOperator implements OperatorContract {
     this.#agent.state.model = this.#defaultModel;
     this.#agent.state.thinkingLevel = this.#defaultEffort;
     const effort = this.#runEffort;
+    const replyGuidance = this.#replyGuidance;
     const standingInstructions = this.#standingInstructions;
     const isChat = this.#isChat;
     this.#runEffort = undefined;
     this.#runSkillOverride = undefined;
     this.#readToolSkillOverride = undefined;
     this.#syncRunTools = undefined;
+    this.#replyGuidance = undefined;
     this.#standingInstructions = undefined;
     this.#backgroundUpdate = undefined;
     this.#backgroundNotes = [];
@@ -3071,6 +3079,7 @@ class BrainOperator implements OperatorContract {
             .findLast(Boolean),
           effort,
           standingInstructions,
+          replyGuidance,
           isChat,
           ...(route !== this.#deps.route && { route }),
         });
@@ -4184,8 +4193,9 @@ class BrainOperator implements OperatorContract {
       !this.#isChat &&
       this.#trustTier === "owner" &&
       this.#deps.workGuidance?.(this.target.threadId);
+    const reply = this.#replyGuidance?.();
     const lead = context.messages[0];
-    if ((rules || chatPrompt || guidance) && lead?.role === "system")
+    if ((rules || chatPrompt || guidance || reply) && lead?.role === "system")
       context = {
         ...context,
         messages: context.messages.with(0, {
@@ -4194,6 +4204,7 @@ class BrainOperator implements OperatorContract {
           sections: {
             ...lead.sections,
             ...(guidance && { work_guidance: guidance }),
+            ...(reply && { reply_guidance: reply }),
             ...(rules && { standing_instructions: rules }),
           },
         }),
@@ -4924,6 +4935,7 @@ class BrainOperator implements OperatorContract {
 
 /** Prompts that start one run together, and the tools that run may call. */
 type Batch = {
+  replyGuidance?: OperatorDispatchContext["replyGuidance"];
   backgroundUpdate?: OperatorDispatchContext["backgroundUpdate"];
   attachments?: AttachmentInput;
   standingInstructions?: OperatorDispatchContext["standingInstructions"];

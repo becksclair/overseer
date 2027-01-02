@@ -8047,6 +8047,14 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     task.isChat ??= driverOf(operator.target) === "brain" && isOwnerChat(task);
     return {
       ...(task.isChat && { isChat: true }),
+      replyGuidance: () => {
+        // The chat can pass the owner's words on after this run has begun.
+        const last = task.additions?.at(-1);
+        const addition = last && ledger.delegationSteer(last);
+        const message = addition && isTypedAddition(addition) ? typedAt(addition) : task;
+        if (message?.watchDictation)
+          return controlPrompts(sessionLocale(task.sessionId)).wristDictation;
+      },
       ...(model && { model }),
       ...(task.wake && trustTier === "owner" && { ownContext: conversationNow(task) }),
       ...(phoneCallMeta.get(task.sessionId)?.rehearsal !== "venue" &&
