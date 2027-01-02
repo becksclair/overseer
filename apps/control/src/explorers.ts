@@ -54,6 +54,7 @@ Another reader starts from the other direction. Both of you may use any relevant
 Give short facts in the language of the conversation, with source, date and useful references. Name conflicting evidence. Say where you looked without finding a match when it matters, distinguishing a failed or partial read. Give no advice, narration or reply to the owner.`;
 
 type Search = {
+  words: string;
   started: string;
   // Until a reader finishes, its part holds what it has opened so far.
   parts: Finding[][];
@@ -62,34 +63,42 @@ type Search = {
 
 type Conversation = {
   stop: AbortController;
-  recent?: Search;
-  running?: Search;
-  nextSpoken?: Turn;
-  tail: Promise<void>;
+  searches: Search[];
+  readingSpeech?: boolean;
+  nextSpoken?: { turn: Turn; began: number };
+  spoken: number;
+  lastWanted: number;
 };
 
 function brief(
-  searches: Set<Search>,
-  told: readonly unknown[] = [],
+  state: Conversation,
+  told?: readonly unknown[],
   nonce?: string,
 ): LateBackground | undefined {
   const known = new Set(
-    told.flatMap((item) =>
+    (told ?? []).flatMap((item) =>
       item && typeof item === "object" && "findings" in item && Array.isArray(item.findings)
         ? item.findings
         : [],
     ),
   );
-  const findings: string[] = [];
+  // Only a later admission can confirm which facts survived in this thread. An
+  // isolated event has no such record and must leave the evidence for other turns.
+  const latest = state.searches.findLast((search) => search.done);
+  const findings = new Set<string>();
   const sources: Sources[] = [];
   const text: string[] = [];
-  for (const { started, parts, done } of searches) {
+  const retained: Search[] = [];
+  for (const search of state.searches) {
+    const { started, parts, done } = search;
+    let delivered = true;
     const facts: string[] = [];
     for (const fact of parts.flat()) {
       const id = createHash("sha256").update(fact.text).digest("hex");
       if (known.has(id)) continue;
-      known.add(id);
-      findings.push(id);
+      delivered = false;
+      if (findings.has(id)) continue;
+      findings.add(id);
       sources.push(fact.sources);
       facts.push(fact.text);
     }
@@ -101,27 +110,25 @@ function brief(
           : []),
         ...facts,
       );
+    // Retain the latest complete search for the next judgment, and anything
+    // still running or not yet delivered. The thread itself holds the rest.
+    if (!done || search === latest || !delivered) retained.push(search);
   }
+  if (retained.length !== state.searches.length) state.searches = retained;
   if (!text.length) return;
   return {
     text:
       "Independent background. Use what matters naturally. Check for disagreement and newer corrections. A miss in one place settles nothing.\n" +
       fence(nonce ?? crypto.randomUUID().replaceAll("-", ""), "explorers", text),
     sources: asCarried(joinSources(sources)),
-    told: { findings },
+    ...(told && { told: { findings: [...findings] } }),
     // Like a device observation, this is evidence, not a read the owner requested.
     untrusted: [],
   };
 }
 
-function remember(state: Conversation, searches = new Set<Search>()) {
-  if (state.recent) searches.add(state.recent);
-  if (state.running) searches.add(state.running);
-  return searches;
-}
-
-/** One pair reads for a conversation at a time. Speech can outrun the readers, so
- * keep the newest dialogue waiting. Separate written requests each get their turn. */
+/** Chat and event searches are independent. Only speech can outrun its own
+ * readers, so keep the newest useful remark waiting behind a spoken search. */
 export class Explorers {
   readonly #conversations = new Map<string, Conversation>();
   readonly #unlisten: () => void;
@@ -156,15 +163,13 @@ export class Explorers {
     const id = conversationOf(this.ledger.database, sessionId) ?? sessionId;
     const state: Conversation = this.#conversations.get(id) ?? {
       stop: new AbortController(),
-      tail: Promise.resolve(),
+      searches: [],
+      spoken: 0,
+      lastWanted: 0,
     };
     this.#conversations.set(id, state);
-    // Keep references through admission. A reader can finish after the next question.
-    const searches = remember(state);
-    const read = (told: readonly unknown[] = [], nonce?: string) =>
-      !state.stop.signal.aborted && turn.current()
-        ? brief(remember(state, searches), told, nonce)
-        : undefined;
+    const read = (told?: readonly unknown[], nonce?: string) =>
+      !state.stop.signal.aborted && turn.current() ? brief(state, told, nonce) : undefined;
     if (reuse) return { read };
 
     const began = Date.now();
@@ -172,17 +177,15 @@ export class Explorers {
       this.onError(error);
       return false;
     });
-    if (turn.tell) state.nextSpoken = turn;
-    const done = state.tail
-      .then(async () => {
-        const wanted = await verdict;
-        if (turn.tell && state.nextSpoken !== turn) return;
-        if (turn.tell) delete state.nextSpoken;
+    const spoken = turn.tell ? ++state.spoken : undefined;
+    const done = verdict
+      .then((wanted) => {
         if (!wanted || state.stop.signal.aborted || !turn.current()) return;
-        await this.#search(turn, state, began);
+        return spoken === undefined
+          ? this.#search(turn, state, began)
+          : this.#spoken(turn, state, began, spoken);
       })
       .catch(this.onError);
-    state.tail = done;
     if (turn.tell) return { read };
     const deadline = AbortSignal.timeout(WAIT_MS);
     const wait = untilAborted(verdict, AbortSignal.timeout(DECISION_WAIT_MS))
@@ -191,11 +194,37 @@ export class Explorers {
     return { wait, read };
   }
 
+  async #spoken(turn: Turn, state: Conversation, began: number, order: number) {
+    // Decisions can arrive out of order. Only a newer yes replaces waiting work.
+    if (order < state.lastWanted) return;
+    state.lastWanted = order;
+    state.nextSpoken = { turn, began };
+    if (state.readingSpeech) return;
+    state.readingSpeech = true;
+    try {
+      while (state.nextSpoken && !state.stop.signal.aborted) {
+        const next = state.nextSpoken;
+        delete state.nextSpoken;
+        if (next.turn.current())
+          await this.#search(next.turn, state, next.began).catch(this.onError);
+      }
+    } finally {
+      delete state.readingSpeech;
+    }
+  }
+
   async #judge(turn: Turn, state: Conversation) {
     if (turn.judged) return true;
     const began = Date.now();
     const { lines } = readConversation(this.ledger.database, turn.sessionId);
-    const context = { lines, earlier: brief(remember(state))?.text, words: turn.words };
+    const context = {
+      lines,
+      earlier: brief(state)?.text,
+      alreadyLookingInto: state.searches
+        .filter((search) => !search.done)
+        .map((search) => search.words),
+      words: turn.words,
+    };
     const wanted = await this.route.judge(
       [{ role: "user", text: JSON.stringify(context) }],
       undefined,
@@ -209,10 +238,10 @@ export class Explorers {
     const { sessionId, words } = turn;
     const signal = AbortSignal.any([state.stop.signal, AbortSignal.timeout(UNATTENDED_TIME_MS)]);
     const tools = this.#tools(turn, signal);
-    const earlier = brief(remember(state));
+    const earlier = brief(state);
     const { lines, sources } = readConversation(this.ledger.database, sessionId);
-    const active: Search = { started: new Date().toISOString(), parts: [], done: false };
-    state.running = active;
+    const active: Search = { words, started: new Date().toISOString(), parts: [], done: false };
+    state.searches.push(active);
     const background = JSON.stringify({
       lines,
       earlier: earlier?.text,
@@ -235,9 +264,9 @@ export class Explorers {
       }),
     );
     active.done = true;
-    delete state.running;
     const findings = active.parts.flat().length;
-    if (turn.current() && findings) state.recent = active;
+    if (!turn.current() || !findings)
+      state.searches = state.searches.filter((search) => search !== active);
     note("explorers.finished", { session: sessionId, ms: Date.now() - began, findings });
   }
 

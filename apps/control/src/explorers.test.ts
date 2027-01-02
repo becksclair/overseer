@@ -179,6 +179,9 @@ for (const prepared of [true, false])
     finish.resolve();
     await clock.through(delegated);
     await clock.until(() => realtime.backgrounds.some((b) => b.brief.includes("Pelican stairs")));
+    expect(
+      realtime.backgrounds.find((b) => b.brief.includes("Pelican stairs"))!.trust,
+    ).toBeUndefined();
     await clock.through(hangUp());
     expect(explorers.runs).toBe(2);
   });
@@ -206,6 +209,69 @@ test("six spoken turns run one pair at a time, keeping only the newest waiting",
   await until(() => realtime.backgrounds.some((b) => b.brief.includes("Landing 4")));
   expect(explorers.runs).toBe(4);
   await hangUp();
+});
+
+test("a negative handoff decision leaves the newest useful remark waiting on the call", async () => {
+  using clock = stoppedClock();
+  const finish = Promise.withResolvers<void>();
+  const explorers = scriptedExplorers(
+    async (tools, index) => {
+      if (index <= 2) await finish.promise;
+      await tools.invoke("read_open_matters", {}, call());
+      return index <= 2 ? "At the jetty." : "Take the ferry.";
+    },
+    () => false,
+  );
+  const { begin, runtime, work, realtime } = await session({ explorers });
+  const { hangUp } = await clock.through(begin());
+  const prepare = (instruction: string) =>
+    runtime.handleOpenAiFunctionCall({
+      ...voice,
+      name: "prepare_context",
+      providerCallId: crypto.randomUUID(),
+      instruction,
+    });
+  await prepare("Where is Mina?");
+  await clock.until(() => explorers.runs === 2);
+  await prepare("How do we get there?");
+  work.follow([{ says: "Done." }]);
+  await clock.through(
+    runtime.handleOpenAiFunctionCall({
+      ...voice,
+      name: "delegate_to_operator",
+      providerCallId: "timer",
+      instruction: "Set a timer for five minutes.",
+    }),
+  );
+  await clock.until(() => work.requests.length > 0);
+  expect(explorers.asked).toHaveLength(1);
+  finish.resolve();
+  await clock.until(() => realtime.backgrounds.some((b) => b.brief.includes("jetty")));
+  await clock.pass(1);
+  expect(explorers.runs).toBe(4);
+  expect(realtime.backgrounds.some((b) => b.brief.includes("ferry"))).toBe(true);
+  await clock.through(hangUp());
+});
+
+test("a new written question starts its own reads while a previous search is still running", async () => {
+  using clock = stoppedClock();
+  const dentist = Promise.withResolvers<void>();
+  const explorers = scriptedExplorers(async (tools, index) => {
+    if (index <= 2) await dentist.promise;
+    await tools.invoke("read_open_matters", {}, call());
+    return index <= 2 ? "Friday at nine." : "Museum tickets in Downloads.";
+  });
+  const { typed } = await session({ explorers });
+  const first = typed("Dentist on Friday", "Got it.");
+  await clock.until(() => explorers.runs === 2);
+  await clock.skip(6000);
+  await clock.through(first);
+  const second = typed("And tomorrow I'm off to the museum", "See you tomorrow.");
+  await clock.until(() => explorers.asked.length === 2);
+  await clock.skip(6000);
+  const prompt = await clock.through(second);
+  dentist.resolve();
+  expect(prompt).toContain("Museum tickets in Downloads.");
 });
 
 test("the next question gets the tickets, including a late arrival, while its own readers work", async () => {

@@ -9978,7 +9978,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                     noteAdded(claimed, late);
                     // Automatic reads inform the answer without counting as tools this
                     // request used. An event sees only its own prompt, even on a busy thread.
-                    return joinLate(late, exploration?.read(wake ? [] : told, nonce));
+                    return joinLate(late, exploration?.read(wake ? undefined : told, nonce));
                   },
                 }),
                 ...(currentTrustTier === "owner" &&
@@ -18551,8 +18551,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     lane: QuietLane,
     current: () => boolean,
     { text: brief, sources }: LabelledText,
-    /** It only quotes what the call has already, so what it repeats was not found anew. */
-    isQuoted: boolean,
+    kind: "transcript" | "lookup" | "explorers",
   ) => {
     if (!current()) return;
     const connection = openAiConnections.get(call.voiceSessionId);
@@ -18574,7 +18573,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       found.add(fp);
       const isKnown = seen.has(fp);
       // Nothing links a finding to an earlier one, so what was told since may have replaced it.
-      if (isKnown && (isQuoted || (foundIn.get(fp) ?? -1) === briefs.length - 1)) continue;
+      if (isKnown && (kind !== "lookup" || (foundIn.get(fp) ?? -1) === briefs.length - 1)) continue;
       told.set(fp, nowMs);
       kept.push(
         isKnown ? `${line} ${FOUND_AGAIN[sessionLocale(call.voiceSessionId) ?? "en"]}` : line,
@@ -18589,8 +18588,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     });
     if (kept.length === 0) return;
     const filteredBrief = kept.join("\n");
-    // Transcript excerpts are already available to delegated work, even before compaction.
-    if (!isQuoted) {
+    // Work receives transcript excerpts and explorer findings separately.
+    if (kind === "lookup") {
       for (const fp of found) foundIn.set(fp, briefs.length);
       briefs.push({ text: filteredBrief, sources });
     }
@@ -18599,7 +18598,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       voiceSessionId: call.voiceSessionId,
       providerSessionId: call.providerSessionId,
       brief: filteredBrief,
-      ...(isQuoted && { trust: "transcript" as const }),
+      ...(kind === "transcript" && { trust: "transcript" as const }),
       sources,
       // It read mail, calendars and the like, and the words of the call itself.
       restsOn: NOTHING,
@@ -19637,7 +19636,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     for (const quote of transcriptFor(call.voiceSessionId, lane.talk)?.quotes ?? []) {
       if (quote.toldOn === call.providerSessionId) continue;
       quote.toldOn = call.providerSessionId;
-      deliverContextBrief(call, lane, current, quote, true);
+      deliverContextBrief(call, lane, current, quote, "transcript");
     }
   };
 
@@ -19975,7 +19974,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const current = quietTalkCurrent(call, lane);
     // Explorers give their own evidence to work at admission. Keep it out of
     // the call briefs that are also copied into every subsequent delegation.
-    return (finding: LabelledText) => deliverContextBrief(call, lane, current, finding, true);
+    return (finding: LabelledText) =>
+      deliverContextBrief(call, lane, current, finding, "explorers");
   };
   const prepareContext = async (call: FunctionCall, connectionEpoch: number) => {
     const ownerLine = unlockedLine(call.voiceSessionId);
@@ -20112,7 +20112,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         ]);
         const found = { text: result.brief, sources };
         if (!quietPrep) {
-          deliverContextBrief(request.call, lane, request.current, found, false);
+          deliverContextBrief(request.call, lane, request.current, found, "lookup");
         } else if (connection && request.current()) {
           const compacted = request.compaction !== lane.talk.compaction;
           lane.talk.transcript = transcript ?? {
@@ -20123,7 +20123,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             ...found,
             ...(compacted && { toldOn: request.call.providerSessionId }),
           });
-          if (compacted) deliverContextBrief(request.call, lane, request.current, found, true);
+          if (compacted)
+            deliverContextBrief(request.call, lane, request.current, found, "transcript");
         }
       } else if (request.current()) {
         contextLedger?.lookup(request.call.voiceSessionId, "background_lookup", {

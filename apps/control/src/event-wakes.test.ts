@@ -1104,6 +1104,61 @@ test("she opens a link that a message brought along, and none that she made up",
   expect(opened).toEqual([sent]);
 });
 
+test.each(["before", "after"])(
+  "a mailbox search %s the late tickets arrive leaves them for the museum follow-up",
+  async (when) => {
+    using clock = stoppedClock();
+    const tickets = Promise.withResolvers<void>();
+    let look = true;
+    const explorers = scriptedExplorers(
+      async (tools, index) => {
+        if (index <= 2) await tickets.promise;
+        await tools.invoke("read_open_matters", {}, { toolCallId: crypto.randomUUID() });
+        return index <= 2 ? "Museum entry TM-20417 at 11:30" : "Parcel waiting at the depot.";
+      },
+      () => look,
+    );
+    const { work, typed, subscribe, deliver, settle } = await owner(clock, { explorers });
+    const first = typed("I'm off to the museum tomorrow", "Enjoy it.");
+    await clock.until(() => explorers.runs === 2);
+    await clock.skip(6000);
+    expect(await clock.through(first)).not.toContain("TM-20417");
+    if (when === "after") tickets.resolve();
+    work.follow([NOTHING]);
+    await deliver(subscribe(), "parcel", { mailbox: "kate" });
+    await settle(1);
+    expect(work.requests.at(-1)!.text).toContain("Parcel waiting");
+    if (when === "before") tickets.resolve();
+    look = false;
+    const prompt = await clock.through(typed("What time should I leave?", "Leave at ten."));
+    expect(count(prompt, "TM-20417")).toBe(1);
+    expect(explorers.asked.at(-1)).toContain("TM-20417");
+    expect(explorers.runs).toBe(4);
+  },
+);
+
+test("an isolated event prompt does not mark its findings as seen by later call work", async () => {
+  using clock = stoppedClock();
+  let look = true;
+  const explorers = scriptedExplorers(
+    async (tools) => {
+      await tools.invoke("read_open_matters", {}, { toolCallId: crypto.randomUUID() });
+      return "Parcel collection code NP-129.";
+    },
+    () => look,
+  );
+  const { work, onCall, subscribe, deliver, settle } = await owner(clock, { explorers });
+  work.follow([NOTHING]);
+  await deliver(subscribe(), "delivery", { mailbox: "kate" });
+  await settle(1);
+  expect(work.requests.at(-1)!.text).toContain("NP-129");
+  look = false;
+  const prompt = await clock.through(onCall("Where is the collection code?", "Here it is."));
+  expect(count(prompt, "NP-129")).toBe(1);
+  const later = await clock.through(onCall("Is that all?", "All done."));
+  expect(count(later, "NP-129")).toBe(1);
+});
+
 test("readers can check the same lists and calendars for messages, groups and other events", async () => {
   using clock = stoppedClock();
   const vault = mkdtempSync(join(tmpdir(), "event-facts-"));
