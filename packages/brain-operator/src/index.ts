@@ -313,6 +313,7 @@ export type EphemeralOptions = {
   maxTurns?: number;
   /** Metadata-only hook fired once per run when the first streaming text delta arrives. */
   onFirstTextDelta?: (atPerfMs: number) => void;
+  onTextDelta?: (delta: string) => void;
 };
 
 const CHILD_NOT_ADMITTED = "the child is no longer wanted";
@@ -380,6 +381,12 @@ export type BrainOperatorOptions = {
     consume(): string | undefined;
     reset(): void;
   };
+  /**
+   * The saved procedures by name and description, for a run that can read them. A thread is told
+   * with its next prompt, and again only once they changed or it was compacted, so the part of the
+   * conversation that is cached stays as it is.
+   */
+  proceduresInView?: () => string | undefined;
   /** Project id that marks brain targets. */
   projectId?: string;
   /** Replaces the provider endpoint, for loopback tests only. */
@@ -645,6 +652,7 @@ export class BrainOperatorManager implements OperatorManagerContract {
       {
         toolless: !options.allowTools,
         maxTurns: options.maxTurns ?? this.#options.maxTurns ?? DEFAULT_BRAIN_MAX_TURNS,
+        onTextDelta: options.onTextDelta,
         ...(options.onFirstTextDelta && { onFirstTextDelta: options.onFirstTextDelta }),
       },
       options.admit,
@@ -748,6 +756,7 @@ export class BrainOperatorManager implements OperatorManagerContract {
       | "trustTier"
       | "gracefulTurnWrapUp"
       | "onFirstTextDelta"
+      | "onTextDelta"
       | "workGuidance"
     > = {},
     admit?: () => boolean,
@@ -810,6 +819,7 @@ export class BrainOperatorManager implements OperatorManagerContract {
         ...(this.#options.localClock && { localClock: this.#options.localClock }),
         ...(this.#options.describeSaves && { describeSaves: this.#options.describeSaves }),
         ...(this.#options.chatSystemPrompt && { chatSystemPrompt: this.#options.chatSystemPrompt }),
+        ...(this.#options.proceduresInView && { proceduresInView: this.#options.proceduresInView }),
         ...(this.#options.foregroundPointerIndex &&
           usageSurfaceForThread(threadId) === "brain" &&
           policy.trustTier !== "external_phone" && {
@@ -1196,7 +1206,7 @@ class ApiKeyChildManager {
     childId: string,
     selection: OperatorModelSelection,
     systemPrompt: string,
-    { admit, maxTurns, onFirstTextDelta }: EphemeralOptions = {},
+    { admit, maxTurns, onFirstTextDelta, onTextDelta }: EphemeralOptions = {},
   ): Promise<OperatorContract> {
     if (this.#closed)
       throw new OperatorBackendError(`${this.#route.label} child manager is closed`);
@@ -1209,6 +1219,7 @@ class ApiKeyChildManager {
       admit,
       maxTurns,
       onFirstTextDelta,
+      onTextDelta,
     });
   }
 
@@ -1226,12 +1237,14 @@ class ApiKeyChildManager {
       budget,
       maxTurns,
       onFirstTextDelta,
+      onTextDelta,
     }: {
       admit?: () => boolean;
       transcripts?: BrainTranscripts;
       budget?: RoutineBudget;
       maxTurns?: number;
       onFirstTextDelta?: (atPerfMs: number) => void;
+      onTextDelta?: (delta: string) => void;
     },
   ): BrainOperator {
     const { providerId, label } = this.#route;
@@ -1269,6 +1282,7 @@ class ApiKeyChildManager {
         ...(admit && { admit }),
         transcripts,
         ...(this.#onUsage && { onUsage: this.#onUsage }),
+        onTextDelta,
         ...(onFirstTextDelta && { onFirstTextDelta }),
         onClose: (closed) => {
           if (this.#operators.get(closed.target.threadId) === closed) {
@@ -1635,6 +1649,7 @@ type OperatorDeps = {
   describeSaves?: BrainOperatorOptions["describeSaves"];
   chatSystemPrompt?: BrainOperatorOptions["chatSystemPrompt"];
   workGuidance?: BrainOperatorOptions["workGuidance"];
+  proceduresInView?: BrainOperatorOptions["proceduresInView"];
   pointerIndex?: ReturnType<NonNullable<BrainOperatorOptions["foregroundPointerIndex"]>>;
   /** Read only for a thread with no recorded messages, before anything is recorded. */
   systemPrompt: () => string;
@@ -1661,6 +1676,7 @@ type OperatorDeps = {
   isAtRest?: BrainOperatorOptions["isAtRest"];
   /** Metadata-only hook fired once per run on the first streaming assistant text delta. */
   onFirstTextDelta?: (atPerfMs: number) => void;
+  onTextDelta?: (delta: string) => void;
   onClose: (operator: BrainOperator) => void;
 };
 
@@ -1821,6 +1837,8 @@ class BrainOperator implements OperatorContract {
   /** Whose outside text a tool call has to answer for. */
   #outsideText = new OutsideText();
   #replyGuidance: Batch["replyGuidance"];
+  /** The saved procedures as this thread was last told them. */
+  #toldProcedures: string | undefined;
   #standingInstructions: OperatorDispatchContext["standingInstructions"];
   #backgroundUpdate: OperatorDispatchContext["backgroundUpdate"];
   #backgroundNotes: AgentMessage[] = [];
@@ -2552,6 +2570,15 @@ class BrainOperator implements OperatorContract {
             this.#deps.pointerIndex?.reset();
           }
         }
+        const procedures =
+          effectiveTrustTier === "owner" &&
+          action.delivery !== "steer" &&
+          tools?.tools.some((tool) => tool.name === READ_PROCEDURE)
+            ? this.#deps.proceduresInView?.()
+            : undefined;
+        // A run with a context of its own does not see what the thread was told.
+        const newProcedures =
+          ownContext || procedures !== this.#toldProcedures ? procedures : undefined;
         const late =
           effectiveTrustTier === "external_phone"
             ? undefined
@@ -2582,7 +2609,7 @@ class BrainOperator implements OperatorContract {
           promptText,
           deviceContext,
           effectiveTrustTier === "external_phone" ? undefined : hostBackground,
-          joined(action.hostNote, hostData, pointerCue),
+          joined(action.hostNote, hostData, pointerCue, newProcedures),
           cutOff,
         );
         if (late)
@@ -2592,7 +2619,7 @@ class BrainOperator implements OperatorContract {
               promptText,
               deviceContext,
               joined(action.background, late.kept, listed),
-              joined(action.hostNote, hostData),
+              joined(action.hostNote, hostData, newProcedures),
               cutOff,
             ),
           );
@@ -2662,6 +2689,7 @@ class BrainOperator implements OperatorContract {
           if (pointerCue) this.#deps.pointerIndex?.reset();
           return { kind: "rejected", commandId, reason: "the brain could not record the turn" };
         }
+        if (newProcedures && !ownContext) this.#toldProcedures = newProcedures;
         this.#cutOff = this.#approvedBeforeRestart = undefined;
         this.#commands.set(message, commandId);
         this.#requests.set(message, request);
@@ -3160,6 +3188,8 @@ class BrainOperator implements OperatorContract {
         this.#sawFirstTextDelta = false;
         return;
       case "message_update":
+        if (event.assistantMessageEvent.type === "text_delta")
+          this.#deps.onTextDelta?.(event.assistantMessageEvent.delta);
         if (
           !this.#sawFirstTextDelta &&
           event.assistantMessageEvent.type === "text_delta" &&
@@ -4144,6 +4174,7 @@ class BrainOperator implements OperatorContract {
         .length,
     );
     try {
+      this.#toldProcedures = undefined;
       this.#deps.pointerIndex?.reset();
       const res: unknown = this.#deps.onCompacted?.({
         threadId: this.target.threadId,
@@ -4806,6 +4837,7 @@ class BrainOperator implements OperatorContract {
       this.#settleCut();
       if (this.#storageLost) this.#retryRecovery();
     }
+    this.#toldProcedures = undefined;
     // Last, because it belongs to the daemon and can fail.
     this.#deps.pointerIndex?.reset();
   }
@@ -5261,6 +5293,7 @@ type ToolResult = Extract<AgentMessage, { role: "toolResult" }>;
 type Reading = { callId?: string; request?: string; stubs?: true; own?: true };
 
 const PEEK = "peek_context";
+const READ_PROCEDURE = "read_procedure";
 /** Pointers with this prefix are to a result in the records of the thread itself. */
 const RESULT_POINTER = "ptr_tool_";
 /**

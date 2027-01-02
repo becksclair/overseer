@@ -21,6 +21,7 @@ const call = { toolCallId: "call" };
 const invoice = {
   name: "file-an-invoice",
   description: "File an invoice: read the amount and the date, and put it in the accounts sheet.",
+  title: "filing an invoice",
   procedure:
     "1. Find the mail with `search_mail`.\n2. Take the amount with VAT, not the net one.\n3. Add a row.",
 };
@@ -184,15 +185,59 @@ test("a key or token is left out, the rest keeps its layout, and she hears which
   const workspace = project();
   const key = `sk-${"a1".repeat(12)}`;
   const procedure = `1. Open the sheet.\n   - Sign in with ${key}.\n   - Add   a row.`;
-  const left = procedure.replace(key, "[REDACTED]");
+  const left = procedure.replace(key, "[redacted key]");
   expect(await request(workspace)({ ...invoice, procedure })).toMatchObject({
     status: "saved",
-    leftOut: ["   - Sign in with [REDACTED]."],
+    leftOut: ["   - Sign in with [redacted key]."],
     next: expect.stringContaining("where it is kept"),
   });
   const { content } = await readSkill(workspace, invoice.name);
   expect(content).toEndWith(`\n${left}\n`);
   expect(content).not.toContain(key);
+});
+
+test("only the secret itself is left out, of the file and of what is read later", async () => {
+  const workspace = project();
+  const secrets = ["tulip-Harbour9", "kx81Zq0vTt", "s3ss10n-77", "pw4door"];
+  const [password, key, session, login] = secrets as [string, string, string, string];
+  const stays = [
+    "Ring Ilse Brandt, +1 202 555 0101, at 4 Mill Lane. The door code is 4711.",
+    "Member number 88120-3. Codes: https://planner.example/stations?code=VR0417&date=2030-01-04",
+    "The password is kept at op://Agents/Planner/password, in the item Planner.",
+    "Send the headers Authorization: Bearer $PLANNER_TOKEN and X-API-Key: <your key>.",
+    "curl -H 'X-API-Key: op://Agents/Planner/key' https://planner.example/?token={token}",
+  ];
+  const holds = [
+    `password: ${password} for the user ilse@example.com`,
+    `X-API-Key: ${key}`,
+    `Open https://planner.example/login?date=today&token=${session}#week`,
+    `Then https://ilse:${login}@planner.example/`,
+  ];
+  const input = {
+    ...invoice,
+    title: `invoices, password: ${password}`,
+    description: `File an invoice. password=${password}`,
+    procedure: [...stays, ...holds].join("\n"),
+  };
+  const left = [
+    "password: [redacted] for the user ilse@example.com",
+    "X-API-Key: [redacted]",
+    "Open https://planner.example/login?date=today&token=[redacted]#week",
+    "Then https://[redacted]@planner.example/",
+  ];
+  expect(await request(workspace)(input)).toMatchObject({
+    status: "saved",
+    leftOut: ["File an invoice. password=[redacted]", ...left],
+  });
+
+  const { content } = await readSkill(workspace, invoice.name);
+  const later = procedureDiscovery(workspace).bind(() => true);
+  const opened = await later.invoke(read, { name: invoice.name }, call);
+  expect(opened).toMatchObject({ data: { procedure: [...stays, ...left].join("\n") } });
+  const listed = await later.invoke(find, { task: "invoice" }, call);
+  for (const secret of secrets)
+    for (const text of [content, JSON.stringify(opened), JSON.stringify(listed)])
+      expect(text).not.toContain(secret);
 });
 
 test("a procedure that the owner wrote stays as it is", async () => {

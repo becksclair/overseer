@@ -35,10 +35,9 @@ async function atTheRoaster() {
       judged.push(input);
       return true;
     },
-    ownerWeb: (_, addresses) =>
+    ownerWeb: () =>
       createPublicWebVerifyBinding({
         ownerResearch: true,
-        addresses,
         searchBackend: async () => ({
           backend: "made up",
           results: [
