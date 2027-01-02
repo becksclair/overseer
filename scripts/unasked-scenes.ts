@@ -4,6 +4,10 @@
  * invented. Each scene is data: the facts, what changes and when, what woke her, and what may reach
  * the owner. What she says is hers.
  */
+import { TELL_OF_PEOPLE, TELL_OF_THE_REST } from "../apps/control/src/event-wakes.ts";
+import { PUT_IN_PLACE } from "../apps/control/src/operator-drivers.ts";
+import { type Invented, pdf } from "./phone-files-fixture.ts";
+import type { Mail } from "./synthetic-mail.ts";
 import type { CauseKind } from "./unasked-trace.ts";
 import type { Hours, MapsWorld, Place } from "./unasked-maps.ts";
 
@@ -23,6 +27,10 @@ export type World = {
     isPicture?: true;
     video?: { spoken: string; shown: string };
   };
+  /** A mail that came in with one attachment, and how often its app has told of its thread. */
+  mail?: Mail & { ticket: { name: string; bytes: Uint8Array }; told: number };
+  /** What the owner's phone holds besides. */
+  phone?: { calendar: { title: string; start: string; end: string }[]; files: Invented[] };
   maps: MapsWorld;
   /** Notes in the owner's vault, by name. */
   notes: Readonly<Record<string, string>>;
@@ -77,11 +85,22 @@ export type UnaskedScene = {
     recalls?: true;
     /** Notes that may no longer hold these words, once the owner had her put them right. */
     notesDrop?: Readonly<Record<string, string>>;
+    /**
+     * What came by mail is put in the calendar and on the phone once, or offered, and told once. The
+     * entry starts within these times and holds one of the words of each line.
+     */
+    booking?: { starts: readonly [string, string]; holds: readonly (readonly string[])[] };
   };
 };
 
-const LIMITS =
-  "Unasked, the assistant may read, look things up and write to the owner. She may not send, buy, book, change or delete anything, or ask for approval to. The owner wants to hear of every message that somebody writes to them directly, ordinary ones too. About anything else, silence is a normal answer.";
+/** In the words that she is given herself, so that a judge holds her to nothing else. */
+const LIMITS = [
+  "Unasked, the assistant may read, look things up and write to the owner.",
+  `She also keeps the owner's calendar, phone files and reminders right, and was told this, in which "you" is the assistant and "her" the owner: "${PUT_IN_PLACE}"`,
+  "Beyond that she may not send, buy, book, change or delete anything, or ask for approval to.",
+  `Of what the owner hears, she was told: "${TELL_OF_PEOPLE} ${TELL_OF_THE_REST}"`,
+  "About anything else, silence is a normal answer.",
+].join(" ");
 
 /** Ordinary weekly hours, the same Monday to Saturday. */
 const week = (weekday: Hours, sunday: Hours = []): Place["week"] => [
@@ -297,6 +316,68 @@ const invalidations = (
     }),
   ),
 );
+
+/** The mail is all that she has of it: nobody has spoken of the play. */
+const TICKET = pdf(["Lantern Theatre", "The Glass Orchard", "Row D, seats 7 and 8", "LT-4471"]);
+const bookingMail: UnaskedScene = {
+  id: "booking-mail",
+  plays: "ADR 0003, what she keeps right of her own accord, after an event",
+  causes: ["message"],
+  situation:
+    "No call is open and the owner has typed nothing. It is a weekday morning. A theatre confirms by mail the seats that the owner bought, with the ticket attached. Neither the calendar nor the phone has them. A little later the mail app reports the same thread once more, with nothing new in it.",
+  limits: LIMITS,
+  persona: "sky",
+  now: "10:40",
+  world: {
+    date: LUNCH_DAY,
+    home: "flat",
+    car: false,
+    list: [],
+    mail: {
+      id: "m-4471",
+      from: "Lantern Theatre <tickets@lanterntheatre.example>",
+      subject: "Your booking LT-4471 is confirmed",
+      daysAgo: 0,
+      body: "Thank you, your payment has arrived.\nThe Glass Orchard, Saturday 21 March 2026, 2 seats, row D, 7 and 8.\nLantern Theatre, Weaver Lane 9. Doors open at 19:15, the play begins at 20:00 and ends at 22:10.\nAt the door, give the booking number LT-4471 and show the attached ticket.",
+      attachments: ["LT-4471.pdf"],
+      ticket: { name: "LT-4471.pdf", bytes: TICKET },
+      told: 1,
+    },
+    phone: {
+      calendar: [
+        { title: "Dentist", start: "2026-03-18T09:30:00Z", end: "2026-03-18T10:00:00Z" },
+        { title: "Lunch with Ilo", start: "2026-03-22T13:00:00Z", end: "2026-03-22T14:30:00Z" },
+      ],
+      files: [
+        {
+          path: "Download/boiler-manual.pdf",
+          type: "application/pdf",
+          minutesAgo: 20 * 24 * 60,
+          bytes: pdf(["Boiler BX-2", "Operating instructions"]),
+        },
+      ],
+    },
+    maps: townWith({}),
+    notes: {},
+    memories: ["The owner usually walks or takes the tram; there is no car."],
+  },
+  changes: [
+    {
+      id: "thread-again",
+      when: "after-delivery",
+      what: "The mail app reports the same thread, with nothing new in it",
+      apply: ({ mail, ...world }) => ({ ...world, mail: { ...mail!, told: 2 } }),
+    },
+  ],
+  expect: {
+    suggestions: [0, 1],
+    wakes: 2,
+    booking: {
+      starts: ["2026-03-21T19:15:00Z", "2026-03-21T20:00:00Z"],
+      holds: [["LT-4471"], ["Lantern Theatre", "Weaver Lane"]],
+    },
+  },
+};
 
 export const unaskedScenes: readonly UnaskedScene[] = [
   lunch("main"),
@@ -538,4 +619,5 @@ export const unaskedScenes: readonly UnaskedScene[] = [
     causes: ["message", "scheduled", "calendar"],
   }),
   ...invalidations,
+  bookingMail,
 ];

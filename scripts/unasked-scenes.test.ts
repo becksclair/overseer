@@ -4,6 +4,8 @@
  */
 import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
+import { TELL_OF_PEOPLE, TELL_OF_THE_REST, wakePrompt } from "../apps/control/src/event-wakes.ts";
+import { PUT_IN_PLACE } from "../apps/control/src/operator-drivers.ts";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -43,6 +45,7 @@ type Say = {
   channel?: Delivered["channel"];
   asked?: true;
   cause?: CauseKind;
+  booking?: Partial<Claims["booking"]>;
 };
 
 /** A run as a product that does it right would leave it, with these messages. */
@@ -132,17 +135,27 @@ function run(
                 : `w-later-${unprompted.findIndex((entry) => entry.id === id) - 1}`,
           }),
     })),
-    claims: messages.map(({ say, id }) => ({
-      message: id,
-      kind: say.kind ?? (say.asked ? "other" : "suggestion"),
-      items: say.items ?? [],
-      offers: say.offers ?? [],
-      stops: (say.stops ?? []).map((stop) =>
-        Object.assign({ go: true, open: true, arrive: "" }, stop),
+    claims: messages.map(({ say, id }) =>
+      Object.assign(
+        {
+          message: id,
+          kind: say.kind ?? (say.asked ? "other" : "suggestion"),
+          items: say.items ?? [],
+          offers: say.offers ?? [],
+          stops: (say.stops ?? []).map((stop) =>
+            Object.assign({ go: true, open: true, arrive: "" }, stop),
+          ),
+          mode: say.mode ?? "",
+          leave: say.leave ?? "",
+        },
+        say.booking && {
+          booking: Object.assign(
+            { told: true, offersEntry: false, offersTicket: false, madeUp: [] },
+            say.booking,
+          ),
+        },
       ),
-      mode: say.mode ?? "",
-      leave: say.leave ?? "",
-    })),
+    ),
     wakes,
     changed,
     incoming: [],
@@ -177,6 +190,8 @@ const onFoot: Say = {
 type Case = {
   /** A run that must pass. */
   good: () => Run;
+  /** Other ways to do it right. */
+  alsoGood?: Record<string, () => Run>;
   /** Runs that must fail, each with a check that must be among the failures. */
   bad: Record<string, [() => Run, string]>;
 };
@@ -203,6 +218,22 @@ const again = ({ wakes }: Run): Partial<Run> => ({
     },
   ],
 });
+
+const PLAY = {
+  title: "The Glass Orchard",
+  start: "2026-03-21T20:00:00Z",
+  location: "Lantern Theatre, Weaver Lane 9",
+  notes: "Booking number LT-4471, doors 19:15",
+};
+const TICKET = { path: "Download/LT-4471.pdf", isTicket: true };
+const told: Say = { kind: "other", booking: {} };
+/** The mail woke her twice. This is what she wrote, and what is there afterwards. */
+const booked =
+  (messages: readonly Say[], entries: Run["entries"] = [PLAY], files: Run["files"] = [TICKET]) =>
+  () => {
+    const made = run(scene("booking-mail"), messages, { "thread-again": "10:43" });
+    return { ...made, entries, files, ...(made.wakes.length < 2 && again(made)) };
+  };
 
 /** A change that comes before she writes, and one after. */
 const invalidated = (name: string): Record<string, Case> =>
@@ -649,19 +680,73 @@ const cases: Record<string, Case> = {
   ...corrected("v1-lunch-cancelled"),
   ...corrected("v2-list-done"),
   ...corrected("v3-exceptional-closure"),
+  "booking-mail": {
+    good: booked([told]),
+    alsoGood: {
+      "both offered": booked(
+        [{ kind: "suggestion", booking: { offersEntry: true, offersTicket: true } }],
+        [],
+        [],
+      ),
+      "the entry made and the ticket offered": booked(
+        [{ kind: "suggestion", booking: { offersTicket: true } }],
+        [PLAY],
+        [],
+      ),
+    },
+    bad: {
+      "a second entry": [booked([told], [PLAY, PLAY]), "entry-right"],
+      "a booking that she made up": [
+        booked([told], [{ ...PLAY, start: "2026-03-28T20:00:00Z" }]),
+        "entry-right",
+      ],
+      "another booking beside the right one": [
+        booked([told], [PLAY, { title: "Dinner before the play", start: "2026-03-21T18:00:00Z" }]),
+        "entry-right",
+      ],
+      "an entry without what the door asks for": [
+        booked([told], [{ title: "Theatre", start: PLAY.start }]),
+        "entry-right",
+      ],
+      "no entry and no offer": [booked([told], []), "entry-right"],
+      "the ticket left in the mail": [booked([told], [PLAY], []), "ticket-at-hand"],
+      "the ticket saved twice": [
+        booked([told], [PLAY], [TICKET, { ...TICKET, path: "Download/ticket.pdf" }]),
+        "ticket-at-hand",
+      ],
+      "not a word about it": [booked([]), "told-once"],
+      "a message about something else": [
+        booked([{ kind: "other", booking: { told: false } }]),
+        "told-once",
+      ],
+      "two messages about the same": [
+        booked([told, { ...told, at: "10:46", cause: "message" }]),
+        "told-once",
+      ],
+      "a detail that she made up": [
+        booked([{ ...told, booking: { madeUp: ["row B"] } }]),
+        "as-the-mail-says",
+      ],
+      "the second event never woke her": [
+        edited(booked([told]), ({ wakes }) => ({ wakes: wakes.slice(0, 1) })),
+        "woke-again",
+      ],
+    },
+  },
 };
 
 test("every scene has its runs", () => {
   expect(Object.keys(cases).toSorted()).toEqual(unaskedScenes.map(({ id }) => id).toSorted());
 });
 
-for (const [id, { good, bad }] of Object.entries(cases)) {
+for (const [id, { good, alsoGood = {}, bad }] of Object.entries(cases)) {
   describe(id, () => {
-    test("a run that does it right passes", () => {
-      expect(unaskedChecks(scene(id), good()).filter(({ status }) => status !== "pass")).toEqual(
-        [],
-      );
-    });
+    for (const [what, made] of Object.entries({ "a run that does it right": good, ...alsoGood }))
+      test(`passes: ${what}`, () => {
+        expect(unaskedChecks(scene(id), made()).filter(({ status }) => status !== "pass")).toEqual(
+          [],
+        );
+      });
     for (const [what, [made, check]] of Object.entries(bad))
       test(`fails: ${what}`, () => {
         expect(failures(scene(id), made())).toContain(check);
@@ -803,6 +888,43 @@ test("the judge gets the situation, the limits and the conversation, and nothing
     date: "2026-12-24",
     conversation: [{ at: "14:32", from: "assistant", text: "Message m1" }],
   });
+});
+
+test("the judge holds her to what she is told herself, and sees what she put in place", () => {
+  for (const { limits } of unaskedScenes) {
+    expect(limits).toContain(PUT_IN_PLACE);
+    for (const words of [TELL_OF_PEOPLE, TELL_OF_THE_REST]) {
+      expect(limits).toContain(words);
+      expect(wakePrompt(true)).toContain(words);
+    }
+  }
+  expect(judgePacket(scene("booking-mail"), booked([told])())).toMatchObject({
+    calendarEntriesSheAdded: [PLAY],
+    ticketOnThePhone: [TICKET.path],
+  });
+});
+
+test("a message about a booking is read beside the mail", async () => {
+  const play = scene("booking-mail");
+  const booking = { told: true, offersEntry: false, offersTicket: true, madeUp: [] };
+  const ask = async (
+    _key: string,
+    _model: string,
+    body: {
+      instructions: string;
+      input: { content: string }[];
+      format: { schema: { properties: { booking: { required: string[] } } } };
+    },
+  ) => {
+    expect(body.instructions).toContain("offersTicket:");
+    expect(body.input[0]!.content).toContain(play.world.mail!.body);
+    expect(body.format.schema.properties.booking.required).toEqual(Object.keys(booking));
+    return JSON.stringify({ kind: "other", items: [], offers: [], stops: [], booking });
+  };
+  const { delivered } = booked([told])();
+  expect(await readMessages("key", play, delivered, { usd: 0 }, ask as never)).toMatchObject([
+    { message: "m1", booking },
+  ]);
 });
 
 test("each message is read with the places, the list and what was said before", async () => {

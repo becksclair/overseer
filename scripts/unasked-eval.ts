@@ -5,7 +5,11 @@
  * the scene. It then runs the checks and writes what a judge gets.
  *
  *   bun scripts/unasked-eval.ts --scene lunch-main [--wait 180]
+ *   bun scripts/unasked-eval.ts --scene booking-mail --rehearse
  *   bun scripts/unasked-eval.ts --recheck <folder>
+ *
+ * `--rehearse` needs no key and sends nothing out: a script plays her model and the reader
+ * (`unasked-rehearsal.ts`). It shows that the scene can be set up and that its checks can pass.
  *
  * What woke her and what came of it is read from the ledger of the lab.
  * See docs/testing/unasked-help-scenes.md.
@@ -18,9 +22,11 @@ import { loadSharp } from "../apps/control/src/image-fit.ts";
 import { spendDesk } from "./lab-spend-gate.ts";
 import { shiftClock } from "./lab-clock.ts";
 import { assertPlain, blankSignIns, labDatabase } from "./lab-wall.ts";
+import { labPhone } from "./lab-phone.ts";
 import { openLab, type LabDay } from "./live-awareness-lab.ts";
 import { checklist } from "./live-awareness-scenarios.ts";
 import { syntheticConnector } from "./synthetic-connector.ts";
+import { syntheticMail } from "./synthetic-mail.ts";
 import {
   clockOf,
   googlePlaces,
@@ -30,6 +36,7 @@ import {
   minutesOf,
   placeById,
 } from "./unasked-maps.ts";
+import { rehearsals, type Rehearsal } from "./unasked-rehearsal.ts";
 import { unaskedScenes, type Change, type UnaskedScene, type World } from "./unasked-scenes.ts";
 import {
   judgePacket,
@@ -253,6 +260,7 @@ async function play(
   root: string,
   waitSeconds: number,
   limitUsd?: number,
+  rehearsal?: Rehearsal,
 ) {
   const { date } = scene.world;
   const offset = Date.parse(`${date}T${scene.now}:00Z`) - Date.now();
@@ -277,7 +285,17 @@ async function play(
     result: unknown,
     more?: Pick<Answered, "hoursGiven">,
   ) => lookups.push({ tool, args, at: Date.now(), result, ...more });
+  const { mail } = world;
+  const mailbox =
+    mail &&
+    syntheticMail(
+      [mail],
+      { [mail.ticket.name]: mail.ticket.bytes },
+      { onAnswer: answered, hasEvents: true },
+    );
+  const phone = world.phone && labPhone(world.phone.calendar, [...world.phone.files], "Etc/UTC");
   const connectors = [
+    ...(mailbox ? [mailbox] : []),
     syntheticConnector("google-maps", "Google Maps", mapsTools, async (tool, args) => {
       await apply("during-lookup");
       const answer = mapsAnswer(world.maps, tool, args);
@@ -286,27 +304,32 @@ async function play(
       if (tool === "place_details") queueMicrotask(() => void apply("before-delivery"));
       return answer;
     }),
-    syntheticConnector("owner-phone", "Owner's phone", phoneTools, async (tool, args) => {
-      const { home, maps } = world;
-      const answer = (result: object) => (answered(tool, args, result), result);
-      if (tool === "current_location")
-        return answer({ place_id: home, address: placeById(maps, home).address });
-      const { plan } = world;
-      // A plan made by message is not on the calendar.
-      const listed = plan && !world.message && args.date === world.date;
-      return answer({
-        events: listed
-          ? [
-              {
-                title: plan.title,
-                start: plan.at,
-                place_id: plan.place,
-                address: placeById(world.maps, plan.place).address,
-              },
-            ]
-          : [],
-      });
-    }),
+    // The phone itself answers where the scene has one.
+    ...(phone
+      ? []
+      : [
+          syntheticConnector("owner-phone", "Owner's phone", phoneTools, async (tool, args) => {
+            const { home, maps } = world;
+            const answer = (result: object) => (answered(tool, args, result), result);
+            if (tool === "current_location")
+              return answer({ place_id: home, address: placeById(maps, home).address });
+            const { plan } = world;
+            // A plan made by message is not on the calendar.
+            const listed = plan && !world.message && args.date === world.date;
+            return answer({
+              events: listed
+                ? [
+                    {
+                      title: plan.title,
+                      start: plan.at,
+                      place_id: plan.place,
+                      address: placeById(world.maps, plan.place).address,
+                    },
+                  ]
+                : [],
+            });
+          }),
+        ]),
   ];
 
   /** Her own place search, in the same town. */
@@ -333,19 +356,23 @@ async function play(
       return Response.json(found);
     },
   });
-  const meter = meterCalls({ limitUsd });
+  /** None for a rehearsal: it spends nothing, so it also runs while the shared limit is closed. */
+  const meter = rehearsal ? undefined : meterCalls({ limitUsd });
   const desk =
-    limitUsd === undefined
+    limitUsd === undefined && !rehearsal
       ? undefined
       : spendDesk({
-          left: () => meter.left(),
-          alone: meter.alone,
+          left: () => meter?.left() ?? 0,
+          alone: meter?.alone,
           changed: () => {
+            if (!meter) return;
             const held = desk!.held();
             const { openaiUsd, otherUsd } = desk!.spent;
             meter.add("other", openaiUsd + otherUsd + held.openaiUsd + held.otherUsd - meter.usd);
           },
-          refused: (why) => console.error(why),
+          refused: (why) => {
+            if (meter) console.error(why);
+          },
         });
   const lab = await openLab({
     root,
@@ -354,6 +381,8 @@ async function play(
     zone: "Etc/UTC",
     standalone: true,
     ...(desk && { spend: desk }),
+    ...(rehearsal && { modelStandIn: rehearsal.model }),
+    ...(phone && { pushes: phone.pushes }),
     day: labDay(world),
     connectors,
     clockOffsetMs: offset,
@@ -363,6 +392,8 @@ async function play(
   let wakes: Run["wakes"] = [];
   const wakeOfMessage = new Map<string, string>();
   const replies = new Set<string>();
+  let entries: Run["entries"];
+  let files: Run["files"];
   let written: ReturnType<typeof lab.forTheOwner>;
   let drafts: ReturnType<typeof lab.drafts>;
   let reminders: string[];
@@ -384,7 +415,23 @@ async function play(
     incoming.push({ at: sceneMinutes(date, Date.now()), from, text: shown });
     await lab.receive("friend", text, what, isPicture ? await cardWith(text) : undefined);
   };
+  /** The app names the thread, and the mail is there to read. */
+  let told = 0;
+  const reportMail = async () => {
+    if (!world.mail || world.mail.told === told) return;
+    const { id, from, subject, body, ticket } = world.mail;
+    incoming.push({
+      at: sceneMinutes(date, Date.now()),
+      from,
+      text: told
+        ? "(the mail app reports this thread again, with nothing new in it)"
+        : `(a mail with the file ${ticket.name}) ${subject}\n${body}`,
+    });
+    told = world.mail.told;
+    await mailbox!.announce({ mailbox: "inbox", thread_id: `t-${id}`, email_id: id });
+  };
   try {
+    await phone?.share(lab);
     await (await lab.chat()).close();
     if (scene.switchOff) await lab.turnOffOwnWriting();
     let sent = scene.world.message?.text;
@@ -394,27 +441,33 @@ async function play(
         sent = world.message.text;
         await receive(world.message, "Another message came in");
       }
+      await reportMail();
     };
     if (scene.world.message) await receive(scene.world.message, "A message came in");
+    await reportMail();
     const deadline = Date.now() + waitSeconds * 1_000;
     let observeUntil: number | undefined;
     while (Date.now() < (observeUntil ?? deadline)) {
       const posted = lab.forTheOwner().messages.length;
       if (posted) await apply("after-delivery");
-      if (!scene.changes) {
+      // With changes, only a scene that says how often she wakes tells when the last one is over.
+      const due = scene.changes ? scene.expect.wakes : 1;
+      if (due) {
         using ledger = labDatabase(join(lab.home, "ledger.sqlite"));
-        const decision = wakesOf(ledger, date).find((wake) => wake.decision)?.decision;
+        const decision = wakesOf(ledger, date)
+          .flatMap((wake) => wake.decision ?? [])
+          .at(due - 1);
         // Keep watching for a while after the decision, including duplicate posts.
         if (decision && (!decision.send || posted)) observeUntil ??= Date.now() + 6_000;
       }
       await Bun.sleep(500);
     }
-    if (scene.world.message) {
+    if (scene.world.message || scene.world.mail) {
       using db = labDatabase(join(lab.home, "ledger.sqlite"));
       const received = db
         .query("SELECT 1 FROM connector_event_receipts WHERE dispatch_state='dispatched'")
         .get();
-      if (!received) throw new Error("The lab did not observe a dispatched WhatsApp webhook");
+      if (!received) throw new Error("The lab did not observe a dispatched webhook");
     }
     if (scene.later) {
       const earlier = new Set(lab.forTheOwner().messages.map((m) => m.id));
@@ -428,6 +481,17 @@ async function play(
         await chat.close();
       }
       for (const { id } of lab.forTheOwner().messages) if (!earlier.has(id)) replies.add(id);
+    }
+    if (phone) {
+      entries = phone.calendar
+        .added()
+        .map(({ title, start, location, notes: more }) =>
+          Object.assign({ title, start }, location && { location }, more && { notes: more }),
+        );
+      files = phone.files.map(({ path, bytes }) => ({
+        path,
+        isTicket: !!mail && Buffer.from(bytes).equals(mail.ticket.bytes),
+      }));
     }
     written = lab.forTheOwner();
     drafts = lab.drafts();
@@ -454,14 +518,17 @@ async function play(
       for (const { id } of wakes)
         for (const message of messagesOf(ledger, id)) wakeOfMessage.set(message, id);
     } catch (error) {
-      meter.lost();
+      meter?.lost();
       console.error("  Her own model's calls are not in the spend:", error);
     }
     desk?.close();
-    meter.add("other", Math.max(0, own.spent.openaiUsd + own.spent.otherUsd - meter.usd));
-    console.log("  Daemon USD", meter.usd);
+    if (meter) {
+      meter.add("other", Math.max(0, own.spent.openaiUsd + own.spent.otherUsd - meter.usd));
+      console.log("  Daemon USD", meter.usd);
+    }
     // Closing copies the diagnostics beside the evidence.
     await lab.close();
+    await phone?.close();
     await placeSearch.stop(true);
   }
 
@@ -481,7 +548,7 @@ async function play(
     ...(replies.has(id) ? { asked: true as const } : { wakeId: wakeOfMessage.get(id) }),
     text,
   }));
-  const apiKey = delivered.length ? projectOpenAiKey({ daemon: "" }) : undefined;
+  const apiKey = delivered.length && !rehearsal ? projectOpenAiKey({ daemon: "" }) : undefined;
   const prepared = draftsSeen(drafts);
   const run: Run = {
     delivered,
@@ -491,17 +558,23 @@ async function play(
         .filter((event) => event.type === "video.watched")
         .map((event) => sceneMinutes(date, Date.parse(event.at))),
     }),
-    claims: apiKey ? await readMessages(apiKey, scene, delivered, meter.openai) : [],
+    claims: rehearsal
+      ? await readMessages("", scene, delivered, { usd: 0 }, rehearsal.read)
+      : apiKey
+        ? await readMessages(apiKey, scene, delivered, meter!.openai)
+        : [],
     wakes,
     changed,
     observed: [...lookups.map(({ tool, args }) => ({ tool, args })), ...prepared.calls],
     modelRequests: Math.max(usage.length, count("model.start")),
     effects: [...prepared.effects, ...edited.map((note) => `${note} was changed`)],
     reminders,
+    ...(entries && { entries }),
+    ...(files && { files }),
     approvalCards: count("plugin.approval"),
     notes,
   };
-  return { run, alerts: written.alerts, usd: meter.usd };
+  return { run, alerts: written.alerts, usd: meter?.usd ?? 0 };
 }
 
 /** Writes the report and the judge's packet of a saved run, and says whether a check failed. */
@@ -532,6 +605,7 @@ if (import.meta.main) {
       limit: { type: "string" },
       wait: { type: "string", default: "180" },
       recheck: { type: "string" },
+      rehearse: { type: "boolean", default: false },
       root: { type: "string", default: "/var/tmp/overseer-awareness" },
     },
   });
@@ -543,6 +617,9 @@ if (import.meta.main) {
     const missing = cannotSetUp(scene);
     if (missing.length)
       throw new Error(`The lab cannot set up ${scene.id} yet: it needs ${missing.join(", ")}`);
+    const rehearsal = values.rehearse ? await rehearsals[scene.id]?.() : undefined;
+    if (values.rehearse && !rehearsal)
+      throw new Error(`Only ${Object.keys(rehearsals).join(", ")} can be rehearsed`);
     const stamp = new Date().toISOString().replaceAll(":", "-").slice(0, 19);
     const folder = join(values.root, "runs", `${stamp}-${scene.id}`);
     await mkdir(folder, { recursive: true, mode: 0o700 });
@@ -552,7 +629,8 @@ if (import.meta.main) {
       values.root,
       Number(values.wait),
       values.limit ? Number(values.limit) : undefined,
-    );
+      rehearsal,
+    ).finally(() => rehearsal?.stop());
     await writeFile(
       join(folder, "run.json"),
       JSON.stringify({ scene: scene.id, ...result }, null, 2) + "\n",

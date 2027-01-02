@@ -128,9 +128,10 @@ const LOOK_BEFORE_ADVICE = [
 
 /**
  * What belongs in the owner's calendar, on their phone or among their reminders goes there without
- * their asking, wherever she comes across it: in the chat, on a call or after an event.
+ * their asking, wherever she comes across it: in the chat, on a call or after an event. The scenes
+ * of unasked help give their judge the same words.
  */
-const PUT_IN_PLACE = [
+export const PUT_IN_PLACE = [
   "Her calendar, the files on her phone and her reminders are yours to keep right, without her",
   "asking. When you come across something of hers that belongs there and is settled, put it there",
   "yourself, so that she has it where she will look for it, with what she needs at that moment. Look",
