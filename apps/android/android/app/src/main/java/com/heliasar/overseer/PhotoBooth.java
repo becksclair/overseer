@@ -100,10 +100,6 @@ final class PhotoBooth implements LiveCameraSession.PhotoWatch {
 
     void run(String sessionId, int epoch, PhoneAction action, BooleanSupplier current, Consumer<JSObject> reply) {
         if (!current.getAsBoolean()) return;
-        if (PhotoRequest.STOP.equals(action.kind())) {
-            reply.accept(new JSObject().put("status", stop() ? "stopped" : "nothing_to_stop"));
-            return;
-        }
         PhotoRequest request = action.photo();
         if (request.off()) {
             camera.off();
@@ -250,7 +246,7 @@ final class PhotoBooth implements LiveCameraSession.PhotoWatch {
         session.shoot(ask.request.shots(), worker, sounds::shutter, (stills, failure) -> {
             // They may move now, before the pictures are saved.
             if (!stills.isEmpty()) SecureCredentialPlugin.reportCamera(session.sessionId(), "taken",
-                new JSObject().put("shots", stills.size()));
+                new JSObject().put("upload", ask.request.upload()).put("shots", stills.size()));
             JSObject result;
             try {
                 result = stills.isEmpty() ? PhotoBooth.failed("The camera took no picture: " + failure) : keep(ask, stills);
@@ -346,7 +342,7 @@ final class PhotoBooth implements LiveCameraSession.PhotoWatch {
     }
 
     /** Whether a picture was still to come. Once the shutter went, it is taken. */
-    private boolean stop() {
+    boolean stop() {
         if (active == null || active.shot) return false;
         end(active, new JSObject().put("status", "stopped"));
         return true;

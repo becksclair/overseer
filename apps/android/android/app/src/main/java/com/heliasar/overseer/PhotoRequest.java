@@ -20,7 +20,6 @@ record PhotoRequest(String upload, String facing, boolean off, Double zoom, bool
         Integer people, int settleSeconds, int waitSeconds, AndroidRequest.FileOnPhone file, NormalizedBox crop,
         Double straighten) {
     static final String USE = "use_camera", TAKE = "take_photo", STOP = "stop_photo", FINISH = "finish_photo";
-    static final Set<String> KINDS = Set.of(USE, TAKE, STOP, FINISH);
 
     static PhotoRequest parse(JSONObject action) throws JSONException {
         String camera = action.optString("camera", null);

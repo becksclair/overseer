@@ -79,8 +79,14 @@ public final class LiveCameraPlugin extends Plugin {
     };
     private PhotoBooth booth;
 
+    /** What the camera does while the app is in front. */
     static boolean handles(PhoneAction action) {
-        return PhotoRequest.KINDS.contains(action.kind()) && !PhotoRequest.FINISH.equals(action.kind());
+        return PhotoRequest.USE.equals(action.kind()) || PhotoRequest.TAKE.equals(action.kind());
+    }
+
+    /** Takes back a photo that is still to come, also one that waits for the permission. */
+    static boolean stopPhoto() {
+        return current != null && current.booth != null && current.booth.stop();
     }
 
     /** For an app in front. Runs on the main thread. */
@@ -125,11 +131,13 @@ public final class LiveCameraPlugin extends Plugin {
     static void stopFromSystem(String reason) {
         LiveCameraPlugin plugin = current;
         if (plugin == null) return;
-        if (Looper.myLooper() == Looper.getMainLooper()) {
+        Runnable stop = () -> {
+            // A request can wait for the permission before there is any camera to stop.
+            if (plugin.booth != null) plugin.booth.cameraStopped(reason);
             plugin.stopInternal(reason, true, null);
-        } else {
-            plugin.main.post(() -> plugin.stopInternal(reason, true, null));
-        }
+        };
+        if (Looper.myLooper() == Looper.getMainLooper()) stop.run();
+        else plugin.main.post(stop);
     }
 
     @PluginMethod public void availability(PluginCall call) {
