@@ -123,7 +123,13 @@ import { hindsightToolNames, type HindsightIntegration } from "./hindsight-captu
 import { eventsIn } from "./event-wakes.ts";
 import { ownerReads } from "./owner-reads.ts";
 import { followAddresses, toolsOnCall } from "./other-party-reads.ts";
-import { holdsPrivate, mayOpenUngiven, noteAddresses, sourcesRead } from "./private-reads.ts";
+import {
+  holdsPrivate,
+  mayOpenUngiven,
+  noteAddresses,
+  sourcesForAddresses,
+  sourcesRead,
+} from "./private-reads.ts";
 import { openMatters, readOpenMattersToolName } from "./open-matters.ts";
 import { places } from "./objective-lookups.ts";
 import type { NamedPlaceSearch } from "./phone-places.ts";
@@ -9583,8 +9589,11 @@ export function createControlService(options: ControlServiceOptions = {}) {
       /** Whether it had read something before it got these tools, as after a restart. */
       let hasReadBefore: boolean | undefined;
       const isTainted = () => turnTainted || hasReceipt;
+      const withGiven = (read: Sources) => joinSources([read, bindOptions?.givenSources?.() ?? []]);
       let readSources: Sources = [];
-      const drawnOn = () => joinSources([readSources, bindOptions?.givenSources?.() ?? []]);
+      const drawnOn = () => withGiven(readSources);
+      /** The same without the skills, for what decides which address she may open. */
+      let readForAddresses: Sources = [];
       /** Whether it was given what an app on their phone says of itself. No label tells of that. */
       let hasReadApp = false;
       const noteRead = (tool: string) => {
@@ -9612,11 +9621,6 @@ export function createControlService(options: ControlServiceOptions = {}) {
        */
       const mayQuoteOthers = () =>
         hasReadBefore === true || hasReadApp || !areOnly(drawnOn(), OWNERS_OWN);
-      /**
-       * Whether the request has read something private of the owner's, such as their mail, notes,
-       * calendar, files or memories. Its follow-ups keep these tools.
-       */
-      const hasReadPrivate = () => holdsPrivate(drawnOn());
       const webAddresses = webAddressesOf(sessionId, expected.threadGeneration);
       // An event can bring the words of a message along, so that she has no need to read it.
       const wake = ledger.taskDispatchForCommand(dispatchId)?.wake;
@@ -9646,7 +9650,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             return isGiven && (webAddresses.isOffered(url) || isTypedIn(words, url))
               ? undefined
               : LINK_IN_OWN_CHECK;
-          return isGiven || mayOpenUngiven(url, drawnOn(), webAddresses, words)
+          return isGiven || mayOpenUngiven(url, withGiven(readForAddresses), webAddresses, words)
             ? undefined
             : HER_ADDRESS;
         };
@@ -11232,11 +11236,12 @@ export function createControlService(options: ControlServiceOptions = {}) {
           const { untrustedSources = [] } = call;
           for (const source of untrustedSources) readFrom.add(source);
           hasReadBefore ??= untrustedSources.some((source) => !COMES_WITH_REQUEST.has(source));
-          if (hasReadPrivate()) webAddresses.wrote(args);
+          if (holdsPrivate(withGiven(readForAddresses))) webAddresses.wrote(args);
           const result = await use(name, args, call);
           if (isUntrustedToolResult(result)) {
             noteRead(name);
             readSources = joinSources([readSources, sourcesRead(result)]);
+            readForAddresses = joinSources([readForAddresses, sourcesForAddresses(result)]);
           }
           return result;
         };
@@ -11252,6 +11257,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
       const inScript = onThisLine({ tools: ownBinding.tools, invoke: noted(ownBinding.invoke) });
       const finalBinding = sessionTools.wrap(ownBinding, (name, args, call, kept) => {
         readSources = joinSources([readSources, kept]);
+        readForAddresses = joinSources([readForAddresses, kept]);
         return inScript.invoke(name, args, call);
       });
       const wrappedBinding =

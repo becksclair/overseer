@@ -37,11 +37,16 @@ const KEPT_HERE: ReadonlySet<string> = new Set(["reminders", "routines", "now_fo
 /** What an outside result adds to what has been read. */
 export function sourcesRead(result: { source: string }): Sources {
   if (KEPT_HERE.has(result.source)) return [{ kind: "session" }];
-  // How a task is done. What she learned it from is not in it, whatever that was.
-  if (result.source === PROCEDURE_SOURCE) return [];
   // A forecast has the labels of a public page, but nobody's words.
   return result.source === "weather" ? [] : outsideSources(result);
 }
+
+/**
+ * The same for what decides which address she may open. A skill says how a task is done, and what she
+ * learned it from is not in it, whatever that was.
+ */
+export const sourcesForAddresses = (result: { source: string }): Sources =>
+  result.source === PROCEDURE_SOURCE ? [] : sourcesRead(result);
 
 /** Whether something private of the owner's was read, such as their mail, notes or memories. */
 export const holdsPrivate = (read: Sources) => !areOnly(read, PUBLIC_KINDS);
