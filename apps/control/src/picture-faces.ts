@@ -1,4 +1,10 @@
-import { cosineSimilarity, warpFaceCrop112, type OwnerFaceBox } from "@overseer/camera-vision";
+import {
+  DEFAULT_OWNER_MATCH_THRESHOLD,
+  DEFAULT_OWNER_MATCH_MARGIN,
+  cosineSimilarity,
+  warpFaceCrop112,
+  type OwnerFaceBox,
+} from "@overseer/camera-vision";
 import { brighten, finderInput, FINDER_SIZE, readFaces } from "@overseer/camera-vision/face-finder";
 import * as ort from "onnxruntime-web/wasm";
 import wasm from "onnxruntime-web/ort-wasm-simd-threaded.wasm" with { type: "file" };
@@ -37,7 +43,9 @@ async function models(paths: string[]) {
   async function identify(bytes: Buffer) {
     const { faces, faint, pixels, width, height } = await find(bytes);
     const vectors = [];
-    for (const { transform, faceBox } of faces) {
+    for (const { transform, faceBox } of faces.toSorted(
+      (a, b) => a.faceBox.xMin - b.faceBox.xMin,
+    )) {
       if (!sface) {
         for (const path of paths)
           if (await Bun.file(path).exists()) {
@@ -76,13 +84,14 @@ export function compareFaces(before: Faces, after: Faces) {
     remaining.delete(nearest);
     return cosineSimilarity(face.vector, nearest.vector);
   });
-  const drift =
-    remaining.size > 0 || scores.some((score) => score === null || !(score >= LIKENESS));
-  const warning = drift
-    ? "A face may have changed, disappeared or been added. Compare with the original."
-    : before.faint || after.faint
-      ? "Some faint faces could not be checked."
-      : undefined;
+  const warning =
+    remaining.size > 0 || scores.includes(null)
+      ? "The face count changed. Compare with the original."
+      : scores.some((score) => score !== null && score < LIKENESS)
+        ? "A face looks different. Check the change against the requested edit."
+        : before.faint || after.faint
+          ? "Some faint faces could not be checked."
+          : undefined;
   return { scores, warning };
 }
 export async function checkFaces(before: Buffer, after: Buffer, paths: string[]) {
@@ -98,14 +107,34 @@ export async function checkFaces(before: Buffer, after: Buffer, paths: string[])
   }
 }
 
-export async function faceRegions(bytes: Buffer, paths: string[]) {
+// Use the same threshold and separation as the camera. Only the left-to-right
+// number leaves the comparison, never a face vector.
+export function ownerNumber(faces: Faces, owner: readonly number[]) {
+  const ranked = faces.vectors
+    .map(({ vector }, i) => ({ number: i + 1, score: cosineSimilarity(vector, owner) }))
+    .toSorted((a, b) => b.score - a.score);
+  const best = ranked[0];
+  return best &&
+    best.score >= DEFAULT_OWNER_MATCH_THRESHOLD &&
+    (!ranked[1] || best.score - ranked[1].score >= DEFAULT_OWNER_MATCH_MARGIN)
+    ? best.number
+    : null;
+}
+
+export async function locateOwner(bytes: Buffer, paths: string[], owner: readonly number[]) {
+  const { identify } = await (detector ??= models(paths));
+  const faces = await identify(bytes);
+  return { faces: faces.vectors.length, owner: ownerNumber(faces, owner) };
+}
+
+export async function faceRegions(bytes: Buffer, paths: string[]): Promise<FaceRegion[]> {
   const { find } = await (detector ??= models(paths));
   const { faces } = await find(bytes);
   const ordered = faces.map((f) => f.faceBox).toSorted((a, b) => a.xMin - b.xMin);
-  return ordered.map((face) => paddedFace(face, ordered));
+  return ordered.map((face) => Object.assign(paddedFace(face, ordered), { box: face }));
 }
 
-type FaceRegion = ReturnType<typeof paddedFace>;
+type FaceRegion = ReturnType<typeof paddedFace> & { box?: OwnerFaceBox };
 
 export function selectFaceRegions(ordered: FaceRegion[], which: "all" | number[]) {
   if (!ordered.length) throw new Error("No faces found for this edit. Try a rectangle or a mask.");

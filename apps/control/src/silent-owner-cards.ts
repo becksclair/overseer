@@ -187,8 +187,7 @@ export const SILENT_OWNER_RULES: ReadonlyMap<string, SilentOwnerRule> = new Map<
   ...requestTools.map(({ name }) => [name, "refused"] as const),
   [askOwnerTool.name, "free"],
 
-  // The owner is never asked about an address. After a private read, service.ts opens only one that
-  // somebody gave.
+  // The owner is never asked about an address.
   ["open_link", "free"],
   [PUBLIC_WEB_FETCH_TOOL_NAME, "free"],
   // The owner decided that a reminder is saved and changed without a card. It can be changed back.

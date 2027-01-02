@@ -35,10 +35,7 @@ import {
   type NamedPlaceSearch,
 } from "../apps/control/src/phone-places.ts";
 import { controlPrompts } from "../apps/control/src/prompts/index.ts";
-import {
-  createPublicWebVerifyBinding,
-  type WebAddresses,
-} from "../apps/control/src/public-web-verify.ts";
+import { createPublicWebVerifyBinding } from "../apps/control/src/public-web-verify.ts";
 import { ANTHROPIC_PROVIDER, BrainOperatorManager } from "../packages/brain-operator/src/index.ts";
 import { ASKED_IN_APP, type OperatorToolBinding } from "../packages/operator-contract/src/index.ts";
 import { kateOnCallPrompt } from "../packages/personas/src/index.ts";
@@ -121,7 +118,7 @@ export const placeSearch = (hasGoogle: boolean, isDown = false, atMs = ASKED_AT)
     : openStreetMap;
 
 /** The public web, which knows the places by their own pages alone. */
-export const publicWeb = (options: { addresses?: WebAddresses; maxLookupsPerCall?: number } = {}) =>
+export const publicWeb = (options: { maxLookupsPerCall?: number } = {}) =>
   createPublicWebVerifyBinding({
     ...options,
     ownerResearch: true,
