@@ -1,4 +1,5 @@
 import { basename, dirname } from "node:path";
+import { heicToJpeg, isHeic } from "../apps/control/src/heic.ts";
 import type { PhoneFiles } from "../apps/control/src/phone-files.ts";
 import type { Lab } from "./live-awareness-lab.ts";
 import type { Invented } from "./phone-files-fixture.ts";
@@ -80,6 +81,11 @@ export function pretendedPhone(
       mime = "image/jpeg";
     }
     const shown = page ? "page" : isPicture(named) && !whole ? "picture" : "whole";
+    // A phone draws what she looks at as a JPEG, whatever the file is.
+    if (shown === "picture" && isHeic(bytes)) {
+      bytes = Buffer.from(await heicToJpeg(bytes));
+      mime = "image/jpeg";
+    }
     const about = { file: describe(named), shown, mime, ...(page && { pages: 1 }) };
     return send(`/${id}`, "PUT", new Uint8Array(bytes), {
       "x-file-encoded": encodeURIComponent(JSON.stringify(about)),
