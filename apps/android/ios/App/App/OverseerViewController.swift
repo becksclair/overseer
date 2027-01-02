@@ -152,6 +152,7 @@ final class DevicePlugin: CAPPlugin, CAPBridgedPlugin {
     "getSettingsCapabilities", "getDefaultSettings", "patchDefaultSettings", "previewVoice",
     "dictationActive", "transcribeDictation",
     "getOwnWriting", "putOwnWriting", "getStandingInstructions", "changeStandingInstruction",
+    "getPictures", "putPictures",
     "getWorkerProfiles", "putWorkerProfiles",
     "getPhoneLineSettings", "putPhoneLineSettings", "getReminders",
     "ackReminderItem", "resumeReminder", "createOpenAiCall", "endOpenAiCall",
@@ -376,6 +377,8 @@ final class DevicePlugin: CAPPlugin, CAPBridgedPlugin {
   @objc func transcribeDictation(_ call: CAPPluginCall) { execute(call) }
   @objc func previewVoice(_ call: CAPPluginCall) { execute(call) }
   @objc func getWorkerProfiles(_ call: CAPPluginCall) { execute(call) }
+  @objc func getPictures(_ call: CAPPluginCall) { execute(call) }
+  @objc func putPictures(_ call: CAPPluginCall) { execute(call) }
   @objc func putWorkerProfiles(_ call: CAPPluginCall) { execute(call) }
   @objc func getOwnWriting(_ call: CAPPluginCall) { execute(call) }
   @objc func putOwnWriting(_ call: CAPPluginCall) { execute(call) }
