@@ -6,6 +6,7 @@ import type { HindsightMemory } from "./hindsight-memory.ts";
 export type Claim = {
   entry?: number;
   later?: number[];
+  linkedOnly?: true;
   text: string;
   context?: string;
   domain?: string;
@@ -41,6 +42,10 @@ const saidAt = ({ eventTime = "" }: Dated) => Date.parse(eventTime);
 /** Whether the owner said this after something else, which it can then correct. */
 export const saidLater = (later: Dated, than: Dated) =>
   later.sourceRole === "user" && saidAt(later) > saidAt(than);
+
+// Position and links belong to this page, not the identity of the claim.
+const claimKey = (claim: Claim) =>
+  JSON.stringify({ ...claim, entry: undefined, later: undefined, linkedOnly: undefined });
 
 type Snapshot = {
   results: Claim[];
@@ -170,7 +175,7 @@ export class RecallPages {
       const rest: Claim[] = [];
       const ranked = new Set<string>();
       for (const claim of snapshot.results) {
-        const key = JSON.stringify(claim);
+        const key = claimKey(claim);
         if (snapshot.repeated?.has(claim) || this.#seen.has(key) || ranked.has(key))
           rest.push(claim);
         else fresh.push(claim);
@@ -196,7 +201,7 @@ export class RecallPages {
         const size = bytes(claim) + (results.length ? 1 : 0);
         if (size <= remaining) {
           results.push(claim);
-          this.#seen.add(JSON.stringify({ ...claim, entry: undefined, later: undefined }));
+          this.#seen.add(claimKey(claim));
           remaining -= size;
           index++;
           continue;
@@ -207,7 +212,7 @@ export class RecallPages {
       results.push(piece.item);
       if (piece.item.more) offset = piece.next;
       else {
-        this.#seen.add(JSON.stringify({ ...claim, entry: undefined, later: undefined }));
+        this.#seen.add(claimKey(claim));
         index++;
         offset = 0;
       }

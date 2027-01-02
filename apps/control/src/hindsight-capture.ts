@@ -75,6 +75,9 @@ export type HindsightBackgroundItem = {
   /** Said on a call and written down by speech recognition. */
   heard?: true;
   /** As in `Claim`. */
+  entry?: number;
+  later?: number[];
+  linkedOnly?: true;
   rulesRemoved?: number;
   rulesChanged?: number;
   /** What it drew on outside. What it says of them is their claim. */
@@ -416,6 +419,11 @@ export class HindsightIntegration {
         ...(heard && { heard }),
         ...(rulesRemoved && { rulesRemoved }),
         ...(rulesChanged && { rulesChanged }),
+        ...(entry.entry && {
+          entry: entry.entry,
+          later: entry.later,
+          linkedOnly: entry.linkedOnly,
+        }),
         ...(sources.length && { sources }),
       });
     }

@@ -917,13 +917,25 @@ export function formatHindsightMemories(
   // A search always finds something, so being found says little and only the rank counts.
   type Close = HindsightBackgroundItem & { body: string; domainTag: string; fp: string };
   const close = new Map<string, Close>();
-  for (const item of items) {
+  const add = (item: HindsightBackgroundItem, linked = false) => {
     const body = clean(item.text, item.text.length);
     const fp = memoryFingerprint(body);
     const same = close.get(fp);
     // What the owner said again holds from the last time.
-    if (fp && (same ? saidLater(item, same) : close.size < maxItems))
+    if (fp && (same ? saidLater(item, same) : linked || close.size < maxItems))
       close.set(fp, { ...item, body, domainTag: domainTagOf(item.domain, isEs), fp });
+  };
+  // Only matches count towards the search limit. Follow their references
+  // once, in rank order, even when a correction ranked below the cutoff.
+  const entries = new Map<number, HindsightBackgroundItem>();
+  for (const item of items) {
+    if (item.entry) entries.set(item.entry, item);
+    if (!item.linkedOnly) add(item);
+  }
+  const references = [...close.values()].flatMap((hit) => hit.later ?? []);
+  for (const id of references) {
+    const turn = entries.get(id);
+    if (turn) add(turn, true);
   }
   const { exclude = new Map<string, number>() } = options;
   const left: Close[] = [];

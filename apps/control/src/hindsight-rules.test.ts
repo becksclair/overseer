@@ -6,6 +6,9 @@ import { expect, test } from "bun:test";
 import { FIREWORKS_PROVIDER } from "@overseer/brain-operator";
 import { FIREWORKS_GLM_MODEL } from "@overseer/operator-contract";
 import { until } from "@overseer/test-support";
+import { brainThreadId } from "./brain-transcript-store.ts";
+import { passage } from "./explorer-sweep.ts";
+import { Ledger } from "./ledger.ts";
 import { currentThread } from "./operator-lanes.ts";
 import { limitCall } from "./call-limits.ts";
 import { outcomes, useBrainDaemon } from "./brain-driver-daemon.ts";
@@ -356,6 +359,7 @@ for (const isOn of [true, false])
       const full = await all.invoke("memory_recall", { query: "pottery" });
       if (full.kind !== "recall") throw Error("missing recall");
       expect(JSON.stringify(full.value).split("moved it to Thursday").length).toBe(2);
+      const friday = service.items.find((item) => item.text.endsWith("confirmed Friday instead."))!;
       const onlyOld = service.items.find((item) =>
         item.text.endsWith("Your pottery class is on Monday."),
       )!;
@@ -375,7 +379,7 @@ for (const isOn of [true, false])
       expect(first.value.results.map((r) => r.text)).toEqual(["Your pottery class is on Monday."]);
       expect(first.value.results[0]!.context).toBeUndefined();
       expect(first.value.page?.continuation).toBeString();
-      service.items.shift();
+      service.items.splice(0, service.items.length, friday);
       const call = await hindsight.recallBackground("pottery");
       expect(call.find((r) => r.text === "The class is on Friday.")?.sources).toEqual([
         { kind: "web" },
@@ -388,6 +392,7 @@ for (const isOn of [true, false])
         sourceRole: "user",
         eventTime: expect.any(String),
       });
+      service.items.splice(0, service.items.length, onlyOld);
       const seen = await owner.say(
         "ask",
         "What day is pottery?",
@@ -401,8 +406,8 @@ for (const isOn of [true, false])
       const result = String(last?.content);
       expect(result).toContain("on Monday");
       expect(result).toContain("moved it to Thursday");
-      expect(result).toContain("Thursday it is");
-      expect(result).toContain("The class is on Friday.");
+      expect(result).toContain("confirmed Friday instead.");
+      expect(result).not.toContain("The class is on Friday.");
       expect(result).toContain("eventTime");
       expect(result).toContain("sourceRole");
       expect(result).not.toContain("What day is pottery?");
@@ -410,3 +415,71 @@ for (const isOn of [true, false])
       await stop();
     }
   });
+
+const countHits = (text: string) => text.split("Hit ").length - 1;
+
+test("a crowded page keeps ranked hits, including a correction ranked last on both kinds of call read", async () => {
+  const service = memoryService();
+  const ledger = new Ledger(":memory:");
+  ledger.operatorDriver = "brain";
+  ledger.startSessionConnection(MAC, "openai", "desktop");
+  const hindsight = configured(ledger, service);
+  const commit = (role: "user" | "assistant", text: string) =>
+    ledger.brainTranscripts.transcripts.commit(brainThreadId(MAC, 1), {
+      kind: "message",
+      payload: JSON.stringify({ message: { role, content: text } }),
+      capture: { role, text, sources: [] },
+    });
+  const correction = "No, pottery is on Thursday.";
+  for (let i = 0; i < 40; i++) {
+    commit("assistant", `Hit ${i} pottery on Monday. ` + "word ".repeat(80));
+    for (let n = 1; n <= 3; n++) {
+      commit("user", i === 0 && n === 3 ? correction : `Other question ${i}.${n}.`);
+      commit("assistant", "The detailed answer " + "weather ".repeat(80));
+    }
+  }
+  const stop = startLedgerCapture(ledger, hindsight, fail);
+  try {
+    await until(() => service.items.length === 280);
+    const hits = service.items.filter((item) => item.text.includes("Hit "));
+    const last = service.items.find((item) => item.text.endsWith(correction))!;
+    for (const lowRank of [false, true]) {
+      service.items.splice(
+        0,
+        service.items.length,
+        ...(lowRank ? [...hits.slice(0, 39), last] : hits),
+      );
+      const tools = hindsight.bind({
+        scope: { sessionId: MAC, threadGeneration: 1 },
+        trigger: "user",
+        claimRetain: () => false,
+        isCurrent: () => true,
+      });
+      const result = await tools.invoke("memory_recall", { query: "pottery" });
+      if (result.kind !== "recall") throw Error("missing recall");
+      const page = JSON.stringify(result.value);
+      const excerpt = passage("memory", page, "Hit 0 pottery", 16_000, "memory_recall");
+      const found = await hindsight.recallBackground("pottery");
+      const call = (maxItems: number) =>
+        formatHindsightMemories(found, {
+          maxItems,
+          ...(maxItems === 12 && { maxBytes: Infinity, wholeBytes: 2600 }),
+        })
+          .map((r) => r.text)
+          .join("\n");
+      const startup = call(12),
+        mid = call(8);
+      expect([countHits(mid), countHits(startup), countHits(page)]).toEqual([
+        8,
+        12,
+        lowRank ? 39 : 40,
+      ]);
+      expect(countHits(excerpt)).toBeGreaterThanOrEqual(25);
+      for (const text of [page, excerpt, mid, startup])
+        expect(text.split(correction)).toHaveLength(2);
+    }
+  } finally {
+    await stop();
+    ledger.close();
+  }
+});

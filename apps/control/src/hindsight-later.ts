@@ -4,21 +4,21 @@ import type { Claim } from "./hindsight-recall.ts";
  * already displayed turn by number, even when both were ranked hits. */
 export function withLater(claims: Claim[], following?: Map<Claim, Claim[]>) {
   if (!following?.size) return claims;
-  const numbers = new Map<Claim, number>();
-  const ordered: Claim[] = [];
-  const add = (claim: Claim) => {
-    if (!numbers.has(claim)) {
-      ordered.push(claim);
-      numbers.set(claim, ordered.length);
-    }
-  };
-  const ranked = new Set(claims);
-  for (const claim of claims) {
-    add(claim);
-    for (const turn of following.get(claim) ?? []) if (!ranked.has(turn)) add(turn);
-  }
+  // Keep the search order. Even a low-ranked result can double as
+  // supporting context for an earlier hit.
+  const ordered = [
+    ...new Set([...claims, ...claims.flatMap((claim) => following.get(claim) ?? [])]),
+  ];
+  const numbers = new Map(ordered.map((claim, i) => [claim, i + 1]));
   return ordered.map((claim, i) => {
-    const later = following.get(claim)?.flatMap((turn) => numbers.get(turn) ?? []);
-    return Object.assign({}, claim, { entry: i + 1 }, later?.length ? { later } : {});
+    const later =
+      i < claims.length ? following.get(claim)?.map((turn) => numbers.get(turn)!) : undefined;
+    return Object.assign(
+      {},
+      claim,
+      { entry: i + 1 },
+      later?.length ? { later } : {},
+      i >= claims.length ? { linkedOnly: true as const } : {},
+    );
   });
 }

@@ -82,6 +82,9 @@ export function includeExchange(
     for (let i = index + 1; i < entries.length; i++) {
       const row = entries[i]!;
       if (row.current || (row.role === "user" && ++exchanges > 3)) break;
+      // Finish the hit's own exchange. After that it is the owner's
+      // later words that may change it, not every intervening reply.
+      if (exchanges && row.role !== "user") continue;
       const turn = brainTranscripts.readPage(
         { voiceSessionId: sessionId, threadGeneration },
         row.sequence - 1,
