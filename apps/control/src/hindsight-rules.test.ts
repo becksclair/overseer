@@ -6,6 +6,10 @@ import { expect, test } from "bun:test";
 import { FIREWORKS_PROVIDER } from "@overseer/brain-operator";
 import { FIREWORKS_GLM_MODEL } from "@overseer/operator-contract";
 import { until } from "@overseer/test-support";
+import { brainThreadId } from "./brain-transcript-store.ts";
+import { passage } from "./explorer-sweep.ts";
+import { Ledger } from "./ledger.ts";
+import { currentThread } from "./operator-lanes.ts";
 import { limitCall } from "./call-limits.ts";
 import { outcomes, useBrainDaemon } from "./brain-driver-daemon.ts";
 import type { HindsightIntegration } from "./hindsight-capture.ts";
@@ -13,7 +17,7 @@ import type { CollectiveFetch } from "./hindsight-collective.ts";
 import { configureHindsight, startLedgerCapture } from "./hindsight-daemon.ts";
 import { formatHindsightMemories } from "./live-context-briefing.ts";
 import { FakePhoneLines, openCall } from "./phone-runtime-fixture.ts";
-import { startTypedWork, type Step } from "./typed-work-fixture.ts";
+import { CARDS, startTypedWork, type Step } from "./typed-work-fixture.ts";
 
 useBrainDaemon();
 
@@ -91,6 +95,26 @@ function memoryService() {
   return { items, transport };
 }
 
+function configured(
+  ledger: import("./ledger.ts").Ledger,
+  service: ReturnType<typeof memoryService>,
+) {
+  return configureHindsight(
+    ledger.database,
+    {
+      OVERSEER_HINDSIGHT_DEV_BASE_URL: "https://synthetic.invalid",
+      OVERSEER_HINDSIGHT_DEV_PEER_ID: PEER,
+      OVERSEER_HINDSIGHT_DEV_BANK_ID: "synthetic",
+      OVERSEER_HINDSIGHT_DEV_COMPANION_TOKEN: "synthetic-read",
+      OVERSEER_HINDSIGHT_DEV_CAPTURE_TOKEN: "synthetic-write",
+      OVERSEER_HINDSIGHT_DEV_CAPTURE: "1",
+    },
+    fail,
+    "development",
+    service.transport,
+  )!;
+}
+
 const TALE = "And then the tide came in. ".repeat(50).trim();
 
 /** How many memories each way of asking makes. */
@@ -110,20 +134,7 @@ async function asksForRule(way: keyof typeof SAVES) {
   const service = memoryService();
   let hindsight!: HindsightIntegration;
   const work = await startTypedWork((ledger) => {
-    hindsight = configureHindsight(
-      ledger.database,
-      {
-        OVERSEER_HINDSIGHT_DEV_BASE_URL: "https://synthetic.invalid",
-        OVERSEER_HINDSIGHT_DEV_PEER_ID: PEER,
-        OVERSEER_HINDSIGHT_DEV_BANK_ID: "synthetic",
-        OVERSEER_HINDSIGHT_DEV_COMPANION_TOKEN: "synthetic-read",
-        OVERSEER_HINDSIGHT_DEV_CAPTURE_TOKEN: "synthetic-write",
-        OVERSEER_HINDSIGHT_DEV_CAPTURE: "1",
-      },
-      fail,
-      "development",
-      service.transport,
-    )!;
+    hindsight = configured(ledger, service);
     return {
       openAiRealtime: new FakePhoneLines(),
       hindsight,
@@ -299,4 +310,176 @@ test("a summary has the marks of what it was made from, and every reader is told
   );
   expect(say("es-ES")).toContain("se cambió después, y la lista actual la recoge");
   await work.stop();
+});
+
+for (const isOn of [true, false])
+  test(`calendar correction travels with a single older hit in ${isOn ? "chat" : "work"}`, async () => {
+    const service = memoryService();
+    let hindsight!: HindsightIntegration;
+    const work = await startTypedWork(
+      (ledger) => ({ hindsight: (hindsight = configured(ledger, service)) }),
+      { isOn },
+    );
+    const owner = await work.owner(MAC, undefined, { ...CARDS, chatApprovalCards: 1 });
+    await owner.say(
+      "book",
+      "When is the pottery class?",
+      [],
+      [{ says: "Your pottery class is on Monday." }],
+    );
+    await owner.say(
+      "correct",
+      "The studio moved it to Thursday.",
+      [],
+      [{ says: "Thursday it is." }],
+    );
+    await owner.say("also", "What about the kiln?", [], [{ says: "It is ready." }]);
+    for (const [role, text] of [
+      ["user", "Now they have confirmed Friday instead."],
+      ["assistant", "The class is on Friday."],
+    ] as const) {
+      work.ledger.brainTranscripts.transcripts.commit(
+        currentThread(work.ledger.database, { sessionId: MAC, lane: isOn ? "chat" : "work" })!,
+        {
+          kind: "message",
+          payload: JSON.stringify({ message: { role, content: text } }),
+          capture: { role, text, sources: role === "assistant" ? [{ kind: "web" }] : [] },
+        },
+      );
+    }
+    const stop = startLedgerCapture(work.ledger, hindsight, fail);
+    try {
+      await until(() => service.items.length === 8);
+      const all = hindsight.bind({
+        scope: { sessionId: MAC, threadGeneration: 1 },
+        trigger: "user",
+        claimRetain: () => false,
+        isCurrent: () => true,
+      });
+      const full = await all.invoke("memory_recall", { query: "pottery" });
+      if (full.kind !== "recall") throw Error("missing recall");
+      expect(JSON.stringify(full.value).split("moved it to Thursday").length).toBe(2);
+      const friday = service.items.find((item) => item.text.endsWith("confirmed Friday instead."))!;
+      const onlyOld = service.items.find((item) =>
+        item.text.endsWith("Your pottery class is on Monday."),
+      )!;
+      const justAsked = service.items.find((item) =>
+        item.text.endsWith("The studio moved it to Thursday."),
+      )!;
+      const current = hindsight.bind({
+        scope: { sessionId: MAC, threadGeneration: 1 },
+        trigger: "user",
+        commandId: "correct",
+        claimRetain: () => false,
+        isCurrent: () => true,
+      });
+      service.items.splice(0, service.items.length, justAsked, onlyOld);
+      const first = await current.invoke("memory_recall", { query: "pottery" });
+      if (first.kind !== "recall") throw Error("missing recall");
+      expect(first.value.results.map((r) => r.text)).toEqual(["Your pottery class is on Monday."]);
+      expect(first.value.results[0]!.context).toBeUndefined();
+      expect(first.value.page?.continuation).toBeString();
+      service.items.splice(0, service.items.length, friday);
+      const call = await hindsight.recallBackground("pottery");
+      expect(call.find((r) => r.text === "The class is on Friday.")?.sources).toEqual([
+        { kind: "web" },
+      ]);
+      expect(call.filter((r) => r.sourceRole === "user").flatMap((r) => r.sources ?? [])).toEqual(
+        [],
+      );
+      expect(call[0]?.sources).toBeUndefined();
+      expect(call.find((r) => r.text.includes("confirmed Friday"))).toMatchObject({
+        sourceRole: "user",
+        eventTime: expect.any(String),
+      });
+      service.items.splice(0, service.items.length, onlyOld);
+      const seen = await owner.say(
+        "ask",
+        "What day is pottery?",
+        [],
+        [["memory_recall", { query: "pottery" }], { says: "Friday." }],
+      );
+      expect(seen.at(-1)?.isChat).toBe(isOn);
+      const last = JSON.parse(seen.at(-1)!.text).findLast(
+        (m: { role: string }) => m.role === "tool",
+      );
+      const result = String(last?.content);
+      expect(result).toContain("on Monday");
+      expect(result).toContain("moved it to Thursday");
+      expect(result).toContain("confirmed Friday instead.");
+      expect(result).not.toContain("The class is on Friday.");
+      expect(result).toContain("eventTime");
+      expect(result).toContain("sourceRole");
+      expect(result).not.toContain("What day is pottery?");
+    } finally {
+      await stop();
+    }
+  });
+
+const countHits = (text: string) => text.split("Hit ").length - 1;
+
+test("a crowded page keeps ranked hits, including a correction ranked last on both kinds of call read", async () => {
+  const service = memoryService();
+  const ledger = new Ledger(":memory:");
+  ledger.operatorDriver = "brain";
+  ledger.startSessionConnection(MAC, "openai", "desktop");
+  const hindsight = configured(ledger, service);
+  const commit = (role: "user" | "assistant", text: string) =>
+    ledger.brainTranscripts.transcripts.commit(brainThreadId(MAC, 1), {
+      kind: "message",
+      payload: JSON.stringify({ message: { role, content: text } }),
+      capture: { role, text, sources: [] },
+    });
+  const correction = "No, pottery is on Thursday.";
+  for (let i = 0; i < 40; i++) {
+    commit("assistant", `Hit ${i} pottery on Monday. ` + "word ".repeat(80));
+    for (let n = 1; n <= 3; n++) {
+      commit("user", i === 0 && n === 3 ? correction : `Other question ${i}.${n}.`);
+      commit("assistant", "The detailed answer " + "weather ".repeat(80));
+    }
+  }
+  const stop = startLedgerCapture(ledger, hindsight, fail);
+  try {
+    await until(() => service.items.length === 280);
+    const hits = service.items.filter((item) => item.text.includes("Hit "));
+    const last = service.items.find((item) => item.text.endsWith(correction))!;
+    for (const lowRank of [false, true]) {
+      service.items.splice(
+        0,
+        service.items.length,
+        ...(lowRank ? [...hits.slice(0, 39), last] : hits),
+      );
+      const tools = hindsight.bind({
+        scope: { sessionId: MAC, threadGeneration: 1 },
+        trigger: "user",
+        claimRetain: () => false,
+        isCurrent: () => true,
+      });
+      const result = await tools.invoke("memory_recall", { query: "pottery" });
+      if (result.kind !== "recall") throw Error("missing recall");
+      const page = JSON.stringify(result.value);
+      const excerpt = passage("memory", page, "Hit 0 pottery", 16_000, "memory_recall");
+      const found = await hindsight.recallBackground("pottery");
+      const call = (maxItems: number) =>
+        formatHindsightMemories(found, {
+          maxItems,
+          ...(maxItems === 12 && { maxBytes: Infinity, wholeBytes: 2600 }),
+        })
+          .map((r) => r.text)
+          .join("\n");
+      const startup = call(12),
+        mid = call(8);
+      expect([countHits(mid), countHits(startup), countHits(page)]).toEqual([
+        8,
+        12,
+        lowRank ? 39 : 40,
+      ]);
+      expect(countHits(excerpt)).toBeGreaterThanOrEqual(25);
+      for (const text of [page, excerpt, mid, startup])
+        expect(text.split(correction)).toHaveLength(2);
+    }
+  } finally {
+    await stop();
+    ledger.close();
+  }
 });
