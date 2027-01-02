@@ -42,7 +42,6 @@ import {
   notAsApproved,
   orderWaits,
   otherAccount,
-  ownerSilent,
   ownToolWaits,
   pluginWaits,
   type Reason,
@@ -2430,11 +2429,15 @@ export class PluginApprovals {
        * job is handed over, and says later what the request itself leaves in doubt.
        */
       ownerAsks?: (asked: JobAsked) => AskedCheck;
+      /** Whether the owner's words ask for this call, in a follow-up that brings no new ones. */
+      isInRequest?: (tool: string, args: unknown, signal: AbortSignal) => Promise<boolean>;
     } = {},
     /** The calls of this request that may have done something, or that the owner declined. */
     acted = this.#recordOf(scope, options.progress),
     /** What the owner asked for in the job of the worker that this is for. */
     asked?: AskedByOwner,
+    /** What that worker was told to do. A click says little without it. */
+    job?: string,
   ): PortableMcpCallAuthorization {
     const madeEarlier = (call: ToolOfServer) =>
       call.tool.annotations?.readOnlyHint === true
@@ -2533,6 +2536,19 @@ export class PluginApprovals {
         tool: shownLine(tool.name, "tool"),
         taskId: scope.taskId,
       });
+    type LimitedCall = ToolOfServer & { arguments: Record<string, unknown>; by?: string };
+    /** Why a call needs more than the plugin's own access here. */
+    const limitOf = (call: LimitedCall) => {
+      // It is compared with the card that they approved, also where full access would not ask.
+      if (repeatsHere() && call.tool.annotations?.readOnlyHint !== true) return "repeats";
+      const args = fingerprint({ args: call.arguments });
+      const same = madeEarlier(call).findLast(({ what }) => what.matches.includes(args));
+      if (same?.repeat === "unclear") return "unclear";
+      if (mayPayTwice(call)) return "may_pay_twice";
+      if (asked?.seesFirst || showsNext(call)) return "sees_first";
+      // They can have let this job go on already, although it could pay again.
+      if (acted.isOwnerSilent && !acceptedBy(call).length) return "silent";
+    };
     const authorize: PortableMcpCallAuthorization = async ({
       plugin,
       server,
@@ -2541,6 +2557,7 @@ export class PluginApprovals {
       attached = [],
       permissionTier,
       decision,
+      isCardForFollowUp,
       message,
       author,
       by,
@@ -2597,11 +2614,8 @@ export class PluginApprovals {
       const paysTwice = (): { says: Reason; accepts?: readonly Click[] } | undefined => {
         const unclear = message ? undefined : unclearBefore();
         if (!unclear?.length) return unclear && { says: mayPayAgain };
-        // Cards by the plugin's own access hold for each call, and so do those after the last reply.
-        const goesOn =
-          permissionTier === "full_access" &&
-          !acted.isOwnerSilent &&
-          !mayPayTwice(thisCall, unclear);
+        // Cards by the plugin's own access hold for each call.
+        const goesOn = permissionTier === "full_access" && !mayPayTwice(thisCall, unclear);
         const orders = unclear.map(({ order }) => ({
           items: shownLine(order.items, "something"),
           price: shownPurchase(order),
@@ -2987,6 +3001,22 @@ export class PluginApprovals {
           ? settle("over", undefined, undefined, AFTER_PURCHASE)
           : settle("approved");
       }
+      // In a silent follow-up too, the plugin's own access holds for what their words ask for.
+      if (
+        isCardForFollowUp &&
+        !stated &&
+        !action &&
+        limitOf(thisCall) === "silent" &&
+        (await options.isInRequest?.(
+          tool.name,
+          { plugin, ...(job && { job }), arguments: message ?? toolArgs },
+          signal,
+        ))
+      ) {
+        if (!valid() || limitOf(thisCall) !== "silent") return settle("over");
+        if (this.#waiting(session, asksFor, message)) return settle("busy");
+        return settle("approved", undefined, true);
+      }
 
       // A card for this one would not stop the other, and the owner would get both for one request.
       const free = firstFree();
@@ -3016,13 +3046,7 @@ export class PluginApprovals {
       if (requestChanged) doubt = DOUBTS.hasAdded;
       else if (stated && asked?.wantsToSee(stated)) doubt = DOUBTS.wantedToSee;
       else if (message && showsNext({ by, plugin, tool })) doubt = DOUBTS.approvedOne;
-      else if (
-        permissionTier !== "ask" &&
-        asked &&
-        (stated || action) &&
-        !same &&
-        !acted.isOwnerSilent
-      ) {
+      else if (permissionTier !== "ask" && asked && (stated || action) && !same) {
         let stillCurrent: (() => boolean) | undefined;
         doubt = stated ? stated.differs : action!.differs;
         if (action && tool.annotations?.destructiveHint === true) doubt ??= DOUBTS.pluginDestroys;
@@ -3207,16 +3231,10 @@ export class PluginApprovals {
                     tier: permissionTier,
                     destructive,
                     reachesOut: tool.annotations?.openWorldHint === true,
-                    usedBefore:
-                      !same &&
-                      madeEarlier({ plugin, server, tool }).some(
-                        ({ what }) => what.state !== "declined",
-                      ),
                     doubt,
                   }),
         );
         if (same) reasons.push(same.what.state === "declined" ? declinedBefore : doneBefore);
-        if (acted.isOwnerSilent) reasons.push(ownerSilent);
         if (doubt) reasons.push(askedBut(doubt));
       }
       if (settlesRecipient && stated?.unproven)
@@ -3491,19 +3509,21 @@ export class PluginApprovals {
       takesAsked: options.ownerAsks !== undefined,
       askedByOwner: () => asked,
       showsNext,
-      forThisRun: (stated: JobAsked = {}) => {
+      forThisRun: (stated: JobAsked = {}, toldTo?: string) => {
         const ofRun = acted.forThisRun();
         const check = options.ownerAsks?.(stated);
         // That they want to see it first holds as well where nothing can go without a card for its words.
         const doubt =
           check?.doubt ?? (stated.see_first ? async () => DOUBTS.nobodyCompared : undefined);
         const own = doubt && new AskedByOwner(stated, doubt, this.ledger.plugins.knownRecipients);
-        return Object.assign(this.bind(scope, current, screen, refresh, options, ofRun, own), {
-          jobBegan(plugins: readonly string[]) {
-            // Nothing that this run sends goes without a card, whatever the check says.
-            if (!ofRun.isOwnerSilent) check?.begin?.(plugins);
+        return Object.assign(
+          this.bind(scope, current, screen, refresh, options, ofRun, own, toldTo),
+          {
+            jobBegan(plugins: readonly string[]) {
+              check?.begin?.(plugins);
+            },
           },
-        });
+        );
       },
       handOver: ({
         approvalId,
@@ -3594,18 +3614,11 @@ export class PluginApprovals {
         const joins = () => void (target.isLookedAfter = "this");
         return Object.assign(look, { mayOpen, begin, joins, taskId: scope.taskId });
       },
-      followUpLimit(call: ToolOfServer & { arguments: Record<string, unknown>; by?: string }) {
-        // It is compared with the card that they approved, also where full access would not ask.
-        if (repeatsHere() && call.tool.annotations?.readOnlyHint !== true) return "ask" as const;
-        const calls = madeEarlier(call);
-        const args = fingerprint({ args: call.arguments });
-        const same = calls.findLast(({ what }) => what.matches.includes(args));
-        if (same?.repeat === "unclear") return "ask" as const;
-        if (acted.isOwnerSilent || mayPayTwice(call)) return "harmless" as const;
-        if (asked?.seesFirst || showsNext(call)) return "low_risk" as const;
-        // They let this job go on, although they knew that it could pay again.
-        if (acceptedBy(call).length) return;
-        if (calls.some(({ what }) => what.state !== "declined")) return "low_risk" as const;
+      followUpLimit(call: LimitedCall) {
+        const limit = limitOf(call);
+        if (limit === "repeats" || limit === "unclear") return "ask" as const;
+        if (limit === "may_pay_twice" || limit === "silent") return "harmless" as const;
+        return limit && ("low_risk" as const);
       },
     });
   }

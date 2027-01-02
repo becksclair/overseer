@@ -579,13 +579,14 @@ export type PortableMcpCallAuthorization = ((invocation: {
   signal?: AbortSignal;
 }) => Promise<boolean> | boolean) & {
   /**
-   * For a follow-up in which Overseer asks for the rest of a request. `harmless`: the owner has
-   * said nothing since the last reply, so only a tool that says it is harmless goes without a card,
-   * whatever their settings. `low_risk`: an earlier run acted with this tool, so full access does
-   * not cover what would need approval without it. `ask`: an earlier run made exactly this call, and
-   * the owner has said something since, so only they know whether they want it again. `harmless` also
-   * holds where a call could pay once more for a purchase that the owner approved, until they let
-   * that helper go on with that plugin. `by` is the helper that makes the call, if one does.
+   * Why a call needs more than its plugin's own access. `ask`: an earlier run made exactly this call
+   * and nobody knows whether it went through, or the owner has said something since, so only they
+   * know whether they want it again. `harmless`: only a tool that says it is harmless goes without a
+   * card, whatever their settings. That holds where a call could pay once more for a purchase that the
+   * owner approved, until they let that helper go on with that plugin. It also holds in a follow-up
+   * while they have said nothing since the last reply, for what their request does not ask for.
+   * `low_risk`: they want to see it first, so full access does not cover what would need approval
+   * without it. `by` is the helper that makes the call, if one does.
    */
   followUpLimit?:
     | ((call: {
@@ -606,9 +607,9 @@ export type PortableMcpCallAuthorization = ((invocation: {
     | undefined;
   /**
    * The same for a worker that starts now. It works for this run also once Overseer asks for the
-   * rest of the request, so that alone never makes a call of it a repeat.
+   * rest of the request, so that alone never makes a call of it a repeat. `job` is what it was told.
    */
-  forThisRun?: ((asked?: JobAsked) => PortableMcpCallAuthorization) | undefined;
+  forThisRun?: ((asked?: JobAsked, job?: string) => PortableMcpCallAuthorization) | undefined;
   /** Tells that a worker has taken the job that this is for, and which plugins it may use. */
   jobBegan?: ((plugins: readonly string[]) => void) | undefined;
   /** Whether what the owner asked for themselves can go without a card, if a worker is told so. */

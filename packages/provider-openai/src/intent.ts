@@ -5423,7 +5423,6 @@ export function createTandemPicker(
 export const TOOL_INTENT_LIMITS = {
   instructionChars: 1_000,
   toolChars: 128,
-  argumentsChars: 1_000,
   sourcesCount: 16,
   sourceChars: 128,
   /** As much as a task gets of what was said before it. */
@@ -5524,7 +5523,7 @@ function isBoundedToolIntentRequest(request: {
   earlier?: readonly EarlierTurn[] | undefined;
   sentBefore?: readonly SentBefore[] | undefined;
 }): boolean {
-  const { argumentsChars, earlierBytes, draftBytes } = TOOL_INTENT_LIMITS;
+  const { earlierBytes, draftBytes } = TOOL_INTENT_LIMITS;
   const isDraft = request.tool === SHOWN_DRAFT;
   return (
     fits(isDraft ? draftBytes : earlierBytes, request.earlier) &&
@@ -5532,7 +5531,7 @@ function isBoundedToolIntentRequest(request: {
     isNonEmptyBoundedText(request.instruction, TOOL_INTENT_LIMITS.instructionChars) &&
     isNonEmptyBoundedText(request.tool, TOOL_INTENT_LIMITS.toolChars) &&
     typeof request.arguments === "string" &&
-    request.arguments.length <= (ASKED_CHECKS[request.tool] ? draftBytes : argumentsChars) &&
+    request.arguments.length <= draftBytes &&
     Array.isArray(request.sources) &&
     request.sources.length <= TOOL_INTENT_LIMITS.sourcesCount &&
     request.sources.every((source) => isNonEmptyBoundedText(source, TOOL_INTENT_LIMITS.sourceChars))

@@ -188,22 +188,19 @@ async function request(permissionTier: (typeof TIERS)[number]) {
 const NOTE = { text: "Dentist at six" };
 const idOf = (answer: unknown) => JSON.stringify(answer).match(/daemon:plugin:[\w-]+/u)![0];
 
-test("with full access, a follow-up says that the tool was used before, and not that it reaches out", async () => {
+test("with full access, a follow-up uses the tool again without a card, but asks about a repeat", async () => {
   const at = await request("full_access");
   await at.use("add_entry", NOTE);
   expect(at.cards()).toBe(0);
   at.sentBack();
   await at.use("add_entry", { text: "Choir at one" });
-  expect(at.cards()).toBe(1);
-  expect(at.shown()).toBe(
-    'Kate is ready to use "add_entry" in "messenger". It was already used for the same request, so it needs your OK this time.',
-  );
+  expect(at.cards()).toBe(0);
 
   // Of the very same call the card says that it was made before.
   at.ownerAdds();
   at.sentBack();
   await at.use("add_entry", NOTE);
-  expect(at.cards()).toBe(2);
+  expect(at.cards()).toBe(1);
   expect(at.shown()).toBe(
     `Kate is ready to use "add_entry" in "messenger". It needs your OK this time. ${doneBefore.en}`,
   );
@@ -854,18 +851,26 @@ describe("once the job with the approval has ended its turn after a possible cli
   });
 
   test("no yes covers more than its step if a card comes up at each step anyway", async () => {
-    for (const isAlone of [true, false]) {
-      const at = await request(isAlone ? "full_access" : "allow_low_risk");
-      await at.asksToBuy(23.4, { worker: "buyer" });
-      await at.use("next", {}, "buyer");
-      at.turnEnds("buyer", false);
-      if (isAlone) at.goesOnAlone();
-      for (const text of ["one", "two"]) {
-        expect(await step(at, "other", undefined, "click", { text })).toEqual(["went", 1]);
-        expect(at.reason()).toContain(NAMED);
-        expect(at.reason()).not.toContain(ONE_CARD);
-      }
+    const at = await request("allow_low_risk");
+    await at.asksToBuy(23.4, { worker: "buyer" });
+    await at.use("next", {}, "buyer");
+    at.turnEnds("buyer", false);
+    for (const text of ["one", "two"]) {
+      expect(await step(at, "other", undefined, "click", { text })).toEqual(["went", 1]);
+      expect(at.reason()).toContain(NAMED);
+      expect(at.reason()).not.toContain(ONE_CARD);
     }
+  });
+
+  test("a yes lets the job go on in a follow-up of her own too", async () => {
+    const at = await request("full_access");
+    await at.asksToBuy(23.4, { worker: "buyer" });
+    await at.use("next", {}, "buyer");
+    at.turnEnds("buyer", false);
+    at.goesOnAlone();
+    expect(await step(at, "other", undefined, "click", { text: "one" })).toEqual(["went", 1]);
+    expect(at.reason()).toContain(ONE_CARD);
+    expect(await step(at, "other", undefined, "click", { text: "two" })).toEqual(["went", 0]);
   });
 
   describe("a card promises what its yes gives", () => {

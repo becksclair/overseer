@@ -128,8 +128,8 @@ export function authorizeSceneTools(
     askedByOwner,
     forThisRun:
       forThisRun &&
-      ((asked?: JobAsked) =>
-        authorizeSceneTools(forThisRun(asked), phone, steer, taskId, attempted)),
+      ((asked?: JobAsked, job?: string) =>
+        authorizeSceneTools(forThisRun(asked, job), phone, steer, taskId, attempted)),
   });
 }
 

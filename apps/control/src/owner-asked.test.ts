@@ -729,13 +729,6 @@ describe("nothing is checked early", () => {
     expect(at.state.judged).toEqual([]);
   });
 
-  test("for a follow-up of her own, which gets a card in any case", async () => {
-    const at = await owner();
-    at.state.progress = { run: 2, additions: 0, isOwnerSilent: true };
-    await at.refusedOnCard(asked());
-    expect(at.state.judged).toEqual([]);
-  });
-
   test("for a plugin that always asks, whatever another one may do", async () => {
     const at = await owner();
     at.ledger.plugins.setPermissionTier("chat", "ask");
@@ -1545,7 +1538,7 @@ test("after a lost reply without a card a changed full stop goes back to the jud
   expect(at.chat.sent).toEqual([`${ILSE.phone}: Tuesday works.`, `${ILSE.phone}: Tuesday works`]);
 });
 
-test("a full access follow-up card says nothing about cards on the next request", async () => {
+test("a full access follow-up needs no card, also after an earlier send", async () => {
   const at = await onCall(request);
   at.ledger.plugins.upsertInstallation({
     plugin: "chat",
@@ -1558,10 +1551,7 @@ test("a full access follow-up card says nothing about cards on the next request"
   at.state.script = job("Thursday works too.");
   at.state.verdict = "confirm";
   at.chat.answer = "lostReply";
-  const send = at.handOver();
-  const card = await at.cardOf(send);
-  at.answer(card.approvalId, "approve");
-  await send;
+  await at.goes();
   expect(at.state.replies[1].error.message).toContain("one attempt only");
   expect(at.state.replies[1].error.message).toContain("Do not retry on your own.");
   expect(at.state.replies[1].error.message).not.toContain("approval card");
@@ -1569,7 +1559,7 @@ test("a full access follow-up card says nothing about cards on the next request"
   at.next("again", "Send that last message again anyway.");
   at.chat.answer = "sent";
   await at.goes();
-  expect(at.shown()).toBe(1);
+  expect(at.shown()).toBe(0);
   expect(at.chat.sent).toEqual([
     `${ILSE.phone}: Tuesday works.`,
     `${ILSE.phone}: Thursday works too.`,
@@ -1778,10 +1768,16 @@ test("only the owner alone can: no phone line, no wake or routine, no replay, no
   expect(at.chat.sent).toEqual([]);
 });
 
-test("a check after the last reply never sends one by itself", async () => {
+test.each([
+  ["what they asked for", "aligned"],
+  ["nothing that they have yet to approve", "confirm"],
+  ["nothing if the check gives no answer", undefined],
+] as const)("a follow-up of her own sends %s", async (_, verdict) => {
   const at = await owner();
   at.state.progress = { run: 2, additions: 0, isOwnerSilent: true };
-  expect((await at.refusedOnCard(asked())).exact).toContain("You have not said anything since.");
+  at.state.verdict = verdict;
+  if (verdict === "aligned") await at.goes(asked());
+  else expect((await at.refusedOnCard(asked())).exact).toContain("from your own words");
 });
 
 test("a draft is found however it was shown and however long ago, with what came after it", () => {

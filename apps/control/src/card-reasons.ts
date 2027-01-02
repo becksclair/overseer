@@ -99,7 +99,6 @@ export function pluginWaits({
   tier,
   destructive,
   reachesOut,
-  usedBefore,
   doubt,
 }: {
   plugin: string;
@@ -108,8 +107,6 @@ export function pluginWaits({
   destructive: boolean;
   /** The plugin says that it acts on the world outside. */
   reachesOut: boolean;
-  /** An earlier run of the same request used it, for something else than this. */
-  usedBefore: boolean;
   doubt: Reason | undefined;
 }): Reason {
   const what = reason(
@@ -118,7 +115,7 @@ export function pluginWaits({
     `Todo está listo para usar "${tool}" en "${plugin}".`,
     `È tutto pronto per usare «${tool}» in «${plugin}».`,
   );
-  const why = whyPluginAsks({ plugin, tier, destructive, reachesOut, usedBefore, doubt });
+  const why = whyPluginAsks({ plugin, tier, destructive, reachesOut, doubt });
   if (!why) return what;
   return {
     exact: what.exact,
@@ -133,7 +130,6 @@ function whyPluginAsks({
   tier,
   destructive,
   reachesOut,
-  usedBefore,
   doubt,
 }: Omit<Parameters<typeof pluginWaits>[0], "tool">): Words | undefined {
   if (destructive) {
@@ -152,16 +148,8 @@ function whyPluginAsks({
       "es-ES": `Elegiste que se te pregunte antes de cada cambio en "${plugin}".`,
       "it-IT": `Hai scelto di dare il permesso prima di ogni modifica in «${plugin}».`,
     };
-  if (tier === "full_access") {
-    // The owner lets it do everything, so that it reaches out is no reason to ask.
-    if (usedBefore)
-      return {
-        en: "It was already used for the same request, so it needs your OK this time.",
-        "es-ES": "Ya se usó en la misma solicitud, así que esta vez necesita tu permiso.",
-        "it-IT":
-          "È già stato usato per la stessa richiesta, quindi stavolta serve il tuo permesso.",
-      };
-  } else if (reachesOut)
+  // The owner lets one with full access do everything, so that it reaches out is no reason to ask.
+  if (tier !== "full_access" && reachesOut)
     return {
       en: `What it does may reach beyond "${plugin}", so it needs your OK.`,
       "es-ES": `Lo que hace puede llegar más allá de "${plugin}", así que necesita tu permiso.`,
@@ -205,13 +193,6 @@ export const boughtBefore = (orders: readonly Words[]) => {
     `Hai già approvato ${it} per la stessa richiesta. Se l’acquisto è andato a buon fine, questo è un altro ordine.`,
   );
 };
-
-export const ownerSilent = reason(
-  "This comes from a check after the last reply. You have not said anything since.",
-  "This came up in a check after the last reply, and you have not said anything since.",
-  "Esto surgió en una comprobación después de la última respuesta, y no has dicho nada desde entonces.",
-  "È emerso da un controllo dopo l’ultima risposta. Da allora non hai detto altro.",
-);
 
 export const remembersRecipient = (name: string) =>
   reason(

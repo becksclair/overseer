@@ -20,7 +20,6 @@ import {
   orderWaits,
   otherDetail,
   otherServer,
-  ownerSilent,
   ownToolWaits,
   pluginWaits,
   reachedElsewhere,
@@ -82,7 +81,6 @@ const plugin = {
   tier: "ask",
   destructive: false,
   reachesOut: false,
-  usedBefore: false,
   doubt: undefined,
 } as const;
 
@@ -108,10 +106,6 @@ const REASONS: [Reason, string][] = [
     'Plugin "calendar" wants to run "add_event" (permission tier: full_access).',
   ],
   [
-    pluginWaits({ ...plugin, tier: "full_access", usedBefore: true }),
-    'Plugin "calendar" wants to run "add_event" (permission tier: full_access).',
-  ],
-  [
     pluginWaits({ ...plugin, destructive: true }),
     'Plugin "calendar" wants to run destructive action "add_event" (permission tier: ask).',
   ],
@@ -122,7 +116,6 @@ const REASONS: [Reason, string][] = [
     boughtBefore([NOTEBOOKS.price, PENS.price]),
     "You already approved EUR 23.40 at Paper & Twine and EUR 4.00 at Pens & Co in the same request. If that went through, this is another order.",
   ],
-  [ownerSilent, "This comes from a check after the last reply. You have not said anything since."],
   [remembersRecipient("Mum"), 'Sending saves this address for "Mum".'],
   [statedRepeat(true, true), "This message has already been sent to this person."],
   [statedRepeat(true, false), "This message may already have been sent to this person."],
@@ -257,12 +250,9 @@ test("a plugin's call says why it asks, and says a danger once", () => {
   expect(saysOf({ tier: "allow_low_risk", reachesOut: true })).toContain("may reach beyond");
   // A follow-up of Overseer's own is limited further, whatever the call can do.
   expect(saysOf({ tier: "allow_low_risk" })).toBe(`${ready} It needs your OK this time.`);
-  // With full access that it reaches out is no reason, but an earlier use in a follow-up is.
+  // With full access that it reaches out is no reason.
   const full = { tier: "full_access", reachesOut: true } as const;
   expect(saysOf(full)).toBe(`${ready} It needs your OK this time.`);
-  expect(saysOf({ ...full, usedBefore: true })).toBe(
-    `${ready} It was already used for the same request, so it needs your OK this time.`,
-  );
   expect(saysOf({ destructive: true })).toContain("may change or delete something for good");
   expect(saysOf({ destructive: true, doubt: DOUBTS.hasAdded })).toContain("for good");
   for (const doubt of [RISKS.destroys, DOUBTS.pluginDestroys])

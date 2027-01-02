@@ -250,7 +250,7 @@ describe("createToolIntentJudge", () => {
       baseRequest({ tool: "" }),
       baseRequest({ tool: "   " }),
       baseRequest({ tool: "t".repeat(TOOL_INTENT_LIMITS.toolChars + 1) }),
-      baseRequest({ arguments: "x".repeat(TOOL_INTENT_LIMITS.argumentsChars + 1) }),
+      baseRequest({ arguments: "x".repeat(TOOL_INTENT_LIMITS.draftBytes + 1) }),
       baseRequest({
         sources: Array.from({ length: TOOL_INTENT_LIMITS.sourcesCount + 1 }, (_, i) => `s${i}`),
       }),
@@ -268,7 +268,7 @@ describe("createToolIntentJudge", () => {
     const exactBoundary = baseRequest({
       instruction: "a".repeat(TOOL_INTENT_LIMITS.instructionChars),
       tool: "t".repeat(TOOL_INTENT_LIMITS.toolChars),
-      arguments: "x".repeat(TOOL_INTENT_LIMITS.argumentsChars),
+      arguments: "x".repeat(TOOL_INTENT_LIMITS.draftBytes),
       sources: Array.from({ length: TOOL_INTENT_LIMITS.sourcesCount }, () =>
         "s".repeat(TOOL_INTENT_LIMITS.sourceChars),
       ),

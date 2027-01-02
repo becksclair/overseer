@@ -1,7 +1,7 @@
 /**
- * A follow-up that Overseer starts after a reply has no new word from the owner. What she asked them
- * in that reply is still open, so nothing goes out, is destroyed or changes what holds later
- * without a card.
+ * A follow-up that Overseer starts after a reply has no new word from the owner. It can finish what
+ * they asked for. What she asked them in that reply is still open, so what their words do not ask for
+ * is not destroyed, and does not change what holds later, without a card.
  *
  * Every tool of Overseer's own has a rule here. One without a rule asks on a card, and
  * binding it reports an error, which fails the tests that bind it.
@@ -159,7 +159,8 @@ export const brokenOff = (tool: string, error: unknown): unknown =>
 /**
  * `free`: it only reads, saves something new, shows something on the owner's own screen, or the
  * owner decided so. `card`: it asks on a card, and `destroys` also says there that something is
- * lost. `own_card`: it asks by itself. `refused`: only the owner's own words can call for it.
+ * lost. `own_card`: it asks by itself. `refused`: only the owner's own words can call for it. What
+ * their request asked for already is free in any case.
  */
 export type SilentOwnerRule = "free" | "card" | "destroys" | "own_card" | "refused";
 
@@ -176,7 +177,7 @@ export const SILENT_OWNER_RULES: ReadonlyMap<string, SilentOwnerRule> = new Map<
 
   [PURCHASE_CARD_TOOL, "own_card"],
   ["draft_message", "own_card"],
-  [placeOutboundPhoneErrandToolName, "own_card"],
+  [placeOutboundPhoneErrandToolName, "free"],
   [decidePhoneErrandToolName, "refused"],
   [phonesForCallsToolName, "free"],
 

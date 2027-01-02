@@ -833,8 +833,11 @@ function summarizeAgent(record: BrainSubagentRecord, result?: WorkerResult) {
 }
 
 /** What a worker may do is settled by the run that starts or prompts it. */
-const forWorker = (authorize: PortableMcpCallAuthorization | undefined, asked?: JobAsked) =>
-  authorize?.forThisRun?.(asked) ?? authorize;
+const forWorker = (
+  authorize: PortableMcpCallAuthorization | undefined,
+  asked: JobAsked | undefined,
+  job: string,
+) => authorize?.forThisRun?.(asked, job) ?? authorize;
 
 /** It goes with each job that only reads. The worker can be given another one later. */
 const JOB_ONLY_READS =
@@ -945,7 +948,7 @@ function asWorkerInput<T extends { message: string; owner_asked?: OwnerAsked | u
   const rule = asked && askedRule(asked);
   return {
     input: { ...input, message: rule ? `${input.message}\n\n${rule}` : input.message },
-    authorize: forWorker(authorize, asked),
+    authorize: forWorker(authorize, asked, input.message),
     seesFirst: !!asked?.see_first,
   };
 }

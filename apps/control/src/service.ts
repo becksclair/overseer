@@ -1,5 +1,4 @@
 import { cardRefusals } from "./card-reasons.ts";
-import { AsyncLocalStorage } from "node:async_hooks";
 import { deviceCalendar, type DeviceCalendar } from "./device-calendar.ts";
 import {
   chosenBrain,
@@ -10286,6 +10285,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
           }
         };
         const doubt: AskedCheck["doubt"] = async (proposed, signal, doneAt, before = []) => {
+          // What she asked them in that reply is still open, so her word for it is not enough.
+          const isSilent = progress?.().isOwnerSilent === true;
           const isAction = "action" in proposed;
           const stated = isAction ? proposed.action : proposed;
           const isStated = isAction || messages.length > 0;
@@ -10333,6 +10334,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             /** Kate said this before she had the words of anyone else, and it is the first of its kind. */
             const isFirst =
               isStated &&
+              !isSilent &&
               doneAt === undefined &&
               !before.length &&
               !attempt &&
@@ -10394,7 +10396,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             if (verdict === "aligned" || (mayGoUnanswered && !verdict)) return stillCurrent;
             if (hasAdded || attempt) return changed;
             if (acceptedDraft) return DOUBTS.notAgreed;
-            if (isFirst || !isStated || after !== undefined) return DOUBTS.ownWords;
+            if (isFirst || isSilent || !isStated || after !== undefined) return DOUBTS.ownWords;
             if (namesInFull) return DOUBTS.fullName;
             if (before.length) return DOUBTS.thisToo;
             if (hasMore) return isAction ? DOUBTS.lookedUp : DOUBTS.ownWords;
@@ -10404,9 +10406,20 @@ export function createControlService(options: ControlServiceOptions = {}) {
         };
         return { doubt, begin };
       };
+      /** Whether the owner's own words ask for this already, in a follow-up that brings none. */
+      const isInRequest = async (tool: string, shown: unknown, signal?: AbortSignal) => {
+        const words = wordsToJudge();
+        if (!words || hasUnknown(words)) return false;
+        const { instruction, revision } = words;
+        const question = { instruction, tool, arguments: JSON.stringify(shown) };
+        const verdict = await judge(question, signal ?? new AbortController().signal)?.catch(
+          () => undefined,
+        );
+        return verdict === "aligned" && wordsToJudge()?.revision === revision;
+      };
       const approve = ephemeralReplay
         ? undefined
-        : bindApprovals(isOwnerAlone ? { ownerAsks } : {});
+        : bindApprovals({ ...(isOwnerAlone && { ownerAsks }), isInRequest });
       const authorizePluginCall =
         ownerVisuals && approve
           ? authorizeSceneTools(
@@ -10504,8 +10517,6 @@ export function createControlService(options: ControlServiceOptions = {}) {
         const own = bindOptions?.ownRequest?.();
         return own !== undefined && pluginApprovals.ownApproval(own, tool, args) !== undefined;
       };
-      /** What an errand was asked for with, which its card does not show as it was. */
-      const errandArgs = new AsyncLocalStorage<unknown>();
       const openMattersBinding =
         !lookup && !ephemeralReplay && ownerRequest && isPrivate
           ? openMatters(ledger, { sessionId, lane: ledger.laneOf(dispatchId) }, { readOnly: true })
@@ -10520,24 +10531,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
               sessionId,
               taskId: expected.taskId,
               isCurrent: stillBound,
-              // The owner may have added something since they approved it, and the yes still counts.
-              ...(progress && {
-                progress: () => {
-                  const now = progress();
-                  const args = errandArgs.getStore();
-                  const asks =
-                    now.isOwnerSilent || isApprovedOwn(placeOutboundPhoneErrandToolName, args);
-                  return { ...now, isOwnerSilent: asks };
-                },
-              }),
-              refusedOnCard: (details, signal) =>
-                refusedOnCard(approve, {
-                  tool: placeOutboundPhoneErrandToolName,
-                  args: { details: details("en") },
-                  given: errandArgs.getStore(),
-                  details: { details, covers: ["details"] },
-                  signal,
-                }),
+              ...(progress && { progress }),
               getPolicyContext: () =>
                 readPhoneContext?.() ??
                 (options.isPhoneCallSession?.(sessionId) === true ||
@@ -10684,8 +10678,11 @@ export function createControlService(options: ControlServiceOptions = {}) {
           if (refusal) return { kind: "denied", reason: refusal };
           const isSilent = progress?.().isOwnerSilent === true;
           const rule = isSilent || isApprovedOwn(name, args) ? ruleOf(name) : "free";
-          if (rule === "refused") return { kind: "denied", reason: NEEDS_OWNERS_WORDS };
-          const asks = rule === "card" || rule === "destroys";
+          const needsOwner = rule === "refused" || rule === "card" || rule === "destroys";
+          const shown = () => cardDetails(name, args)?.details("en") ?? args;
+          const asks = needsOwner && !(isSilent && (await isInRequest(name, shown(), call.signal)));
+          if (call.signal?.aborted || !runs()) return denied;
+          if (asks && rule === "refused") return { kind: "denied", reason: NEEDS_OWNERS_WORDS };
           // Before a card, because a change that is refused in any case is not worth a question.
           if (standing.tools.some((tool) => tool.name === name)) {
             const reason = await refusedRuleChange(name, args, call);
@@ -10993,9 +10990,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           if (outboundErrandBinding?.tools.some((tool) => tool.name === name)) {
             if (!stillBound()) return denied;
             if (readPhoneContext && isSandboxedPhoneContext(readPhoneContext())) return denied;
-            const result = await errandArgs.run(args, () =>
-              outboundErrandBinding.invoke(name, args, call),
-            );
+            const result = await outboundErrandBinding.invoke(name, args, call);
             return call.signal?.aborted || !stillBound() ? denied : result;
           }
           if (openMattersBinding?.tools.some((tool) => tool.name === name)) {

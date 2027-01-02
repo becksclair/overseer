@@ -388,7 +388,7 @@ const errand = (goal: string): Call => [
 ];
 describe("a phone call that a request plans itself", () => {
   const ASKS = errand("Ask when the ferry leaves.");
-  const planned = async () => {
+  test("is placed once, without a card", async () => {
     const dialled: string[] = [];
     const placeCall: typeof phoneLine.placeCall = (number, options) => {
       dialled.push(number);
@@ -402,34 +402,12 @@ describe("a phone call that a request plans itself", () => {
       }),
       outboundResearchSources: {},
     });
-    const up = await its.asks([ASKS, { says: WAITS }]);
-    return { ...its, up, desk: await parked(its, ENDS["a kill"]!), dialled };
-  };
-
-  test("is placed once after a late yes", async () => {
-    const its = await planned();
-    expect(its.dialled).toEqual([]);
-    const asked = its.work.requests.length;
-    its.work.follow([ASKS, { says: "It rings there." }]);
-    its.desk.approve(card(await its.desk.card()));
+    const { work, desk } = its;
+    work.follow([{ says: REPLY }, ASKS, { says: "It rings there." }]);
+    desk.socket.send({ ...task("mac", desk.socket.epoch, "tide", WORDS), source: "desktop" });
     await ended(its);
-    expect(its.dialled).toHaveLength(1);
-    expect(textsSince(its, asked)).toContain("Ask when the ferry leaves.");
-    expect(its.stands(its.up)).toMatchObject({ state: "used", text: null });
-  });
-
-  test("is not placed for something else on that yes", async () => {
-    const its = await planned();
-    its.work.follow([errand("Cancel the booking."), { says: "It is on a new card." }]);
-    its.desk.approve(card(await its.desk.card()));
-    const next = card(await its.desk.card(its.up));
-    expect(summaryOf(next)).toContain("Cancel the booking.");
-    its.work.follow([{ says: "No call then." }]);
-    its.desk.approve(next, "deny");
-    await ended(its);
-    await until(() => its.stands(its.up)?.state === "closed");
-    expect(its.stands(its.up)).toMatchObject({ closed: "unused" });
-    expect(its.dialled).toEqual([]);
+    expect(dialled).toHaveLength(1);
+    expect(its.rows()).toEqual([]);
   });
 });
 
