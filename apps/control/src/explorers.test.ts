@@ -11,7 +11,8 @@ import { count, MAC, session } from "./chat-lane-fixture.ts";
 import { connectedReads } from "./connected-reads.ts";
 import { inventedRecords, pairedReads, scriptedExplorers } from "./explorers-fixture.ts";
 import { passage, streamSelections, sweepCatalog } from "./explorer-sweep.ts";
-import { Explorers } from "./explorers.ts";
+import { Explorers, type ExplorerRoute } from "./explorers.ts";
+import { addDiagnosticSink, type DiagnosticFields } from "./diagnostic-note.ts";
 import { legChanged } from "./leg-changes.ts";
 import { Ledger } from "./ledger.ts";
 import { exchange, startSession } from "./main-conversation-fixture.ts";
@@ -924,4 +925,50 @@ test("after an answer, only a new finding still owed to this turn can become an 
   expect(offers[0]).toContain("new door");
   expect(offers[0]).not.toContain("stubs");
   expect(turn.update("nonce")).toBeUndefined();
+});
+
+test("selection timing measures the head start and the final plan does not run the read again", async () => {
+  const selected: DiagnosticFields[] = [];
+  const done: DiagnosticFields[] = [];
+  onCleanup(
+    addDiagnosticSink({
+      protect() {},
+      record(type, fields) {
+        if (type === "explorers.selected") selected.push(fields);
+        if (type === "explorers.planned") done.push(fields);
+      },
+    }),
+  );
+  let delta: ((s: string) => void) | undefined;
+  let reads = 0;
+  const plan = makeFakeBrainFactory(async () => {
+    delta?.('[["memory_recall",{}]');
+    await until(() => reads === 1);
+    return '[["memory_recall",{}]]';
+  });
+  const explorers: ExplorerRoute = scriptedExplorers([]);
+  explorers.brain = {
+    createEphemeral: (id, model, system, options) => {
+      delta = options?.onTextDelta;
+      return plan.createSubagent(id, model, system);
+    },
+    discard: plan.discard,
+  };
+  const { typed } = await session({
+    explorers,
+    ownerConnections: () => [
+      inventedRecords({
+        memory_recall: async () => {
+          reads++;
+          return "North gate";
+        },
+      }),
+    ],
+  });
+  expect(await typed("Which gate did we choose?", "North.")).toContain("North gate");
+  expect(reads).toBe(1);
+  expect(selected).toEqual([
+    expect.objectContaining({ tool: "memory_recall", via: "stream", plan: done[0]!.plan }),
+  ]);
+  expect(selected[0]!.ms as number).toBeLessThanOrEqual(done[0]!.ms as number);
 });

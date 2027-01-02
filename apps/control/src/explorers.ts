@@ -513,12 +513,21 @@ export class Explorers {
         if (!planning && turn.waiting && !turn.waiting.reads.size && active.pending.size)
           turn.waiting.ready();
       };
-      const look = async (read: SweepRead): Promise<void> => {
+      const planId = crypto.randomUUID();
+      const look = async (read: SweepRead, selected?: "stream" | "final"): Promise<void> => {
         const pending = JSON.stringify({ name: read.name, args: read.args, filter: read.filter });
         if (run.has(pending) || !current()) return;
         run.add(pending);
         active.pending.add(pending);
         const startedAt = Date.now();
+        if (selected)
+          note("explorers.selected", {
+            session: sessionId,
+            plan: planId,
+            tool: read.name,
+            via: selected,
+            ms: startedAt - started,
+          });
         const failed = state.failedAt.get(read.name);
         if (failed === undefined || startedAt - failed >= RETRY_IN_BACKGROUND_MS)
           turn.waiting?.reads.set(pending, read.name);
@@ -550,12 +559,12 @@ export class Explorers {
           delivered: count ? delivered : undefined,
           sources: joinSources([backgroundSources, result.sources]),
         });
-        const opened = hits.flatMap((hit) => open(read, hit)).map(look);
+        const opened = hits.flatMap((hit) => open(read, hit)).map((next) => look(next));
         readyIfRetrying();
         await Promise.all(opened);
       };
       // Events get lists and calendars even if the planner is offline.
-      const startedReads = turn.eventId ? defaults().map(look) : [];
+      const startedReads = turn.eventId ? defaults().map((read) => look(read)) : [];
       const started = Date.now();
       try {
         if (turn.eventId && this.route.available && !(await this.route.available())) return;
@@ -567,11 +576,11 @@ export class Explorers {
         };
         // A final answer can repeat streamed selections, or a provider can
         // supply just the final answer. look() runs each distinct read once.
-        const launch = (reads: SweepRead[]) => {
-          for (const read of reads) startedReads.push(look(read).catch(this.onError));
+        const launch = (reads: SweepRead[], via: "stream" | "final") => {
+          for (const read of reads) startedReads.push(look(read, via).catch(this.onError));
         };
         const stream = streamSelections((row) => {
-          if (current()) launch(plan(JSON.stringify([row]), reopen));
+          if (current()) launch(plan(JSON.stringify([row]), reopen), "stream");
         });
         const reply = await ask(
           sweepPrompt,
@@ -588,10 +597,11 @@ export class Explorers {
         const reads = plan(reply, reopen);
         note("explorers.planned", {
           session: sessionId,
+          plan: planId,
           ms: Date.now() - started,
           reads: reads.length,
         });
-        launch(reads);
+        launch(reads, "final");
       } finally {
         planning = false;
         readyIfRetrying();
