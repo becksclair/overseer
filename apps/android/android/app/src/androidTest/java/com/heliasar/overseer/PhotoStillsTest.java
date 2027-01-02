@@ -122,12 +122,16 @@ public class PhotoStillsTest {
     }
 
     @Test public void straighteningLeavesNoEmptyCorner() throws Exception {
-        var finished = PhotoStills.finish(original(90), null, -6, List.of(), FOLDER);
-        assertEquals(-6, finished.crop().degrees(), 0.001);
-        Bitmap picture = BitmapFactory.decodeFile(finished.file().getPath());
-        int right = picture.getWidth() - 3, bottom = picture.getHeight() - 3;
-        for (int[] at : new int[][] {{2, 2}, {right, 2}, {2, bottom}, {right, bottom}})
-            assertTrue("corner " + at[0] + "," + at[1], lightness(picture.getPixel(at[0], at[1])) > 60);
+        for (int turn : new int[] {0, 90}) for (double degrees : new double[] {-6, -4, 1.3, 3.7, 20}) {
+            var finished = PhotoStills.finish(original(turn), null, degrees, List.of(), FOLDER);
+            assertEquals(degrees, finished.crop().degrees(), 0.001);
+            Bitmap picture = BitmapFactory.decodeFile(finished.file().getPath());
+            int right = picture.getWidth() - 1, bottom = picture.getHeight() - 1;
+            for (int[] at : new int[][] {{0, 0}, {right, 0}, {0, bottom}, {right, bottom}}) {
+                int light = lightness(picture.getPixel(at[0], at[1]));
+                assertTrue(degrees + " degrees, corner " + at[0] + "," + at[1] + ": " + light, light > 60);
+            }
+        }
     }
 
     @Test public void aPictureThatNeedsNothingIsTheOriginal() throws Exception {

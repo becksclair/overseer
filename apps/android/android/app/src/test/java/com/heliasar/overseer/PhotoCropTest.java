@@ -5,7 +5,9 @@ import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 
 import com.heliasar.overseer.OwnerFaceIdentityDetector.NormalizedBox;
+import java.util.ArrayList;
 import java.util.List;
+import java.util.Random;
 import org.junit.Test;
 
 public class PhotoCropTest {
@@ -51,6 +53,23 @@ public class PhotoCropTest {
             assertFalse(crop.isWhole(size[0], size[1]));
         }
         assertTrue(PhotoCrop.fit(3000, 4000, null, 2, List.of()).width() > 2800);
+    }
+
+    @Test public void noCutShowsAnEmptyCorner() {
+        var random = new Random(1307);
+        for (int i = 0; i < 20_000; i++) {
+            int[] size = SIZES[i % 2];
+            double left = random.nextDouble() * 0.9, top = random.nextDouble() * 0.9;
+            var wanted = new NormalizedBox(left, top, left + 0.05 + random.nextDouble() * (0.95 - left),
+                top + 0.05 + random.nextDouble() * (0.95 - top));
+            var faces = new ArrayList<NormalizedBox>();
+            for (int face = random.nextInt(4); face > 0; face--) {
+                double x = random.nextDouble() * 0.9, y = random.nextDouble() * 0.9, high = 0.02 + random.nextDouble() * 0.4;
+                faces.add(new NormalizedBox(x, y, x + high * 0.8, y + high));
+            }
+            assertInside(PhotoCrop.fit(size[0], size[1], i % 3 == 0 ? null : wanted,
+                random.nextDouble() * 90 - 45, faces), size[0], size[1]);
+        }
     }
 
     @Test public void theCutIsWhatWasAskedFor() {
