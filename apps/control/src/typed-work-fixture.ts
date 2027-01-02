@@ -553,6 +553,7 @@ export async function startTypedWork(
     loseAnswers: messenger.loseAnswers,
     changeEntry: messenger.changeEntry,
     installBrowser: messenger.installBrowser,
+    installMail: messenger.installMail,
     changeKey: messenger.changeKey,
     workers,
     /** The threads of the workers that were cleared away. */

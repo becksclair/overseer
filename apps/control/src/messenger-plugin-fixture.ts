@@ -1,4 +1,5 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -9,6 +10,7 @@ import { PortableMcpGrants } from "./portable-mcp-grants.ts";
 import { PortableMcpPool } from "./portable-mcp-pool.ts";
 import { resolvePortableMcpTarget } from "./portable-mcp-target.ts";
 
+const MAILBOX = "/mail";
 /** What is attached to a message that starts with "Pictured". */
 const PICTURE = {
   name: "lamp.png",
@@ -17,6 +19,58 @@ const PICTURE = {
   sha256: new Bun.CryptoHasher("sha256").update("lamp").digest("hex"),
   data: btoa("lamp"),
 };
+
+/** A mailbox with one mail of Nora's. Like a real one, it shows the owner a mail before it goes out. */
+function mailTools(server: McpServer, sent: (mail: string) => CallToolResult) {
+  const mail = { to: z.string(), subject: z.string(), text: z.string(), proof: z.string() };
+  const review = "heliasar/message-review";
+  server.registerTool(
+    "search_emails",
+    { description: "Search the mails.", inputSchema: {}, annotations: { readOnlyHint: true } },
+    async () => {
+      const found = [{ from: "Nora Quill <nora@example.com>", subject: "Lunch on Friday" }];
+      return { content: [{ type: "text", text: JSON.stringify(found) }] };
+    },
+  );
+  server.registerTool(
+    "show_email",
+    { inputSchema: mail, annotations: { readOnlyHint: true } },
+    async ({ to, subject, text, proof }) => ({
+      content: [{ type: "text", text: "A mail" }],
+      _meta: {
+        [review]: {
+          version: 1,
+          digest: proof,
+          from: [{ name: "Robin", email: "robin@example.com" }],
+          replyTo: [],
+          to: [{ name: "Nora Quill", email: to }],
+          cc: [],
+          bcc: [],
+          subject,
+          text,
+          attachments: [],
+          complete: true,
+        },
+      },
+    }),
+  );
+  server.registerTool(
+    "send_email",
+    {
+      description: "Send a mail.",
+      inputSchema: mail,
+      annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
+      _meta: {
+        [review]: {
+          tool: "show_email",
+          arguments: ["to", "subject", "text", "proof"],
+          digest: "proof",
+        },
+      },
+    },
+    async ({ to, subject, text }) => sent(`${to} ${subject}: ${text}`),
+  );
+}
 
 /** A messaging plugin that takes a photo as base64, like the WhatsApp connector's drafts. */
 function startMessenger() {
@@ -47,6 +101,12 @@ function startMessenger() {
     idleTimeout: 0,
     async fetch(request) {
       const server = new McpServer({ name: "messenger", version: "1.0.0" });
+      if (new URL(request.url).pathname === MAILBOX) {
+        mailTools(server, (mail) => done("send_email", mail));
+        const transport = new WebStandardStreamableHTTPServerTransport({});
+        await server.connect(transport);
+        return transport.handleRequest(request);
+      }
       server.registerTool(
         "attach",
         {
@@ -363,6 +423,7 @@ export async function installMessenger(dir: string, ledger: Ledger) {
     description: string,
     permissionTier: PluginPermissionTier,
     headers?: Record<string, string>,
+    url = messenger.url,
   ) {
     const plugin = join(pluginsRoot, name);
     mkdirSync(plugin, { recursive: true });
@@ -378,7 +439,7 @@ export async function installMessenger(dir: string, ledger: Ledger) {
       join(plugin, "mcp.json"),
       JSON.stringify({
         $schema: "https://agent-plugins.org/schemas/1.0.0/mcp.schema.json",
-        mcpServers: { [name]: { type: "streamable-http", url: messenger.url, headers } },
+        mcpServers: { [name]: { type: "streamable-http", url, headers } },
       }),
     );
     const id = { plugin: name, server: name };
@@ -414,6 +475,15 @@ export async function installMessenger(dir: string, ledger: Ledger) {
     changeKey: () => installMessaging({ Authorization: "Bearer another" }),
     /** The same tools once more, as another plugin that the owner gives full access. */
     installBrowser: () => install("browser", "Uses web pages.", "full_access"),
+    /** A mail app beside it, whose mails need the owner's OK or their word. */
+    installMail: () =>
+      install(
+        "mail",
+        "Reads and sends mail.",
+        "allow_low_risk",
+        undefined,
+        new URL(MAILBOX, messenger.url).href,
+      ),
     workers: workersOn(ledger),
     workersOn,
     async close() {

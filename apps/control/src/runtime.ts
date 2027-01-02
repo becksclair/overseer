@@ -9471,7 +9471,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         if (!sendable && closing) return;
         if (!sendable) result = { ...NOT_SENT, commandId: claimed.commandId };
       }
-      if (operator && !result && effectiveTrustTier === "owner" && claimed.wake?.isFromPeople) {
+      if (operator && !result && effectiveTrustTier === "owner" && claimed.wake) {
         const signal = AbortSignal.timeout(UNATTENDED_TIME_MS);
         claimed.facts = await readFacts(unattendedReads(claimed.sessionId, signal), signal);
       }
@@ -9743,7 +9743,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                         },
                       }),
                       previousTask: previousTaskOf(claimed),
-                      ...(claimed.wake?.isFromPeople && { inSight: MESSAGE_LOOKUPS }),
+                      ...(claimed.wake && { inSight: MESSAGE_LOOKUPS }),
                       ...(canReachRequests && {
                         requestChanges: requestChangesOf(claimed, fromOwnerLine),
                       }),

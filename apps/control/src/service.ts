@@ -256,7 +256,10 @@ import {
   earlierToJudge,
   sentToJudge,
   type EarlierSaid,
+  askAboutDraft,
   askAboutMessage,
+  type StatedMessage,
+  talkOfDraft,
 } from "./owner-asked.ts";
 import { isKeptOutTask } from "./said-reads.ts";
 import { isTaskKeptOut, isWithheldFromMemory, mayUsePrivateMemory } from "./private-memory.ts";
@@ -558,7 +561,7 @@ import {
   UnjudgedToolError,
 } from "./silent-owner-cards.ts";
 import { ContextPointerStore, withoutCredentials } from "./context-pointers.ts";
-import { readConversation, type RequestWords } from "./said-elsewhere.ts";
+import { readConversation, type RequestWords, talkThrough } from "./said-elsewhere.ts";
 import { type SavedReminder, saveReminder, saveReminderTool } from "./voice-reminders.ts";
 import type { PersonalReferenceReadBinding } from "./personal-reference-tool.ts";
 import type { NowFollowupWriteBinding } from "./now-followup-tool.ts";
@@ -10098,6 +10101,37 @@ export function createControlService(options: ControlServiceOptions = {}) {
         // On a call, what the owner said before is among the words that are judged.
         const readEarlier = () => (dispatch ? ledger.saidBefore(dispatch) : []);
         const earlierTurns = (said = readEarlier()) => earlierToJudge(said, ownerClock.timeZone);
+        type Words = NonNullable<ReturnType<typeof wordsToJudge>>;
+        /** All that was said on any device up to their last words, after what went out before. */
+        const readTalk = ({ last }: Words, after = 0) =>
+          last ? talkThrough(ledger.database, last).filter(({ at }) => Date.parse(at) > after) : [];
+        /**
+         * What is asked about a message. The owner either gave the words themselves or agreed to a draft
+         * that she showed. She says which. Without her word for it, a text that stands in one of her
+         * replies can be either, so both are asked, and one clear yes is enough.
+         */
+        const questionsAbout = (
+          proposed: Extract<Parameters<AskedCheck["doubt"]>[0], { text: string }>,
+          words: Words,
+          earlier: EarlierSaid[],
+          after?: number,
+        ) => {
+          const said = readTalk(words, after);
+          const { talk, isDraft } = talkOfDraft(said, proposed);
+          const isNamedIn = (texts: string[]) =>
+            !needsNameCheck(proposed.to) ||
+            texts.some((text) => ownerGaveFullName(proposed.to, text));
+          const ownWords = earlier.flatMap(({ by, text }) => (by === "owner" ? text : []));
+          const questions: AskedQuestion[] = [];
+          if (!proposed.accepted_draft && isNamedIn([...ownWords, words.instruction]))
+            questions.push(
+              askAboutMessage(proposed, words.instruction, earlierTurns(earlier), after),
+            );
+          // She may have named in full whom a draft of hers is for.
+          if (isDraft && isNamedIn([...said.map(({ text }) => text), words.instruction]))
+            questions.push(askAboutDraft(proposed, words.instruction, earlierTurns(talk)));
+          return { questions, said: isDraft ? said : undefined };
+        };
         const handedOver =
           messages.length && JSON.stringify([wordsToJudge()?.revision, readEarlier()]);
         // A worker takes seconds to prepare a message. Asked once it has the job, the check is mostly
@@ -10111,11 +10145,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
           });
           const words = messages.length && !speechPending() && mayGoUnseen && wordsToJudge();
           if (!words || hasUnknown(words)) return;
-          for (const stated of messages) {
-            // Without the full name in their words a card comes, whatever the answer.
-            if (needsNameCheck(stated.to) && !ownerGaveFullName(stated.to, words.instruction))
-              continue;
-            const question = askAboutMessage(stated, words.instruction, earlierTurns());
+          // Without the full name of a recipient nothing is asked, and a card comes in any case.
+          const asksOf = (stated: StatedMessage) =>
+            questionsAbout(stated, words, readEarlier()).questions;
+          for (const question of messages.flatMap(asksOf)) {
             const key = JSON.stringify([words.revision, question]);
             if (begun.has(key)) continue;
             const answer = judge(question, new AbortController().signal);
@@ -10150,6 +10183,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             const words = wordsToJudge(after);
             if (!words) return DOUBTS.nobodyCompared;
             let earlier: EarlierSaid[] | undefined;
+            let said: EarlierSaid[] | undefined;
             const sentBefore = readSent();
             // Words that waited their turn can have been in the check of an earlier message already.
             const lastSent = Math.max(...before.map(({ since }) => since));
@@ -10157,6 +10191,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
               if (speechPending()) return false;
               // What was said before can leave memory, and then nothing may rest on it.
               if (earlier && !isDeepStrictEqual(readEarlier(), earlier)) return false;
+              if (said && !isDeepStrictEqual(readTalk(words, after), said)) return false;
               if (!isDeepStrictEqual(readSent(), sentBefore)) return false;
               const now = wordsToJudge(after);
               return now?.revision === words.revision && now.additions === words.additions;
@@ -10176,20 +10211,14 @@ export function createControlService(options: ControlServiceOptions = {}) {
             if (isFirst && isAction) return stillCurrent;
             earlier = readEarlier();
             // The early check can have said no to words that nobody may look at again.
+            const acceptedDraft = !isAction && !!proposed.accepted_draft;
+            // Which draft the owner agreed to, and to all of it, only the check can say.
             const mayGoUnanswered =
-              isFirst && JSON.stringify([words.revision, earlier]) === handedOver;
-            const ownWords = [
-              ...earlier.flatMap(({ by, text }) => (by === "owner" ? text : [])),
-              words.instruction,
-            ];
-            if (
-              !isAction &&
-              namesInFull &&
-              !ownWords.some((text) => ownerGaveFullName(proposed.to, text))
-            )
-              return DOUBTS.fullName;
-            const question = isAction
-              ? {
+              !acceptedDraft && isFirst && JSON.stringify([words.revision, earlier]) === handedOver;
+            let questions: AskedQuestion[];
+            if (isAction)
+              questions = [
+                {
                   instruction: words.instruction,
                   tool: "plugin_action",
                   arguments: JSON.stringify(
@@ -10199,24 +10228,40 @@ export function createControlService(options: ControlServiceOptions = {}) {
                     }),
                   ),
                   ...(earlier.length && { earlier: earlierTurns(earlier) }),
-                }
-              : {
-                  ...askAboutMessage(proposed, words.instruction, earlierTurns(earlier), after),
-                  ...(sentBefore.length && {
-                    sentBefore,
-                    saidSince: words.said
-                      .filter(({ at }) => at > lastSent)
-                      .map(({ text }) => text)
-                      .join("\n"),
-                  }),
-                };
-            const key = JSON.stringify([words.revision, question]);
-            const answer = begun.get(key) ?? judge(question, signal);
-            const verdict = await (mayGoUnanswered ? answer?.catch(() => undefined) : answer);
+                },
+              ];
+            else {
+              ({ questions, said } = questionsAbout(proposed, words, earlier, after));
+              if (!questions.length)
+                return acceptedDraft && !said ? DOUBTS.notAgreed : DOUBTS.fullName;
+              if (sentBefore.length) {
+                const saidSince = words.said
+                  .filter(({ at }) => at > lastSent)
+                  .map(({ text }) => text)
+                  .join("\n");
+                questions = questions.map((question) => ({ ...question, sentBefore, saidSince }));
+              }
+            }
+            const ask = (question: AskedQuestion) => {
+              const key = JSON.stringify([words.revision, question]);
+              const early = begun.get(key);
+              // The early check of a draft can have failed. That is no reason for a card yet.
+              const answer =
+                early && acceptedDraft
+                  ? early.catch(() => undefined).then((given) => given ?? judge(question, signal))
+                  : (early ?? judge(question, signal));
+              return mayGoUnanswered || questions.length > 1
+                ? answer?.catch(() => undefined)
+                : answer;
+            };
+            const verdicts = await Promise.all(questions.map(ask));
+            // A "no" counts for more than a check that did not answer.
+            const verdict = verdicts.find((one) => one === "aligned") ?? verdicts.find(Boolean);
             if (!stillCurrent()) continue;
             // Nothing speaks against a first message, so only a "no" to it holds it back.
             if (verdict === "aligned" || (mayGoUnanswered && !verdict)) return stillCurrent;
             if (hasAdded || attempt) return changed;
+            if (acceptedDraft) return DOUBTS.notAgreed;
             if (isFirst || !isStated || after !== undefined) return DOUBTS.ownWords;
             if (namesInFull) return DOUBTS.fullName;
             if (before.length) return DOUBTS.thisToo;
