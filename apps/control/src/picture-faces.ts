@@ -13,7 +13,7 @@ async function models(paths: string[]) {
   ort.env.wasm.wasmBinary = await Bun.file(wasm).arrayBuffer();
   const finder = await load(yunet);
   let sface: ort.InferenceSession | undefined;
-  return async (bytes: Buffer) => {
+  async function find(bytes: Buffer) {
     const { width, height, data } = PNG.sync.read(
       await new Bun.Image(bytes).resize(FINDER_SIZE, FINDER_SIZE, { fit: "inside" }).png().buffer(),
     );
@@ -32,6 +32,10 @@ async function models(paths: string[]) {
       height,
       Infinity,
     );
+    return { faces, faint, pixels, width, height };
+  }
+  async function identify(bytes: Buffer) {
+    const { faces, faint, pixels, width, height } = await find(bytes);
     const vectors = [];
     for (const { transform, faceBox } of faces) {
       if (!sface) {
@@ -53,7 +57,8 @@ async function models(paths: string[]) {
       });
     }
     return { vectors, faint: faint.length };
-  };
+  }
+  return { find, identify };
 }
 
 let detector: ReturnType<typeof models> | undefined;
@@ -77,14 +82,12 @@ export function compareFaces(before: Faces, after: Faces) {
     ? "A face may have changed, disappeared or been added. Compare with the original."
     : before.faint || after.faint
       ? "Some faint faces could not be checked."
-      : !scores.length
-        ? "No faces detected."
-        : undefined;
+      : undefined;
   return { scores, warning };
 }
 export async function checkFaces(before: Buffer, after: Buffer, paths: string[]) {
   try {
-    const detect = await (detector ??= models(paths));
+    const { identify: detect } = await (detector ??= models(paths));
     return compareFaces(await detect(before), await detect(after));
   } catch (error) {
     return {
@@ -93,4 +96,26 @@ export async function checkFaces(before: Buffer, after: Buffer, paths: string[])
         (error instanceof Error ? error.message : "Check the models."),
     };
   }
+}
+
+export async function faceRegions(bytes: Buffer, paths: string[], which: "all" | number[]) {
+  const { find } = await (detector ??= models(paths));
+  const { faces } = await find(bytes);
+  const ordered = faces.map((f) => f.faceBox).toSorted((a, b) => a.xMin - b.xMin);
+  if (!ordered.length) throw new Error("No faces found for this edit. Try a rectangle or a mask.");
+  const selected =
+    which === "all"
+      ? ordered
+      : [...new Set(which)].map((index) => {
+          const face = ordered[index - 1];
+          if (!face)
+            throw new Error("Only " + ordered.length + " faces found, counting from the left.");
+          return face;
+        });
+  return selected.map(({ xMin, yMin, xMax, yMax }) => ({
+    left: xMin,
+    top: yMin,
+    width: xMax - xMin,
+    height: yMax - yMin,
+  }));
 }

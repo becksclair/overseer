@@ -1,4 +1,4 @@
-import { PictureStudio, pictureTools } from "./picture-studio.ts";
+import { PictureStudio, pictureTools, type PictureReport } from "./picture-studio.ts";
 import { newestOwnerSession } from "./owner-sessions.ts";
 import { cardRefusals } from "./card-reasons.ts";
 import { AsyncLocalStorage } from "node:async_hooks";
@@ -857,6 +857,7 @@ export type ControlServiceOptions = {
   cameraCapable?: boolean;
   pairedOwnerFiles?: PairedOwnerFiles;
   pictureSettings?: import("./picture-settings.ts").PictureSettingsStore;
+  onPicturesCompleted?: (report: PictureReport) => void;
   /** Receives every validated `client.live_video.stats` report (including `activeSource: "none"` stops). */
   onLiveVideoStats?: (report: LiveVideoStatsReport) => void;
   /** Fired when a screen-only outbound video sender stops via disconnect or call teardown. */
@@ -3893,6 +3894,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
     options.pictureSettings &&
     new PictureStudio({
       store: options.pictureSettings,
+      completed: options.onPicturesCompleted,
       attachments,
       ledger: ledger.database.filename,
       phone: options.phoneFiles,
@@ -4181,6 +4183,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
               ? { ifNoneMatch: request.headers.get("if-none-match") }
               : undefined,
             request.headers.get("x-overseer-display") === "webp",
+            request.headers.get("x-overseer-display") === "gallery",
           );
           // That can change while the file is looked for.
           assertMayOpen();
@@ -10815,7 +10818,12 @@ export function createControlService(options: ControlServiceOptions = {}) {
                 name,
                 args,
               );
-              return { kind: "untrusted", source: "pictures", data };
+              return {
+                kind: "untrusted",
+                source: "pictures",
+                sourceLabels: [{ kind: "files" }],
+                data,
+              };
             } catch (error) {
               return {
                 kind: "denied",

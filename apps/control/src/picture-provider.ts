@@ -25,7 +25,9 @@ export const renderOptions = {
     .string()
     .trim()
     .optional()
-    .describe("OpenAI WIDTHxHEIGHT in multiples of 16, Google 1K, 2K, 4K or 8K."),
+    .describe(
+      "OpenAI WIDTHxHEIGHT in multiples of 16, up to 3840 per edge and 8,294,400 pixels, at most 3:1 in either direction. Google 1K, 2K, 4K or 8K. Omit for the shape of the photo or masked region.",
+    ),
   aspect_ratio: z
     .string()
     .regex(/^[1-9]\d*:[1-9]\d*$/)
@@ -238,4 +240,48 @@ export function undersized(
   const x = level === 1 ? w : (w2 * level) / 2;
   const y = level === 1 ? h : (h2 * level) / 2;
   return (wide ? width : height) < x || (wide ? height : width) < y;
+}
+
+const rounded = (n: number) => Math.min(3840, Math.max(16, Math.round(n / 16) * 16));
+
+/** Fill the available pixels in the source shape. A creative size preference never rotates a photo. */
+export function editSize(
+  provider: PictureProvider,
+  width: number,
+  height: number,
+  masked: boolean,
+  requested?: string,
+) {
+  if (provider === "google") {
+    const ratio = width / height;
+    const shapes = ["1:1", "4:1", "8:1", "3:2", "4:3", "5:4", "16:9"];
+    if (width > height) shapes.push("21:9");
+    const aspect_ratio = shapes
+      .map((shape) => (width < height ? shape.split(":").toReversed().join(":") : shape))
+      .map((shape) => {
+        const [w, h] = shape.split(":").map(Number);
+        return { shape, difference: Math.abs(Math.log(w! / h! / ratio)) };
+      })
+      .toSorted((a, b) => a.difference - b.difference)[0]!.shape;
+    const edge = Math.sqrt(width * height);
+    return {
+      aspect_ratio,
+      size: masked || edge > 4096 ? "8K" : edge > 2048 ? "4K" : edge > 1024 ? "2K" : "1K",
+    };
+  }
+  const ratio = Math.max(1 / 3, Math.min(3, width / height));
+  const dimensions = requested?.split("x").map(Number);
+  const target = dimensions?.length === 2 ? dimensions[0]! * dimensions[1]! : undefined;
+  const pixels = Math.min(8294400, Math.max(655360, target || (masked ? 8294400 : width * height)));
+  let w = rounded(Math.min(3840 * ratio, Math.sqrt(pixels * ratio)));
+  let h = rounded(w / ratio);
+  while (w * h > 8294400 || w > 3 * h || h > 3 * w) {
+    if (w / h > ratio) w -= 16;
+    else h -= 16;
+  }
+  while (w * h < 655360) {
+    if (w / h < ratio) w += 16;
+    else h += 16;
+  }
+  return { size: w + "x" + h };
 }

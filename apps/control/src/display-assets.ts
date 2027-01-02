@@ -1,4 +1,4 @@
-import { picturePath } from "./picture-files.ts";
+import { picturePath, pictureAsset } from "./picture-files.ts";
 import { createHash } from "node:crypto";
 import { constants } from "node:fs";
 import { open, realpath } from "node:fs/promises";
@@ -286,6 +286,7 @@ export async function sessionAssetResponse(
   range: string | null,
   imageCache?: { ifNoneMatch: string | null },
   images?: DisplayImages,
+  gallery = false,
 ): Promise<Response> {
   const generated = ledger.database
     .query<{ mime: string; size: number; html: Uint8Array | null }, [string, string]>(
@@ -297,11 +298,12 @@ export async function sessionAssetResponse(
   let metadata: { mime: string; size: number } | null = generated;
   const picture = picturePath(spool, sessionId, id);
   if (picture) {
-    const preview = images && range === null && (await Bun.file(picture + ".webp").exists());
-    const stored = Bun.file(preview ? picture + ".webp" : picture);
+    const asset = await pictureAsset(picture, gallery);
+    const preview = images && range === null && (await Bun.file(asset.path + ".webp").exists());
+    const stored = Bun.file(preview ? asset.path + ".webp" : asset.path);
     file = stored;
     if (!(await stored.exists())) return new Response(null, { status: 404 });
-    metadata = { mime: preview ? "image/webp" : "image/png", size: file.size };
+    metadata = { mime: preview ? "image/webp" : asset.mime, size: file.size };
   }
   if (!metadata) {
     const record = ledger.attachmentRecord(id);

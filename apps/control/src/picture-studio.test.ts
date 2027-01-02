@@ -6,7 +6,8 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { PNG } from "pngjs";
 import { toolService } from "./control-service-fixture.ts";
-import { picturePath } from "./picture-files.ts";
+import { picturePath, pictureFile } from "./picture-files.ts";
+import { decodesHeic, HEIC_PHOTO, phonePhoto, sharp } from "./photo-fixture.ts";
 import { compareFaces } from "./picture-faces.ts";
 import { blend, correct, maskedInput, upright } from "./picture-pixels.ts";
 import { pictureModels, renderPicture, undersized, type Render } from "./picture-provider.ts";
@@ -289,6 +290,9 @@ test("a batch reads all four sources and a single-use reference once, retaining 
   });
   const scope = { sessionId: "batch", generation: 1, taskId: "one" };
   const progress: string[] = [];
+  const completions: unknown[] = [];
+  const allRunning = Promise.withResolvers<void>();
+  let running = 0;
   const studio = new PictureStudio({
     store,
     ledger: join(root, "ledger"),
@@ -307,8 +311,12 @@ test("a batch reads all four sources and a single-use reference once, retaining 
       },
     },
     publish: (_, text) => progress.push(text),
+    completed: (report) => completions.push(report),
     run: async (input) => {
+      if (++running === 3) allRunning.resolve();
+      await allRunning.promise;
       if (
+        !!input.size ||
         !input.source?.equals(fixture) ||
         input.provider !== "openai" ||
         !input.references[0]?.equals(fixture)
@@ -331,6 +339,9 @@ test("a batch reads all four sources and a single-use reference once, retaining 
   expect(finished.map((item) => "file" in item)).toEqual([true, false, true, true]);
   expect(downloads).toBe(1);
   expect(progress).toHaveLength(4);
+  expect(running).toBe(3);
+  expect(completions).toHaveLength(1);
+  expect(completions[0]).toMatchObject({ results: finished });
   expect(picturePath(root, "batch", "../bad")).toBeUndefined();
 });
 
@@ -409,4 +420,248 @@ test("mask dimensions follow camera orientation and alpha holes survive conversi
   const converted = await maskedInput(source, PNG.sync.write(region), false);
   expect(converted.region.data[0]).toBe(255);
   expect(converted.region.data[4]).toBe(0);
+});
+
+test("a portrait edit keeps its shape and reports lost resolution even on automatic size", async () => {
+  const path = join(directory(), "out.png");
+  const source = png(720, 1280);
+  let asked = "";
+  const result = await makePicture(
+    {
+      path,
+      provider: "openai",
+      prompt: "Warm light",
+      key: "test",
+      source,
+      references: [],
+      models: [],
+    },
+    async (_, options) => {
+      asked = String((options.body as FormData).get("size"));
+      return answer("openai", png(288, 512));
+    },
+  );
+  const [w, h] = asked.split("x").map(Number);
+  expect(w! / h!).toBeCloseTo(9 / 16, 2);
+  expect(result.notes.join(" ")).toContain("720×1280");
+  expect(result.notes.join(" ")).not.toContain("No faces");
+});
+
+test("a small region gets the full render with context and returns in the same place", async () => {
+  const path = join(directory(), "out.png");
+  const source = png(900, 1200);
+  const result = await makePicture(
+    {
+      path,
+      provider: "openai",
+      prompt: "Repair",
+      key: "test",
+      source,
+      references: [],
+      models: [],
+      mask: { left: 0.4, top: 0.3, width: 0.08, height: 0.06 },
+    },
+    async (_, options) => {
+      const fields = options.body as FormData;
+      const image = PNG.sync.read(Buffer.from(await (fields.get("image[]") as File).arrayBuffer()));
+      expect(image.width).toBeGreaterThan(72);
+      expect(image.width).toBeLessThan(400);
+      expect(image.height).toBe(image.width);
+      expect(fields.get("size")).toBe("2880x2880");
+      const patch = PNG.sync.read(png(image.width, image.height));
+      for (let i = 0; i < patch.width * patch.height; i++)
+        if (i % patch.width > patch.width * 0.43 && i % patch.width < patch.width * 0.57)
+          patch.data[4 * i] = 226;
+      return answer("openai", PNG.sync.write(patch));
+    },
+  );
+  expect(result).toMatchObject({ width: 900, height: 1200 });
+  const { data } = PNG.sync.read(Buffer.from(await Bun.file(path).bytes()));
+  expect(data[4 * (900 * 396 + 396)]).toBeGreaterThan(190);
+  expect(data[4 * (900 * 350 + 396)]).toBe(60);
+});
+
+test("Google inputs of awkward phone dimensions fit the whole-patch budget", async () => {
+  const input = png(3000, 2240);
+  const path = join(directory(), "out.png");
+  await makePicture(
+    {
+      path,
+      provider: "google",
+      prompt: "Retouch",
+      key: "test",
+      source: input,
+      references: [input],
+      models: [],
+    },
+    async (_, options) => {
+      const { input: images, response_format } = JSON.parse(String(options.body));
+      for (const entry of images.slice(0, 2)) {
+        const { width, height } = await new Bun.Image(Buffer.from(entry.data, "base64")).metadata();
+        expect(Math.ceil(width / 32) * Math.ceil(height / 32)).toBeLessThanOrEqual(4096);
+      }
+      expect(response_format.aspect_ratio).toBe("4:3");
+      return answer("google", png(640, 480));
+    },
+  );
+});
+
+test.skipIf(!sharp)(
+  "fresh camera JPEG keeps its name, colour and EXIF, opens in a tool and saves as a JPEG",
+  async () => {
+    const root = directory();
+
+    const source = await phonePhoto(120, 200);
+    const path = join(root, "IMG_0021.jpg");
+    await Bun.write(path, source);
+    await using control = toolService(
+      { pictureSettings: new PictureSettingsStore(root, "fixture") },
+      "Lighten",
+    );
+    const { messages } = await control.connect("retouch", "desktop");
+    const tool = control.offered("retouch");
+    const start = (await tool.invoke(
+      "edit_pictures",
+      { files: [path], adjustments: { exposure: 0.1 } },
+      { toolCallId: "save" },
+    )) as { data: { job: string } };
+    const event = await until(() => messages.find((m) => m.event?.type === "TaskDisplay")?.event);
+    const { id, title, mime } = event.payload.assets[0];
+    expect(mime).toBe("image/jpeg");
+    expect(title).toContain("IMG_0021");
+    const pic = await control.service.attachments.submitted("retouch", id);
+    expect(pic?.filename).toBe(title);
+    const about = await sharp!(pic!.bytes).metadata();
+    expect(about).toMatchObject({ width: 120, height: 200, format: "jpeg", orientation: 1 });
+    expect(about.exif?.includes(Buffer.from("N\0"))).toBe(true);
+    expect(pic!.bytes.includes(Buffer.from("ICC_PROFILE"))).toBe(true);
+    const result = (await tool.invoke(
+      "picture_settings",
+      { job: start.data.job, open: [1] },
+      { toolCallId: "view" },
+    )) as { data: { images: [{ data: string }] } };
+    expect(result.data.images[0].data.length).toBeGreaterThan(32);
+    const response = await fetch(
+      "http://127.0.0.1:" + control.service.port + "/v1/sessions/retouch/assets/" + id,
+    );
+    expect(response.headers.get("content-type")).toBe("image/jpeg");
+    expect(Buffer.from(await response.arrayBuffer()).equals(pic!.bytes)).toBe(true);
+  },
+);
+
+test("selected faces are rendered separately, one full-size copy comes back", async () => {
+  const path = join(directory(), "portrait.png");
+  const source = png(480, 360);
+  const patches: number[] = [];
+  const result = await makePicture(
+    {
+      path,
+      provider: "openai",
+      prompt: "Retouch",
+      key: "test",
+      source,
+      references: [],
+      models: [],
+      mask: { faces: [1, 3] },
+    },
+    async (_, options) => {
+      const fields = options.body as FormData;
+      const image = PNG.sync.read(Buffer.from(await (fields.get("image[]") as File).arrayBuffer()));
+      patches.push(image.width);
+      return answer("openai", PNG.sync.write(image));
+    },
+    async (_source, _models, selected) => {
+      expect(selected).toEqual([1, 3]);
+      return [
+        { left: 0.12, top: 0.1, width: 0.1, height: 0.1 },
+        { left: 0.8, top: 0.15, width: 0.05, height: 0.1 },
+      ];
+    },
+  );
+  expect(patches).toEqual([96, 72]);
+  expect(result).toMatchObject({ width: 480, height: 360 });
+});
+
+test.skipIf(!decodesHeic)(
+  "a HEIC edit shares JPEG, and saves the verified HEIC to the gallery when available",
+  async () => {
+    const root = directory();
+    await using control = toolService({ attachmentRoot: root }, "Save");
+    await control.connect("photo", "desktop");
+    const id = "picture-" + crypto.randomUUID() + "-1";
+    const path = picturePath(root, "photo", id)!;
+    const result = await makePicture({
+      path,
+      provider: "openai",
+      prompt: "",
+      key: "",
+      models: [],
+      references: [],
+      source: HEIC_PHOTO,
+      sourceName: "phone.heic",
+      adjustments: { exposure: 0.1 },
+    });
+    const share = await control.service.attachments.submitted("photo", id, true);
+    expect(share?.filename).toBe("phone (edited).jpg");
+    expect(share?.mime).toBe("image/jpeg");
+    const gallery = await pictureFile(root, "photo", id, true);
+    const fallback = result.notes.some((note) => note.includes("HEIC"));
+    expect(gallery?.mime).toBe(fallback ? "image/jpeg" : "image/heic");
+    expect(gallery?.filename).toBe(fallback ? "phone (edited).jpg" : "phone (edited).heic");
+    const url = "http://127.0.0.1:" + control.service.port + "/v1/sessions/photo/assets/" + id;
+    const opened = await fetch(url, { headers: { "X-Overseer-Display": "gallery" } });
+    expect(opened.headers.get("content-type")).toBe(gallery!.mime);
+    expect(Buffer.from(await opened.arrayBuffer()).equals(gallery!.bytes)).toBe(true);
+    expect(Buffer.from(await (await fetch(url)).arrayBuffer()).equals(share!.bytes)).toBe(true);
+  },
+);
+
+test("a provider returning a wide frame for a square patch does not squash the subject", async () => {
+  const source = png(100, 100, 60);
+  const request = await maskedInput(source, { left: 0, top: 0, width: 1, height: 1 }, false);
+  const edited = PNG.sync.read(png(200, 100, 60));
+  for (let row = 0; row < 100; row++)
+    edited.data.fill(255, 4 * (200 * row + 70), 4 * (200 * row + 130));
+  const result = PNG.sync.read(await blend(source, PNG.sync.write(edited), request.region));
+  expect(result.data[4 * (100 * 50 + 25)]).toBe(255);
+  expect(result.data[4 * (100 * 50 + 15)]).toBe(60);
+});
+
+test.skipIf(!sharp)("a batch restores the metadata of each original separately", async () => {
+  const root = directory();
+  await using control = toolService(
+    { pictureSettings: new PictureSettingsStore(root, "fixture") },
+    "Lighten",
+  );
+  const { messages } = await control.connect("batch-photos", "desktop");
+  const originals = await Promise.all(
+    ["Alice", "Bruno"].map(async (name) => {
+      const path = join(root, name + ".jpg");
+      const camera = await phonePhoto(120, 200);
+      const tag = Buffer.from("Photoshop 3.0\0" + name);
+      const part = Buffer.concat([Buffer.from([255, 237, 0, tag.length + 2]), tag]);
+      await Bun.write(path, Buffer.concat([camera.subarray(0, 2), part, camera.subarray(2)]));
+      return path;
+    }),
+  );
+  await control
+    .offered("batch-photos")
+    .invoke(
+      "edit_pictures",
+      { files: originals, adjustments: { exposure: 0.1 } },
+      { toolCallId: "batch" },
+    );
+  const events = await until(() => {
+    const displays = messages.filter((m) => m.event?.type === "TaskDisplay");
+    if (displays.length === 2) return displays;
+  });
+  const saved = [];
+  for (const message of events) {
+    const asset = message.event.payload.assets[0];
+    const photo = await control.service.attachments.submitted("batch-photos", asset.id);
+    const camera = asset.title.split(" ")[0];
+    expect(photo!.bytes.includes(Buffer.from("Photoshop 3.0\0" + camera))).toBe(true);
+    saved.push(camera);
+  }
+  expect(saved.toSorted()).toEqual(["Alice", "Bruno"]);
 });

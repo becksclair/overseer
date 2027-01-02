@@ -1,8 +1,9 @@
-/** Compare the providers on identical synthetic inputs. See docs/pictures.md. */
-import { mkdtemp } from "node:fs/promises";
+/** Compare the providers on the same inputs. See docs/pictures.md. */
+import { chmod, mkdtemp } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { makePicture, type PictureInput } from "../apps/control/src/picture-render.ts";
+import { pictureAsset } from "../apps/control/src/picture-files.ts";
 import { pictureModels } from "../apps/control/src/picture-provider.ts";
 import { correct } from "../apps/control/src/picture-pixels.ts";
 import { png } from "../apps/control/src/png-fixture.ts";
@@ -17,6 +18,8 @@ const maximum = mode === "openai-max" || mode === "google-8k";
 const providers: PictureProvider[] = maximum
   ? [mode === "openai-max" ? "openai" : "google"]
   : ["openai", "google"];
+const portrait =
+  !maximum && process.argv[3] ? Buffer.from(await Bun.file(process.argv[3]).bytes()) : undefined;
 const keys = new Map<PictureProvider, string>();
 for (const provider of providers) {
   const name = provider === "google" ? "GEMINI_API_KEY" : "OPENAI_API_KEY";
@@ -31,10 +34,11 @@ if (!offline) {
   noteCall({
     harness: "picture-" + mode,
     line: "text",
-    usd: mode === "google-8k" ? 0.45 : mode === "openai-max" ? 2 : 1,
+    usd: mode === "google-8k" ? 0.45 : mode === "openai-max" ? 2 : 1.5,
   });
 }
 const out = await mkdtemp(join(tmpdir(), "picture-" + mode + "-"));
+await chmod(out, 0o700);
 console.log("Results in", out);
 const models = [
   join(
@@ -66,14 +70,20 @@ async function draw(
       models,
       references: [],
       prompt,
-      quality: maximum ? "max" : "low",
+      quality: maximum ? "max" : options.source ? "auto" : "low",
       size: google ? (maximum ? "8K" : "1K") : maximum ? "3840x2160" : "1024x1024",
       aspect_ratio: maximum ? "16:9" : "1:1",
       ...options,
     },
     offline
-      ? async () => {
-          const data = (options.source ?? png(1024, 1024)).toString("base64");
+      ? async (_url, request) => {
+          const data = google
+            ? (JSON.parse(String(request.body)).input[0].data ?? png(1024, 1024).toString("base64"))
+            : request.body instanceof FormData
+              ? Buffer.from(await (request.body.get("image[]") as File).arrayBuffer()).toString(
+                  "base64",
+                )
+              : png(1024, 1024).toString("base64");
           return Response.json(
             google
               ? { steps: [{ type: "model_output", content: [{ type: "image", data }] }] }
@@ -81,9 +91,17 @@ async function draw(
           );
         }
       : undefined,
+    offline && options.source !== portrait
+      ? async () => [{ left: 0.26, top: 0.3, width: 0.16, height: 0.18 }]
+      : undefined,
   );
-  console.log(pictureModels[provider], label, { ms: Date.now() - started, ...result });
-  return path;
+  console.log(pictureModels[provider], label, {
+    ms: Date.now() - started,
+    ...(portrait && options.source === portrait
+      ? { width: result.width, height: result.height }
+      : result),
+  });
+  return (await pictureAsset(path)).path;
 }
 if (maximum) await draw(providers[0]!, "poster", poster);
 else {
@@ -93,12 +111,34 @@ else {
     "A natural square close portrait of two fictional adults in their thirties looking into the camera on a beach. Both faces fully visible, front lit, centered side by side. Slightly harsh afternoon sunlight. Clear blue sky in the upper left quarter, no text.",
   );
   const source = Buffer.from(await Bun.file(path).arrayBuffer());
+  const large = await new Bun.Image(source).resize(3464, 3464).jpeg({ quality: 95 }).buffer();
+  await Bun.write(join(out, "input-12MP.jpg"), large);
   const frames = [-0.4, 0, 0.4].map((exposure) => correct(source, { exposure }));
   for (const [index, frame] of frames.entries())
     await Bun.write(join(out, "input-" + (index + 1) + ".png"), frame);
+  if (portrait) {
+    await Bun.write(join(out, "original.jpg"), portrait);
+    const panels = ["original", "openai-retouch", "google-retouch"].map(
+      (name) =>
+        `<figure><figcaption>${name}</figcaption><a href="${name}.jpg"><img src="${name}.jpg"></a></figure>`,
+    );
+    await Bun.write(
+      join(out, "compare.html"),
+      `<!doctype html><meta charset="utf-8"><title>Portrait comparison</title><style>body{display:flex;gap:12px;background:#1a1b1e;color:white;font:16px system-ui}figure{margin:0;flex:1;min-width:0}img{width:100%;margin-top:8px}</style>${panels.join("")}`,
+    );
+  }
   for (const provider of providers) {
     const jobs = [
-      draw.bind(null, provider, "retouch", retouch, { source }),
+      portrait
+        ? draw.bind(
+            null,
+            provider,
+            "retouch",
+            "Make us look a bit fresher, keep us looking like ourselves. Preserve identifying details, texture and expressions.",
+            { source: portrait, mask: { faces: "all" } },
+          )
+        : draw.bind(null, provider, "retouch", retouch, { source }),
+      draw.bind(null, provider, "face-12MP", retouch, { source: large, mask: { faces: [1] } }),
       draw.bind(
         null,
         provider,

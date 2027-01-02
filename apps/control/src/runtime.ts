@@ -44,6 +44,7 @@ import {
 import { NO_PHONE_SCREEN, PHONE_SCREEN_SHARED, type PhoneScreenAnswer } from "./phone-screen.ts";
 import { Refused } from "./closed-places.ts";
 import type { SaveToPhone } from "./phone-files.ts";
+import { pictureFile } from "./picture-files.ts";
 import { handFiles, handOverFailure, readOriginal } from "./worker-files.ts";
 import { chooseLeg } from "./conversation-leg.ts";
 import { ConversationReader } from "./conversation-reader.ts";
@@ -12361,6 +12362,37 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   try {
     service = createControlService({
       ...options,
+      onPicturesCompleted({ job, sessionId, results, prompt }) {
+        const id = "pictures:" + job;
+        const data = { job, results, prompt };
+        eventWakes.offer({
+          id,
+          plugin: "picture-studio",
+          server: job,
+          event: "pictures.completed",
+          at: new Date().toISOString(),
+          title: "Picture job finished",
+          description:
+            "The pictures are in chat. Inspect with picture_settings using job and open, check failures and finish the owner's request.",
+          data,
+        });
+        // Event turns wait until the owner hangs up. Give the live conversation the outcome now.
+        for (const call of callSessions()) {
+          const connection = openAiConnections.get(call);
+          if (
+            connection?.state !== "ready" ||
+            !isCallUp(call) ||
+            !(call === sessionId || (isOwnersPart(call) && isOwnersPart(sessionId)))
+          )
+            continue;
+          nudgeOwner(call, connection, {
+            key: id,
+            sources: from("files"),
+            content:
+              "Picture job finished in chat. Results and any failures: " + JSON.stringify(data),
+          });
+        }
+      },
       objectiveRunner,
       hasLiveCall,
       ownerSpeechPending: (sessionId) => {
@@ -16251,10 +16283,16 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           name,
           { ledger: ledger.database.filename },
           signal,
-          async (id) =>
-            uploads
-              ? service.attachments.submitted(uploads, id, true, Number.MAX_SAFE_INTEGER)
-              : undefined,
+          async (id) => {
+            if (!uploads) return;
+            const gallery =
+              where.to !== "downloads"
+                ? await pictureFile(service.attachments.root, uploads, id, true)
+                : undefined;
+            return (
+              gallery ?? service.attachments.submitted(uploads, id, true, Number.MAX_SAFE_INTEGER)
+            );
+          },
           phoneFiles.handOver,
         );
         files.push({ name: filename, mime: mediaMime(bytes, filename) ?? mime, bytes });

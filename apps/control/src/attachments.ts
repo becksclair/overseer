@@ -348,6 +348,7 @@ export class AttachmentStore {
     range: string | null,
     imageCache?: { ifNoneMatch: string | null },
     webp = false,
+    gallery = false,
   ) {
     await this.ready();
     return sessionAssetResponse(
@@ -358,6 +359,7 @@ export class AttachmentStore {
       range,
       imageCache,
       webp ? this.images : undefined,
+      gallery,
     );
   }
 

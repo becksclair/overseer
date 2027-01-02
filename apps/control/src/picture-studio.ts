@@ -9,7 +9,7 @@ import batches from "../plugins/picture-studio/skills/batches/SKILL.md" with { t
 import modelGuide from "../plugins/picture-studio/skills/models/SKILL.md" with { type: "text" };
 import type { AttachmentStore } from "./attachments.ts";
 import { isPhoneFile, type PhoneFiles } from "./phone-files.ts";
-import { picturePath } from "./picture-files.ts";
+import { picturePath, pictureAsset, picturePreview } from "./picture-files.ts";
 import { corrections, rectangle } from "./picture-pixels.ts";
 import { pictureModels, renderOptions } from "./picture-provider.ts";
 import type { makePicture, PictureInput } from "./picture-render.ts";
@@ -47,9 +47,15 @@ const editing = z
     prompt: z.string().trim().min(1).optional().describe("Omit for local corrections only."),
     adjustments: corrections.optional(),
     mask: z
-      .union([fileReference, rectangle])
+      .union([
+        fileReference,
+        rectangle,
+        z.strictObject({ faces: z.union([z.literal("all"), z.array(z.int().positive()).min(1)]) }),
+      ])
       .optional()
-      .describe("Edit white on black, transparent on opaque, or a rectangle, after corrections."),
+      .describe(
+        'White on black, transparent on opaque, a rectangle after corrections, or {faces: "all"} or {faces: [1,3]} counting from left. Each selected face gets a separate model edit.',
+      ),
   })
   .refine(
     (v) => v.prompt || (v.adjustments && !v.mask && !v.references?.length),
@@ -60,6 +66,10 @@ const settings = z.strictObject({
   guide: z.enum(["create", "retouch", "batches", "models"]).optional(),
   job: z.uuid().optional(),
   stop: z.boolean().optional(),
+  open: z
+    .array(z.int().positive())
+    .optional()
+    .describe("With job, inspect these output pictures by number, starting at 1."),
 });
 export const pictureTools = [
   {
@@ -72,14 +82,14 @@ export const pictureTools = [
   {
     name: "edit_pictures",
     description:
-      "Edit or retouch photos in the background. One independent copy per file, shown in chat. Use references for compositing several images into one. See picture_settings guides for portraits and batches.",
+      "Edit or retouch photos in the background. One independent copy per file, shown in chat. Without a mask a model redraws the whole picture and can change faces or reduce resolution. Choose a face mask to retouch people. Use references for compositing. See picture_settings guides for portraits and batches.",
     validateRawArguments: true,
     inputSchema: editing,
   },
   {
     name: "picture_settings",
     description:
-      "Read picture defaults, model IDs, a Picture Studio guide or a job's progress and overseer-file: results. Set defaults only for lasting changes. stop with job cancels remaining work.",
+      "Read picture defaults, model IDs, a Picture Studio guide or a job's progress and overseer-file: results. Set defaults only for lasting changes. Use open with job to see finished pictures and compare them. stop with job cancels remaining work.",
     validateRawArguments: true,
     inputSchema: settings,
   },
@@ -87,13 +97,18 @@ export const pictureTools = [
 
 type Scope = { sessionId: string; taskId: string; generation: number };
 type Done = Awaited<ReturnType<typeof makePicture>>;
-type Result = { error: string } | (Done & { file: string });
+type Result = { number: number; source?: string } & (
+  | { error: string }
+  | (Done & { file: string; name: string })
+);
+export type PictureReport = { sessionId: string; job: string; results: Result[]; prompt?: string };
 type Job = Scope & {
   id: string;
   request: z.infer<typeof creation> | z.infer<typeof editing>;
   total: number;
   results: Result[];
-  pending?: boolean;
+  pending: number[];
+  notify?: boolean;
   stopped?: boolean;
 };
 type Run = (input: PictureInput, signal: AbortSignal) => Promise<Done>;
@@ -133,6 +148,7 @@ export class PictureStudio {
       current: (scope: Scope) => boolean;
       publish: (scope: Scope, text: string, asset?: DisplayAsset) => void;
       onError?: (error: unknown) => void;
+      completed?: (report: PictureReport) => void;
       run?: Run;
     },
   ) {
@@ -148,14 +164,30 @@ export class PictureStudio {
   async invoke(scope: Scope, name: string, args: unknown) {
     const { store } = this.options;
     if (name === "picture_settings") {
-      const { defaults, guide, job, stop } = settings.parse(args);
+      const { defaults, guide, job, stop, open } = settings.parse(args);
       const current = await store.settings();
       if (job) {
         const saved: Job = await Bun.file(this.#path(job)).json();
         if (saved.sessionId !== scope.sessionId)
           throw new Error("No such job in this conversation.");
         if (stop) this.#running.get(job)?.abort();
+        const images =
+          open &&
+          (await Promise.all(
+            open.map(async (number) => {
+              const item = saved.results.find((r) => r.number === number);
+              if (!item || !("file" in item))
+                throw new Error("No picture saved for item " + number);
+              const path = picturePath(
+                this.options.attachments.root,
+                scope.sessionId,
+                "picture-" + job + "-" + number,
+              )!;
+              return picturePreview(path);
+            }),
+          ));
         return {
+          ...(images && { images }),
           total: saved.total,
           results: saved.results,
           stopped: stop || saved.stopped,
@@ -177,10 +209,18 @@ export class PictureStudio {
       request.provider = chosen.provider;
       request.model ??= pictureModels[chosen.provider];
       request.quality ??= chosen.quality;
-      request.size ??= request.aspect_ratio && chosen.provider === "openai" ? "auto" : chosen.size;
+      if (operation === "create" && !(request.aspect_ratio && chosen.provider === "openai"))
+        request.size ??= chosen.size;
     }
     const total = "files" in request ? request.files.length : (request.variants ?? 1);
-    const job: Job = { ...scope, id: crypto.randomUUID(), request, total, results: [] };
+    const job: Job = {
+      ...scope,
+      id: crypto.randomUUID(),
+      request,
+      total,
+      results: [],
+      pending: [],
+    };
     await this.#save(job);
     this.#start(job);
     return {
@@ -201,7 +241,7 @@ export class PictureStudio {
     for (const file of files)
       if (file.endsWith(".json")) {
         const job: Job = await Bun.file(join(this.#jobs, file)).json();
-        if (!job.stopped && job.results.length < job.total) this.#start(job);
+        if (!job.stopped && (job.notify || job.results.length < job.total)) this.#start(job);
       }
   }
 
@@ -225,8 +265,8 @@ export class PictureStudio {
       const dir = await mkdtemp(join(tmpdir(), "picture-"));
       try {
         const path = join(dir, "original");
-        await phone.saveForWatch(named, path, signal);
-        return await readFile(path);
+        const filename = await phone.saveForWatch(named, path, signal);
+        return { name: filename || "Photo", bytes: await readFile(path) };
       } finally {
         await rm(dir, { recursive: true, force: true });
       }
@@ -234,81 +274,112 @@ export class PictureStudio {
     const result = await readOriginal(named, { ledger }, signal, (id) =>
       attachments.submitted(session, id, true, Number.MAX_SAFE_INTEGER),
     );
-    return result.bytes;
+    return result;
   }
 
   async #work(job: Job, signal: AbortSignal) {
     const { store, attachments, models, current, publish, run = renderOffThread } = this.options;
     const { sessionId, request, total } = job;
     const read = (name: string) => this.#read(sessionId, name, signal);
-    let references: Buffer[] | undefined;
-    let mask: PictureInput["mask"];
-    while (!this.#closing && job.results.length < total && current(job) && !signal.aborted) {
-      const i = job.results.length;
-      const id = "picture-" + job.id + "-" + (i + 1);
-      const path = picturePath(attachments.root, sessionId, id)!;
-      let asset: DisplayAsset | undefined;
-      const text = [i + 1 + " / " + total];
-      try {
-        let done: Done;
-        if (job.pending) {
-          // A paid request may already have run. Recover its file, never submit it twice.
-          if (!(await Bun.file(path).exists()))
-            throw new Error(
-              "Interrupted. The provider may have processed this picture. It was not retried.",
+    const bytes = async (name: string) => (await read(name)).bytes;
+    let shared: Promise<{ references: Buffer[]; mask?: PictureInput["mask"] }> | undefined;
+    const inputs = async () => {
+      const mask = "mask" in request ? request.mask : undefined;
+      return {
+        references: await Promise.all((request.references ?? []).map(bytes)),
+        mask: typeof mask === "string" ? await bytes(mask) : mask,
+      };
+    };
+    // Persist each in-flight item before sending it. A faster lane must never overwrite
+    // the receipt of a slower one, even when both answers arrive during the same write.
+    let saved = Promise.resolve();
+    const checkpoint = () => (saved = saved.then(() => this.#save(job)));
+    const active = () => !this.#closing && !signal.aborted && current(job);
+    const finished = new Set(job.results.map((result) => result.number));
+    let next = 1;
+    const lane = async () => {
+      while (active() && next <= total) {
+        const number = next++;
+        if (finished.has(number)) continue;
+        const id = "picture-" + job.id + "-" + number;
+        const path = picturePath(attachments.root, sessionId, id)!;
+        const source = "files" in request ? request.files[number - 1] : undefined;
+        let asset: DisplayAsset | undefined;
+        const text = ["Picture " + number];
+        try {
+          let done: Done;
+          if (job.pending.includes(number)) {
+            const original = Bun.file((await pictureAsset(path)).path);
+            if (!(await original.exists()))
+              throw new Error(
+                "Interrupted. The provider may have processed this picture. It was not retried.",
+              );
+            const { width, height } = await new Bun.Image(original).metadata();
+            done = { width, height, notes: ["Recovered after restart. Checks incomplete."] };
+          } else {
+            const photo = source ? await read(source) : undefined;
+            const { mask, references } = await (shared ??= inputs());
+            const { key, provider } = request.prompt
+              ? await store.resolve("files" in request ? "edit" : "create", request.provider)
+              : { key: "", provider: "openai" as const };
+            job.pending.push(number);
+            await checkpoint();
+            if (!active()) return;
+            done = await run(
+              {
+                ...request,
+                prompt: request.prompt ?? "",
+                source: photo?.bytes,
+                sourceName: photo?.name,
+                references,
+                mask,
+                models,
+                key,
+                provider,
+                path,
+              },
+              signal,
             );
-          const { width, height } = await new Bun.Image(path).metadata();
-          done = { width, height, notes: ["Recovered after restart. Checks incomplete."] };
-        } else {
-          const source = "files" in request ? await read(request.files[i]!) : undefined;
-          references ??= await Promise.all((request.references ?? []).map(read));
-          if ("mask" in request)
-            mask ??= typeof request.mask === "string" ? await read(request.mask) : request.mask;
-          const { key, provider } = request.prompt
-            ? await store.resolve("files" in request ? "edit" : "create", request.provider)
-            : { key: "", provider: "openai" as const };
-          job.pending = true;
-          await this.#save(job);
+          }
+          const { filename, mime } = await pictureAsset(path);
+          asset = { id, title: filename, kind: "image", mime };
+          const { width, height, notes } = done;
+          job.results.push({
+            number,
+            source,
+            width,
+            height,
+            notes,
+            file: uploadReference(id),
+            name: filename,
+          });
+          text.push(width + " × " + height, ...notes);
+        } catch (error) {
           if (this.#closing) return;
-          if (!current(job) || signal.aborted) break;
-          done = await run(
-            {
-              ...request,
-              prompt: request.prompt ?? "",
-              source,
-              references,
-              mask,
-              models,
-              key,
-              provider,
-              path,
-            },
-            signal,
-          );
+          const message = error instanceof Error ? error.message : "Picture failed.";
+          job.results.push({ number, source, error: message });
+          text.push(message);
         }
-        asset = { id, title: id + ".png", kind: "image", mime: "image/png" };
-        // Only the warning crosses the job boundary. Similarity measurements stay in memory.
-        job.results.push({
-          width: done.width,
-          height: done.height,
-          notes: done.notes,
-          file: uploadReference(id),
-        });
-        text.push(done.width + " × " + done.height, ...done.notes);
-      } catch (error) {
         if (this.#closing) return;
-        const message = error instanceof Error ? error.message : "Picture failed.";
-        job.results.push({ error: message });
-        text.push(message);
+        job.pending = job.pending.filter((n) => n !== number);
+        job.results.sort((a, b) => a.number - b.number);
+        if (job.results.length === total) job.notify = true;
+        if (active())
+          publish(job, job.results.length + " / " + total + " · " + text.join(" · "), asset);
+        await checkpoint();
       }
-      if (this.#closing) return;
-      job.pending = false;
-      if (current(job) && !signal.aborted) publish(job, text.join(" · "), asset);
-      await this.#save(job);
-    }
-    if (!this.#closing && (signal.aborted || !current(job))) {
-      job.stopped = true;
-      await this.#save(job);
-    }
+    };
+    await Promise.all(Array.from({ length: "files" in request ? Math.min(3, total) : 1 }, lane));
+    if (this.#closing) return;
+    if (!active()) job.stopped = true;
+    else if (job.notify)
+      this.options.completed?.({
+        job: job.id,
+        sessionId,
+        prompt: request.prompt,
+        results: job.results,
+      });
+    job.notify = false;
+    await checkpoint();
   }
 }

@@ -679,9 +679,14 @@ export class PhoneFiles {
     return { phone, content };
   }
 
-  saveForWatch = async (named: string, path: string, signal: AbortSignal) => {
+  saveForWatch = async (
+    named: string,
+    path: string,
+    signal: AbortSignal,
+  ): Promise<string | void> => {
     const { content } = await this.#read(named, { whole: true }, signal, path);
     if (content.kind !== "downloaded") throw new Refused(FAILURES.failed);
+    return content.file.name;
   };
 
   async #look({ file, page, offset }: z.infer<typeof openSchema>, signal?: AbortSignal) {

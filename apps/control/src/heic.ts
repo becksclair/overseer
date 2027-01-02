@@ -34,3 +34,24 @@ export async function heicToJpeg(bytes: Uint8Array): Promise<Uint8Array> {
     await rm(folder, { recursive: true, force: true });
   }
 }
+
+/** The gallery can keep HEIC on systems with a working HEVC encoder. */
+export async function jpegToHeic(bytes: Buffer) {
+  const folder = await mkdtemp(join(tmpdir(), "overseer-heic-"));
+  try {
+    const from = join(folder, "photo.jpg"),
+      to = join(folder, "edited.heic");
+    await writeFile(from, bytes, { mode: 0o600 });
+    const options = { env: {}, timeout: 120_000 };
+    if (process.platform === "darwin") {
+      await run(
+        "/usr/bin/sips",
+        ["-s", "format", "heic", "-s", "formatOptions", "95", from, "--out", to],
+        options,
+      );
+    } else await run("/usr/bin/heif-enc", ["-q", "95", from, "-o", to], options);
+    return await readFile(to);
+  } finally {
+    await rm(folder, { recursive: true, force: true });
+  }
+}

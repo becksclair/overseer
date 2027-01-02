@@ -73,8 +73,8 @@ export function PicturesPanel({
         <h2 id="picture-title">Pictures</h2>
       </div>
       <p>
-        These defaults apply to new pictures and edits. You can ask for a different model or size in
-        chat.
+        Size defaults apply to new pictures. Edits follow the photo’s shape. You can ask for a
+        different model, quality or size in chat.
       </p>
       {settings && (
         <form

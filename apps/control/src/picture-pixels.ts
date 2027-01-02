@@ -104,19 +104,33 @@ export function correct(bytes: Buffer, options: z.infer<typeof corrections>) {
   return PNG.sync.write(image);
 }
 
+const patches = (w: number, h: number) => Math.ceil(w / 32) * Math.ceil(h / 32);
+
 // Only fit the provider copy. Keep the original for compositing and face comparison.
 // 12 million RGBA pixels fit OpenAI's 50 MB limit even with incompressible channels.
-export async function fitInput(original: Buffer, googleMask = false) {
-  if (!googleMask && original.byteLength < 50_000_000) return original;
+export async function fitInput(original: Buffer, google = false, masked = false) {
+  if (!google && original.byteLength < 50_000_000) return original;
   const { width, height } = await new Bun.Image(original).metadata();
-  const scale = googleMask
-    ? Math.max(512 / Math.min(width, height), Math.min(1, 2048 / Math.sqrt(width * height)))
+  const scale = google
+    ? Math.max(
+        masked ? 512 / Math.min(width, height) : 0,
+        Math.min(1, 2048 / Math.sqrt(width * height)),
+      )
     : Math.min(1, Math.sqrt(12_000_000 / (width * height)));
-  if (scale === 1) return original;
-  return new Bun.Image(original)
-    .resize(Math.round(width * scale), Math.round(height * scale))
-    .png()
-    .buffer();
+  if (scale === 1 && (!google || patches(width, height) <= 4096)) return original;
+  let w = Math.round(width * scale),
+    h = Math.round(height * scale);
+  if (google)
+    while (patches(w, h) > 4096) {
+      // Round one side to a whole patch and keep the photograph's proportions.
+      const factor = Math.min(
+        (Math.max(1, Math.floor((w - 1) / 32)) * 32) / w,
+        (Math.max(1, Math.floor((h - 1) / 32)) * 32) / h,
+      );
+      w = Math.max(1, Math.floor(w * factor));
+      h = Math.max(1, Math.floor(h * factor));
+    }
+  return new Bun.Image(original).resize(w, h).png().buffer();
 }
 
 export async function maskedInput(
@@ -148,7 +162,7 @@ export async function maskedInput(
   }
   if (!any) throw new Error("There are no editable pixels in this mask.");
   const binary = PNG.sync.write(region);
-  const base = await fitInput(original, google);
+  const base = await fitInput(original, google, true);
   let fitted: Buffer = binary;
   if (base !== original) {
     const target = await new Bun.Image(base).metadata();
@@ -163,12 +177,35 @@ export async function maskedInput(
   return { region, base, mask: PNG.sync.write(alpha) };
 }
 
+// A provider may round the aspect ratio. Center-crop the excess instead of stretching faces.
+async function centerPatch(edit: Buffer, width: number, height: number) {
+  const image = new Bun.Image(edit);
+  const rendered = await image.metadata();
+  const scale = Math.max(width / rendered.width, height / rendered.height);
+  const w = Math.round(rendered.width * scale),
+    h = Math.round(rendered.height * scale);
+  const resized = PNG.sync.read(await image.resize(w, h).png().buffer());
+  if (w === width && h === height) return resized.data;
+  const centered = new PNG({ width, height });
+  PNG.bitblt(
+    resized,
+    centered,
+    Math.floor((w - width) / 2),
+    Math.floor((h - height) / 2),
+    width,
+    height,
+    0,
+    0,
+  );
+  return centered.data;
+}
+
 /** Feather inward only. Estimate the provider's RGB shift in a narrow ring just outside the seam. */
 export async function blend(original: Buffer, edit: Buffer, region: PNG) {
   const source = PNG.sync.read(original);
   const { width, height, data } = source;
-  const patch = PNG.sync.read(await new Bun.Image(edit).resize(width, height).png().buffer()).data;
-  const radius = Math.max(2, Math.round(Math.min(width, height) / 250));
+  const patch = await centerPatch(edit, width, height);
+  const radius = Math.max(2, Math.round(Math.min(width, height) / 50));
   const distance = new Uint8Array(width * height);
   for (let i = 0; i < distance.length; i++)
     if (region.data[i * 4]) {
@@ -185,7 +222,12 @@ export async function blend(original: Buffer, edit: Buffer, region: PNG) {
         distance[i]!,
         1 + Math.min((i + 1) % width ? distance[i + 1]! : radius, distance[i + width] ?? radius),
       );
-    } else if (distance[i - width] || distance[i + width] || distance[i - 1] || distance[i + 1]) {
+    } else if (
+      distance[i - width] ||
+      distance[i + width] ||
+      (i % width && distance[i - 1]) ||
+      ((i + 1) % width && distance[i + 1])
+    ) {
       samples++;
       for (let k = 0; k < 3; k++) shift[k]! += data[4 * i + k]! - patch[4 * i + k]!;
     }
@@ -201,4 +243,58 @@ export async function blend(original: Buffer, edit: Buffer, region: PNG) {
       }
     }
   return PNG.sync.write(source);
+}
+
+export type Region = z.infer<typeof rectangle> | Buffer;
+
+/** Include surrounding texture, keeping even a chin or stray hair near an edge in the crop. */
+export async function editCrop(source: PNG, mask: Region) {
+  const { width, height } = source;
+  let bounds;
+  let bitmap: PNG | undefined;
+  if (Buffer.isBuffer(mask)) {
+    bitmap = PNG.sync.read(await upright(mask));
+    if (bitmap.width !== width || bitmap.height !== height)
+      throw new Error("The mask must match the upright picture dimensions.");
+    const alpha = bitmap.data.some((value, i) => i % 4 === 3 && value !== 255);
+    let x = width,
+      y = height,
+      right = -1,
+      bottom = -1;
+    for (let i = 0; i < width * height; i++) {
+      const editable = alpha ? bitmap.data[4 * i + 3]! < 128 : bitmap.data[4 * i]! > 127;
+      if (!editable) continue;
+      x = Math.min(x, i % width);
+      y = Math.min(y, Math.floor(i / width));
+      right = Math.max(right, i % width);
+      bottom = Math.max(bottom, Math.floor(i / width));
+    }
+    if (right < 0) throw new Error("There are no editable pixels in this mask.");
+    bounds = { x, y, w: right - x + 1, h: bottom - y + 1 };
+  } else bounds = box(mask, source);
+  const side = Math.max(bounds.w, bounds.h) * 2;
+  const w = Math.min(side, width),
+    h = Math.min(side, height);
+  const x = Math.max(0, Math.min(width - w, Math.round(bounds.x + (bounds.w - w) / 2)));
+  const y = Math.max(0, Math.min(height - h, Math.round(bounds.y + (bounds.h - h) / 2)));
+  const crop = (picture: PNG) => {
+    const part = new PNG({ width: w, height: h });
+    PNG.bitblt(picture, part, x, y, w, h, 0, 0);
+    return PNG.sync.write(part);
+  };
+  return {
+    x,
+    y,
+    width: w,
+    height: h,
+    original: crop(source),
+    mask: bitmap
+      ? crop(bitmap)
+      : {
+          left: (bounds.x - x) / w,
+          top: (bounds.y - y) / h,
+          width: bounds.w / w,
+          height: bounds.h / h,
+        },
+  };
 }
