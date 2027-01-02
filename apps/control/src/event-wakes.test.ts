@@ -173,35 +173,46 @@ test("a turn that a restart cut off goes on with its tools", async () => {
   expect(ends()[0]!.type).toBe("TaskCompleted");
 });
 
-test("what the owner asks on a call while she is at an event comes right after it", async () => {
-  using clock = stoppedClock();
-  const { work, begin, realtime, subscribe, deliver, ends } = await owner(clock);
-  const release = work.holdWorkers();
-  work.follow([
-    ["spawn_agent", { task_name: "Mail", message: "Note ferns", plugins: ["messenger"] }],
-    { says: reply },
-  ]);
-  await deliver(subscribe(), "one", { mailbox: "kate" });
-  await clock.pass(BURST);
-  await clock.until(() => work.workers.length === 1);
+test.each([true, false])(
+  "a call beside an unfinished event can use a free chat lane (enabled: %s)",
+  async (isOn) => {
+    using clock = stoppedClock();
+    const { work, begin, realtime, subscribe, deliver, ends } = await owner(clock, { isOn });
+    const release = work.holdWorkers();
+    work.follow([
+      ["spawn_agent", { task_name: "Mail", message: "Note ferns", plugins: ["messenger"] }],
+      { says: reply },
+    ]);
+    await deliver(subscribe(), "one", { mailbox: "kate" });
+    await clock.pass(BURST);
+    await clock.until(() => work.workers.length === 1);
 
-  await clock.through(begin());
-  await clock.through(
-    work.runtime.handleOpenAiFunctionCall({
-      voiceSessionId: MAC,
-      providerSessionId: `rtc_${MAC}`,
-      providerCallId: "asked",
-      name: "delegate_to_operator",
-      instruction: "Find the opening hours",
-    }),
-  );
-  expect(realtime.outputs.at(-1)!.output).toMatchObject({ status: "queued_after_work" });
-  work.follow([{ says: "Open until six." }]);
-  release();
-  await clock.until(() => outcomes(work.ledger, MAC).length === 2);
-  expect(ends()).toHaveLength(1);
-  expect(work.requests.at(-1)!.text).toContain("Find the opening hours");
-});
+    await clock.through(begin());
+    if (isOn) work.followInChat([{ says: "Open until six." }]);
+    await clock.through(
+      work.runtime.handleOpenAiFunctionCall({
+        voiceSessionId: MAC,
+        providerSessionId: `rtc_${MAC}`,
+        providerCallId: "asked",
+        name: "delegate_to_operator",
+        instruction: "Find the opening hours",
+      }),
+    );
+    if (isOn) {
+      await clock.until(() =>
+        realtime.outputs.some(({ output }) => JSON.stringify(output).includes("Open until six.")),
+      );
+      expect(ends()).toHaveLength(0);
+    } else {
+      expect(realtime.outputs.at(-1)!.output).toMatchObject({ status: "queued_after_work" });
+      work.follow([{ says: "Open until six." }]);
+    }
+    release();
+    await clock.until(() => outcomes(work.ledger, MAC).length === 2);
+    expect(ends()).toHaveLength(1);
+    expect(work.requests.some(({ text }) => text.includes("Find the opening hours"))).toBe(true);
+  },
+);
 
 test("events wait for the end of a call, and then come with all that arrived meanwhile", async () => {
   using clock = stoppedClock();
@@ -1026,7 +1037,6 @@ test("what people write has her look with all that a message brought before, and
   const lookups = [
     "list_connected_reads",
     "read_connected_app",
-    "watch_video",
     "find_vault_notes",
     "obsidian_read_note",
     "find_files",
@@ -1049,6 +1059,7 @@ test("what people write has her look with all that a message brought before, and
         ...lookups,
         "public_web_search",
         "public_web_fetch",
+        "watch_video",
         "find_nearby_place",
         "read_errand_lists",
         "list_reminders",

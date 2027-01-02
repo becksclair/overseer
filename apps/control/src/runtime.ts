@@ -20753,7 +20753,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     !!options.operators.isChatLaneOn &&
     lineOf.chat.slot.free &&
     workSlot.task &&
-    workSlot.task.sessionId !== sessionId &&
+    (workSlot.task.sessionId !== sessionId || !!workSlot.task.wake) &&
     isOwnersPart(workSlot.task.sessionId) &&
     canLendChat(sessionId);
 
@@ -21480,7 +21480,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         includeTranscriptTail: !externalPhoneSession,
       },
     };
-    const lane = ownerLine && canUseChatBesideWork(voiceSessionId) ? "chat" : "work";
+    // An event can still be reading a long attachment when the owner starts a call.
+    const besideEvent = workSlot.task?.wake && isOwnerThere(voiceSessionId);
+    const lane =
+      (ownerLine || besideEvent) && canUseChatBesideWork(voiceSessionId) ? "chat" : "work";
     if (lane === "chat")
       service.followSettings(voiceSessionId, { trustTier: "owner", personaId }, [lane], true);
     const line = lineOf[lane];
