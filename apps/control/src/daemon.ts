@@ -186,6 +186,7 @@ import { brainPointerIndex, refreshOpenPointers } from "./context-pointer-source
 import { PhoneAppointments } from "./phone-appointments.ts";
 import { PhoneReadings } from "./phone-readings.ts";
 import { PhoneContacts } from "./phone-contacts.ts";
+import { PhotoFramingNotes } from "./camera-framing.ts";
 import { PhoneFiles } from "./phone-files.ts";
 import { PhoneTexts } from "./phone-texts.ts";
 import {
@@ -1852,6 +1853,10 @@ async function startDaemon(
         : undefined,
     ),
     phoneFiles,
+    photoFraming: new PhotoFramingNotes({
+      note: (sessionId, text, mayCue) => openAiRealtime.noteFraming(sessionId, text, mayCue),
+      locale: sessionLocale,
+    }),
     ownerConnections: (current, sessionId) => [
       watchVideo({
         pool: pluginMcpPool,

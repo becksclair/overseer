@@ -100,6 +100,21 @@ import {
 import { CallCalendarInbox } from "./call-calendar-inbox.ts";
 import { type CallCalendarRead, callCalendarTool } from "./call-calendars.ts";
 import type { CameraSettingsRecord } from "./camera-settings.ts";
+import type { PhotoFramingNotes } from "./camera-framing.ts";
+import {
+  callCameraTools,
+  finishPhoto,
+  finishPhotoTool,
+  PhotoProofs,
+  phonePhotoTools,
+  PROOF_MAX_BYTES,
+  takePhoto,
+  takePhotoTool,
+  usePhoneCamera,
+  usePhoneCameraTool,
+  type PhotoLink,
+} from "./phone-photos.ts";
+import { cameraReport, type PhotoAction } from "./photo-wire.ts";
 import { PhoneLinePassphraseStore, validatePhoneLinePassphrase } from "./phone-line-passphrase.ts";
 import {
   restaurantRehearsalSchema,
@@ -637,6 +652,8 @@ type SocketData = {
   objectiveWatch?: ListWatch;
   callCalendar?: CallCalendarInbox;
   intentActions?: boolean;
+  /** Its camera takes photos for her. */
+  photoActions?: boolean;
   desktopSnapshotActions?: boolean;
   actionApprovalCards?: boolean;
   pluginApprovalCards?: boolean;
@@ -1108,6 +1125,14 @@ export type ControlServiceOptions = {
     files: readonly string[],
     signal?: AbortSignal,
   ) => Promise<ShowFilesResult>;
+  /** The same for a picture that is at hand already. */
+  showPicture?: (
+    task: { sessionId: string; taskId: string; onLine: boolean },
+    picture: { name: string; mime: string; bytes: Uint8Array },
+    signal?: AbortSignal,
+  ) => Promise<ShowFilesResult>;
+  /** Hears how people stand while a photo is set up, and tells the voice. */
+  photoFraming?: Pick<PhotoFramingNotes, "expect" | "report">;
   /** Saves files to a phone of the owner's. */
   saveToPhone?: (
     task: { sessionId: string; taskId: string; onLine: boolean },
@@ -1762,6 +1787,7 @@ function describeConversationDevice(
     hasIntents: true,
     reachesPhone: true,
   },
+  takesPhotos = false,
 ): string {
   const prompts = controlPrompts(locale);
   if (owner !== "desktop" && owner !== "android")
@@ -1784,7 +1810,8 @@ function describeConversationDevice(
         : prompts.directionsDefault;
   const fallback = reachesPhone ? prompts.phoneFallback : "";
   const intents = hasIntents ? prompts.androidIntents : "";
-  return `${identity} ${directions}${fallback}${prompts.nearbyPlaces}${intents}${owner === "desktop" ? prompts.desktopOpenConfirm : ""}`;
+  const photos = takesPhotos ? prompts.phonePhotos : "";
+  return `${identity} ${directions}${fallback}${prompts.nearbyPlaces}${intents}${photos}${owner === "desktop" ? prompts.desktopOpenConfirm : ""}`;
 }
 
 // Only device-authenticated calls can bind a logical call to an Android call service.
@@ -1951,6 +1978,14 @@ const cardIn = <Card>(
     if (card) return card;
   }
 };
+
+const seenByPhone = (data: object) =>
+  ({
+    kind: "untrusted",
+    source: "phone_files",
+    data,
+    sourceLabels: [{ kind: "files" }],
+  }) as const;
 
 export function createControlService(options: ControlServiceOptions = {}) {
   const ownerClock = options.ownerClock ?? new OwnerClock();
@@ -3427,6 +3462,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
       mayUsePrivateMemory(ledger, sessionId)
         ? undefined
         : { hasIntents: client?.intentActions === true, reachesPhone: false },
+      client?.photoActions === true,
     );
   }
   async function callLocality(
@@ -3646,6 +3682,94 @@ export function createControlService(options: ControlServiceOptions = {}) {
       return { ...sent, device: "paired_phone" };
     },
   });
+  const photoProofs = new PhotoProofs();
+  /** Sessions whose app takes photos, also while its connection is away for a moment. */
+  const photoSessions = new Set<string>();
+  /** The app on the phone that this call is on. Only its camera can be worked. */
+  const photoLink = (sessionId: string): PhotoLink | undefined => {
+    const { socket } = targetFor(ledger.actionSession(sessionId)) ?? {};
+    const app = socket?.data;
+    if (!socket || !app?.photoActions || app.principal.kind !== "device") return;
+    return {
+      device: app.principal.deviceId,
+      connection: socket,
+      send: (action) => sendAction(socket, action),
+    };
+  };
+  /** Any paired phone finishes a photo of its own, also while its app is closed. */
+  const finishesPhoto =
+    (device: string, { sessionId, reachesPhone, signal }: ScreenAsker) =>
+    async (action: PhotoAction): Promise<PhoneResult> => {
+      const own = photoLink(sessionId);
+      if (own?.device === device) return own.send(action);
+      if (!reachesPhone) return NO_PHONE;
+      const open = connectedPhone(
+        false,
+        (data) => data.photoActions === true && phoneAppOf(data).deviceId === device,
+      );
+      if (open) return sendAction(open, action);
+      const woken = await options.phoneFiles?.act(action, {
+        sessionId,
+        device,
+        ...(signal && { signal }),
+      });
+      return (
+        woken ?? { status: "unavailable", message: "Overseer on this phone is too old for it." }
+      );
+    };
+  async function photograph(
+    name: string,
+    args: unknown,
+    { asker, taskId }: { asker: ScreenAsker; taskId: string },
+  ) {
+    const { sessionId, signal, onLine } = asker;
+    const step = { link: () => photoLink(sessionId), ...(signal && { signal }) };
+    const expects = (isWanted: boolean) => options.photoFraming?.expect(sessionId, isWanted);
+    const read = <Input>(tool: { inputSchema: z.ZodType<Input> }) => {
+      const input = tool.inputSchema.safeParse(args);
+      if (!input.success) throw new Refused(z.prettifyError(input.error));
+      return input.data;
+    };
+    try {
+      if (name === usePhoneCameraTool.name) {
+        const input = read(usePhoneCameraTool);
+        expects(input.forPhoto === true && input.camera !== "off");
+        return seenByPhone(await usePhoneCamera(input, step));
+      }
+      if (name === takePhotoTool.name) {
+        const input = read(takePhotoTool);
+        expects(true);
+        return seenByPhone(await takePhoto(input, photoProofs, step));
+      }
+      const input = read(finishPhotoTool);
+      const device = deviceOf(input.photo);
+      if (!device) throw new Refused("This is no reference to a photo on a phone.");
+      const {
+        file,
+        seen: bytes,
+        ...result
+      } = await finishPhoto(input, device, photoProofs, finishesPhoto(device, asker));
+      const shown =
+        bytes &&
+        (await options.showPicture?.(
+          { sessionId, taskId, onLine },
+          { name: file.name, mime: "image/jpeg", bytes },
+          signal,
+        ));
+      return seenByPhone({
+        ...result,
+        shown: shown?.kind === "untrusted",
+        ...(shown?.kind === "untrusted" && { onScreen: shown.data.onScreen }),
+      });
+    } catch (error) {
+      if (signal?.aborted) {
+        expects(false);
+        return { kind: "denied", reason: REQUEST_OVER.reason };
+      }
+      if (error instanceof Refused) return { kind: "denied", reason: error.message };
+      throw error;
+    }
+  }
   /** Where a command for this asker runs, and the way there. */
   const commandsFor = ({ sessionId, onLine, signal, isActive }: ScreenAsker) => ({
     choose(wanted: { name?: string } | { id: string }) {
@@ -5762,6 +5886,22 @@ export function createControlService(options: ControlServiceOptions = {}) {
             : isOver();
         }
       }
+      const proofMatch = /^\/v1\/phone-photos\/([a-f0-9-]{36})\/(\w{1,16})$/.exec(url.pathname);
+      if (proofMatch && request.method === "POST") {
+        if (authenticated.kind !== "device" || !handoffs.active(authenticated.deviceId))
+          return errorResponse("forbidden", "Active Android device authorization required", 403);
+        const [, id = "", name = ""] = proofMatch;
+        const { deviceId } = authenticated;
+        if (!photoProofs.awaits(deviceId, id, name))
+          return errorResponse("not_found", "Nobody waits for this any more", 404);
+        photoProofs.receive(
+          deviceId,
+          id,
+          name,
+          await readBoundedRequestBytes(request, PROOF_MAX_BYTES),
+        );
+        return new Response(null, { status: 204 });
+      }
       const handoffMatch =
         /^\/v1\/android\/devices\/self\/handoffs(?:\/([a-f0-9-]{36})(\/ack)?)?$/.exec(url.pathname);
       if (handoffMatch || url.pathname === "/v1/android/devices/self/handoff-token") {
@@ -7700,6 +7840,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
             ) {
               data.actionProvider = init.provider;
               data.intentActions = init.owner === "android" && value.intentActions === 1;
+              data.photoActions = init.owner === "android" && value.photoActions === 1;
+              if (data.photoActions) photoSessions.add(init.sessionId);
             }
             if (data.principal.kind === "device") {
               const { deviceId } = data.principal;
@@ -7992,6 +8134,17 @@ export function createControlService(options: ControlServiceOptions = {}) {
           if (value?.type === "phone.result") {
             if (data.actionProvider || data.callLocality || data.desktopSnapshotActions)
               phoneActions.receive(socket, value);
+            return;
+          }
+          if (typeof value?.type === "string" && value.type.startsWith("camera.")) {
+            const { data: report } = cameraReport.safeParse(value);
+            if (
+              report &&
+              data.photoActions &&
+              value.sessionId === data.sessionId &&
+              value.connectionEpoch === data.epoch
+            )
+              options.photoFraming?.report(value.sessionId, report);
             return;
           }
           if (value?.type === "device.time_zone") {
@@ -10056,6 +10209,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           phoneFileReadNames.has(name) ||
           name === saveToPhone.name ||
           name === runOnPhoneTool.name ||
+          phonePhotoTools.some((tool) => tool.name === name) ||
           name === saveAppointment.name ||
           name === removeAppointment.name ||
           name === googleDriveReadToolName ||
@@ -10149,6 +10303,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
         ownerRequest && isPrivate && options.phoneFiles?.isThere() !== false
           ? options.saveToPhone
           : undefined;
+      const phoneCamera = ownCall && photoSessions.has(sessionId);
+      const finishesPhotos =
+        ownerRequest && (phoneCamera || (isPrivate && options.phoneFiles?.isThere() === true));
       const runsOnPhone = ownerRequest && isPrivate && options.phoneFiles?.runsCommands() === true;
       const appointments = ownerRequest && isPrivate ? options.phoneAppointments : undefined;
       const lookAtScreen = ownerRequest && isPrivate ? options.lookAtPhoneScreen : undefined;
@@ -10632,6 +10789,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
           ...(ownerWeb?.tools ?? []),
           ...(placesTool ? [placesTool] : []),
           ...(showFiles ? [showInConversation] : []),
+          ...(onlyThere("It works the camera of the phone that the call is on.", {
+            tools: phoneCamera ? callCameraTools : [],
+          })?.tools ?? []),
+          ...(finishesPhotos ? [finishPhotoTool] : []),
           ...(savesToPhone ? [saveToPhone] : []),
           ...(runsOnPhone ? [runOnPhoneTool] : []),
           ...(appointments ? [appointments.saveTool(), removeAppointment] : []),
@@ -10744,6 +10905,18 @@ export function createControlService(options: ControlServiceOptions = {}) {
             const { taskId } = expected;
             const asked = { sessionId, taskId, onLine: unlocked };
             return showFiles(asked, input.data.files, call.signal);
+          }
+          if (
+            finishesPhotos &&
+            phonePhotoTools.some(
+              (tool) => tool.name === name && (phoneCamera || tool === finishPhotoTool),
+            )
+          ) {
+            if (!jobContinues()) return denied;
+            return photograph(name, args, {
+              asker: { ...askerFor(call.signal), isActive: jobContinues },
+              taskId: expected.taskId,
+            });
           }
           if (savesToPhone && name === saveToPhone.name) {
             const input = saveToPhone.inputSchema.safeParse(args);

@@ -12,6 +12,7 @@ import {
 } from "./phone-places.ts";
 import { NODE_REPL_JS_TOOL_NAME } from "./node-repl-worker.ts";
 import type { PhoneCommandSetup } from "./phone-commands.ts";
+import type { PhotoAction, PhotoAnswer } from "./photo-wire.ts";
 import type { HoursFrom } from "./prompts/en.ts";
 import { controlPrompts } from "./prompts/index.ts";
 
@@ -48,6 +49,7 @@ export type PhoneAction =
       artist?: string;
     }
   | AndroidRequest
+  | PhotoAction
   /** In Termux. `start` goes on by itself, and the answer is what `look` prints within `seconds`. */
   | {
       kind: "run_command";
@@ -100,6 +102,7 @@ export type PhoneResult = {
     | "selected_text"
     | "queued"
     | "ran"
+    | "photography"
     | "unavailable";
   /** Set if it is not the device that asked. */
   device?: "paired_phone";
@@ -116,6 +119,8 @@ export type PhoneResult = {
   observedAt?: string;
   weatherCenter?: { latitude: number; longitude: number };
   motion?: CallMotion;
+  /** What became of something asked of its camera. */
+  photo?: PhotoAnswer;
   /** What a command printed. */
   stdout?: string;
   /** Whether the phone has Termux:API. */

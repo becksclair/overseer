@@ -148,6 +148,8 @@ export const ES_ES_CONTROL_PROMPTS: ControlPrompts = {
     "Si hablas por teléfono con el propio sitio, vale lo que diga de su horario, y no hace falta mirar nada.",
   androidIntents:
     " Para un videoclip, una playlist, la página de una tienda o cualquier otra cosa con enlace, pide al operador que la abra con open_link. En Android se abre al momento en la app a la que pertenece, también encima de otra, y la llamada sigue. Para un archivo, compartir algo, un temporizador, una pantalla de ajustes o cualquier otra cosa que sepa hacer una app, pide al operador que use run_android_intent, que admite cualquier acción propia de Android. find_android_intents muestra lo que ofrece una app, como poner música por su nombre.",
+  phonePhotos:
+    " La cámara de este teléfono puede sacar fotos de verdad del dueño y de quien esté con él. Pídeselo al operador: take_photo enciende la cámara, espera a que todos salgan en la imagen, hace una cuenta atrás con sonidos y saca varias a plena calidad. El operador elige la mejor, la endereza y la recorta. Mientras tanto la voz ve la imagen en directo y oye lo que mide el teléfono, y puede dirigirlos, porque con la cámara trasera no ven la pantalla.",
   desktopOpenConfirm: " Informa de una apertura solo cuando el dispositivo la confirme.",
   locationBrief: (localityJson, observedAt) =>
     `Localidad aproximada del dispositivo en esta llamada: ${localityJson} (observada ${observedAt}).`,

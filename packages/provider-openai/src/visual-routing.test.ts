@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import { contextSnapshotSchema, type ContextSnapshot } from "@overseer/protocol";
 import { ownClock } from "@overseer/test-support/clock";
 import { until } from "@overseer/test-support";
@@ -4751,6 +4751,38 @@ describe("OpenAiLiveGateway with the camera on", () => {
     expect(JSON.stringify(logged)).not.toContain("on the left");
     expect(socket.sent.some(({ type }) => type === "session.commentary.append")).toBe(false);
     gateway.closeAll();
+  });
+
+  test("directs people for a photo in a pause, and only informs her while somebody speaks", async () => {
+    const { gateway, socket } = await setupCall();
+    const clock = spyOn(Date, "now");
+    try {
+      let now = Date.now();
+      clock.mockImplementation(() => now);
+      const note = (mayCue: boolean) =>
+        gateway.noteFraming("sess-vis", "One face, cut off.", mayCue);
+      expect(note(true)).toBe(false);
+      gateway.noteCamera("sess-vis", { kind: "on" });
+
+      now += 1_000;
+      expect(note(true)).toBe("noted");
+      now += 5_000;
+      expect(note(false)).toBe("noted");
+      expect(told(socket)).toEqual([]);
+      expect(note(true)).toBe("cued");
+      expect(told(socket)).toEqual(["One face, cut off."]);
+
+      socket.emit({ type: "session.input_transcript.delta", delta: "Is this", start_ms: 0 });
+      now += 5_000;
+      expect(note(true)).toBe("noted");
+      expect(told(socket)).toHaveLength(1);
+
+      gateway.noteCamera("sess-vis", { kind: "off" });
+      expect(note(true)).toBe(false);
+    } finally {
+      clock.mockRestore();
+      gateway.closeAll();
+    }
   });
 
   test("re-syncs camera state silently on session.resumed when toggled during standby", async () => {

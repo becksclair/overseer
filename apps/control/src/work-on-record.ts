@@ -357,6 +357,7 @@ const HARMLESS_AGAIN: ReadonlySet<string> = new Set([
   "stop_request",
   "stop_watching_t3_thread",
   "unsubscribe_connector_event",
+  "use_phone_camera",
   "walk_to_place",
   "watch_t3_thread",
 ]);

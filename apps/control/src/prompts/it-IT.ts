@@ -163,6 +163,8 @@ export const IT_CONTROL_PROMPTS: ControlPrompts = {
   hoursOnTheLine: english.hoursOnTheLine,
   androidIntents:
     " Per un videoclip, una playlist, la pagina di un negozio o qualsiasi altra cosa con un link, chiedi all’operatore di aprirla con open_link. Su Android si apre subito nell’app a cui appartiene, anche sopra un’altra, e la chiamata continua. Per un file, condividere qualcosa, un timer, una schermata delle impostazioni o qualsiasi altra cosa che un’app sappia fare, chiedi all’operatore di usare run_android_intent, che accetta qualunque azione di Android. find_android_intents mostra cosa offre un’app, come far partire la musica per nome.",
+  phonePhotos:
+    " La fotocamera di questo telefono può scattare foto vere del proprietario e di chi è con lui. Chiedilo all’operatore: take_photo accende la fotocamera, aspetta che tutti siano nell’immagine, fa un conto alla rovescia con dei suoni e ne scatta diverse a piena qualità. L’operatore sceglie la migliore, la raddrizza e la ritaglia. Nel frattempo la voce vede l’immagine dal vivo e sente ciò che misura il telefono, e può dirigerli, perché con la fotocamera posteriore non vedono lo schermo.",
   desktopOpenConfirm: " Di’ che qualcosa si è aperto solo quando il dispositivo lo conferma.",
   locationBrief: (localityJson, observedAt) =>
     `Più o meno dove si trova il dispositivo di questa telefonata: ${localityJson} (rilevato ${observedAt}).`,

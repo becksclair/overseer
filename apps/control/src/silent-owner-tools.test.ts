@@ -23,7 +23,7 @@ const CARDS = {
   reminderCreateCards: 1,
 };
 const MAC = { ...CARDS, desktopMapActions: 1 };
-const PHONE = { ...CARDS, phoneActions: 1, intentActions: 1 };
+const PHONE = { ...CARDS, phoneActions: 1, intentActions: 1, photoActions: 1 };
 const cleanups: Array<() => unknown> = [];
 afterEach(async () => {
   for (const cleanup of cleanups.splice(0).toReversed()) await cleanup();
@@ -34,6 +34,7 @@ type From =
   | "computer"
   | "phone app"
   | "voice call"
+  | "phone app call"
   | "phone call"
   | "unlocked"
   | "handed over"
@@ -58,7 +59,7 @@ async function everything(from: From) {
   const service = toolService(
     (ledger): ControlServiceOptions => ({
       ...options(ledger),
-      ...(from !== "phone app" && {
+      ...(!from.startsWith("phone app") && {
         authenticate: () => ({ kind: "admin", ownedDesktop: true }) as const,
       }),
       outboundErrandTool: (input) => errands.bindOwnerTool(input),
@@ -71,7 +72,7 @@ async function everything(from: From) {
   );
   cleanups.push(() => service[Symbol.asyncDispose]());
 
-  const isPhone = from === "phone app";
+  const isPhone = from === "phone app" || from === "phone app call";
   const client = await service.connect(
     "owner",
     isPhone ? "android" : "desktop",
@@ -102,7 +103,7 @@ async function everything(from: From) {
         : undefined;
   let jobActive = true;
   const line = from === "unlocked" || from === "handed over";
-  const isSpoken = from === "voice call" || line;
+  const isSpoken = from === "voice call" || from === "phone app call" || line;
   /** The tools of a request, as the runtime binds them. */
   const bind = () =>
     service.service.bindOperatorTools(
@@ -218,7 +219,15 @@ async function call(at: At, name: string, args: object) {
   return { isAsked, result };
 }
 
-const SOURCES: From[] = ["computer", "phone app", "voice call", "phone call", "contact", "drive"];
+const SOURCES: From[] = [
+  "computer",
+  "phone app",
+  "voice call",
+  "phone app call",
+  "phone call",
+  "contact",
+  "drive",
+];
 
 test("each tool that can be bound has a rule, and each rule belongs to a tool", async () => {
   const bound = new Set<string>();

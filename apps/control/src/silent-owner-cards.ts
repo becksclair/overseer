@@ -57,6 +57,7 @@ import { endPhoneCallToolName, sendDtmfToolName } from "./phone-call-tools.ts";
 import { removeAppointment, saveAppointment } from "./phone-appointments.ts";
 import { phoneContactsTool } from "./phone-contacts.ts";
 import { runOnPhoneTool } from "./phone-commands.ts";
+import { phonePhotoTools } from "./phone-photos.ts";
 import { phoneFileReadNames, saveToPhone } from "./phone-files.ts";
 import { phoneTextsTool } from "./phone-texts.ts";
 import type {
@@ -231,6 +232,8 @@ export const SILENT_OWNER_RULES: ReadonlyMap<string, SilentOwnerRule> = new Map<
   [NODE_REPL_JS_TOOL_NAME, "free"],
   [NODE_REPL_RESET_TOOL_NAME, "free"],
   [NODE_REPL_ADD_MODULE_DIR_TOOL_NAME, "free"],
+  // They add pictures to the owner's own gallery and replace none.
+  ...phonePhotoTools.map(({ name }) => [name, "free"] as const),
   // It runs scripts as that session does.
   [runOnPhoneTool.name, "free"],
   // The same reach by hand. A purchase there asks by itself.
