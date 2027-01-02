@@ -77,6 +77,8 @@ export interface ControlPrompts {
   /** Goes with it on a call with somebody else. */
   readonly hoursOnTheLine: string;
   readonly androidIntents: string;
+  /** Only while the app on the phone in use can take photos. */
+  readonly phonePhotos: string;
   readonly desktopOpenConfirm: string;
   readonly locationBrief: (localityJson: string, observedAt: string) => string;
   readonly motionBrief: (
@@ -569,6 +571,8 @@ export const EN_CONTROL_PROMPTS: ControlPrompts = {
     "If you are on the line with the place itself, what it says of its own hours counts, and there is nothing to look up.",
   androidIntents:
     " For a video clip, a playlist, a shop page or anything else with a link, ask the operator to open it with open_link. On Android it opens straight away in the app it belongs to, also over another app, and the call goes on. For a file, sharing something, a timer, a settings screen or whatever else an app can do, ask the operator to use run_android_intent, which takes any action of Android’s own. find_android_intents shows what an app offers, such as playing music by name.",
+  phonePhotos:
+    " This phone’s camera can take real photos of the owner and whoever is with them. Ask the operator for it: take_photo turns the camera on, waits until everybody is in the picture, counts down with sounds and takes several at full quality. The operator picks the best, straightens and crops it. Meanwhile the voice sees the live view and hears what the phone measures, and can direct them, because with the rear camera they do not see the screen.",
   desktopOpenConfirm: " Report an open only when the device confirms it.",
   locationBrief: (localityJson, observedAt) =>
     `Approximate locality of the device on this call: ${localityJson} (observed ${observedAt}).`,

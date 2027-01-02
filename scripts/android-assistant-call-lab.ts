@@ -16,6 +16,10 @@
  *   curl localhost:8931/finish                                        and ends it
  *   curl localhost:8931/act -d '{"tool":"open_link","args":{"url":"https://example.org/"}}'
  *                                                                     a tool in the latest request, also a typed one
+ *   curl localhost:8931/told                                          what the voice was told, silently or to speak on
+ *
+ * Its camera works too, and `take_photo` with it. An emulator shows it people with
+ * `-camera-back imagefile:<jpg>`.
  */
 import { test } from "bun:test";
 import type { OperatorDispatchContext } from "../packages/operator-contract/src/index.ts";
@@ -25,6 +29,8 @@ import { FakeOperator, managerFor, operatorFinish } from "../apps/control/src/ru
 import { BRAIN_PROJECT_ID } from "../apps/control/src/operator-drivers.ts";
 import { createOperatorRuntime } from "../apps/control/src/runtime.ts";
 import { AndroidHandoffs } from "../apps/control/src/android-handoffs.ts";
+import { PhotoFramingNotes } from "../apps/control/src/camera-framing.ts";
+import { CameraSessions } from "../apps/control/src/camera-sessions.ts";
 import { Ledger } from "../apps/control/src/ledger.ts";
 import { PhoneFiles } from "../apps/control/src/phone-files.ts";
 import {
@@ -88,6 +94,15 @@ test("assistant call lab", async () => {
       return sideband;
     },
   });
+  const camera = new CameraSessions({
+    note: (sessionId, note) => gateway.noteCamera(sessionId, note),
+    providerSessionId: () => calls.at(-1)?.id,
+  });
+  const photoFraming = new PhotoFramingNotes({
+    note: (sessionId, text) => gateway.noteFraming(sessionId, text),
+    cue: (sessionId, text) => gateway.cueFraming(sessionId, text),
+    locale: () => "en",
+  });
   let tools: OperatorDispatchContext["tools"];
   /** The one that got the latest request. */
   let asked: FakeOperator | undefined;
@@ -118,6 +133,8 @@ test("assistant call lab", async () => {
       bind: async ({ threadId }: { threadId: string }) => operatorOf(threadId),
     }),
     openAiRealtime: gateway,
+    camera,
+    photoFraming,
     // There is no push here. Work that Android holds for a network runs as soon as it has one.
     phoneFiles: new PhoneFiles(
       ledger.database,
@@ -154,7 +171,9 @@ test("assistant call lab", async () => {
       if (pathname === "/act") {
         if (!tools) return new Response("There was no request yet", { status: 409 });
         const { tool, args } = (await request.json()) as { tool: string; args: unknown };
-        return Response.json(await tools.invoke(tool, args, { toolCallId: crypto.randomUUID() }));
+        // Whoever breaks off the request stops the tool, as an owner who takes it back.
+        const use = { toolCallId: crypto.randomUUID(), signal: request.signal };
+        return Response.json(await tools.invoke(tool, args, use));
       }
       if (pathname === "/finish") {
         if (!asked) return new Response("There was no request yet", { status: 409 });
@@ -172,6 +191,12 @@ test("assistant call lab", async () => {
         return Response.json({});
       }
       if (!call?.sideband) return new Response("There was no call yet", { status: 409 });
+      if (pathname === "/told")
+        return Response.json(
+          call.sideband.sent
+            .filter(({ type }) => /^session\.(thinking|commentary)\.append$/u.test(`${type}`))
+            .map(({ type, content }) => ({ type, content })),
+        );
       if (pathname === "/say") {
         // The gateway keeps a turn until a judge has read it, and the lab has none.
         const { role, text } = (await request.json()) as {
@@ -254,6 +279,8 @@ test("assistant call lab", async () => {
       "READ_CONTACTS",
       "READ_MEDIA_IMAGES",
       "READ_MEDIA_VIDEO",
+      "ACCESS_MEDIA_LOCATION",
+      "CAMERA",
     ])
       await adb(
         "shell",
