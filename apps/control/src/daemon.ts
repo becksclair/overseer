@@ -2,7 +2,6 @@ import { PictureSettingsStore } from "./picture-settings.ts";
 import { whatsappServer, startWhatsAppSubscriptions } from "./whatsapp-awareness.ts";
 import { PhoneRecordings } from "./phone-recordings.ts";
 import { WhatsAppAudioReader } from "./whatsapp-audio.ts";
-import { readdirSync } from "node:fs";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { parseEnv } from "node:util";
 import { homedir } from "node:os";
@@ -671,18 +670,8 @@ async function startDaemon(
     signal: shutdown.signal,
     onError: (message) => console.error("Learning configuration", message),
   });
-  const listLearnedProcedures = (): readonly string[] => {
-    if (!daemonLearning.enabled) return [];
-    try {
-      return readdirSync(daemonLearning.library.skillsDirectory, { withFileTypes: true })
-        .filter((entry) => entry.isDirectory() && !entry.name.startsWith("."))
-        .map((entry) => entry.name)
-        .toSorted()
-        .slice(0, 12);
-    } catch {
-      return [];
-    }
-  };
+  const listLearnedProcedures = (): readonly string[] =>
+    daemonLearning.procedureDiscovery?.list().map(({ name }) => name) ?? [];
   const deferredTools = new DeferredToolRegistry();
   let nodeRepl: Record<OperatorLane, NodeReplWorkerPool> | undefined;
   const workGraph = new WorkGraphProjector({
@@ -931,6 +920,7 @@ async function startDaemon(
         (id) => allowPointerIndex?.(id) === true,
       ),
     (threadId) => isThreadAtRest?.(threadId) === true,
+    daemonLearning.procedureDiscovery?.inView,
   );
   // Any subagent left running from a prior crashed/restarted daemon is marked interrupted;
   // idle/completed subagents survive restart and rehydrate lazily on send_input.
@@ -1032,6 +1022,7 @@ async function startDaemon(
   const brainSubagents = new BrainSubagentCoordinator({
     ...(helperRepl.available && { nodeRepl: helperRepl }),
     brain: brain.manager,
+    ...(daemonLearning.enabled && { procedures: daemonLearning.procedureDiscovery }),
     ...(!phoneToolsFixture && { placeSearch: configuredPlaceSearch() }),
     store: ledger.subagents,
     stateStore: ledger.plugins,
@@ -1678,22 +1669,27 @@ async function startDaemon(
     onError: (error) => console.error("WhatsApp audio read failed:", errorMessage(error)),
   });
   const ownerWeb = (
-    sessionId: string | undefined,
-    addresses: WebAddresses,
+    sessionId?: string,
     maxLookupsPerCall?: number,
+    /** Of a call with somebody else, whose setting is stricter. */
+    withOthers?: WebAddresses,
   ) => {
     if (memoryProfile !== "production" && phoneToolsFixture?.publicWeb)
       return createFixturePublicWebVerifyBinding(
         phoneToolsFixture,
         ledger.phoneLineSettings().ownerPhoneNumbers,
         true,
-        addresses,
+        undefined,
         maxLookupsPerCall,
       );
     const providerSessionId = sessionId && voice?.activeOpenAiProviderSessionId(sessionId);
     return createPublicWebVerifyBinding({
       ownerResearch: true,
-      addresses,
+      ...(withOthers && {
+        isWithOthers: true,
+        addresses: withOthers,
+        ownerPhoneNumbers: ledger.phoneLineSettings().ownerPhoneNumbers,
+      }),
       maxLookupsPerCall,
       voiceRequest: !!sessionId,
       openAiApiKey,
@@ -1703,13 +1699,12 @@ async function startDaemon(
           ? { voiceSessionId: sessionId, providerSessionId }
           : undefined,
       braveSearchApiKey: process.env.BRAVE_SEARCH_API_KEY,
-      ownerPhoneNumbers: ledger.phoneLineSettings().ownerPhoneNumbers,
     });
   };
   const unattended: import("./objective-runner.ts").ObjectiveBrain = {
     brain: brain.manager,
     model: () => operators.chatModel() ?? defaultGeneralSubagentModel,
-    web: (addresses, limit) => ownerWeb(undefined, addresses, limit),
+    web: (limit) => ownerWeb(undefined, limit),
     nodeRepl: helperRepl,
     ...(!phoneToolsFixture && {
       search: configuredPlaceSearch(),
@@ -2019,7 +2014,7 @@ async function startDaemon(
             false,
             addresses,
           )
-        : ownerWeb(undefined, addresses);
+        : ownerWeb(undefined, undefined, addresses);
       const binding = process.env.OVERSEER_SELFTEST_PHONE_TOOLS_LOG
         ? observePhoneToolBinding(raw, sessionId, phoneToolsTelemetry)
         : raw;

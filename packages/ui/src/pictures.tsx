@@ -107,6 +107,15 @@ export function PicturesPanel({
             <small>
               Google uses thinking effort for quality. High, xhigh and max all use high effort.
             </small>
+            <label>
+              Your retouching style
+              <textarea
+                name="retouchStyle"
+                rows={3}
+                defaultValue={settings.retouchStyle}
+                placeholder="What should change or stay the same?"
+              />
+            </label>
           </fieldset>
           <fieldset disabled={busy}>
             <legend>OpenAI</legend>

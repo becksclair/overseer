@@ -1,4 +1,5 @@
 import { basename, dirname } from "node:path";
+import { heicToJpeg, isHeic } from "../apps/control/src/heic.ts";
 import type { PhoneFiles } from "../apps/control/src/phone-files.ts";
 import type { Lab } from "./live-awareness-lab.ts";
 import type { Invented } from "./phone-files-fixture.ts";
@@ -18,6 +19,7 @@ export function pretendedPhone(
   { phone: { url, credential }, fromPhone }: Pick<Lab, "phone" | "fromPhone">,
   files: Invented[],
   photos: () => Photos = () => "on",
+  received?: (path: string) => void,
 ) {
   let revision = 0;
   const done = new Set<string>();
@@ -79,6 +81,11 @@ export function pretendedPhone(
       mime = "image/jpeg";
     }
     const shown = page ? "page" : isPicture(named) && !whole ? "picture" : "whole";
+    // A phone draws what she looks at as a JPEG, whatever the file is.
+    if (shown === "picture" && isHeic(bytes)) {
+      bytes = Buffer.from(await heicToJpeg(bytes));
+      mime = "image/jpeg";
+    }
     const about = { file: describe(named), shown, mime, ...(page && { pages: 1 }) };
     return send(`/${id}`, "PUT", new Uint8Array(bytes), {
       "x-file-encoded": encodeURIComponent(JSON.stringify(about)),
@@ -91,6 +98,7 @@ export function pretendedPhone(
     const same = files.find(
       (file) => dirname(file.path) === folder && Buffer.from(file.bytes).equals(bytes),
     );
+    received?.(same?.path ?? `${folder}/${name}`);
     if (same) return answer({ id, kind: "saved", file: describe(same), wasThere: true });
     const path = `${folder}/${name}`;
     const saved: Invented = { path, type: mime, minutesAgo: 0, bytes };
@@ -100,7 +108,9 @@ export function pretendedPhone(
   const report = async () => {
     const state = { revision: ++revision, photos: photos(), files: "on" };
     const { asked } = (await fromPhone("files", state)) as { asked: Asked[] };
-    for (const one of asked.filter(({ id }) => !done.has(id))) {
+    for (const one of asked) {
+      // Another push can poll the same queue while the previous file is in flight.
+      if (done.has(one.id)) continue;
       done.add(one.id);
       if (one.kind === "find") await answer(find(one));
       else if (one.kind === "open") await open(one);
