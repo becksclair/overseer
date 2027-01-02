@@ -103,6 +103,8 @@ bun run release:publish vX.Y.Z --without-mac
 
 Linux builds locally in a clean worktree, ignoring the remote builder setting. The channel requires an existing stable Mac build. It preserves the Mac feed and signing identity and records the original tag in `macTag`. Keep that release directory available. No iPad build is requested. The iPad updater on the Mac picks up stable once the Mac is online. For the next Mac build, publish a newer tag normally with the same signers. Never backfill an existing tag.
 
+Never put a new Android app in front of an older daemon. A daemon rejects readings with a field that it does not know, such as `canWrite` of a calendar, and then gets no calendar from that phone. Update the daemon first.
+
 ## Verify the installed release
 
 Run after `stable` is live and any new Mac build has installed. For a release published with `--without-mac`, omit `--mac`. The Mac check reports the retained tag and skips, so expect exit status 2 when Android passes.

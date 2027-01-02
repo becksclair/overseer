@@ -22,8 +22,6 @@ import android.provider.CalendarContract.Reminders;
 import java.time.Duration;
 import java.time.LocalDate;
 import java.util.ArrayList;
-import java.util.Comparator;
-import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -50,7 +48,7 @@ final class PhoneAppointments {
     private static final String[] REMINDER = {Reminders.MINUTES, Reminders.METHOD};
 
     /** A calendar that is shown on this phone. */
-    record Target(long id, String name, String account, boolean local, boolean main, boolean writable) {
+    record Target(long id, String name, String account, boolean writable) {
         private boolean called(String wanted) {
             return wanted.equalsIgnoreCase(name) || wanted.equalsIgnoreCase(account) || wanted.equalsIgnoreCase(full());
         }
@@ -107,22 +105,19 @@ final class PhoneAppointments {
     static String ref(long id, long begin) { return id + "@" + begin; }
 
     /**
-     * The one with this name, or null if that is not clear. Without a name, the one where the owner's events are:
-     * the main one of an account before one that stays on this phone, and of several the one with the most in it.
+     * The one with this name, or null if that is not clear. Without a name, the only one that can be written.
+     * Of several none is chosen here, as only the owner's assistant can tell where the event belongs.
      */
-    static Target choose(List<Target> calendars, String wanted, Map<Long, Integer> events) {
-        List<Target> usable = calendars.stream().filter(Target::writable).toList();
-        if (wanted == null) return usable.stream().min(Comparator.comparing(Target::local)
-            .thenComparing(calendar -> !calendar.main())
-            .thenComparing(calendar -> -events.getOrDefault(calendar.id(), 0))).orElse(null);
-        List<Target> named = usable.stream().filter(calendar -> calendar.called(wanted)).toList();
-        return named.size() == 1 ? named.get(0) : null;
+    static Target choose(List<Target> calendars, String wanted) {
+        List<Target> usable = calendars.stream()
+            .filter(calendar -> calendar.writable() && (wanted == null || calendar.called(wanted))).toList();
+        return usable.size() == 1 ? usable.get(0) : null;
     }
 
     /** The names by which each calendar that can be written is found again. */
     static List<String> names(List<Target> calendars) {
         List<Target> usable = calendars.stream().filter(Target::writable).toList();
-        return usable.stream().map(calendar -> choose(usable, calendar.name(), Map.of()) == null
+        return usable.stream().map(calendar -> choose(usable, calendar.name()) == null
             ? calendar.full() : calendar.name()).toList();
     }
 
@@ -444,15 +439,15 @@ final class PhoneAppointments {
         return reminders;
     }
 
-    /** The calendar that was named. Otherwise the one that the event is in, or the owner's main one. */
+    /** The calendar that was named. Otherwise the one that the event is in, or the only one. */
     private static Target target(Context app, JSONObject wanted, Event event) throws JSONException, Refused {
         List<Target> calendars = calendars(app);
         String name = wanted.has("calendar") ? wanted.getString("calendar") : null;
         Target here = event == null ? null
             : calendars.stream().filter(one -> one.id() == event.calendar()).findFirst()
-                .orElse(new Target(event.calendar(), "", "", false, false, true));
+                .orElse(new Target(event.calendar(), "", "", true));
         if (here != null && (name == null || here.called(name))) return here;
-        Target target = choose(calendars, name, name == null ? eventsIn(app) : Map.of());
+        Target target = choose(calendars, name);
         if (target == null) throw new Refused(kind(name == null ? "notMain" : "notThat")
             .put("calendars", new JSONArray(names(calendars))));
         return target;
@@ -585,18 +580,10 @@ final class PhoneAppointments {
         return found;
     }
 
-    private static Map<Long, Integer> eventsIn(Context app) {
-        Map<Long, Integer> events = new HashMap<>();
-        try (Cursor rows = query(app, Events.CONTENT_URI, new String[] {Events.CALENDAR_ID}, Events.DELETED + " = 0", null)) {
-            while (rows.moveToNext()) events.merge(rows.getLong(0), 1, Integer::sum);
-        }
-        return events;
-    }
-
     /** Those that the owner sees, as only their events are read. Without syncing, an account would lose the event. */
     private static List<Target> calendars(Context app) {
         String[] columns = {Calendars._ID, Calendars.CALENDAR_DISPLAY_NAME, Calendars.ACCOUNT_NAME,
-            Calendars.IS_PRIMARY, Calendars.CALENDAR_ACCESS_LEVEL, Calendars.ACCOUNT_TYPE};
+            Calendars.CALENDAR_ACCESS_LEVEL};
         List<Target> calendars = new ArrayList<>();
         try (Cursor rows = query(app, Calendars.CONTENT_URI, columns, Calendars.VISIBLE + " = 1 AND "
                 + Calendars.DELETED + " = 0 AND (" + Calendars.SYNC_EVENTS + " = 1 OR "
@@ -604,8 +591,7 @@ final class PhoneAppointments {
             while (rows.moveToNext()) {
                 String account = rows.getString(2) == null ? "" : rows.getString(2);
                 calendars.add(new Target(rows.getLong(0), rows.isNull(1) ? account : rows.getString(1), account,
-                    CalendarContract.ACCOUNT_TYPE_LOCAL.equals(rows.getString(5)), rows.getInt(3) != 0,
-                    rows.getInt(4) >= Calendars.CAL_ACCESS_CONTRIBUTOR));
+                    rows.getInt(3) >= Calendars.CAL_ACCESS_CONTRIBUTOR));
             }
         }
         return calendars;

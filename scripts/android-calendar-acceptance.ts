@@ -130,9 +130,11 @@ const mayWrite = async () =>
 const plain = (result: Data): Data => result.data ?? result;
 const remove = async (input: Parameters<PhoneAppointments["remove"]>[0]) =>
   plain(await phoneAppointments.remove(input));
+/** A new one goes into the calendar "home" unless another is named. */
 async function save(what: string, input: Parameters<PhoneAppointments["save"]>[0]) {
   const start = performance.now();
-  const result = plain(await phoneAppointments.save(input));
+  const where = input.event ? {} : { calendar: "home" };
+  const result = plain(await phoneAppointments.save({ ...where, ...input }));
   took[what] = `${Math.round(performance.now() - start)} ms`;
   console.log(`${what}: ${took[what]}`);
   return result;
@@ -202,10 +204,10 @@ try {
       (reading.calendars as Data[]).find((one) => one.name === name),
     );
   const states = [
-    { name: "home", isOn: true, isSynced: true },
-    { name: "club", isOn: true, isSynced: true },
-    { name: "shifts", isOn: false, isSynced: true },
-    { name: "school", isOn: true, isSynced: false },
+    { name: "home", isOn: true, isSynced: true, canWrite: true },
+    { name: "club", isOn: true, isSynced: true, canWrite: true },
+    { name: "shifts", isOn: false, isSynced: true, canWrite: true },
+    { name: "school", isOn: true, isSynced: false, canWrite: true },
   ];
   for (const reading of [near, open])
     check("Every calendar and its state", Bun.deepEquals(listed(reading), states), reading);
@@ -245,7 +247,19 @@ try {
     new Date(today + inDays * DAY_MS + hour * 3_600_000).toISOString();
   const place = "12 Example Street";
   const eyes = { title: "Eye test", start: at(20, 16), end: at(20, 17), location: place };
-  const early = await save("save, not allowed yet", eyes);
+  const choice = phoneAppointments.calendars();
+  check("Those to choose from", !/shifts|school/u.test(choice.join()), choice);
+  const unnamed: Data = await phoneAppointments.save(eyes);
+  check("She has to choose", Bun.deepEquals(unnamed.calendars, choice), unnamed);
+  // With a list that is missing here, the phone is asked, and it chooses none of them either.
+  ledger.database.run("UPDATE phone_readings SET reading = json_remove(reading, '$.calendars')");
+  await phone.shell(`pm grant ${APP} android.permission.WRITE_CALENDAR`);
+  const unlisted = await save("no calendar, and no list", { ...eyes, calendar: undefined });
+  check("The phone does not choose", unlisted.calendars?.length > 1, unlisted);
+  check("Nothing is there", !(await inCalendar(eyes.title)).length, unlisted);
+  await phone.shell(`pm revoke ${APP} android.permission.WRITE_CALENDAR`);
+  const inHome = choice.find((name) => name === `home (${ACCOUNT})`);
+  const early = await save("save, not allowed yet", { ...eyes, calendar: inHome });
   check("It waits", early.isKept && early.reason.includes("open Overseer"), early);
   check("Nothing is there", !(await inCalendar(eyes.title)).length, early);
   await phone.open();
@@ -260,7 +274,7 @@ try {
   check("Once, as asked", Bun.deepEquals(savedOnce, [{ id: calendar, start, place }]), savedOnce);
 
   await phone.shell(`input keyevent KEYCODE_HOME; am kill ${APP}`);
-  const again = await save("the same again, app closed", eyes);
+  const again = await save("the same again, app closed", { ...eyes, calendar: inHome });
   check("It is the same entry", again.saved && (await inCalendar(eyes.title)).length === 1, again);
   const { event } = again.now;
   const shown = await read("the day of it", { from: day(20) });
@@ -309,9 +323,8 @@ try {
       `content update --uri ${OWNED} --bind calendar_access_level:i:${level} --where "_id=${calendar}"`,
     );
   await setAccess(200);
-  const instead = await save("the main one is read-only", { ...eyes, title: "Frame repair" });
-  check("It goes where it can, and she can say so", instead.now?.calendar === "club", instead);
-  await remove({ event: instead.now.event });
+  const instead = await save("the one she named is read-only", { ...eyes, title: "Frame repair" });
+  check("She hears which ones can be used", instead.calendars?.includes("club"), instead);
   const boilerNow = (await find(15, "Boiler service")).event;
   const fixed = await save("one in a read-only calendar", { event: boilerNow, start: at(15, 12) });
   check("She hears why not", fixed.reason?.includes('"home" is read-only'), fixed);

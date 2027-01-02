@@ -1,10 +1,16 @@
 import { expect, test } from "bun:test";
+import type { z } from "zod";
 import { AndroidHandoffs } from "./android-handoffs.ts";
 import { DeferredToolRegistry } from "./brain-tool-search.ts";
 import { ownerCalendar } from "./owner-calendar.ts";
-import { PhoneAppointments, removeAppointment, saveAppointment } from "./phone-appointments.ts";
+import {
+  type appointmentAnswer,
+  PhoneAppointments,
+  removeAppointment,
+  saveAppointment,
+} from "./phone-appointments.ts";
 import { paCalendarCreateEventToolName } from "./phone-calendar-tools.ts";
-import { eventOn, PhoneReadings } from "./phone-readings.ts";
+import { eventOn, type PhoneCalendar, PhoneReadings } from "./phone-readings.ts";
 import { toolService } from "./control-service-fixture.ts";
 
 type Ask = {
@@ -45,6 +51,7 @@ function fixture(does: (ask: Ask) => Outcome | undefined = () => saved, app = "?
     has: [] as object[],
     pushes: 0,
     revision: 0,
+    calendars: undefined as PhoneCalendar[] | undefined,
   };
   const told: string[] = [];
   let patience = new AbortController();
@@ -82,7 +89,12 @@ function fixture(does: (ask: Ask) => Outcome | undefined = () => saved, app = "?
       revision: ++phone.revision,
       canRefresh: isShared,
       reading: isShared
-        ? { observedAt: "2026-03-05T10:00:00Z", timeZone: "Etc/UTC", events: [] }
+        ? {
+            observedAt: "2026-03-05T10:00:00Z",
+            timeZone: "Etc/UTC",
+            events: [],
+            calendars: phone.calendars,
+          }
         : null,
     });
     if (response.status !== 200) return;
@@ -135,6 +147,87 @@ test("the phone saves an appointment for the chat, and nothing of it stays here"
   expect(f.told).toEqual([]);
 });
 
+const onPhone = (name: string, account: string, more: Partial<PhoneCalendar> = {}) => ({
+  name,
+  account,
+  isOn: true,
+  isSynced: true,
+  canWrite: true,
+  ...more,
+});
+/** A private and a work account, and what nothing can be saved in. */
+const PRIVATE_AND_WORK = [
+  onPhone("Work", "ana@work.example"),
+  onPhone("Ana", "ana@example.com"),
+  onPhone("Holidays", "ana@example.com", { canWrite: false }),
+  onPhone("Shifts", "ana@work.example", { isOn: false }),
+  onPhone("Old", "old@example.com", { isSynced: false }),
+];
+const WRITABLE: [string, string] = ["Ana (ana@example.com)", "Work (ana@work.example)"];
+const calendarOf = (tool: { inputSchema: z.ZodType } | undefined) =>
+  tool!.inputSchema.toJSONSchema({ io: "input" }) as unknown as {
+    required?: string[];
+    properties: { calendar: { description: string } };
+  };
+
+test("she sees the calendars that she can choose from before she saves, and none is chosen for her", async () => {
+  await using f = fixture();
+  f.phone.calendars = PRIVATE_AND_WORK;
+  await f.upload();
+  await f.control.connect("private", "android");
+  const chat = f.control.offered("private");
+  const { description } = calendarOf(chat.tools.find(({ name }) => name === saveAppointment.name))
+    .properties.calendar;
+  for (const name of WRITABLE) expect(description).toContain(`"${name}"`);
+  expect(description).not.toMatch(/Holidays|Shifts|Old/u);
+
+  const pushes = f.phone.pushes;
+  const unnamed = await chat.invoke(saveAppointment.name, optician, { toolCallId: "unnamed" });
+  expect(unnamed).toMatchObject({ kind: "unavailable", calendars: WRITABLE });
+  expect(f.phone.pushes).toBe(pushes);
+  const named = { ...optician, calendar: WRITABLE[0] };
+  expect(await chat.invoke(saveAppointment.name, named, { toolCallId: "named" })).toMatchObject({
+    saved: true,
+  });
+  // A change leaves it where it is, unless she names another one.
+  const event = eventOn(f.device, inCalendar.event);
+  await f.appointments.save({ event, title: "Eye test" });
+  await f.appointments.save({ event, calendar: WRITABLE[1] });
+  expect(f.phone.asked.map(({ appointment }) => appointment)).toEqual([
+    named,
+    { title: "Eye test" },
+    { calendar: WRITABLE[1] },
+  ]);
+});
+
+test("on a call the calendar is asked for with the appointment", async () => {
+  await using f = fixture();
+  f.phone.calendars = PRIVATE_AND_WORK;
+  await f.upload();
+  const { tools, invoke } = f.appointments.bindCall(() => true)!;
+  const { required, properties } = calendarOf(tools[0]);
+  expect(required).toContain("calendar");
+  expect(properties.calendar.description).toContain(`"${WRITABLE[0]}"`);
+  const save = (more: object) =>
+    invoke(paCalendarCreateEventToolName, { ...optician, ...more }, { toolCallId: "call" });
+  expect(await save({})).toMatchObject({ kind: "unavailable", calendars: WRITABLE });
+  expect(f.phone.asked).toEqual([]);
+  expect(await save({ calendar: WRITABLE[0] })).toMatchObject({ kind: "untrusted" });
+  expect(ownerCalendar(f.readings, f.appointments)!.calendars()).toEqual(WRITABLE);
+});
+
+test.each([
+  ["with only one that can be used", PRIVATE_AND_WORK.slice(1)],
+  ["of an app that does not list them", undefined],
+])("nothing has to be chosen on a phone %s", async (_, calendars) => {
+  await using f = fixture();
+  f.phone.calendars = calendars;
+  await f.upload();
+  const { tools } = f.appointments.bindCall(() => true)!;
+  expect(calendarOf(tools[0]).required).not.toContain("calendar");
+  expect(await f.appointments.save(optician)).toMatchObject({ saved: true });
+});
+
 test("a call finds and changes what the owner had in their calendar", async () => {
   const now = { ...inCalendar, title: "Check-up", event: "12@1773936000000" };
   await using f = fixture(({ appointment }) =>
@@ -152,9 +245,12 @@ test("a call finds and changes what the owner had in their calendar", async () =
   expect(ownerCalendar(f.readings, f.appointments)).toBeUndefined();
   await f.upload();
   const calendar = ownerCalendar(f.readings, f.appointments)!;
-  const entries = await calendar.entries("2026-03-06", "2026-09-05", []);
+  const entries = await calendar.entries({ from: "2026-03-06", to: "2026-09-05" }, []);
   const event = eventOn(f.device, now.event);
-  expect(entries).toMatchObject([{ event, title: "Check-up", start: "2026-03-19T16:00:00Z" }]);
+  expect(entries).toMatchObject({
+    found: [{ event, title: "Check-up", start: "2026-03-19T16:00:00Z" }],
+    isAll: true,
+  });
 
   const start = "2026-03-20T09:00:00Z";
   expect(await calendar.change(event, { start })).toMatchObject({ became: "done", end: now.end });
@@ -182,8 +278,8 @@ test("a call sees all that the owner has, also what does not fit in one answer",
   }));
   await f.upload();
   const calendar = ownerCalendar(f.readings, f.appointments)!;
-  const all = await calendar.entries(dayOf(0), dayOf(182), []);
-  expect(all?.map(({ title }) => title.split(" ")[1])).toEqual(
+  const all = await calendar.entries({ from: dayOf(0), to: dayOf(182) }, []);
+  expect(all?.found.map(({ title }) => title.split(" ")[1])).toEqual(
     f.phone.has.map((_, index) => `${index}`),
   );
 });
@@ -427,6 +523,118 @@ function pairSecond(f: ReturnType<typeof fixture>) {
   });
   return deviceId;
 }
+
+const readingOf = (...calendars: PhoneCalendar[]) => JSON.stringify({ calendars });
+test("an event goes to a phone that has the calendar it belongs in", async () => {
+  await using f = fixture();
+  const other = pairSecond(f);
+  const [personal, work] = [onPhone("Personal", "ana@example.com"), PRIVATE_AND_WORK[0]!];
+  // The one with only the work account was heard from last.
+  const appointments = new PhoneAppointments(f.ledger.database, () => [
+    { id: other, token: null, displayName: "Second", reading: readingOf(work) },
+    { id: f.device, token: null, displayName: "First", reading: readingOf(work, personal) },
+  ]);
+  const names = ["Personal (ana@example.com)", "Work (ana@work.example)"];
+  expect(appointments.calendars()).toEqual(names);
+  const { description } = calendarOf(appointments.saveTool()).properties.calendar;
+  for (const name of names) expect(description).toContain(`"${name}"`);
+  expect(await appointments.save(optician)).toMatchObject({ calendars: names });
+  // However she writes it, as the phone takes all of these.
+  for (const calendar of [names[0]!, "personal", "ana@example.com"])
+    await appointments.save({ ...optician, calendar });
+  expect(appointments.open(f.device)).toHaveLength(3);
+  expect(appointments.open(other)).toEqual([]);
+  await appointments.save({ ...optician, calendar: names[1]! });
+  expect(appointments.open(other)).toHaveLength(1);
+
+  // A phone cannot move an event to a calendar that only another one has.
+  const event = eventOn(other, inCalendar.event);
+  expect(await appointments.save({ event, calendar: names[0]! })).toMatchObject({
+    kind: "denied",
+    reason: expect.stringContaining("another phone"),
+  });
+  expect(appointments.open(other)).toHaveLength(1);
+});
+
+test("what one phone refused can go to another, and what it saved stays with it", async () => {
+  await using f = fixture();
+  const other = pairSecond(f);
+  const phones = [
+    { id: other, name: "Work" },
+    { id: f.device, name: "Ana" },
+  ].map(({ id, name }) => ({
+    id,
+    token: null,
+    displayName: name,
+    reading: readingOf(onPhone(name, "ana@example.com")),
+  }));
+  const appointments = new PhoneAppointments(f.ledger.database, () => phones);
+  const binding = appointments.bindCall(() => true)!;
+  const save = (calendar: string, calendarEventId: string) =>
+    binding.invoke(
+      paCalendarCreateEventToolName,
+      { ...optician, calendar },
+      { toolCallId: "call", calendarEventId },
+    );
+  const [refused, done] = ["a".repeat(32), "b".repeat(32)] as const;
+  for (const id of [refused, done]) await save("Work", id);
+  for (const { id, revision } of appointments.open(other))
+    appointments.answer(other, {
+      id,
+      revision,
+      outcome: id === done ? saved : { kind: "notThat", calendars: [] },
+    });
+  // Opening it again changes nothing of that.
+  expect(appointments.open(other)).toEqual([]);
+  for (const id of [refused, done]) await save("Ana", id);
+  expect(appointments.open(f.device).map(({ id }) => id)).toEqual([refused]);
+  expect(appointments.open(other).map(({ id }) => id)).toEqual([done]);
+});
+
+test("what is saved stays with its phone when a change of it is refused", async () => {
+  await using f = fixture();
+  const other = pairSecond(f);
+  const phones = [
+    { id: other, name: "Work" },
+    { id: f.device, name: "Ana" },
+  ].map(({ id, name }) => ({
+    id,
+    token: null,
+    displayName: name,
+    reading: readingOf(onPhone(name, "ana@example.com")),
+  }));
+  const appointments = new PhoneAppointments(f.ledger.database, () => phones);
+  const binding = appointments.bindCall(() => true)!;
+  const save = (calendar: string, title = optician.title) =>
+    binding.invoke(
+      paCalendarCreateEventToolName,
+      { ...optician, calendar, title },
+      { toolCallId: "call", calendarEventId: "a".repeat(32) },
+    );
+  const answers = (outcome: z.infer<typeof appointmentAnswer>["outcome"]) => {
+    for (const { id, revision, ...change } of appointments.open(other)) {
+      // Where it is saved is not for the phone to hear.
+      expect(Object.keys(change)).toEqual(["appointment"]);
+      appointments.answer(other, { id, revision, outcome });
+    }
+  };
+  await save("Work");
+  answers(saved);
+  // The second time two changes wait, and both are refused at once.
+  for (const titles of [["Optician"], ["Eye test", "Optician"]]) {
+    for (const title of titles) await save("Ana", title);
+    expect(appointments.open(f.device)).toEqual([]);
+    answers({ kind: "notThat", calendars: ["Work"] });
+  }
+  await save("Ana");
+  expect(appointments.open(f.device)).toEqual([]);
+  expect(appointments.open(other)).toHaveLength(1);
+
+  // Once it is out of that calendar, it can go to the other phone.
+  answers({ kind: "removed" });
+  await save("Ana");
+  expect(appointments.open(f.device)).toHaveLength(1);
+});
 
 test("an event is changed on the phone that it was read from, and on no other", async () => {
   await using f = fixture();
