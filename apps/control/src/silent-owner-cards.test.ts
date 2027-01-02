@@ -10,7 +10,6 @@ import { inBothLanes } from "./test-support.ts";
 import { z } from "zod";
 import { command } from "./brain-driver-fixture.ts";
 import { toolService } from "./control-service-fixture.ts";
-import { append } from "./main-conversation-fixture.ts";
 import { sessionHere } from "./node-repl-fixture.ts";
 import type { ExternalPhoneBindOptions } from "./external-phone-policy.ts";
 import type { OutboundErrandToolBindingFactory } from "./outbound-errand.ts";
@@ -39,7 +38,7 @@ function tools(names: string[], reached: string[]): OperatorToolBinding {
 async function owner(
   from: "desktop" | "android",
   isPhoneCall = false,
-  options: Pick<ControlServiceOptions, "nodeRepl" | "ownerWeb" | "judgeRuleChange"> = {},
+  options: Pick<ControlServiceOptions, "nodeRepl" | "ownerWeb"> = {},
   line: ExternalPhoneBindOptions = { trustTier: "owner" },
 ) {
   const reached: string[] = [];
@@ -253,27 +252,16 @@ test("a standing instruction is added without a card, and changed on one with bo
   expect(standingInstructions.list()).toMatchObject([{ text: "Greet me in Spanish" }]);
 });
 
-test.each([true, false])(
-  "after words of others, a change that the owner asked for (%s) still has its card, and another none",
-  async (isTheirs) => {
-    await using at = await owner("desktop", false, { judgeRuleChange: async () => isTheirs });
-    const { standingInstructions } = at.ledger;
-    standingInstructions.change({ action: "add", text: "Greet me in Spanish" }, "assistant");
-    const { id, revision } = standingInstructions.list()[0]!;
-    // The runtime puts a request on the record, and none runs here.
-    append(at.ledger, "owner", {
-      type: "TaskAccepted",
-      taskId: at.scope("owner").taskId,
-      payload: { title: "Fixture", submission: { text: "Do both things", attachments: [] } },
-    });
-    const call = at.invoke("delete_standing_instruction", { id, revision }, ["background"]);
-    if (isTheirs) at.answer(await at.card(), "deny");
-    expect(await call).toMatchObject(
-      isTheirs ? DENIED : { reason: expect.stringContaining("did not find this change") },
-    );
-    expect(standingInstructions.list()).toHaveLength(1);
-  },
-);
+test("after words of others, a change that the owner asked for still has its card", async () => {
+  await using at = await owner("desktop");
+  const { standingInstructions } = at.ledger;
+  standingInstructions.change({ action: "add", text: "Greet me in Spanish" }, "assistant");
+  const { id, revision } = standingInstructions.list()[0]!;
+  const call = at.invoke("delete_standing_instruction", { id, revision }, ["background"]);
+  at.answer(await at.card(), "deny");
+  expect(await call).toMatchObject(DENIED);
+  expect(standingInstructions.list()).toHaveLength(1);
+});
 
 test("a reminder changes without a card", async () => {
   await using at = await owner("desktop");

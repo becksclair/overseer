@@ -73,11 +73,9 @@ function fixture(push?: PhoneRefresh) {
     await response.body?.cancel();
     return response.status;
   };
+  /** For work on a call with somebody else. */
   const bind = () =>
-    ownerReads({ phoneReadings }, ledger, {
-      sessionId: "work",
-      signal: new AbortController().signal,
-    });
+    ownerReads({ phoneReadings }, ledger, { sessionId: "work", isCurrent: () => true });
   return {
     control,
     phoneReadings,

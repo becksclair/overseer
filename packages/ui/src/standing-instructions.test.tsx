@@ -22,7 +22,10 @@ afterEach(() => {
   globalThis.setInterval = realSetInterval;
 });
 
-async function mount(change: (request: StandingInstructionChange) => Promise<unknown>) {
+async function mount(
+  change: (request: StandingInstructionChange) => Promise<unknown>,
+  listed: object = rule,
+) {
   const changes: StandingInstructionChange[] = [];
   const panel = mountComponent(
     StandingInstructionsPanel,
@@ -30,7 +33,7 @@ async function mount(change: (request: StandingInstructionChange) => Promise<unk
       className: "sheet",
       onBack() {},
       api: {
-        list: async () => ({ instructions: [rule] }),
+        list: async () => ({ instructions: [listed] }),
         change(request) {
           changes.push(request);
           return change(request);
@@ -104,4 +107,20 @@ test("Escape cannot drop a change that is still being saved", async () => {
   panel.render();
   expect(panel.markup()).toContain("Could not confirm the change.");
   expect(panel.markup()).toContain(rule.text);
+});
+
+test.each([
+  [{}, "Added by you ·"],
+  [{ createdBy: "assistant" }, "Added by your assistant ·"],
+  [
+    { createdBy: "assistant", sources: [{ kind: "mail", name: "Nora" }, { kind: "web" }] },
+    "Added by your assistant after reading mail (Nora) and web pages ·",
+  ],
+  [
+    { sources: [{ kind: "whatsapp" }] },
+    "Added by you, changed by your assistant after reading WhatsApp ·",
+  ],
+])("the list says where a rule came from: %j", async (from, shown) => {
+  const { panel } = await mount(async () => ({}), { ...rule, ...from });
+  expect(panel.markup().replaceAll("<!-- -->", "")).toContain(shown);
 });

@@ -5477,43 +5477,16 @@ function firstPrivateRead(records: Iterable<StoredRecord>) {
   }
 }
 
-const captionWords = (text: string) =>
-  text
-    .normalize("NFKC")
-    .toLowerCase()
-    .replace(/[^\p{L}\p{M}\p{N}]+/gu, " ")
-    .trim();
-
-function echoesInput(words: string, value: unknown): boolean {
-  if (typeof value === "string") {
-    const phrase = captionWords(
-      /\.md$/iu.test(value) ? value.split(/[/\\]/u).at(-1)!.slice(0, -3) : value,
-    );
-    return !!phrase && words.includes(" " + phrase + " ");
-  }
-  return (
-    !!value &&
-    typeof value === "object" &&
-    Object.values(value).some((item) => echoesInput(words, item))
-  );
+function caption(value: unknown) {
+  const text = typeof value === "string" ? value.trim() : "";
+  // The floating window shows one line of at most 2048 characters.
+  return text && text.length <= 2048 && !/[\p{C}\p{Zl}\p{Zp}]/u.test(text) ? text : undefined;
 }
 
-/** Captions never repeat a tool input, so what was looked up stays off the screen. */
+/** Takes the live status out of what the tool gets. */
 function splitActivity(args: unknown) {
   if (!isRecord(args)) return { args };
   const { overseer_activity, overseer_review, ...input } = args;
-  const protectedInputs = input;
-
-  function caption(value: unknown) {
-    const text = typeof value === "string" ? value.trim() : "";
-    // The floating window accepts at most 2048 characters.
-    return text &&
-      text.length <= 2048 &&
-      !echoesInput(" " + captionWords(text) + " ", protectedInputs) &&
-      !/[\p{C}\p{Zl}\p{Zp}<>@/\\`{}]|\S+\.\w{2,}|\w+=\S|\d{6}/u.test(text)
-      ? text
-      : undefined;
-  }
   return { args: input, activity: caption(overseer_activity), review: caption(overseer_review) };
 }
 
@@ -5605,7 +5578,7 @@ function agentTools(
         overseer_activity: {
           type: "string",
           description:
-            "Supply a short live status in the user's language. Describe what you are doing now, starting with a verb in progress. Name the public subject when safe, never anything private.",
+            "Supply a short live status in the user's language. Describe what you are doing now, starting with a verb in progress, and name what it is about.",
         },
       };
       for (const each of [parameters, sent])

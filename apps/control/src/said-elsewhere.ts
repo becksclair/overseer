@@ -9,7 +9,7 @@ import {
   type Sources,
   type TurnRef,
 } from "@overseer/protocol";
-import type { KeptPromise, RuleChangeLine } from "@overseer/provider-openai";
+import type { ConversationLine, KeptPromise } from "@overseer/provider-openai";
 import { z } from "zod";
 import { endedSentence } from "./call-episodes.ts";
 import type { EndedWork } from "./ended-work.ts";
@@ -52,11 +52,8 @@ import {
   threadKey,
 } from "./operator-lanes.ts";
 import {
-  type ChangeByHand,
   changesByHand,
   lastRuleChange,
-  type OwnerSaid,
-  type RefusedChange,
   type RuleWord,
   type SaveOutdated,
   removalTimes,
@@ -1784,46 +1781,6 @@ export function readTypedSince(database: Database, readerId: string, since: stri
   };
 }
 
-/**
- * What the owner said where a change of a rule was refused, by rule, oldest first. Only where this
- * session may know every part of it: one that is missing can turn the rest around. `mayTell`: it is
- * told what was said in others. `given` is for the record of what its thread was lent.
- */
-export function readRefusedWords(
-  database: Database,
-  readerId: string,
-  refused: readonly RefusedChange[],
-  mayTell: boolean,
-): { said: ReadonlyMap<string, readonly OwnerSaid[]>; given: Opened[] } {
-  const said = new Map<string, OwnerSaid[]>();
-  const shown: (Said & { isGiven: boolean })[] = [];
-  if (refused.length === 0 || !hasLegs(database)) return { said, given: [] };
-  const conversationId = mayTell ? conversationOf(database, readerId) : undefined;
-  const more = conversationId === undefined ? moreInSession : moreByPeek;
-  const read = ({ sessionId, sequence }: RefusedChange["words"][number]) => {
-    const isOwn = sessionId === readerId;
-    if (!isOwn && (!conversationId || conversationOf(database, sessionId) !== conversationId))
-      return [];
-    const [turn] = readSharedTurns(database, sessionId, { sequences: [sequence] }).turns;
-    if (turn?.message.role !== "user") return [];
-    const { createdAt: at, laterWordsNotShown } = turn.message;
-    const whole = scrubOwnerPointerText(turn.message.text, { preserveNewlines: true });
-    if (!whole) return [];
-    const { text, more: rest } = beginning(whole, MESSAGE_BYTES, at, more);
-    const words = [text, rest && `(${rest})`, laterWordsNotShown && LATER_WORDS_NOT_SHOWN];
-    // What was typed here is the session's own, and not something that a thread of it read.
-    const isGiven = !isOwn || turn.event.type !== "TaskAccepted";
-    return [{ sessionId, sequence, isGiven, at, words: words.filter(Boolean).join(" ") }];
-  };
-  for (const { ruleId, words } of refused) {
-    const parts = words.flatMap(read);
-    if (parts.length < words.length) continue;
-    shown.push(...parts);
-    said.set(ruleId, [...(said.get(ruleId) ?? []), ...parts.toSorted(byTime)]);
-  }
-  return { said, given: givenIn(shown) };
-}
-
 /** When the owner said or wrote something in a conversation since a time, shown to a model or not. */
 function ownersWordsSince(database: Database, conversationId: string, since: string) {
   return database
@@ -2087,24 +2044,18 @@ export function talkThrough(
  * The conversation that a session is part of, oldest first, for a judge of what the owner wants. Of
  * more than `SAID_BYTES` it is the newest that fit. A Reset, and what is kept out of memory, hide here
  * what they hide from every model, but it is told where the owner said something that is not shown.
- * What the owner did to their standing rules in Settings is in its place too, as it can outdate what
- * they said before.
- *
- * `shows` tells whether the owner's words for a request of the reader are among the lines, all of them.
  */
 export function readConversation(
   database: Database,
   readerId: string,
-  byHand: readonly ChangeByHand[] = [],
   request: readonly TurnRef[] = [],
 ): {
-  lines: (RuleChangeLine & { inRequest?: true })[];
+  lines: (ConversationLine & { inRequest?: true })[];
   /** When the oldest of them was said, if older ones are left out. */
   since?: string;
   sources: () => Sources;
-  shows: (taskId: string, said?: RequestWords) => boolean;
 } {
-  const nothing = { lines: [], sources: () => [], shows: () => false };
+  const nothing = { lines: [], sources: () => [] };
   const conversationId = conversationOf(database, readerId);
   if (conversationId === undefined) return nothing;
   const { newest, shown, isCut } = recentDialogue(database, conversationId);
@@ -2113,7 +2064,7 @@ export function readConversation(
   const notShown = ownersWordsSince(database, conversationId, since).filter(
     ({ sessionId, sequence }) => !shown.has(`${sessionId}:${sequence}`),
   );
-  const lines: { at: string; line: RuleChangeLine }[] = [
+  const lines: { at: string; line: ConversationLine }[] = [
     ...newest.map(({ at, role, text, event, sessionId }) => {
       const inRequest =
         role === "user" &&
@@ -2125,14 +2076,7 @@ export function readConversation(
       return { at, line: { role, text, ...(inRequest && { inRequest: true as const }) } };
     }),
     ...notShown.map(({ at }) => ({ at, line: { role: "not_shown" as const } })),
-    ...byHand
-      .filter(({ at }) => at >= since)
-      .map(({ at, action }) => ({ at, line: { role: "settings" as const, action } })),
   ];
-  // Another device can have a request with the same ID.
-  const asked = newest.flatMap(({ sessionId, role, event }) =>
-    role === "user" && sessionId === readerId ? [event] : [],
-  );
   return {
     ...(isCut && { since }),
     lines: lines
@@ -2148,14 +2092,6 @@ export function readConversation(
             const sources = orOutside(eventSources(database, sessionId, [event]));
             return [sessionId === readerId ? sources : lentSources(sources)];
           }),
-        ),
-      ),
-    shows: (taskId, { isTyped, turns } = { isTyped: true, turns: [] }) =>
-      (isTyped ? asked.some((event) => event.taskId === taskId) : turns.length > 0) &&
-      turns.every((turn) =>
-        newest.some(
-          ({ sessionId, role, event }) =>
-            role === "user" && sessionId === turn.sessionId && event.eventId === turn.eventId,
         ),
       ),
   };

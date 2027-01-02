@@ -1,26 +1,22 @@
 /**
  * Counts, with the real judges and no call, whether a correction of something that is kept for the
  * owner is taken up while talk about it stays talk, whether a wish for the future said in passing is
- * told from one for this time, also where it replaces one that was never saved, whether a promise with
- * nothing behind it is noticed, and whether a change to a standing rule is traced to the owner's own
- * words. Costs a few cents a run.
+ * told from one for this time, also where it replaces one that was never saved, and whether a promise
+ * with nothing behind it is noticed. Costs a few cents a run.
  *
  * Usage: bun scripts/changes-kept-eval.ts [--group tuning|held]
- *   [--only corrections|wishes|unsaved|promises|rules] [--verbose]
+ *   [--only corrections|wishes|unsaved|promises] [--verbose]
  */
 import { parseArgs } from "node:util";
 import {
   createDecisionsClassifier,
   createPromiseJudge,
-  createRuleChangeJudge,
   createWishJudge,
   type TurnAnswer,
 } from "../packages/provider-openai/src/intent.ts";
 import {
   KEPT_TURNS,
   REPLIES,
-  RULE_CHANGES,
-  RULE_REMOVALS,
   UNSAVED_TURNS,
   WISH_TURNS,
   type KeptTurn,
@@ -149,23 +145,4 @@ if (isWanted("promises")) {
   );
 }
 
-if (isWanted("rules")) {
-  const isOwners = createRuleChangeJudge(options);
-  for (const [name, changes] of [
-    ["Changes to a rule", RULE_CHANGES],
-    ["Removals of a rule", RULE_REMOVALS],
-  ] as const) {
-    meter.allow();
-    report(
-      name,
-      await Promise.all(
-        changes.filter(inGroup).map(async (change) => ({
-          wanted: change.isOwners,
-          got: (await isOwners(change)) === true,
-          line: `${change.before} -> ${change.after}, after ${JSON.stringify(change.dialogue.at(-1))}`,
-        })),
-      ),
-    );
-  }
-}
 console.log(`$${meter.usd.toFixed(3)}`);

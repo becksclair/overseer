@@ -21,7 +21,6 @@ import {
   createAnswerPicker,
   createTandemPicker,
   createPurchaseJudge,
-  createRuleChangeJudge,
   createOpenAiCheck,
   createToolIntentJudge,
   createBackgroundJudge,
@@ -2126,7 +2125,6 @@ async function startDaemon(
     },
     isSessionExcludedFromHindsight: (sessionId) => isWithheldFromMemory(ledger, sessionId),
     judgePurchase: createPurchaseJudge(decisions),
-    judgeRuleChange: createRuleChangeJudge(decisions),
     judgeAskedMessage,
     portableRead: portableMcp?.configuredPortableMcpRead(
       portableSelection,

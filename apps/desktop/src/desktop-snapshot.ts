@@ -41,7 +41,6 @@ export function captureDesktopWindowSnapshot(options: {
   bundleRoot: string;
   excludePid: number;
   preferredPid?: number;
-  allowMessaging: boolean;
   policy?: MacSnapshotPolicy;
   timeoutMs?: number;
   platform?: NodeJS.Platform;
@@ -52,7 +51,6 @@ export function captureDesktopWindowSnapshot(options: {
     return captureLinuxWindowSnapshot({
       excludePid: options.excludePid,
       preferredPid: options.preferredPid,
-      allowMessaging: options.allowMessaging,
       policy: options.policy,
       timeoutMs: options.timeoutMs,
       runtime: options.linuxRuntime,
@@ -65,7 +63,6 @@ export function captureDesktopRegionSnapshot(options: {
   bundleRoot: string;
   excludePid: number;
   rect?: MacRegionRect;
-  allowMessaging: boolean;
   policy?: MacSnapshotPolicy;
   timeoutMs?: number;
   platform?: NodeJS.Platform;
@@ -77,7 +74,6 @@ export function captureDesktopRegionSnapshot(options: {
       bundleRoot: options.bundleRoot,
       excludePid: options.excludePid,
       rect: options.rect,
-      allowMessaging: options.allowMessaging,
       policy: options.policy,
       timeoutMs: options.timeoutMs,
       runtime: options.linuxRuntime,

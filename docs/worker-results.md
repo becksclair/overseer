@@ -684,8 +684,11 @@ is told the home folder and where the notes are (`OVERSEER_AMBIENT_VAULT_ROOT`, 
 - **Some places are closed** (`closed-places.ts`), also to `spawn_agent({ files })` and
   `show_in_conversation`: `~/.overseer`, the app's data folders, the ledger in use with Overseer's own files beside it,
   the files that the daemon's settings name for keys, sign-ins and configuration, `/proc` and `/dev`,
-  the profiles of common browsers, and stores that exist to hold keys or sign-ins, such as `~/.ssh`,
-  keychains, password managers and the credential files of cloud and command-line tools. The refusal
+  and files that exist to hold keys or sign-ins: private keys, keychains, password managers, the
+  credential files of cloud and command-line tools, and the cookies, passwords and site storage of
+  browsers. What lies beside them is open: the history, bookmarks and settings of a browser,
+  `~/.ssh/config`, the settings in `~/.docker` and `~/.aws`, and Overseer's own diagnostics (owner
+  decision, 2 January 2027). `~/.kube/config` holds the keys of its clusters and is closed. The refusal
   says that the place is closed, and a search from above names it under `closedToWorkers`. A symbolic
   link or another spelling leads to the same answer, and the check is made on the file that is open. A
   hard link is recognized only where the file itself is named here or is a `*.token` file right beside

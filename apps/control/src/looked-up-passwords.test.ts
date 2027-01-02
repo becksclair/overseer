@@ -52,12 +52,13 @@ test("only the password itself is replaced, and not where it is part of somethin
 });
 
 test("an address from any field stays readable, and one with a login in it does not", () => {
-  const field = (name: string, value: string) =>
-    keepLookedUpOut({ reference: `op://Agents/Library/${name}`, value });
-  field("email", "bex@example.com");
-  field("website", "https://library.example.com/login");
-  field("endpoint", "https://bex:sunflower@db.example/one");
-  field("password", "kiln@Marigold.fern");
+  for (const [field, value] of [
+    ["email", "bex@example.com"],
+    ["website", "https://library.example.com/login"],
+    ["endpoint", "https://bex:sunflower@db.example/one"],
+    ["password", "kiln@Marigold.fern"],
+  ] as const)
+    keepLookedUpOut({ reference: `op://Agents/Library/${field}`, value });
   const kept = withoutPasswordsAndKeys(
     "bex@example.com reads at https://library.example.com/login with kiln@Marigold.fern",
   );

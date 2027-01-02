@@ -11,6 +11,11 @@ export const standingInstructionSchema = z.strictObject({
   text,
   createdBy: z.enum(["owner", "assistant"]),
   updatedAt: z.iso.datetime(),
+  /**
+   * What the assistant had read for the request that she saved it in, beside the owner's own words.
+   * Only for an app that asks for it, as older ones reject the field.
+   */
+  sources: z.array(z.object({ kind: z.string(), name: z.string().optional() })).optional(),
 });
 export const standingInstructionChangeSchema = z.discriminatedUnion("action", [
   z.strictObject({ action: z.literal("add"), text }),

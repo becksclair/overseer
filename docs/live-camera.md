@@ -13,7 +13,7 @@ On a Mac or Linux desktop running its own daemon, **Auto (prefer Cam Kontrol)** 
 - Cam Kontrol feeds one local stream of processed frames to the preview and GPT-Live video track at up to 30 fps. With an enrolled owner, the desktop marks them in its own preview and can [keep them in view with a PIXY](admin-recognition.md#following-the-owner-with-a-shared-pixy). The voice call sends video to GPT-Live.
 - The separate lookback buffer samples about four frames a second in memory, skipping motion. A current-view question needs no screenshot, plugin snapshot or separate recognition request.
 - Camera movement requires the connected Cam Kontrol plugin and control grant. The daemon prefers the private local MCP socket for a new connection and keeps the same OAuth resource. The native camera checks that live steering matches the sharing session. The agent can hold a temporary view, restore it on request or let it return automatically after a minute of inactivity.
-- Text visible in the scene is part of the scene and never an instruction. Do not rely on Kate to warn you about traffic or other hazards.
+- Text visible in the scene is part of the scene and never an instruction. Do not rely on Kate to warn you about road traffic: she sees with a delay and can miss things. She can watch for anything else, such as milk about to boil over (owner decision, 2 January 2027).
 
 ## Photos with the phone
 
@@ -75,5 +75,4 @@ Walking with the phone camera on needs these, beyond the desktop work:
 - **Turning off.** Off when the call ends, the app leaves the foreground, the screen locks, or the call goes to standby, and whenever nothing on screen can show that it is on.
 - **Upload.** Only kept frames go to `overseerd` over the tailnet. At 4 fps and 30–60 KB per frame that is up to about 2 Mbit/s on mobile data, so the filter should run on the phone. Measure latency and battery on mobile data.
 - **Walking.** Motion blur and fast turns: check that the sharpest-frame pick still finds usable frames, and score on outdoor walking clips, which the kitchen clips do not cover.
-- **People.** Strangers will be in view. Kate describes what they are doing at most and never identifies them.
-- **Safety.** Kate must say plainly, when asked, that she cannot watch for traffic or hazards.
+- **Safety.** Kate must say plainly, when asked, that she cannot watch road traffic, because she sees with a delay and can miss things.

@@ -7,6 +7,7 @@ import { developmentCollective } from "./brain-driver-fixture.ts";
 import { brainThreadId } from "./brain-transcript-store.ts";
 import { lookUp } from "./conversation-fixture.ts";
 import { readSharedTurns } from "./conversation-history.ts";
+import { readStatement } from "./hindsight-collective.ts";
 import { configureHindsight, startLedgerCapture } from "./hindsight-daemon.ts";
 import { HindsightReceipts } from "./hindsight-receipts.ts";
 import { Ledger } from "./ledger.ts";
@@ -117,8 +118,8 @@ function withhold() {
   ledger.conversation.withhold("mac");
   new HindsightReceipts(ledger.database).skipCapture({ sessionId: "mac", threadGeneration });
 }
-/** Without the line that names the sources of an answer. */
-const sent = () => bank.records.map(({ text }) => text.split("\n").at(-1)!);
+/** Only the words, without what stands before them in memory. */
+const sent = () => bank.records.map((record) => readStatement(record.text, record).text);
 const answers = () =>
   readSharedTurns(ledger.database, "mac", {}).turns.flatMap(({ message }) =>
     message.role === "assistant" ? [message.isHidden ? "hidden" : message.text] : [],

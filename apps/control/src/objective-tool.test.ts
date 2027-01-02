@@ -3,6 +3,9 @@ import { objectiveBrowser } from "./objective-browser.ts";
 import { chooseObjectiveTools } from "./objective-authority.ts";
 import { PART_NOT_SHOWN } from "./objective-changes.ts";
 import { expect, test } from "bun:test";
+import { stoppedClock } from "@overseer/test-support/clock";
+import { brainChatPrompt } from "./operator-drivers.ts";
+import { startTypedWork } from "./typed-work-fixture.ts";
 import { until } from "@overseer/test-support";
 import {
   daemonParts,
@@ -239,6 +242,51 @@ test("the owner sees one continuing errand through chat, a call and a change of 
   beginDeletion(ledger, sessionId, id)();
   expect(outcomes(ledger, sessionId)[0]?.objectives).toBeUndefined();
 });
+
+test("a plan can get a one-time check that ends quietly when it is on track", async () => {
+  using clock = stoppedClock();
+  const work = await startTypedWork({}, { isOn: true, goalsAcrossProviders: true });
+  const { say } = await clock.through(work.owner("home"));
+  const at = new Date(Date.now() + 60_000).toISOString();
+  const plan = "Take the ferry at noon.";
+  const request = {
+    action: "start",
+    title: "Ferry",
+    goal: "Check the ferry and tell me only if it is delayed.",
+    next: { kind: "wake", at },
+  };
+  const [asked] = await clock.through(
+    say(
+      "trip",
+      "How can I get to the island by one?",
+      [],
+      [["objectives", { request }], { says: plan }],
+    ),
+  );
+  const store = work.ledger.objectives;
+  const [goal] = store.list();
+  expect(goal?.nextWakeAt).toBe(at);
+
+  const text = "The ferry is on time.";
+  work.follow([
+    [
+      "finish_check",
+      { outcome: "completed", observation: text, end: { state: "done", result: { text } } },
+    ],
+    { says: "Submitted." },
+  ]);
+  await clock.pass(60_000);
+  await clock.until(() => store.read(goal!.id)?.lastCheck !== undefined);
+  expect(store.read(goal!.id)?.state).toBe("done");
+  expect(
+    work.ledger
+      .replay("home", 0)
+      .events.flatMap((event) => (event.type === "AssistantTurnFinal" ? [event.payload.text] : [])),
+  ).toEqual([plan]);
+  expect(asked!.sentTools.includes("single wake with next.at and no until")).toBe(true);
+  expect(brainChatPrompt("en")).toContain("check the plan with objectives");
+});
+
 test("no objectives by default", async () => {
   const { ask, chat, runtime, calls, sessionId } = await owner(false);
   expect((await ask("Any news?"))[0]!.tools).not.toContain("objectives");
@@ -327,10 +375,10 @@ test("stopping an edit tells the call which request ended and what is still save
   );
   ledger.reminders.createRoutine(
     {
-      title: "Private path",
+      title: "Morning paper",
       cron: "0 10 * * *",
       timezone: "UTC",
-      action: { executor: "fixture", input: { note: "private payload" } },
+      action: { executor: "fixture" },
     },
     now,
   );
@@ -361,9 +409,7 @@ test("stopping an edit tells the call which request ended and what is still save
   expect(saved).toContain("nextLook");
   expect(saved).toContain("Pack the atlas");
   expect(saved).toContain("Use metres");
-  expect(saved).toContain("Routine, next run");
-  expect(saved).not.toContain("Private path");
-  expect(saved).not.toContain("private payload");
+  expect(saved).toContain('Routine "Morning paper", next run');
   expect(ledger.objectives.list({ isOpen: true })).toHaveLength(1);
 });
 

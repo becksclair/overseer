@@ -567,7 +567,7 @@ describe.each(["the same device", "another device"])(
     });
 
     test("is among the words that a rule was saved from", async () => {
-      const all = await corrected({ judgeRuleChange: async () => true });
+      const all = await corrected();
       all.work.follow([
         { says: "The ferns are noted." },
         ["list_standing_instructions"],

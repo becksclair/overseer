@@ -2166,11 +2166,11 @@ public class SecureCredentialPlugin extends Plugin {
     }
 
     @PluginMethod public void getStandingInstructions(PluginCall call) {
-        runHttp(call, "/v1/settings/standing-instructions", "GET", null);
+        runHttp(call, "/v1/settings/standing-instructions?sources=1", "GET", null);
     }
 
     @PluginMethod public void changeStandingInstruction(PluginCall call) {
-        runHttp(call, "/v1/settings/standing-instructions", "PUT", call.getData());
+        runHttp(call, "/v1/settings/standing-instructions?sources=1", "PUT", call.getData());
     }
 
     @PluginMethod public void getPhoneLineSettings(PluginCall call) {

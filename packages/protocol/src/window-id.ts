@@ -250,15 +250,6 @@ export const DEFAULT_DENIED_DESKTOP_BUNDLES: ReadonlySet<string> = new Set([
   "i3lock",
 ]);
 
-/** Shared lowercase messaging app bundle IDs gated on explicit user capture gestures. */
-export const DEFAULT_MESSAGING_DESKTOP_BUNDLES: ReadonlySet<string> = new Set([
-  "com.apple.mobilesms",
-  "org.whispersystems.signal-desktop",
-  "signal",
-  "signal-desktop",
-  "org.signal.signal",
-]);
-
 /** Shared lowercase browser bundle IDs subject to fail-closed domain denylist enforcement. */
 export const DEFAULT_BROWSER_DESKTOP_BUNDLES: ReadonlySet<string> = new Set([
   "com.brave.browser",

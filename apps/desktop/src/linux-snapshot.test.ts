@@ -193,7 +193,6 @@ async function expectRegionOriginChanged(socketPath: string): Promise<void> {
   const result = await captureLinuxRegionSnapshot({
     excludePid: 999,
     rect: { x: 0, y: 0, width: 300, height: 300 },
-    allowMessaging: true,
     policy: { deniedDomains: ["bank.example"] },
     runtime: {
       resolveSocket: () => socketPath,
@@ -317,6 +316,13 @@ describe("listEligibleLinuxWindows", () => {
           title: "Terminal",
         },
         {
+          pid: 203,
+          id: 0x103,
+          bundleId: "signal-desktop",
+          ownerName: "Signal",
+          title: "Chat",
+        },
+        {
           pid: 208,
           id: 0x108,
           bundleId: "org.kde.gwenview",
@@ -391,7 +397,6 @@ describe("captureLinuxWindowSnapshot", () => {
 
     const result = await captureLinuxWindowSnapshot({
       excludePid: 999,
-      allowMessaging: true,
       runtime: {
         resolveSocket: () => stub.socketPath,
         now: () => "2026-12-19T00:00:00.000Z",
@@ -475,7 +480,6 @@ describe("captureLinuxWindowSnapshot", () => {
 
     const result = await captureLinuxWindowSnapshot({
       excludePid: 999,
-      allowMessaging: false,
       runtime: { resolveSocket: () => stub.socketPath },
     });
 
@@ -542,7 +546,6 @@ describe("captureLinuxWindowSnapshot", () => {
       listCalls = 0;
       const result = await captureLinuxWindowSnapshot({
         excludePid: 999,
-        allowMessaging: true,
         runtime: { resolveSocket: () => stub.socketPath },
       });
       expect(result).toMatchObject({ status: "unavailable", reason: expectedReason });
@@ -553,7 +556,6 @@ describe("captureLinuxWindowSnapshot", () => {
     let execCalls = 0;
     const result = await captureLinuxWindowSnapshot({
       excludePid: 999,
-      allowMessaging: true,
       runtime: {
         resolveSocket: () => "/tmp/overseer-test-sky-cua.sock",
         exchange: async () => {
@@ -579,7 +581,6 @@ describe("captureLinuxWindowSnapshot", () => {
       let execCalls = 0;
       const result = await captureLinuxWindowSnapshot({
         excludePid: 999,
-        allowMessaging: true,
         policy,
         runtime: {
           resolveSocket: () => undefined,
@@ -625,7 +626,6 @@ describe("captureLinuxRegionSnapshot", () => {
     const result = await captureLinuxRegionSnapshot({
       excludePid: 999,
       rect,
-      allowMessaging: false,
       runtime: {
         resolveSocket: () => stub.socketPath,
         execCommand: async (command, args, options) => {
@@ -680,7 +680,6 @@ describe("captureLinuxRegionSnapshot", () => {
     const result = await captureLinuxRegionSnapshot({
       excludePid: 999,
       rect: { x: 10, y: 20, width: 100, height: 80 },
-      allowMessaging: true,
       runtime: {
         resolveSocket: () => stub.socketPath,
         execCommand: async () => {
@@ -698,7 +697,6 @@ describe("captureLinuxRegionSnapshot", () => {
     const execCalls: ExecCall[] = [];
     const result = await captureLinuxRegionSnapshot({
       excludePid: 999,
-      allowMessaging: true,
       runtime: {
         env: { XDG_CURRENT_DESKTOP: "sway" },
         execCommand: async (command, args, options) => {
@@ -723,7 +721,6 @@ describe("captureLinuxRegionSnapshot", () => {
     let execCalls = 0;
     const noSkyCua = await captureLinuxRegionSnapshot({
       excludePid: 999,
-      allowMessaging: true,
       runtime: {
         env: { XDG_CURRENT_DESKTOP: "KDE" },
         resolveSocket: () => undefined,
@@ -769,7 +766,6 @@ describe("captureLinuxRegionSnapshot", () => {
 
     const preDenied = await captureLinuxRegionSnapshot({
       excludePid: 999,
-      allowMessaging: true,
       runtime: {
         env: { XDG_CURRENT_DESKTOP: "KDE" },
         resolveSocket: () => stub.socketPath,
@@ -786,7 +782,6 @@ describe("captureLinuxRegionSnapshot", () => {
     listCalls = 0;
     const postDenied = await captureLinuxRegionSnapshot({
       excludePid: 999,
-      allowMessaging: true,
       runtime: {
         env: { XDG_CURRENT_DESKTOP: "KDE" },
         resolveSocket: () => stub.socketPath,
@@ -805,7 +800,6 @@ describe("captureLinuxRegionSnapshot", () => {
     const noSky = await captureLinuxRegionSnapshot({
       excludePid: 999,
       rect: { x: 0, y: 0, width: 100, height: 100 },
-      allowMessaging: false,
       runtime: { resolveSocket: () => undefined },
     });
     expect(noSky).toMatchObject({ status: "unavailable", reason: "window_unverified" });
@@ -827,7 +821,6 @@ describe("captureLinuxRegionSnapshot", () => {
     const unverified = await captureLinuxRegionSnapshot({
       excludePid: 999,
       rect: { x: 10, y: 10, width: 50, height: 50 },
-      allowMessaging: true,
       runtime: { resolveSocket: () => stub.socketPath },
     });
     expect(unverified).toMatchObject({ status: "unavailable", reason: "window_unverified" });
@@ -845,7 +838,6 @@ describe("captureLinuxRegionSnapshot", () => {
     const untitled = await captureLinuxRegionSnapshot({
       excludePid: 999,
       rect: { x: 10, y: 10, width: 50, height: 50 },
-      allowMessaging: true,
       policy: { deniedTitles: ["payroll"] },
       runtime: { resolveSocket: () => stub.socketPath },
     });
@@ -868,7 +860,6 @@ describe("captureLinuxRegionSnapshot", () => {
       const boundlessDenied = await captureLinuxRegionSnapshot({
         excludePid: 999,
         rect: { x: 10, y: 10, width: 50, height: 50 },
-        allowMessaging: true,
         runtime: { resolveSocket: () => stub.socketPath },
       });
       expect(boundlessDenied).toMatchObject({ status: "unavailable", reason: "denied_app" });
@@ -911,7 +902,6 @@ describe("captureLinuxRegionSnapshot", () => {
 
     const result = await captureLinuxRegionSnapshot({
       excludePid: 999,
-      allowMessaging: false,
       runtime: {
         env: { XDG_CURRENT_DESKTOP: "KDE" },
         resolveSocket: () => stub.socketPath,
@@ -994,7 +984,6 @@ describe("captureLinuxRegionSnapshot", () => {
 
     const preResult = await captureLinuxRegionSnapshot({
       excludePid: 999,
-      allowMessaging: true,
       runtime: {
         resolveSocket: () => stub.socketPath,
         selectRegionRect: async () => selectedRect,
@@ -1013,7 +1002,6 @@ describe("captureLinuxRegionSnapshot", () => {
     const fullDesktopPng = createTestPng(1920, 1080);
     const postResult = await captureLinuxRegionSnapshot({
       excludePid: 999,
-      allowMessaging: true,
       runtime: {
         resolveSocket: () => stub.socketPath,
         selectRegionRect: async () => selectedRect,
@@ -1041,7 +1029,6 @@ describe("captureLinuxRegionSnapshot", () => {
     const execCalls: ExecCall[] = [];
     const cancelled = await captureLinuxRegionSnapshot({
       excludePid: 999,
-      allowMessaging: true,
       runtime: {
         selectRegionRect: async () => null,
         execCommand: async (command, args, options) => {
@@ -1069,7 +1056,6 @@ describe("captureLinuxRegionSnapshot", () => {
     }));
     const missingTools = await captureLinuxRegionSnapshot({
       excludePid: 999,
-      allowMessaging: true,
       runtime: {
         env: { XDG_CURRENT_DESKTOP: "GNOME" },
         resolveSocket: () => stub.socketPath,
@@ -1101,7 +1087,6 @@ describe("captureLinuxRegionSnapshot", () => {
     const execCalls: ExecCall[] = [];
     const result = await captureLinuxRegionSnapshot({
       excludePid: 999,
-      allowMessaging: true,
       runtime: {
         env: { XDG_CURRENT_DESKTOP: "sway" },
         resolveSocket: () => stub.socketPath,
@@ -1156,7 +1141,6 @@ describe("captureLinuxRegionSnapshot", () => {
     const gnomeRes = await captureLinuxRegionSnapshot({
       excludePid: 999,
       rect,
-      allowMessaging: true,
       runtime: {
         env: { XDG_CURRENT_DESKTOP: "GNOME" },
         resolveSocket: () => stub.socketPath,
@@ -1201,7 +1185,6 @@ describe("captureLinuxRegionSnapshot", () => {
     const missingRes = await captureLinuxRegionSnapshot({
       excludePid: 999,
       rect,
-      allowMessaging: true,
       runtime: {
         resolveSocket: () => stub.socketPath,
         execCommand: async (command) => {
@@ -1250,7 +1233,6 @@ describe("captureLinuxRegionSnapshot", () => {
       const res = await captureLinuxRegionSnapshot({
         excludePid: 999,
         rect,
-        allowMessaging: true,
         runtime: {
           resolveSocket: () => stub.socketPath,
           getDisplayLayout: async () => layout,
@@ -1466,7 +1448,7 @@ describe("readLinuxSelectedText", () => {
     expect(execCalls).toBe(0);
   });
 
-  test("rejects password managers, messaging apps, and denied apps/titles without running clipboard tools", async () => {
+  test("rejects password managers and denied apps/titles without running clipboard tools", async () => {
     const dir = await makeTempDir("overseer-sky-read-reject-");
     let focused: ReturnType<typeof linuxWindow> = linuxWindow({
       window_id: "0x300",
@@ -1506,17 +1488,6 @@ describe("readLinuxSelectedText", () => {
           focused: true,
         }),
         reason: "denied_app",
-      },
-      {
-        window: linuxWindow({
-          window_id: "0x302",
-          pid: 402,
-          app_id: "signal-desktop.desktop",
-          wm_class: "Signal",
-          title: "Chat",
-          focused: true,
-        }),
-        reason: "denied_messaging",
       },
       {
         window: linuxWindow({
@@ -1832,7 +1803,6 @@ describe("readLinuxSelectedText", () => {
 
       const captured = await captureLinuxWindowSnapshot({
         excludePid: 999,
-        allowMessaging: true,
         policy,
         runtime: { resolveSocket: () => stub.socketPath },
       });
@@ -1871,14 +1841,13 @@ describe("readLinuxSelectedText", () => {
         status: "ok",
         windows: [],
       });
-      await expect(
-        captureLinuxWindowSnapshot({ excludePid: 999, allowMessaging: true, runtime }),
-      ).resolves.toMatchObject({ status: "unavailable", reason: "denied_app" });
+      await expect(captureLinuxWindowSnapshot({ excludePid: 999, runtime })).resolves.toMatchObject(
+        { status: "unavailable", reason: "denied_app" },
+      );
       await expect(
         captureLinuxRegionSnapshot({
           excludePid: 999,
           rect: { x: 10, y: 10, width: 100, height: 100 },
-          allowMessaging: true,
           runtime,
         }),
       ).resolves.toMatchObject({ status: "unavailable", reason: "denied_app" });
@@ -1889,76 +1858,62 @@ describe("readLinuxSelectedText", () => {
     }
   });
 
-  test("prefix-matches sub-bundle denied and messaging identities consistently across listing, capture, region, and selection", async () => {
-    for (const [appId, wmClass, policy, allowMessaging, expectedReason] of [
-      ["com.onepassword.OnePassword", "com.onepassword.OnePassword", undefined, true, "denied_app"],
-      ["1password_1password", "1password_1password", undefined, true, "denied_app"],
-      ["snap.1password.1password", "snap.1password.1password", undefined, true, "denied_app"],
-      ["snap.bitwarden.bitwarden", "snap.bitwarden.bitwarden", undefined, true, "denied_app"],
-      ["appimagekit_Bitwarden", "appimagekit_Bitwarden", undefined, true, "denied_app"],
-      ["org.kde.kwalletmanager5", "kwalletmanager5", undefined, true, "denied_app"],
-      ["kwalletd5", "kwalletd5", undefined, true, "denied_app"],
+  test("prefix-matches sub-bundle denied identities consistently across listing, capture, region, and selection", async () => {
+    for (const [appId, wmClass, policy, expectedReason] of [
+      ["com.onepassword.OnePassword", "com.onepassword.OnePassword", undefined, "denied_app"],
+      ["1password_1password", "1password_1password", undefined, "denied_app"],
+      ["snap.1password.1password", "snap.1password.1password", undefined, "denied_app"],
+      ["snap.bitwarden.bitwarden", "snap.bitwarden.bitwarden", undefined, "denied_app"],
+      ["appimagekit_Bitwarden", "appimagekit_Bitwarden", undefined, "denied_app"],
+      ["org.kde.kwalletmanager5", "kwalletmanager5", undefined, "denied_app"],
+      ["kwalletd5", "kwalletd5", undefined, "denied_app"],
       [
         "polkit-kde-authentication-agent-1",
         "polkit-kde-authentication-agent-1",
         undefined,
-        true,
         "denied_app",
       ],
-      ["gcr-prompter", "gcr-prompter", undefined, true, "denied_app"],
-      ["pinentry-qt5", "pinentry-qt5", undefined, true, "denied_app"],
-      ["org.gnupg.pinentry-qt", "org.gnupg.pinentry-qt", undefined, true, "denied_app"],
-      ["org.gnupg.pinentry-qt5", "org.gnupg.pinentry-qt5", undefined, true, "denied_app"],
-      ["com.bitwarden.Bitwarden", "Bitwarden", undefined, true, "denied_app"],
-      ["com.1password.1password.helper", "1PasswordHelper", undefined, true, "denied_app"],
-      [
-        "com.example.vault.sub",
-        "VaultSub",
-        { deniedBundles: ["com.example.vault"] },
-        true,
-        "denied_app",
-      ],
-      ["org.signal.Signal.beta", "SignalBeta", undefined, false, "denied_messaging"],
+      ["gcr-prompter", "gcr-prompter", undefined, "denied_app"],
+      ["pinentry-qt5", "pinentry-qt5", undefined, "denied_app"],
+      ["org.gnupg.pinentry-qt", "org.gnupg.pinentry-qt", undefined, "denied_app"],
+      ["org.gnupg.pinentry-qt5", "org.gnupg.pinentry-qt5", undefined, "denied_app"],
+      ["com.bitwarden.Bitwarden", "Bitwarden", undefined, "denied_app"],
+      ["com.1password.1password.helper", "1PasswordHelper", undefined, "denied_app"],
+      ["com.example.vault.sub", "VaultSub", { deniedBundles: ["com.example.vault"] }, "denied_app"],
       [
         "firefox_firefox",
         "firefox_firefox",
         { deniedDomains: ["bank.example"] },
-        true,
         "unverified_browser_origin",
       ],
       [
         "snap.firefox.firefox",
         "snap.firefox.firefox",
         { deniedDomains: ["bank.example"] },
-        true,
         "unverified_browser_origin",
       ],
       [
         "google-chrome-stable",
         "google-chrome-stable",
         { deniedDomains: ["bank.example"] },
-        true,
         "unverified_browser_origin",
       ],
       [
         "microsoft-edge-stable",
         "microsoft-edge-stable",
         { deniedDomains: ["bank.example"] },
-        true,
         "unverified_browser_origin",
       ],
       [
         "chromium_chromium",
         "chromium_chromium",
         { deniedDomains: ["bank.example"] },
-        true,
         "unverified_browser_origin",
       ],
       [
         "brave_brave",
         "brave_brave",
         { deniedDomains: ["bank.example"] },
-        true,
         "unverified_browser_origin",
       ],
     ] as const) {
@@ -1984,7 +1939,6 @@ describe("readLinuxSelectedText", () => {
       await expect(
         captureLinuxWindowSnapshot({
           excludePid: 999,
-          allowMessaging,
           policy,
           runtime,
         }),
@@ -1993,7 +1947,6 @@ describe("readLinuxSelectedText", () => {
         captureLinuxRegionSnapshot({
           excludePid: 999,
           rect: { x: 10, y: 10, width: 100, height: 100 },
-          allowMessaging,
           policy,
           runtime,
         }),
@@ -2024,13 +1977,12 @@ describe("readLinuxSelectedText", () => {
       listEligibleLinuxWindows({ excludePid: 999, runtime: gnomeRuntime }),
     ).resolves.toEqual({ status: "ok", windows: [] });
     await expect(
-      captureLinuxWindowSnapshot({ excludePid: 999, allowMessaging: true, runtime: gnomeRuntime }),
+      captureLinuxWindowSnapshot({ excludePid: 999, runtime: gnomeRuntime }),
     ).resolves.toMatchObject({ status: "unavailable", reason: "denied_app" });
     await expect(
       captureLinuxRegionSnapshot({
         excludePid: 999,
         rect: { x: 10, y: 10, width: 100, height: 100 },
-        allowMessaging: true,
         runtime: gnomeRuntime,
       }),
     ).resolves.toMatchObject({ status: "unavailable", reason: "denied_app" });
@@ -2902,7 +2854,6 @@ describe("Linux browser URL policy (linux.browser_url.v1 + linux.window_state.v1
     ];
     const allowed = await captureLinuxWindowSnapshot({
       excludePid: 999,
-      allowMessaging: true,
       policy,
       runtime: { resolveSocket: () => stub.socketPath },
     });
@@ -2929,7 +2880,6 @@ describe("Linux browser URL policy (linux.browser_url.v1 + linux.window_state.v1
       stateQueue = [entry];
       const refused = await captureLinuxWindowSnapshot({
         excludePid: 999,
-        allowMessaging: true,
         policy,
         runtime: { resolveSocket: () => stub.socketPath },
       });
@@ -2940,7 +2890,6 @@ describe("Linux browser URL policy (linux.browser_url.v1 + linux.window_state.v1
     // Malformed deniedDomains fails closed before appshot_capture.
     const malformedCap = await captureLinuxWindowSnapshot({
       excludePid: 999,
-      allowMessaging: true,
       policy: { deniedDomains: ["bank.example", "*.bad.example"] },
       runtime: { resolveSocket: () => stub.socketPath },
     });
@@ -2954,7 +2903,6 @@ describe("Linux browser URL policy (linux.browser_url.v1 + linux.window_state.v1
     capabilities = [LINUX_WINDOW_STATE_CAPABILITY];
     const legacyCap = await captureLinuxWindowSnapshot({
       excludePid: 999,
-      allowMessaging: true,
       policy,
       runtime: { resolveSocket: () => stub.socketPath },
     });
@@ -2980,7 +2928,6 @@ describe("Linux browser URL policy (linux.browser_url.v1 + linux.window_state.v1
       const capturedPng = Buffer.from(TINY_PNG);
       const toctouRes = await captureLinuxWindowSnapshot({
         excludePid: 999,
-        allowMessaging: true,
         policy,
         runtime: {
           resolveSocket: () => stub.socketPath,
@@ -3061,7 +3008,6 @@ describe("Linux browser URL policy (linux.browser_url.v1 + linux.window_state.v1
     const regionOk = await captureLinuxRegionSnapshot({
       excludePid: 999,
       rect,
-      allowMessaging: true,
       policy,
       runtime: {
         resolveSocket: () => stub.socketPath,
@@ -3091,7 +3037,6 @@ describe("Linux browser URL policy (linux.browser_url.v1 + linux.window_state.v1
       const toctouRegion = await captureLinuxRegionSnapshot({
         excludePid: 999,
         rect,
-        allowMessaging: true,
         policy,
         runtime: {
           resolveSocket: () => stub.socketPath,
@@ -3119,7 +3064,6 @@ describe("Linux browser URL policy (linux.browser_url.v1 + linux.window_state.v1
     };
     const kdePreDenied = await captureLinuxRegionSnapshot({
       excludePid: 999,
-      allowMessaging: true,
       policy,
       runtime: {
         env: { XDG_CURRENT_DESKTOP: "KDE" },
@@ -3144,7 +3088,6 @@ describe("Linux browser URL policy (linux.browser_url.v1 + linux.window_state.v1
     };
     const kdePostDenied = await captureLinuxRegionSnapshot({
       excludePid: 999,
-      allowMessaging: true,
       policy,
       runtime: {
         env: { XDG_CURRENT_DESKTOP: "KDE" },
@@ -3165,7 +3108,6 @@ describe("Linux browser URL policy (linux.browser_url.v1 + linux.window_state.v1
     const legacyRegion = await captureLinuxRegionSnapshot({
       excludePid: 999,
       rect,
-      allowMessaging: true,
       policy,
       runtime: { resolveSocket: () => stub.socketPath },
     });
@@ -3438,7 +3380,6 @@ describe("Linux browser URL policy (linux.browser_url.v1 + linux.window_state.v1
     const decodedPng = Buffer.from(TINY_PNG);
     const result = await captureLinuxWindowSnapshot({
       excludePid: 999,
-      allowMessaging: true,
       policy: { deniedDomains: ["bank.example"] },
       runtime: {
         env: { XDG_RUNTIME_DIR: dir },
@@ -3660,7 +3601,6 @@ describe("desktop-snapshot Linux dispatch", () => {
         bundleRoot: "/nonexistent",
         platform: "linux",
         excludePid: 999,
-        allowMessaging: false,
         linuxRuntime: { resolveSocket: () => undefined },
       }),
     ).resolves.toMatchObject({ status: "unavailable", reason: "window_unverified" });
@@ -3671,7 +3611,6 @@ describe("desktop-snapshot Linux dispatch", () => {
         platform: "linux",
         excludePid: 999,
         rect: { x: 0, y: 0, width: 4, height: 4 },
-        allowMessaging: true,
         linuxRuntime,
       }),
     ).resolves.toMatchObject({ status: "unavailable", reason: "invalid_rect" });

@@ -2316,21 +2316,10 @@ describe("the conversation as a judge reads it", () => {
     ]);
   });
 
-  test("tells what the owner changed in Settings since, and where their words are not shown", () => {
-    const store = ledger.standingInstructions;
-    const read = () => readConversation(ledger.database, MAC, store.byHand).lines;
-    store.change({ action: "add", text: "Use metric." }, "owner");
-    minutes(1);
+  test("tells where the owner's words are not shown, and nothing that a Reset cleared", () => {
+    const read = () => readConversation(ledger.database, MAC).lines;
     connect(MAC, "call");
     say(MAC, "call", "user", "Order the Heron from now on.");
-    const [, { id }] = store.change({ action: "add", text: "Order the Heron." }, "assistant")
-      .instructions as [unknown, { id: string }];
-    minutes(1);
-    store.change({ action: "update", id, revision: 1, text: "Order the Finch." }, "owner");
-    minutes(1);
-    say(MAC, "call", "user", "Good morning.");
-    minutes(1);
-    store.change({ action: "delete", id, revision: 2 }, "owner");
     minutes(1);
     exchange(PHONE, "No coffee for me.", "Fine.");
     // It is withheld, so no other session is shown what was said in it.
@@ -2338,14 +2327,8 @@ describe("the conversation as a judge reads it", () => {
     sayHidden(MAC, "call", "What is on my screen?");
     expect(read()).toEqual([
       { role: "user", text: "Order the Heron from now on." },
-      { role: "settings", action: "update" },
-      { role: "user", text: "Good morning." },
-      { role: "settings", action: "delete" },
       { role: "not_shown" },
     ]);
-    // What the rules said is kept nowhere.
-    expect(JSON.stringify(store.byHand)).not.toContain("Order");
-    // What a Reset cleared is not even hinted at.
     reset(ledger, PHONE);
     reset(ledger, MAC);
     expect(read()).toEqual([]);
