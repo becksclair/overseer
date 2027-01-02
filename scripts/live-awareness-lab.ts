@@ -26,6 +26,12 @@ import { chromium, type Page } from "playwright-core";
 import { createAndroidCommand } from "../apps/android/src/control.ts";
 import { createDesktopCommand } from "../apps/desktop/src/desktop-state.ts";
 import { CallRecords } from "../apps/control/src/call-records.ts";
+import {
+  type CameraReport,
+  isPhotoKind,
+  type PhotoAction,
+  type PhotoAnswer,
+} from "../apps/control/src/photo-wire.ts";
 import { readClaimLine } from "../apps/control/src/claim-line.ts";
 import { HindsightSpeech } from "../apps/control/src/hindsight-live.ts";
 import { HindsightReceipts } from "../apps/control/src/hindsight-receipts.ts";
@@ -647,6 +653,8 @@ export type LabCaller = {
   opening?: readonly Turn[];
   /** The app that calls shows approval cards. Without it no screen is connected. */
   screen?: true;
+  /** The camera of the phone that calls. It answers what it is asked, and `report` tells how people stand. */
+  camera?: (action: PhotoAction, report: (report: CameraReport) => void) => Promise<PhotoAnswer>;
   /** Somebody else is on the owner's phone line, instead of the owner in the app. */
   other?: {
     direction: PhoneCallDirection;
@@ -1682,6 +1690,7 @@ export async function openLab(options: {
             voiceCallId,
             callCalendar: 1,
             ...(caller.screen && cards),
+            ...(caller.camera && { photoActions: 1 }),
             callDevice: { kind: "phone", name: "Lab phone", timeZone: zone },
           },
           other ? "computer" : "phone",
@@ -1737,6 +1746,19 @@ export async function openLab(options: {
             }),
           );
         });
+        const { camera, ...partner } = caller;
+        const tell = (message: object) =>
+          socket.send(JSON.stringify({ sessionId, connectionEpoch: epoch, ...message }));
+        if (camera)
+          socket.addEventListener("message", async ({ data }) => {
+            const { type, requestId, action } = JSON.parse(String(data));
+            if (type !== "phone.action" || !isPhotoKind(action.kind)) return;
+            const result = await camera(action, tell).catch((error: unknown) => ({
+              status: "unavailable",
+              message: String(error),
+            }));
+            tell({ type: "phone.result", requestId, result });
+          });
         pendingCard = phone.newestCard;
 
         await labWrite(home, "opening.json", JSON.stringify(caller.opening ?? []));
@@ -1762,7 +1784,7 @@ export async function openLab(options: {
             ? true
             : undefined,
         );
-        await startPartner(page, { ...caller, assistantName }, apiKey, rehearsal?.url("caller"));
+        await startPartner(page, { ...partner, assistantName }, apiKey, rehearsal?.url("caller"));
         await until(
           "the caller to join",
           15_000,

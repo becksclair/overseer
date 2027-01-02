@@ -67,6 +67,14 @@ ANDROID_SERIAL=emulator-5554 bun test ./scripts/android-assistant-call-lab.ts
 
 It serves until it is stopped. Press the assistant key with `adb shell input keyevent KEYCODE_ASSIST`, or hold the power button. `curl localhost:8931/state` gives the state of each call, the microphone frames that arrived and the epoch of each session. `/say` adds a turn to the transcript and `/hangup` ends the call as she would. `/ask` starts a request in the call, and `/act` uses one of her tools in the latest request, such as `open_link`. The head of the script lists them all.
 
+The lab has a camera too. Start the emulator with `-camera-back imagefile:<jpg>` and `-camera-front imagefile:<jpg>` to have people in front of it. It loads each picture once, and upright it shows about the left half of one that is 2100 by 2800. `adb emu sensor set acceleration 1.02:9.75:0` leans the phone by 6 degrees. After `/ask`, take a photo with `/act` and `{"tool":"take_photo","args":{"people":2}}`. `/told` lists what the voice heard meanwhile.
+
+Go through these after a change to how photos are taken. No picture may appear in the gallery where it says so:
+
+1. Take one with each camera, upright and lying, from the call view, from another app, and in a call from the assistant button with Overseer closed. Look at the countdown, and that the live view goes on afterwards.
+2. During a long countdown go Home, lock the phone, break off the request, open the camera app, and take the camera away with `adb shell cmd media.camera set-uid-state com.heliasar.overseer.dev idle` (`reset-uid-state` gives it back). Each answers within seconds why there is no picture. The next request works.
+3. Finish one with `finish_photo`, pull it and its original, and compare `exiv2 -pa` of both. They differ in orientation, size and the small preview only.
+
 Go through these after a change to the window, the notification or who runs the call:
 
 1. Start over the camera and over another full-screen app. Go Back, Home, to recent apps and into another app, and turn the phone. The window stays or comes back.
