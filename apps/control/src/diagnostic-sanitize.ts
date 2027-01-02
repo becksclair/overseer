@@ -1,4 +1,5 @@
 import { CAMERA_LOG_HEADER } from "./camera-sessions.ts";
+import { REDACTED_PLACEHOLDER } from "./personal-data-scrubber.ts";
 import { type PassphraseFinder, replaceSpans, spokenWords } from "./passphrase-spellings.ts";
 
 /** Longest text kept from one field. A longer one is cut and its full length recorded. */
@@ -40,17 +41,11 @@ const keyShapes: [RegExp, string][] = [
 const NAMED_KEY =
   /(?<![?&#\w-])([\w-]{0,64}(?:secret|token|(?:api|access|private)[-_ ]?key)["']?[ \t]*[=:][ \t]*["']?)[^\s"',;&]{16,}/giu;
 
-/** For what is kept of a conversation: only its access keys are left out. */
-export const withoutKeys = (text: string): string =>
-  keyShapes
-    .reduce((kept, [shape, label]) => kept.replace(shape, label), text)
-    .replace(NAMED_KEY, "$1[redacted]");
-
 const credentialShapes: [RegExp, string][] = [
   ...keyShapes,
   // What a browser or a terminal shows: addresses, headers and assignments that name a secret.
   [
-    /([?&#](?:[\w-]{0,64}(?:token|secret|password|passwd|passphrase|signature|credential|key|auth)|code|sig)=)[^&#\s"'`<>]+/giu,
+    /([?&#](?:[\w-]{0,64}(?:token|secret|password|passwd|passphrase|signature|credential|key|auth)|sig)=)[^&#\s"'`<>]+/giu,
     "$1[redacted]",
   ],
   [
@@ -61,10 +56,43 @@ const credentialShapes: [RegExp, string][] = [
     /\b([\w-]{0,64}(?:password|passwd|passphrase|secret|token|(?:api|access|private)[-_]?key|credentials?)["']?[ \t]*[=:][ \t]*)(?:"[^"\r\n]+"|'[^'\r\n]+'|[^\s"',;&]+)/giu,
     "$1[redacted]",
   ],
-  [/\bop:\/\/[^\s"'`]+/gu, "[redacted op reference]"],
   // The part of a WebRTC description that lets another client join the call.
   [/\ba=(?:ice-pwd|ice-ufrag|fingerprint|crypto):[^\r\n"\\]*/gu, "a=[redacted]"],
 ];
+/** What a log leaves out as well. To the owner one says where a secret is kept, the other is any code. */
+const shapesForLogs: [RegExp, string][] = [
+  [/\bop:\/\/[^\s"'`]+/gu, "[redacted op reference]"],
+  [/([?&#]code=)[^&#\s"'`<>]+/giu, "$1[redacted]"],
+];
+/** Where a secret goes, or where it is kept: `op://…`, `$TOKEN`, `$(…)`, `{token}` or `<token>`. */
+const standsForSecret =
+  /^["'`]?(?:(?:Bearer|Basic)\s+)?(?:op:\/\/|\$\(|\$\{?[A-Z_][A-Z0-9_]*\b|\{[^{}\r\n]*\}|<[^<>\r\n]*>|\[redacted)/u;
+
+function without(shapes: readonly [RegExp, string][], text: string): string {
+  let safe = text;
+  for (const [shape, label] of shapes)
+    safe = safe.replace(shape, (found: string, ...more: unknown[]) => {
+      // The groups of a shape are what stands before the secret. Then come the offset and the text.
+      const at = more.findIndex((each) => typeof each === "number");
+      const before = more.slice(0, at).join("");
+      const value = safe.slice((more[at] as number) + before.length);
+      return standsForSecret.test(value) ? found : label.replace(/(?:\$\d)+/u, () => before);
+    });
+  return safe;
+}
+
+/** `text` without the credentials in it. What says where one is kept stays, like all the rest. */
+export const withoutSecrets = (text: string): string => without(credentialShapes, text);
+
+const keptShapes = [...keyShapes, [NAMED_KEY, "$1[redacted]"] as [RegExp, string]].map(
+  ([shape, label]): [RegExp, string] => [
+    shape,
+    label.replace(/\[redacted[^\]]*\]/u, REDACTED_PLACEHOLDER),
+  ],
+);
+/** For what is kept of a conversation: only its access keys are left out, and no named password. */
+export const withoutKeys = (text: string): string => without(keptShapes, text);
+
 const dataUri = /\bdata:[\w.+-]+\/[\w.+-]+(?:;[\w=.-]+)*;base64,[A-Za-z0-9+/=_-]*/gu;
 // Pictures and sound reach JSON as one unbroken run. Prose, paths and identifiers never do.
 const encodedBytes = /[A-Za-z0-9+/_-]{2048,}={0,2}/gu;
@@ -196,7 +224,8 @@ export function sanitize(
       find(uncut, () => (words ??= spokenWords(uncut))),
     );
     safe = replaceSpans(uncut, said, "[redacted]");
-    for (const [shape, label] of credentialShapes) safe = safe.replace(shape, label);
+    for (const [shape, label] of [...credentialShapes, ...shapesForLogs])
+      safe = safe.replace(shape, label);
     hides ||= safe !== uncut;
     if (hides) options.onHidden?.(path, false);
     const kept = Math.min(safe.length, FIELD_CHARS, chars);

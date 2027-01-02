@@ -1096,6 +1096,12 @@ export type ControlServiceOptions = {
   lookAtPhoneScreen?: (
     sessionId: string,
   ) => ((signal?: AbortSignal) => Promise<PhoneScreenAnswer>) | undefined;
+  /** Shows in the owner's chat what she learned to do, as one line of the task she learned it in. */
+  showLearned?: (
+    asked: { sessionId: string; taskId: string },
+    title: string,
+    isCorrection: boolean,
+  ) => void;
   /** Leaves the owner a message from her in their chat. False if there is no chat of theirs. */
   writeInChat?: (sessionId: string, text: string, sources: Sources) => boolean;
   afterCommit?: (
@@ -9971,6 +9977,12 @@ export function createControlService(options: ControlServiceOptions = {}) {
                   isCurrent: ownerBrainCurrent,
                   isWithheld: () => isWithheldFromMemory(ledger, sessionId),
                   known: knownProcedures,
+                  onSaved: (title, isCorrection) =>
+                    options.showLearned?.(
+                      { sessionId, taskId: expected.taskId },
+                      title,
+                      isCorrection,
+                    ),
                 })
               : undefined,
             procedures && !lookup && !ephemeralReplay && bindOptions?.previousTask
@@ -10718,7 +10730,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
                   sessionId: target,
                   taskId: expected.taskId,
                   generation,
-                  retryOf: wake?.pictureJob,
+                  retryOf: ledger.taskDispatchForCommand(dispatchId)?.wake?.pictureJob,
                 },
                 name,
                 args,

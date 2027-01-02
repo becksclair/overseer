@@ -159,7 +159,7 @@ test("memory has neither an access key nor the number that an answer looked up",
   answer("In 2027 it costs 2027 euros", [{ ...lookup, isCarried: true }]);
   await until(() => bank.records.length === 3);
   expect(bank.records.map(({ text }) => text.split("\n").at(-1)!)).toEqual([
-    "My key is [redacted key] since 2027",
+    "My key is [REDACTED] since 2027",
     "The PIN is [password]",
     "In 2027 it costs 2027 euros",
   ]);

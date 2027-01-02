@@ -11,7 +11,7 @@ import type { HeardState, LookKind } from "@overseer/provider-openai";
 import { readCleared } from "./call-limits.ts";
 import { isEligibleEpisodeText, migrateCallEpisodeStore } from "./call-episodes.ts";
 import type { UnsettledCall } from "./conversation-snapshot.ts";
-import { withoutSecrets } from "./looked-up-passwords.ts";
+import { withoutPasswordsAndKeys } from "./looked-up-passwords.ts";
 import { cameOfCard, settledCards } from "./made-now.ts";
 import { tableExists } from "./main-conversation.ts";
 import { questionOf } from "./request-work.ts";
@@ -532,7 +532,7 @@ export class CallRecords {
         UPDATE call_records SET brief = ?, told = json_patch(?, told)
         WHERE voice_session_id = ? AND call_id = ? AND private = 0
       `)
-      .run(withoutSecrets(brief), JSON.stringify(told), sessionId, callId);
+      .run(withoutPasswordsAndKeys(brief), JSON.stringify(told), sessionId, callId);
   }
 
   /** The answers that these legs of a call were given to tell, said or not. */

@@ -59,11 +59,13 @@ const anyOf = (secrets: Iterable<string>) =>
     "gu",
   );
 
-/** The text with each looked-up password and each access key replaced, and nothing else. */
-export function withoutSecrets(text: string): string {
-  if (values.size) text = text.replace((found ??= anyOf(values)), PASSWORD_LEFT_OUT);
-  return withoutKeys(text);
-}
+/** The text with each looked-up password replaced, and nothing else. */
+export const withoutPasswords = (text: string): string =>
+  values.size ? text.replace((found ??= anyOf(values)), PASSWORD_LEFT_OUT) : text;
+
+/** What is kept of a conversation. */
+export const withoutPasswordsAndKeys = (text: string): string =>
+  withoutKeys(withoutPasswords(text));
 
 /**
  * The same for the numbers that a session looked up, if the text is the answer to such a request:

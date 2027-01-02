@@ -111,11 +111,16 @@ For project work, the operator follows the caller’s explicit thread choice. Ot
 
 Ask Kate to learn how something was done, typed or on a call, on any device and also
 later in the conversation. She writes the procedure herself with `save_procedure`, from
-what she did and what went wrong on the way. She can also save one unasked when she had
-to work out a way that will be needed again. It lands under
-`.agents/skills/<name>/SKILL.md` with `metadata.author: kate-learning`, and any later
-conversation can find it. To replace one she first gets its text, and the last 20
-versions are kept. She cannot change a procedure that a person wrote or one that is bundled.
+what she did and what went wrong on the way. She also saves one unasked when she, or one of
+her workers, had to work out a way that will be needed again, and corrects it when you
+correct her. The chat then shows one line, such as “Learned: train times in Italy”. The
+procedure lands under `.agents/skills/<name>/SKILL.md` with `metadata.author: kate-learning`.
+To replace one she first gets its text, and the last 20 versions are kept. She cannot change a
+procedure that a person wrote or one that is bundled, and saves her own beside it.
+
+Each conversation is told the names and descriptions of all procedures, including bundled ones,
+with its first request and again when they change. Her workers get the same list and can open
+them. What a worker found out comes back with its result, and she decides whether to keep it.
 
 `metadata.from` in the file names the kinds of source a procedure was written from, such as
 `mail` or `web`, and `owner` where it was only you. She sees it when she reads the procedure.

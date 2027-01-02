@@ -13,7 +13,7 @@ import { currentThread } from "./operator-lanes.ts";
 import { CALL_EPISODE_MAX_SUMMARY_CHARS, formatRelativeAge } from "./call-episodes.ts";
 import { endedSince, recappedCall, type EndedWork } from "./ended-work.ts";
 import { recordLegReads } from "./leg-reads.ts";
-import { withoutSecrets } from "./looked-up-passwords.ts";
+import { withoutPasswordsAndKeys } from "./looked-up-passwords.ts";
 import {
   hasLegs,
   isPrivatePointer,
@@ -100,7 +100,7 @@ const FENCE_TAG_RE =
 
 /** Leaves out keys, tokens and looked-up passwords, and nothing else. The layout stays. */
 export const withoutTokens = (text: string) =>
-  withoutSecrets(text).replaceAll(REDACTED_PASSPHRASE_MARKER, REDACTED_PLACEHOLDER);
+  withoutPasswordsAndKeys(text).replaceAll(REDACTED_PASSPHRASE_MARKER, REDACTED_PLACEHOLDER);
 
 /** The owner's own words, or a text about them, for a judge. */
 export const withoutCredentials = (text: string) =>

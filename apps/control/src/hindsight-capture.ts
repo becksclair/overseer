@@ -17,7 +17,7 @@ import {
   type RetainOutcome,
 } from "./hindsight-receipts.ts";
 import { outdatedRules } from "./hindsight-rules.ts";
-import { withoutNumbers, withoutSecrets } from "./looked-up-passwords.ts";
+import { withoutNumbers, withoutPasswordsAndKeys } from "./looked-up-passwords.ts";
 import { isMemorable, type MemorableTurn, type Turn } from "./private-memory.ts";
 
 export type HindsightCaptureRow = { sequence: number; capture: Turn | null };
@@ -42,7 +42,8 @@ export const SAVED_BY_ITSELF =
   "Memory reads by itself what the owner says and types to you, usually soon afterwards, without showing you when. That is how a wish, a fact about somebody or where something is gets kept: it needs no other tool, and you find it there later.";
 const retainTool = {
   name: "memory_retain",
-  description: "Retain a memory in the configured Hindsight bank.",
+  description:
+    "Retain a memory in the configured Hindsight bank: what is so, about the owner, their people and their life. How a task is done is a skill, and how you should act from now on is a standing instruction.",
   risk: "external-side-effect",
   inputSchema: memoryRetainInput,
 } as const;
@@ -459,7 +460,7 @@ export class HindsightIntegration {
     const pending = this.memory
       .retain(
         request.id,
-        { content: withoutSecrets(answer) },
+        { content: withoutPasswordsAndKeys(answer) },
         {
           captureRole: capture?.role,
           sources: capture?.sources,

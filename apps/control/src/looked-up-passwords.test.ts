@@ -11,7 +11,7 @@ import { readArchivedText, writeArchive } from "./conversation-archive.ts";
 import { connectCall, conversationReader, lookUp, PHONE } from "./conversation-fixture.ts";
 import { Ledger } from "./ledger.ts";
 import { recordSources } from "./source-labels.ts";
-import { forgetLookedUp, keepLookedUpOut, withoutSecrets } from "./looked-up-passwords.ts";
+import { forgetLookedUp, keepLookedUpOut, withoutPasswordsAndKeys } from "./looked-up-passwords.ts";
 import { beginDeletion, enrollPhone, exchange, startSession } from "./main-conversation-fixture.ts";
 
 const reference = "op://Agents/Netflix/password";
@@ -48,7 +48,7 @@ test("only the password itself is replaced, and not where it is part of somethin
     ["It belongs to bex@example.com", "It belongs to bex@example.com"],
     ["The password is on the fridge", "The password is on the fridge"],
   ] as const)
-    expect(withoutSecrets(text)).toBe(kept);
+    expect(withoutPasswordsAndKeys(text)).toBe(kept);
 });
 
 test("a looked-up number stays out of its answer, and the same number everywhere else stays", () => {
@@ -68,7 +68,7 @@ test("a looked-up number stays out of its answer, and the same number everywhere
   expect(archived[0]).toContain("The alarm PIN is [password].");
   expect(archived[0]).toContain("In 2027 it costs 2027 euros.");
   expect(archived[1]).toContain("Holidays in 2027.");
-  expect(withoutSecrets("PIN 2027 in 2027")).toBe("PIN 2027 in 2027");
+  expect(withoutPasswordsAndKeys("PIN 2027 in 2027")).toBe("PIN 2027 in 2027");
 });
 
 test("every access key stays out, and codes, numbers, a WiFi password and a link do not", () => {
@@ -84,10 +84,10 @@ test("every access key stays out, and codes, numbers, a WiFi password and a link
     `postgres://bex:${long}@db.example`,
     `-----BEGIN PRIVATE KEY-----\n${long}\n-----END PRIVATE KEY-----`,
   ])
-    expect(withoutSecrets(`Keep ${key} safe`)).not.toContain(long.slice(0, 16));
+    expect(withoutPasswordsAndKeys(`Keep ${key} safe`)).not.toContain(long.slice(0, 16));
   const whole =
     "WiFi password: blue heron 77. Token: 482913. PIN 4821. ID 12345678Z. IBAN ES9121000418450200051332. https://table.example/cancel?token=aB3dE5fG7hJ9kL1mN3pQ";
-  expect(withoutSecrets(whole)).toBe(whole);
+  expect(withoutPasswordsAndKeys(whole)).toBe(whole);
 });
 
 test.each([false, true])(
