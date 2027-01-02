@@ -1,4 +1,4 @@
-/** Only capture metadata crosses the renderer. Native takes the text on the authenticated socket. */
+/** Only capture metadata crosses the renderer. Native sends the snapshot on the authenticated socket. */
 export type AssistantScreenStatus = {
   enabled: boolean;
   available: boolean;
@@ -6,7 +6,8 @@ export type AssistantScreenStatus = {
   needsReselection?: boolean;
   captureId?: string;
   appName?: string;
-  expiresAt?: number;
+  capturedAt?: number;
+  protectedWindow?: boolean;
 };
 
 export type ScreenCall = { sessionId: string; connectionEpoch: number; voiceCallId: string };
@@ -14,6 +15,7 @@ export type ScreenControl = ScreenCall & {
   type: "android.screen.offer" | "android.screen.clear" | "android.screen.result";
   captureId: string;
   requestId?: string;
+  picture?: boolean;
 };
 
 function sameCall(a?: ScreenCall, b?: ScreenCall) {
@@ -30,11 +32,10 @@ export class AssistantScreenShare {
   private capture?: {
     id: string;
     call?: ScreenCall;
-    expiresAt?: number;
+    capturedAt?: number;
     offered: boolean;
     reading: boolean;
   };
-  private expiry?: ReturnType<typeof setTimeout>;
 
   constructor(
     private readonly hooks: {
@@ -59,15 +60,12 @@ export class AssistantScreenShare {
     const capture = this.capture;
     if (!capture) return;
     if (!status.enabled || !status.available || status.systemAllowed === false) return this.clear();
-    if (status.captureId !== capture.id || !status.expiresAt) {
+    if (status.captureId !== capture.id || !status.capturedAt) {
       // Before onHandleAssist arrives there is only an invocation ID.
-      if (capture.expiresAt !== undefined) this.clear();
+      if (capture.capturedAt !== undefined) this.clear();
       return;
     }
-    if (status.expiresAt <= Date.now()) return this.clear();
-    capture.expiresAt = status.expiresAt;
-    clearTimeout(this.expiry);
-    this.expiry = setTimeout(() => this.clear(), status.expiresAt - Date.now());
+    capture.capturedAt = status.capturedAt;
     this.hooks.render(status.appName || "Current app");
     this.offer();
   }
@@ -75,13 +73,12 @@ export class AssistantScreenShare {
   offer() {
     const capture = this.capture;
     if (
-      !capture?.expiresAt ||
+      !capture?.capturedAt ||
       capture.offered ||
       !capture.call ||
       !sameCall(capture.call, this.hooks.current())
     )
       return;
-    if (capture.expiresAt <= Date.now()) return this.clear();
     capture.offered = true;
     this.send({ ...capture.call, type: "android.screen.offer", captureId: capture.id });
   }
@@ -104,18 +101,14 @@ export class AssistantScreenShare {
       capture.reading
     )
       return;
-    if (
-      !sameCall(capture.call, this.hooks.current()) ||
-      !capture.expiresAt ||
-      capture.expiresAt <= Date.now()
-    )
-      return this.clear();
+    if (!sameCall(capture.call, this.hooks.current()) || !capture.capturedAt) return this.clear();
     capture.reading = true;
     this.send({
       ...capture.call,
       captureId: capture.id,
       type: "android.screen.result",
       requestId: message.requestId,
+      ...(message.picture === true && { picture: true }),
     });
   }
 
@@ -136,7 +129,6 @@ export class AssistantScreenShare {
     const capture = this.capture;
     if (!capture) return;
     this.capture = undefined;
-    clearTimeout(this.expiry);
     this.hooks.render();
     this.hooks.discard(capture.id);
     if (notify && capture.offered && capture.call)

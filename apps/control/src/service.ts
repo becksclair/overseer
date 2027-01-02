@@ -1119,12 +1119,10 @@ export type ControlServiceOptions = {
     input: SaveToPhone,
     signal?: AbortSignal,
   ) => Promise<SavedOnPhone | { kind: string; reason: string }>;
-  /** Asks about the phone screen that the owner shares, on this call or on another one of theirs. */
+  /** Available only while the owner shares a phone screen on a private call. */
   lookAtPhoneScreen?: (
     sessionId: string,
-    question: string,
-    signal?: AbortSignal,
-  ) => Promise<PhoneScreenAnswer>;
+  ) => ((signal?: AbortSignal) => Promise<PhoneScreenAnswer>) | undefined;
   /** Shows in the owner's chat what she learned to do, as one line of the task she learned it in. */
   showLearned?: (
     asked: { sessionId: string; taskId: string },
@@ -5852,6 +5850,40 @@ export function createControlService(options: ControlServiceOptions = {}) {
         return errorResponse("method_not_allowed", "Unsupported handoff request", 405);
       }
       const inboxNotifications = "/v1/android/devices/self/inbox-notifications";
+      if (url.pathname === `${inboxNotifications}/reply` && request.method === "POST") {
+        if (authenticated.kind !== "device" || !receivesErrands(authenticated.deviceId))
+          return errorResponse("forbidden", "Companion phone required", 403);
+        const body = await readBoundedRequestBody(request, 8192)
+          .then(JSON.parse)
+          .catch(() => null);
+        const reply = z
+          .strictObject({
+            cardId: z.string().startsWith("quick_"),
+            revision: z.number().int().positive(),
+            choice: z.enum(["yes", "no"]),
+            clientRequestId: z.string().min(1).max(128),
+          })
+          .safeParse(body);
+        if (!reply.success) return errorResponse("invalid_request", "Invalid notification answer");
+        const { cardId, revision, choice, clientRequestId } = reply.data;
+        const card = ledger.phoneErrands.getDecisionCard(cardId);
+        if (!card?.errandId || card.revision !== revision) return privateJson({ status: "stale" });
+        const option = card.options.find(({ kind }) => kind === choice);
+        if (!option || !options.answerPhoneDecision)
+          return errorResponse("unavailable", "Decision unavailable", 503);
+        const result = await options.answerPhoneDecision(
+          {
+            cardId,
+            revision,
+            clientRequestId,
+            selectedOptionId: option.id,
+            singleUseNonce: card.singleUseNonce,
+          },
+          () => receivesErrands(authenticated.deviceId),
+        );
+        const winner = result.card?.options.find(({ id }) => id === result.card?.selectedOptionId);
+        return privateJson({ status: result.status, answer: winner?.kind });
+      }
       // Only the iPad and the desktop app ask at this path. The Android app asks at the one above,
       // which is for the phones that a push can wake.
       const alerts = "/v1/alerts";
@@ -8053,7 +8085,13 @@ export function createControlService(options: ControlServiceOptions = {}) {
             } else if (data.androidScreen?.captureId === value.captureId) {
               if (value.type === "android.screen.clear") data.androidScreen?.finish();
               else if (value.type === "android.screen.result")
-                data.androidScreen?.receive(value.requestId, value.text);
+                data.androidScreen?.receive(
+                  value.requestId,
+                  value.text,
+                  value.capturedAt,
+                  value.jpeg,
+                  value.protectedWindow,
+                );
             }
             return;
           }
@@ -10219,7 +10257,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
           : undefined;
       const runsOnPhone = ownerRequest && isPrivate && options.phoneFiles?.runsCommands() === true;
       const appointments = ownerRequest && isPrivate ? options.phoneAppointments : undefined;
-      const lookAtScreen = ownerRequest && isPrivate ? options.lookAtPhoneScreen : undefined;
+      const lookAtScreen =
+        ownerRequest && isPrivate ? options.lookAtPhoneScreen?.(sessionId) : undefined;
       const sceneHost = ownerVisuals
         ? options.voiceScenes?.(sessionId, expected.connectionEpoch, "android")
         : undefined;
@@ -10887,7 +10926,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             const input = lookAtPhoneScreen.inputSchema.safeParse(args);
             if (!input.success) return { kind: "denied", reason: z.prettifyError(input.error) };
             if (!jobContinues()) return denied;
-            const result = await lookAtScreen(sessionId, input.data.question, call.signal);
+            const result = await lookAtScreen(call.signal);
             if (call.signal?.aborted || !jobContinues()) return denied;
             if (isUntrustedToolResult(result)) turnTainted = true;
             return result;

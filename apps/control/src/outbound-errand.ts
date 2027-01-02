@@ -7594,7 +7594,16 @@ export class OutboundErrandOrchestrator {
       escalation.usefulUntil,
       effectivePolicy?.businessHoursWindow?.timezone ?? this.#timeZone(),
     );
+    // A venue can ask for approval without supplying a structured proposal.
+    const proposal = cleanEscalation.proposal;
+    const needsPaymentCard =
+      activeErrand.purchaseId !== undefined ||
+      effectivePolicy?.permittedActions?.includes("purchase") ||
+      proposal?.action === "purchase" ||
+      (proposal?.booking && proposal.booking.payment !== "none");
     const card = this.#store.createDecisionCard({
+      // The opaque ID is the one field both the strict inbox and the push snapshot already carry.
+      ...(!needsPaymentCard && { cardId: `quick_${randomUUID()}` }),
       errandId: activeErrand.errandId,
       sessionId: activeErrand.originatingSessionId,
       title: truncateChars(inbox.decisionFor(activeErrand.brief.venueName), 160),
