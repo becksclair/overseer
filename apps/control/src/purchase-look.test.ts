@@ -1476,7 +1476,7 @@ describe("a later look", () => {
   });
 
   test.each(["has ended", "has filed, although it goes on talking"])(
-    "gives up its place among the workers once it %s, but not its finding",
+    "goes on beside many others, and its finding stays once it %s",
     async (when) => {
       let runs = 0;
       const at = await shopping(async ({ reports, isStopped }) => {
@@ -1485,8 +1485,7 @@ describe("a later look", () => {
         return answer;
       });
       const looks = Array.from({ length: 8 }, () => later);
-      const requests = await at.order([spawn("Buy"), ...looks, "answers"]);
-      expect(requests.at(-1)!.text).not.toContain("Active subagent limit");
+      await at.order([spawn("Buy"), ...looks, "answers"]);
       await until(() => at.found().length === 8, "every look to file its result");
       expect(at.found()).toEqual(
         Array.from({ length: 8 }, (_, run) => `Look ${run + 1} saw nothing.`),

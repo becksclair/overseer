@@ -150,6 +150,7 @@ const NO_PLACES: ReadonlySet<string> = new Set([
   "update_standing_instruction",
   "use_computer",
   "walk_to_place",
+  "check_memory_and_skills",
   "watch_t3_thread",
 ]);
 

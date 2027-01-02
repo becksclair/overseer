@@ -192,13 +192,20 @@ export function connectedReads(
         if (!id)
           return {
             kind: "unavailable",
-            reason: "No such server in this plugin. Check list_connected_reads.",
+            reason: `"${request.plugin}" has no server "${request.server}". It has: ${servers.map(({ server }) => server).join(", ")}.`,
           };
-        if (!(await catalog(id)).tools.some((tool) => tool.name === request.tool))
+        const { tools, unmarked, changes } = await catalog(id);
+        if (!tools.some((tool) => tool.name === request.tool)) {
+          const isOther = unmarked.includes(request.tool) || changes.includes(request.tool);
           return {
             kind: "unavailable",
-            reason: "That tool is not listed as a direct read. Check list_connected_reads.",
+            reason: `${
+              isOther
+                ? `"${request.tool}" is not marked as only reading, so it takes a plugin worker.`
+                : `"${request.server}" has no tool "${request.tool}".`
+            } What you can read with here: ${tools.map((tool) => tool.name).join(", ") || "nothing"}.`,
           };
+        }
         let input: unknown;
         try {
           input = JSON.parse(request.argumentsJson);

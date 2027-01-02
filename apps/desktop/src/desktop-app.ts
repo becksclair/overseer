@@ -1955,7 +1955,11 @@ mountChatPreferences(element("#chat-preferences"), {
   get: () => settingBody(window.overseer.settings.ownWriting()),
   put: (update) => settingBody(window.overseer.settings.updateOwnWriting(update)),
 });
-mountSettingsWorkspace(settingsPanel, () => running);
+mountSettingsWorkspace(settingsPanel, () => running, {
+  language: () => ownCards.language(),
+  memoryCheck: (body) => settingBody(window.overseer.settings.memoryCheck(body)),
+  openThread: (link) => window.overseer.openLink(link),
+});
 async function readOperatorCapabilities(search?: string) {
   const result = await window.overseer.settings.capabilities(search, true);
   if (!result.available) throw new Error(result.reason);
