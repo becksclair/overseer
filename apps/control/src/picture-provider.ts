@@ -204,3 +204,38 @@ export async function renderPicture(
     throw error;
   }
 }
+
+// Google's resolution classes vary with composition. The 4K and 8K rows scale from 2K.
+// https://aistudio.google.com/docs/image-generation#image-size
+const bananaSizes: [number, number, number, number][] = [
+  [1024, 1024, 2048, 2048],
+  [2048, 512, 4096, 1024],
+  [2816, 352, 5632, 704],
+  [1248, 832, 2496, 1664],
+  [1152, 864, 2336, 1752],
+  [1120, 895, 2272, 1817],
+  [1344, 756, 2720, 1530],
+  [1493, 640, 3061, 1312],
+];
+export function undersized(
+  width: number,
+  height: number,
+  size: string,
+  provider: PictureProvider,
+  aspect?: string,
+) {
+  if (provider === "openai") {
+    const [w, h] = size.split("x").map(Number);
+    return width < w! || height < h!;
+  }
+  const level = parseInt(size);
+  const [a, b] = aspect?.split(":").map(Number) ?? [width, height];
+  const wide = a! >= b!;
+  const ratio = wide ? a! / b! : b! / a!;
+  // Auto framing has no exact target aspect. Use the closest published shape.
+  const distance = ([w, h]: number[]) => Math.abs(w! / h! - ratio);
+  const [w, h, w2, h2] = bananaSizes.reduce((l, r) => (distance(l) < distance(r) ? l : r));
+  const x = level === 1 ? w : (w2 * level) / 2;
+  const y = level === 1 ? h : (h2 * level) / 2;
+  return (wide ? width : height) < x || (wide ? height : width) < y;
+}

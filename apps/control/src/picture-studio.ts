@@ -287,7 +287,13 @@ export class PictureStudio {
           );
         }
         asset = { id, title: id + ".png", kind: "image", mime: "image/png" };
-        job.results.push({ ...done, file: uploadReference(id) });
+        // Only the warning crosses the job boundary. Similarity measurements stay in memory.
+        job.results.push({
+          width: done.width,
+          height: done.height,
+          notes: done.notes,
+          file: uploadReference(id),
+        });
         text.push(done.width + " × " + done.height, ...done.notes);
       } catch (error) {
         if (this.#closing) return;

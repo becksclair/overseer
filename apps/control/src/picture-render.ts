@@ -1,8 +1,8 @@
 import { z } from "zod";
 import { checkFaces } from "./picture-faces.ts";
 import { savePicture } from "./picture-files.ts";
-import { blend, correct, corrections, maskedInput, upright } from "./picture-pixels.ts";
-import { openAISize, renderPicture, type Render } from "./picture-provider.ts";
+import { blend, correct, corrections, fitInput, maskedInput, upright } from "./picture-pixels.ts";
+import { openAISize, renderPicture, undersized, type Render } from "./picture-provider.ts";
 
 export type PictureInput = Omit<Render, "images" | "mask"> & {
   source?: Buffer;
@@ -18,8 +18,9 @@ export async function makePicture(input: PictureInput, send?: Parameters<typeof 
   const before = source && (await upright(source));
   const base = before && adjustments ? correct(before, adjustments) : before;
   const masked = base && mask ? await maskedInput(base, mask, provider === "google") : undefined;
-  const images = await Promise.all(references.map(upright));
-  if (base) images.unshift(masked?.base ?? base);
+  const providerCopy = (bytes: Buffer) => (provider === "openai" ? fitInput(bytes) : bytes);
+  const images = await Promise.all(references.map(async (ref) => providerCopy(await upright(ref))));
+  if (input.prompt && base) images.unshift(masked?.base ?? (await providerCopy(base)));
   const rendered = input.prompt
     ? await renderPicture(
         { ...input, images, mask: masked?.mask },
@@ -34,12 +35,7 @@ export async function makePicture(input: PictureInput, send?: Parameters<typeof 
   const requested = provider === "openai" ? openAISize(input.size, input.aspect_ratio) : input.size;
   const notes: string[] = [];
   if (input.prompt && requested && requested !== "auto") {
-    const [w, h] = requested.split("x").map(Number);
-    const smaller =
-      provider === "google"
-        ? width * height < (parseInt(requested) * 1000) ** 2 * 0.94
-        : width < w! || height < h!;
-    if (smaller)
+    if (undersized(width, height, requested, provider, input.aspect_ratio))
       notes.push(
         "Provider returned " +
           width +

@@ -8,8 +8,8 @@ import { PNG } from "pngjs";
 import { toolService } from "./control-service-fixture.ts";
 import { picturePath } from "./picture-files.ts";
 import { compareFaces } from "./picture-faces.ts";
-import { blend, correct, maskedInput } from "./picture-pixels.ts";
-import { pictureModels, renderPicture, type Render } from "./picture-provider.ts";
+import { blend, correct, maskedInput, upright } from "./picture-pixels.ts";
+import { pictureModels, renderPicture, undersized, type Render } from "./picture-provider.ts";
 import { makePicture } from "./picture-render.ts";
 import { PictureSettingsStore } from "./picture-settings.ts";
 import { PictureStudio } from "./picture-studio.ts";
@@ -103,9 +103,12 @@ for (const provider of ["openai", "google"] as const) {
           expect(body.getAll("image[]")).toHaveLength(3);
           bytes = Buffer.from(await (body.get("mask") as File).arrayBuffer());
         }
-        const { data } = PNG.sync.read(bytes);
+        const { data, width } = PNG.sync.read(bytes);
+        expect(width).toBe(google ? 512 : 64);
         expect(data[google ? 0 : 3]).toBe(google ? 0 : 255);
-        expect(data[4 * (64 * 32 + 32) + (google ? 0 : 3)]).toBe(google ? 255 : 0);
+        expect(data[4 * ((width * width) / 2 + width / 2) + (google ? 0 : 3)]).toBe(
+          google ? 255 : 0,
+        );
         return answer(provider, fixture);
       },
     );
@@ -381,4 +384,29 @@ test("restart recovers a completed variant without replaying a paid request, the
     width: 64,
     notes: ["Recovered after restart. Checks incomplete."],
   });
+});
+
+test("an undersized response is visible even within a resolution class", () => {
+  expect(undersized(10880, 6120, "8K", "google", "16:9")).toBe(false);
+  expect(undersized(10879, 6120, "8K", "google", "16:9")).toBe(true);
+  expect(undersized(5248, 12244, "8K", "google")).toBe(false);
+  expect(undersized(8191, 8192, "8K", "google")).toBe(true);
+  expect(undersized(3840, 2159, "3840x2160", "openai")).toBe(true);
+});
+
+test("mask dimensions follow camera orientation and alpha holes survive conversion", async () => {
+  const jpeg = await new Bun.Image(png(120, 60)).jpeg().buffer();
+  // EXIF orientation 6, clockwise quarter turn.
+  const oriented = Buffer.concat([
+    jpeg.subarray(0, 2),
+    Buffer.from("ffe1002245786966000049492a0008000000010012010300010000000600000000000000", "hex"),
+    jpeg.subarray(2),
+  ]);
+  const source = await upright(oriented);
+  expect(await new Bun.Image(source).metadata()).toMatchObject({ width: 60, height: 120 });
+  const region = PNG.sync.read(png(60, 120, 255));
+  region.data[3] = 0;
+  const converted = await maskedInput(source, PNG.sync.write(region), false);
+  expect(converted.region.data[0]).toBe(255);
+  expect(converted.region.data[4]).toBe(0);
 });

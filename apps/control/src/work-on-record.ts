@@ -354,8 +354,6 @@ const HARMLESS_AGAIN: ReadonlySet<string> = new Set([
   "save_procedure",
   "session_plan_update",
   "show_in_conversation",
-  "create_picture",
-  "edit_pictures",
   "stop_request",
   "stop_watching_t3_thread",
   "unsubscribe_connector_event",

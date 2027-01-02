@@ -104,6 +104,21 @@ export function correct(bytes: Buffer, options: z.infer<typeof corrections>) {
   return PNG.sync.write(image);
 }
 
+// Only fit the provider copy. Keep the original for compositing and face comparison.
+// 12 million RGBA pixels fit OpenAI's 50 MB limit even with incompressible channels.
+export async function fitInput(original: Buffer, googleMask = false) {
+  if (!googleMask && original.byteLength < 50_000_000) return original;
+  const { width, height } = await new Bun.Image(original).metadata();
+  const scale = googleMask
+    ? Math.max(512 / Math.min(width, height), Math.min(1, 2048 / Math.sqrt(width * height)))
+    : Math.min(1, Math.sqrt(12_000_000 / (width * height)));
+  if (scale === 1) return original;
+  return new Bun.Image(original)
+    .resize(Math.round(width * scale), Math.round(height * scale))
+    .png()
+    .buffer();
+}
+
 export async function maskedInput(
   original: Buffer,
   mask: Buffer | z.infer<typeof rectangle>,
@@ -133,19 +148,15 @@ export async function maskedInput(
   }
   if (!any) throw new Error("There are no editable pixels in this mask.");
   const binary = PNG.sync.write(region);
-  // Nano Banana's hard mask accepts a 2K patch budget. OpenAI requires a PNG below 50 MB.
-  const scale = google
-    ? Math.min(1, 2048 / Math.sqrt(width * height))
-    : original.byteLength < 50_000_000
-      ? 1
-      : Math.min(1, Math.sqrt(12_000_000 / (width * height)));
-  const w = Math.round(width * scale),
-    h = Math.round(height * scale);
-  const base = scale < 1 ? await new Bun.Image(original).resize(w, h).png().buffer() : original;
-  const fitted =
-    scale < 1
-      ? await new Bun.Image(binary).resize(w, h, { filter: "nearest" }).png().buffer()
-      : binary;
+  const base = await fitInput(original, google);
+  let fitted: Buffer = binary;
+  if (base !== original) {
+    const target = await new Bun.Image(base).metadata();
+    fitted = await new Bun.Image(binary)
+      .resize(target.width, target.height, { filter: "nearest" })
+      .png()
+      .buffer();
+  }
   if (google) return { region, base, mask: fitted };
   const alpha = PNG.sync.read(fitted);
   for (let i = 0; i < alpha.data.length; i += 4) alpha.data[i + 3] = 255 - alpha.data[i]!;
