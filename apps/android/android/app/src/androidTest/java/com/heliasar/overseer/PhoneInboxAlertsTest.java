@@ -139,10 +139,8 @@ public class PhoneInboxAlertsTest {
         var snapshot = new JSONObject().put("pendingDecisions", new JSONArray().put(card));
         PhoneInboxNotifications.sync(context, snapshot, PhoneInboxNotifications.beginRead());
         var actions = awaitTitle(null).actions;
-        for (int i = 0; i < 2; i++) {
-            assertTrue(actions[i].actionIntent.isBroadcast());
-            assertTrue(actions[i].isAuthenticationRequired());
-        }
+        assertTrue(actions[0].actionIntent.isBroadcast());
+        assertTrue(actions[1].actionIntent.isBroadcast());
         assertTrue(actions[2].actionIntent.isActivity());
         PhoneInboxNotifications.answer(context, yesToken(), body -> { throw new java.io.IOException(); }, () -> true);
         assertEquals(3, awaitTitle("Answer not confirmed. Tap again.").actions.length);

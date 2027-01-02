@@ -6,7 +6,7 @@ import android.content.Intent;
 import java.util.concurrent.TimeUnit;
 import org.json.JSONObject;
 
-/** Android authenticates the notification action before delivering this private broadcast. */
+/** The notification action delivers a private broadcast without launching the app. */
 public final class PhoneInboxReplyReceiver extends BroadcastReceiver {
     @Override public void onReceive(Context context, Intent intent) {
         String token = intent.getStringExtra(PhoneInboxNotifications.EXTRA_ACTION_TOKEN);

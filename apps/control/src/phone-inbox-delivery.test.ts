@@ -18,7 +18,7 @@ import { GoogleAuth } from "google-auth-library";
 import { fcmPhoneInboxPush, fcmPhoneRefresh, fcmPhoneTexts } from "./handoff-push.ts";
 import { Ledger } from "./ledger.ts";
 import { WITHOUT_VOICE } from "./main-conversation-fixture.ts";
-import { OutboundErrandOrchestrator } from "./outbound-errand.ts";
+import { OutboundErrandOrchestrator, type PendingOutboundCallContext } from "./outbound-errand.ts";
 import {
   PhoneInboxDelivery,
   TAKE_DOWN_DELAY_MS,
@@ -693,7 +693,10 @@ describe("errand results in the owner's chats", () => {
 });
 
 /** An errand on the line, asked for in a chat on the phone that is now making the call. */
-async function onTheLine(phones: { companion: boolean }) {
+async function onTheLine(
+  phones: { companion: boolean },
+  terms: Pick<PendingOutboundCallContext, "purchaseId" | "policy"> = {},
+) {
   const started = start((reply, current) => errands.answerDecisionCard(reply, current));
   const { ledger, service, device, other, call, setPhones, openChat } = started;
   await setPhones({
@@ -760,6 +763,7 @@ async function onTheLine(phones: { companion: boolean }) {
     kind: "errand",
     originatingSessionId: "line-chat",
     ...line,
+    ...terms,
     brief: {
       ...brief,
       errandId: "errand-1",
@@ -838,16 +842,40 @@ describe("a question from a call in progress", () => {
     expect(heard).toEqual([expect.stringContaining("Yes, proceed")]);
   });
 
-  test("a purchase proposal always opens its card in the app", async () => {
-    const { ledger, errands, heard, device, call } = await onTheLine({ companion: true });
+  const mayBuy: PendingOutboundCallContext["policy"] = { permittedActions: ["purchase"] };
+  const price = { totalEur: 45, fees: [], substitutions: [], otherTerms: [] };
+  test.each([
+    {
+      reason: "a purchase proposal",
+      terms: {},
+      proposal: { action: "purchase" as const, ...price },
+    },
+    {
+      reason: "an errand allowed to buy without a proposal",
+      terms: { policy: mayBuy },
+      proposal: undefined,
+    },
+    {
+      reason: "a linked purchase without a proposal",
+      terms: { purchaseId: "order-1" },
+      proposal: undefined,
+    },
+    ...(["charge", "guarantee"] as const).map((payment) => ({
+      reason: "a booking with a " + payment,
+      terms: {},
+      proposal: { action: "booking" as const, booking: { fits: true, payment }, ...price },
+    })),
+  ])("$reason opens its card in the app", async ({ terms, proposal }) => {
+    const { ledger, errands, heard, device, call } = await onTheLine({ companion: true }, terms);
     await errands.handleOwnerEscalation({
       escalationId: "purchase",
       sessionId: "venue-call",
       summary: PRIVATE,
-      question: PRIVATE,
+      question:
+        proposal?.action === "booking" ? "Can I reserve it?" : "Shall I order it for 45 euros?",
       urgency: "high",
       createdAt: inHours(0),
-      proposal: { action: "purchase", totalEur: 25, fees: [], substitutions: [], otherTerms: [] },
+      proposal,
     });
     const { cardId, revision } = ledger.phoneErrands.getPendingDecisionCardForErrand("errand-1")!;
     expect(cardId.startsWith("quick_")).toBeFalse();

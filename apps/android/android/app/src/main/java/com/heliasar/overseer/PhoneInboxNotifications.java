@@ -339,7 +339,7 @@ public final class PhoneInboxNotifications {
                     : actionPendingIntent(context, token);
                 builder.addAction(new NotificationCompat.Action.Builder(
                     R.drawable.ic_voice_call, actionLabel(action, language), pendingIntent
-                ).setAuthenticationRequired(direct).build());
+                ).build());
             }
 
             Notification notification = builder.build();
