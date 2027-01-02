@@ -960,6 +960,7 @@ describe("PhoneLineControlBridge asPhoneCallControlAdapter", () => {
         at: TIMESTAMP,
         outcome: "completed",
         digits: "123#",
+        enteredNumber: "123#",
         purpose: "number",
         sentAs: "audio_tone",
         pauseMs: 400,

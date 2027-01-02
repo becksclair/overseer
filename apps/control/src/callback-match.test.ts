@@ -376,7 +376,7 @@ describe("a matched errand", () => {
   ] as const)(
     "comes with the same words on charges and limits as a call that she places (%s)",
     async (venue, language) => {
-      const [onHerCall] = formatPolicyPromptConstraints({ maxBudgetEur: 70 }, language);
+      const onHerCall = formatPolicyPromptConstraints({ maxBudgetEur: 70 }, language);
       expect(onHerCall).toContain(keepLimitsPrivate(language));
       const errand = await matchedWith({}, { venue });
       expect(errand).toContain(ORDINARY_CHARGES[language]);
@@ -386,12 +386,14 @@ describe("a matched errand", () => {
   );
 
   test.each<[string, Partial<PhoneErrandBriefSnapshot>, PhoneErrandPolicy | undefined, string]>([
-    ["with a limit", {}, { maxBudgetEur: 85, maxFeeEur: 12 }, "every price, fee and replacement"],
+    ["with a limit", {}, { maxBudgetEur: 85, maxFeeEur: 12 }, "A deposit"],
     ["with no limit", {}, undefined, "A deposit"],
     ["as a question", { mandate: { action: "information" } }, undefined, "information only"],
     ["to see how it stands", { checkStatusFirst: true }, undefined, "information only"],
   ])("says what she may agree to if it was asked for %s", async (_how, brief, policy, says) => {
-    const errand = await matchedWith(brief, { policy });
+    const matched = await matchWith(brief, { policy });
+    if (policy) expect(matched).toMatchObject({ privateLimits: policy });
+    const errand = matched.theErrand;
     expect(errand).toContain(says);
     expect(errand.includes(ORDINARY_CHARGES.en)).toBe(says === "A deposit");
     // As on a call that she places, she learns that there are limits and not which.

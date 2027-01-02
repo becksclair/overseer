@@ -8913,21 +8913,14 @@ export function createControlService(options: ControlServiceOptions = {}) {
     options.isPhoneCallSession?.(sessionId) !== true &&
     options.sessionTrustTier?.(sessionId) !== "external_phone";
 
-  /** Errand results and questions stay off the phone that carries the public line. */
-  const onFullLinePhone = (sessionId: string): boolean => {
-    const deviceId = ledger.sessionDeviceId(sessionId);
-    return deviceId !== null && phoneLineControl.deviceRole(deviceId) === "full_line";
-  };
-
-  /** Whether a device may read the inbox at all. The phone of the public line never does. */
+  const isEnrolled = (deviceId: string): boolean =>
+    ledger
+      .androidDevices()
+      .some((device) => device.deviceId === deviceId && device.status === "active");
   const isOwnersDevice = (deviceId?: string): boolean =>
-    deviceId === undefined ||
-    (phoneLineControl.deviceRole(deviceId) !== "full_line" &&
-      ledger
-        .androidDevices()
-        .some((device) => device.deviceId === deviceId && device.status === "active"));
+    deviceId === undefined || (isOwnerPhone(deviceId) && isEnrolled(deviceId));
 
-  function inboxAccess(data: SocketData): false | "companion" | "ipad" | "whatsapp" {
+  function inboxAccess(data: SocketData): false | "companion" | "line" | "ipad" | "whatsapp" {
     if (
       closed ||
       !data.sessionId ||
@@ -8938,7 +8931,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
     )
       return false;
     const { deviceId } = data.principal;
-    if (!isOwnersDevice(deviceId)) return false;
+    if (!isEnrolled(deviceId)) return false;
     try {
       ledger.assertSessionAuthorized(data.sessionId, deviceId);
     } catch {
@@ -8946,6 +8939,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
     }
     const current = ledger.currentSessionConnection(data.sessionId);
     if (current?.connectionEpoch !== data.epoch || current.owner !== "android") return false;
+    if (!isOwnerPhone(deviceId)) return "line";
     if (phoneLineControl.deviceRole(deviceId) === "outbound_companion") return "companion";
     return data.callDevice?.kind === "ipad" ? "ipad" : "whatsapp";
   }
@@ -9030,41 +9024,36 @@ export function createControlService(options: ControlServiceOptions = {}) {
 
   type OwnerChatTarget = { sessionId: string; connectionEpoch: number; liveClients: number };
 
-  /**
-   * The chat that gets a message to the owner now: the one that asked if an app is connected to it,
-   * else any other that has one, so that it reaches them at once. The one that asked keeps it if
-   * they are nowhere. `inboxOnly` says that only the full-line phone's chat could have taken it.
-   */
-  const ownerChatTarget = ({
-    sessionId: asked,
-    offFullLine,
-  }: OwnerChat): {
-    target?: OwnerChatTarget;
-    inboxOnly?: true;
-  } => {
-    let inboxOnly: true | undefined;
-    const read = (sessionId: string): OwnerChatTarget | undefined => {
-      if (!isEligibleOwnerChatSession(sessionId)) return undefined;
-      if (offFullLine && onFullLinePhone(sessionId)) {
-        inboxOnly = true;
-        return undefined;
-      }
-      const connectionEpoch = ledger.currentSessionConnection(sessionId)?.connectionEpoch;
-      return connectionEpoch === undefined
-        ? undefined
-        : {
-            sessionId,
-            connectionEpoch,
-            liveClients: countLiveOwnerChatClients(sessionId, connectionEpoch),
-          };
-    };
-    const own = asked ? read(asked) : undefined;
-    if (own?.liveClients) return { target: own };
+  const readOwnerChat = (sessionId: string): OwnerChatTarget | undefined => {
+    if (!isEligibleOwnerChatSession(sessionId)) return undefined;
+    const connectionEpoch = ledger.currentSessionConnection(sessionId)?.connectionEpoch;
+    return connectionEpoch === undefined
+      ? undefined
+      : {
+          sessionId,
+          connectionEpoch,
+          liveClients: countLiveOwnerChatClients(sessionId, connectionEpoch),
+        };
+  };
+
+  const isLineChat = (sessionId: string) => {
+    const device = ledger.sessionDeviceId(sessionId);
+    return device !== null && !isOwnerPhone(device);
+  };
+
+  /** A phone keeping the line open is a fallback when no other owner chat is connected. */
+  const ownerChatTarget = ({ sessionId: asked }: OwnerChat): OwnerChatTarget | undefined => {
+    const own = asked ? readOwnerChat(asked) : undefined;
+    if (own?.liveClients && !isLineChat(own.sessionId)) return own;
+    let fallback = own;
     for (const { sessionId, sessionChannel } of clients.values()) {
-      const other = sessionId && sessionChannel !== "phone_call" ? read(sessionId) : undefined;
-      if (other?.liveClients) return { target: other };
+      if (!sessionId || sessionChannel === "phone_call") continue;
+      const other = readOwnerChat(sessionId);
+      if (!other?.liveClients) continue;
+      if (!isLineChat(sessionId)) return other;
+      fallback = other;
     }
-    return own ? { target: own } : { ...(inboxOnly && { inboxOnly }) };
+    return fallback;
   };
 
   /**
@@ -9072,10 +9061,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
    * another chat while it is being written comes too late for its words.
    */
   const ownerChatLanguage = (input: OwnerChat) =>
-    cardLanguage(ledger, ownerChatTarget(input).target?.sessionId ?? input.sessionId);
+    cardLanguage(ledger, ownerChatTarget(input)?.sessionId ?? input.sessionId);
 
   const escalationLanguage = (sessionId: string) =>
-    ownerChatLanguage({ sessionId: chatAskedFrom(ledger, sessionId), offFullLine: true });
+    ownerChatLanguage({ sessionId: chatAskedFrom(ledger, sessionId) });
 
   return {
     server,
@@ -11552,11 +11541,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
         }
       }
     },
-    onFullLinePhone,
     /**
      * Delivers a real, visible owner chat message (`AssistantTurnFinal`) to the target owner
      * session (preferring any live connected non-phone owner session over an offline session).
-     * Errand results skip sessions on the full-line phone: the inbox announces those.
      * Never leaks to `phone_call` / `external_phone` sockets and reports `delivered: true` ONLY
      * when the event is persisted AND at least one live owner WebSocket is attached.
      */
@@ -11581,7 +11568,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
         }
       }
 
-      const { target, inboxOnly } = ownerChatTarget(input);
+      const target = ownerChatTarget(input);
       let persisted = false;
       const liveClients = target?.liveClients ?? 0;
       if (target) {
@@ -11631,7 +11618,6 @@ export function createControlService(options: ControlServiceOptions = {}) {
         delivered: persisted && liveClients > 0,
         persisted,
         ...(target ? { sessionId: target.sessionId } : {}),
-        ...(inboxOnly && { inboxOnly }),
         liveClients,
         pushSent: false,
       };

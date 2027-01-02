@@ -240,16 +240,22 @@ const UNAMBIGUOUS_SECRET_LABEL =
   "password|passwd|passphrase|contrase[nñ]a|clave|secret(?:[ \\t_-]+key)?|api[ \\t_-]?key|api[ \\t_-]?token|access[ \\t_-]?token|refresh[ \\t_-]?token|auth[ \\t_-]?token|private[ \\t_-]?key|client[ \\t_-]?secret|recovery[ \\t_-]?codes?|backup[ \\t_-]?codes?|mfa(?:[ \\t_-]+(?:backup[ \\t_-]?)?codes?)?|otp(?:[ \\t_-]+(?:backup[ \\t_-]?)?codes?)?|2fa(?:[ \\t_-]+(?:backup[ \\t_-]?)?codes?)?|totp(?:[ \\t_-]+(?:secret|code))?|verification[ \\t_-]+code|c[oó]digo[ \\t]+de[ \\t]+verificaci[oó]n|seed[ \\t_-]?phrase|master[ \\t_-]?key|vault[ \\t_-]?key";
 
 // Markdown table cells with lookahead trailing pipe so adjacent cells on one row are both redacted.
-const MARKDOWN_TABLE_SECRET_RE = new RegExp(
-  `(\\|[ \\t]*[*_\`"']{0,3}(?:${UNAMBIGUOUS_SECRET_LABEL}|pass|pin|cvv2?|cvc2?|iban|dni|nie|passport|pasaporte|nss|nif|ssn)[*_\`"']{0,3}[ \\t]*\\|[ \\t]*)(?![ \\t]*\uE000)[^|\\r\\n]+?(?=[ \\t]*\\|)`,
-  "gi",
-);
+const identifiers = "|iban|dni|nie|passport|pasaporte|nss|nif|ssn";
+const markdownSecrets = (ids: string) =>
+  new RegExp(
+    `(\\|[ \\t]*[*_\`"']{0,3}(?:${UNAMBIGUOUS_SECRET_LABEL}|pass|pin|cvv2?|cvc2?${ids})[*_\`"']{0,3}[ \\t]*\\|[ \\t]*)(?![ \\t]*\uE000)[^|\\r\\n]+?(?=[ \\t]*\\|)`,
+    "gi",
+  );
 
 // JSON-style quoted key/value pairs: `"password": "hunter2"`, `"pin": 4321`, `"cvv": "123"`
-const JSON_QUOTED_SECRET_RE = new RegExp(
-  `(["'](?:${UNAMBIGUOUS_SECRET_LABEL}|pass|pin|cvv2?|cvc2?|iban|dni|nie|passport|pasaporte|nss|nif|ssn)["'][ \\t]*:[ \\t]*)(?!["']\uE000)(?:"[^"\\r\\n]*"|'[^'\\r\\n]*'|\\d{3,19})`,
-  "gi",
-);
+const jsonSecrets = (ids: string) =>
+  new RegExp(
+    `(["'](?:${UNAMBIGUOUS_SECRET_LABEL}|pass|pin|cvv2?|cvc2?${ids})["'][ \\t]*:[ \\t]*)(?!["']\uE000)(?:"[^"\\r\\n]*"|'[^'\\r\\n]*'|\\d{3,19})`,
+    "gi",
+  );
+
+const credentialFields = { table: markdownSecrets(""), json: jsonSecrets("") };
+const privateFields = { table: markdownSecrets(identifiers), json: jsonSecrets(identifiers) };
 
 const LABELED_SECRET_LINE_RE = new RegExp(
   `\\b(${UNAMBIGUOUS_SECRET_LABEL})[*_\`"']{0,3}[ \\t]*[:=][*_\`"']{0,3}[ \\t]*[^\\r\\n]+`,
@@ -562,8 +568,6 @@ export function numbersGiven(answer: string): string[] {
 const grouped = (code: string) =>
   [...code.replaceAll(/[\s-]/gu, "")].map(escapeRegExp).join("[ \\t\\u2060-]{0,2}");
 
-const compact = (number: string) => number.replaceAll(/[^A-Za-z\d]/g, "").toUpperCase();
-
 const isCode = (code: string) => /[\p{L}\p{N}]/u.test(code);
 
 /** `code` as `text` writes it, which is "48-02" for "4802". It is not in "948027". */
@@ -598,10 +602,7 @@ function hideCodes(
 ) {
   const hidden: string[] = [];
   const hide = (value: string) => `\uE000${hidden.push(value) - 1}\uE000`;
-  const accounts = new Set(matterCodes.map(compact));
-  const text = replaceIbans(input.replaceAll("\uE000", ""), (iban) =>
-    reportOf || accounts.has(compact(iban)) ? hide(iban) : iban,
-  );
+  const text = replaceIbans(input.replaceAll("\uE000", ""), hide);
   const hasCard = reportOf
     ? reportOf.hasCard || hasCardDetails(text)
     : (isNearCard ?? hasCardDetails(text));
@@ -895,8 +896,9 @@ export function scrubPersonalDataDetailed(
   if (kept) text = kept.text;
 
   // 2. Structured Markdown tables and JSON-quoted secret fields
-  replace(MARKDOWN_TABLE_SECRET_RE, `$1${REDACTED_PLACEHOLDER}`);
-  replace(JSON_QUOTED_SECRET_RE, `$1"${REDACTED_PLACEHOLDER}"`);
+  const fields = kept ? credentialFields : privateFields;
+  replace(fields.table, `$1${REDACTED_PLACEHOLDER}`);
+  replace(fields.json, `$1"${REDACTED_PLACEHOLDER}"`);
 
   // 3. Labeled secrets, passwords, passphrases, API keys, OTP/2FA/recovery codes
   if (kept) {
@@ -915,7 +917,7 @@ export function scrubPersonalDataDetailed(
   replace(BEARER_TOKEN_RE, `$1 ${REDACTED_PLACEHOLDER}`);
 
   // 5. IBANs (labeled, Spanish ES..., and general ISO 13616 including 1-char trailing groups)
-  if (!reportOf) {
+  if (!kept) {
     replace(LABELED_IBAN_RE, (match, label) => {
       const bodyStart = match.search(/[A-Za-z]{2}\d{2}/);
       if (bodyStart < 0) {
@@ -950,7 +952,7 @@ export function scrubPersonalDataDetailed(
   replace(LABELED_PIN_CONTEXT_RE, `$1$2: ${REDACTED_PLACEHOLDER}`);
 
   // 7. Spanish DNI, NIE, and labeled Passport/NIF/NSS/SSN
-  if (!reportOf) {
+  if (!kept) {
     replace(LABELED_GOV_ID_RE, (match, label, value) => {
       if (!/\d/.test(value)) return match;
       redactionCount++;
