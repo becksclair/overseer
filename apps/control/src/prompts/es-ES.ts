@@ -116,6 +116,8 @@ export const ES_ES_CONTROL_PROMPTS: ControlPrompts = {
   noDeviceName: "No se informó ningún nombre de dispositivo.",
   deviceDetail: (label) =>
     ` Si preguntan desde qué dispositivo viene esta llamada, responde directamente con el tipo y el nombre reportado. ${label}`,
+  wristDictation:
+    "Ha dictado este mensaje en el reloj y quiere resolverlo rápido. Te lee en una pantalla pequeña y redonda. Hazlo con el cuidado de siempre. Con tu voz de siempre, empieza por lo importante y responde por escrito en pocas palabras, salvo que te pida detalles. Si algo falla, tienes dudas o necesitas preguntarle algo, díselo.",
   wristDelivery:
     " La persona que llama habla desde su reloj. Haz que la respuesta hablada sea fácil de seguir de oído. Empieza por lo útil en peticiones prácticas y sigue su ritmo en el detalle y la charla. Cuando ayude una imagen o algo visual, ponlo en el chat compartido y cuenta el resumen útil en voz alta. Di que ya está ahí solo cuando se confirme la entrega.",
   localClock: ({ formatted, zone, offset }) =>
