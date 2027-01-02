@@ -15,7 +15,6 @@ import {
   type LearnedChanges,
   type ReviewPaths,
 } from "./learning/review.ts";
-import { skillUses } from "./learning/skill-uses.ts";
 import {
   RoutineNotStartedError,
   type RoutineClaim,
@@ -107,8 +106,8 @@ export function learningExecutor(options: LearningExecutorOptions): RoutineExecu
     if (!recent.tasks.length && !recent.calls.length)
       return { settled: nothingNew(run, runId, ref, isRunning) };
 
-    const skills = (await learnedSkills(paths.workspace).list()).filter((each) => !each.isSetAside);
-    const { since } = await skillUses(paths.workspace).read();
+    const { skills, countedSince } = await learnedSkills(paths.workspace).list();
+    const active = skills.filter((each) => !each.isSetAside);
     const selection =
       claim.tandem === undefined
         ? model
@@ -147,7 +146,7 @@ export function learningExecutor(options: LearningExecutorOptions): RoutineExecu
           result = await operator.dispatch(
             {
               kind: "prompt",
-              text: reviewPrompt(recent, skills, since),
+              text: reviewPrompt(recent, active, countedSince),
               commandId: runId,
               ingestionPolicy: "exclude",
             },

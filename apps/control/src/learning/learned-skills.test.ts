@@ -42,7 +42,10 @@ test("the list says what each skill is, and how often a request opened it", asyn
     procedureDiscovery(workspace, { countsUses })
       .bind(() => true)
       .invoke("read_procedure", { name: trains.name }, { toolCallId: "read" });
-  const [before] = await learnedSkills(workspace).list();
+  const first = await learnedSkills(workspace).list();
+  const [before] = first.skills;
+  // Nothing says since when, so nobody takes this for a skill that was never of use.
+  expect(first).not.toHaveProperty("countedSince");
   expect(before).toMatchObject({ ...trains, uses: 0, isSetAside: false });
   expect(before).not.toHaveProperty("lastUsedAt");
 
@@ -51,10 +54,10 @@ test("the list says what each skill is, and how often a request opened it", asyn
   const uses = skillUses(workspace);
   await Promise.all([uses.add(trains.name, "2027-01-01T08:00:00.000Z"), uses.add(trains.name)]);
   await open(true);
-  expect(await learnedSkills(workspace).list()).toMatchObject([
-    { uses: 3, lastUsedAt: expect.any(String) },
-  ]);
-  expect((await uses.read()).since).toBe("2027-01-01T08:00:00.000Z");
+  expect(await learnedSkills(workspace).list()).toMatchObject({
+    skills: [{ uses: 3, lastUsedAt: expect.any(String) }],
+    countedSince: "2027-01-01T08:00:00.000Z",
+  });
 });
 
 test("the owner corrects a skill, sets it aside and brings it back in the app", async () => {

@@ -6311,7 +6311,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
         const workspace = options.procedureDiscovery?.workspace;
         if (!workspace) return errorResponse("unavailable", "Learning is switched off", 503);
         const learned = learnedSkills(workspace);
-        if (request.method === "GET") return privateJson({ skills: await learned.list() });
+        if (request.method === "GET") return privateJson(await learned.list());
         if (request.method !== "PUT")
           return errorResponse("method_not_allowed", "Use GET or PUT", 405);
         const change = learnedSkillChangeSchema.safeParse(await request.json().catch(() => null));

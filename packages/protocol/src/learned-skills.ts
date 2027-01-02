@@ -33,6 +33,8 @@ export const learnedSkillChangeSchema = z.discriminatedUnion("action", [
 ]);
 export const learnedSkillsSchema = z.object({
   skills: z.array(learnedSkillSchema),
+  /** The first use that was counted. Any use before it is unknown. */
+  countedSince: z.iso.datetime().optional(),
   /** Why a change was not made: it changed meanwhile, or the text cannot be kept like this. */
   refused: z.enum(["stale", "too-long", "unreadable"]).optional(),
 });

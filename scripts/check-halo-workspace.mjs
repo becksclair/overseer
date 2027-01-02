@@ -138,6 +138,7 @@ const responses = {
   getOwnWriting: { revision: 1, enabled: true },
   memoryCheck: { state: "none" },
   getLearnedSkills: {
+    countedSince: at,
     skills: [
       {
         name: "italian-trains",

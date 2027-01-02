@@ -671,6 +671,19 @@ describe("a review", () => {
     expect(JSON.stringify(records)).toContain("nothing-new");
   });
 
+  test("knows that what she opened before the counting is unknown", async () => {
+    const at = await reviews(ended);
+    await procedureWriting(at.h.paths.workspace)
+      .bind({ isCurrent: () => true, isWithheld: () => false, known: new Map() })
+      .invoke("save_procedure", playback, { toolCallId: "save", sources: [] });
+
+    expect(await at.run()).toBe("completed");
+    const asked = JSON.stringify(at.requests[0]);
+    expect(asked).toContain(
+      "No opening has been counted yet, and what you opened before is unknown",
+    );
+  });
+
   test("makes one skill out of two and corrects it, and the other can come back", async () => {
     const other = { ...playback, name: "play-again", title: "playing again" };
     const whole = { ...playback, procedure: `${steps}\n3. Listen.` };
@@ -690,12 +703,14 @@ describe("a review", () => {
     for (const skill of [playback, other])
       await writing.invoke("save_procedure", skill, { toolCallId: skill.name, sources: [] });
 
-    await skillUses(at.h.paths.workspace).add(other.name);
+    await skillUses(at.h.paths.workspace).add(other.name, "2027-01-01T08:00:00.000Z");
 
     expect(await at.run()).toBe("completed");
     // She sees what she has, and how much use it was.
     const asked = JSON.stringify(at.requests[0]);
-    expect(asked).toContain("how often you opened each since");
+    expect(asked).toContain(
+      "counted since 2027-01-01T08:00:00.000Z. What you opened before then is unknown",
+    );
     expect(asked).toMatch(/play-again.+?uses\W+1,/);
     expect(await at.skill(playback.name)).toContain("3. Listen.");
     expect(await at.skill(other.name)).toBeNull();

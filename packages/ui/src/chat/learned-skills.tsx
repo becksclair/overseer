@@ -22,7 +22,8 @@ const en = {
   about:
     "These are ways of doing things that I worked out or that you showed me. You can read, correct or set aside any of them here, or just tell me.",
   none: "Nothing yet. When I find out how something is done, it will be here.",
-  unused: "Not used yet",
+  unused: (since: string) => `No use counted since ${since}`,
+  uncounted: "No use counted yet",
   used: (times: number, last: string) =>
     `Used ${times === 1 ? "once" : `${times} times`}, last ${last}`,
   changed: (day: string) => `Written ${day}`,
@@ -49,7 +50,8 @@ const texts: Record<VoiceLocale, typeof en> = {
     about:
       "Son formas de hacer las cosas que he descubierto o que me has enseñado. Aquí puedes leerlas, corregirlas o apartarlas, o simplemente decírmelo.",
     none: "Todavía nada. Cuando descubra cómo se hace algo, aparecerá aquí.",
-    unused: "Sin usar todavía",
+    unused: (since) => `Ningún uso contado desde el ${since}`,
+    uncounted: "Aún no se ha contado ningún uso",
     used: (times, last) =>
       `Usada ${times === 1 ? "una vez" : `${times} veces`}, la última el ${last}`,
     changed: (day) => `Escrita el ${day}`,
@@ -74,7 +76,8 @@ const texts: Record<VoiceLocale, typeof en> = {
     about:
       "Sono modi di fare le cose che ho scoperto o che mi hai mostrato. Qui puoi leggerli, correggerli o metterli da parte, oppure dirmelo e basta.",
     none: "Ancora niente. Quando scoprirò come si fa qualcosa, lo troverai qui.",
-    unused: "Non ancora usata",
+    unused: (since) => `Nessun uso dall’inizio del conteggio (${since})`,
+    uncounted: "Nessun uso contato finora",
     used: (times, last) =>
       `Usata ${times === 1 ? "una volta" : `${times} volte`}, l’ultima il ${last}`,
     changed: (day) => `Scritta il ${day}`,
@@ -101,8 +104,9 @@ type Draft = Pick<LearnedSkill, "name" | "version" | "title" | "description" | "
 
 /** What she taught herself: to read, to correct, and to set aside or bring back. */
 export function LearnedSkillsSetting({ api }: { api: LearnedSkillsApi }) {
-  const [skills, setSkills] = useState<LearnedSkill[]>();
-  const [draft, setDraft] = useState<Draft>();
+  const [{ skills, countedSince }, setList] = useState<Partial<LearnedSkills>>({});
+  /** By the name of the skill. Each stays until it is saved or cancelled. */
+  const [drafts, setDrafts] = useState<Record<string, Draft | undefined>>({});
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState<LearnedSkills["refused"] | "failed" | "offline">();
   const locale = api.language() ?? "en";
@@ -114,11 +118,19 @@ export function LearnedSkillsSetting({ api }: { api: LearnedSkillsApi }) {
     busy,
     async () => learnedSkillsSchema.parse(await api.learnedSkills()),
     (saved) => {
-      setSkills(saved.skills);
+      setList(saved);
       setProblem((was) => (was === "offline" ? undefined : was));
     },
     () => setProblem((was) => was ?? "offline"),
   );
+
+  const write = (name: string, draft?: Draft) =>
+    setDrafts((others) => ({ ...others, [name]: draft }));
+
+  function open(name: string, draft?: Draft) {
+    setProblem(undefined);
+    write(name, draft);
+  }
 
   async function change(wanted: LearnedSkillChange) {
     if (busy) return;
@@ -126,9 +138,9 @@ export function LearnedSkillsSetting({ api }: { api: LearnedSkillsApi }) {
     setProblem(undefined);
     try {
       const saved = learnedSkillsSchema.parse(await api.changeLearnedSkill(wanted));
-      setSkills(saved.skills);
+      setList(saved);
       setProblem(saved.refused);
-      if (!saved.refused) setDraft(undefined);
+      if (wanted.action === "edit" && !saved.refused) write(wanted.name);
     } catch {
       setProblem("failed");
     } finally {
@@ -136,51 +148,53 @@ export function LearnedSkillsSetting({ api }: { api: LearnedSkillsApi }) {
     }
   }
 
-  function open(next?: Draft) {
-    setProblem(undefined);
-    setDraft(next);
-  }
-
   const day = (at: string) => new Date(at).toLocaleDateString(locale, { dateStyle: "medium" });
-  const field = (key: "title" | "description" | "procedure", label: string, rows: number) => (
+  const unused = countedSince ? t.unused(day(countedSince)) : t.uncounted;
+  const field = (
+    draft: Draft,
+    key: "title" | "description" | "procedure",
+    label: string,
+    rows: number,
+  ) => (
     <label>
       {label}
       <textarea
         rows={rows}
         required
-        value={draft![key]}
+        value={draft[key]}
         disabled={busy}
-        onChange={(event) => setDraft({ ...draft!, [key]: event.currentTarget.value })}
+        onChange={(event) => write(draft.name, { ...draft, [key]: event.currentTarget.value })}
       />
     </label>
   );
 
   function row(skill: LearnedSkill) {
     const { name, version, title, description, procedure, uses, lastUsedAt, isSetAside } = skill;
+    const draft = drafts[name];
     return (
       <details key={name}>
         <summary>
           <span>{title}</span>
           <small>
-            {uses && lastUsedAt ? t.used(uses, day(lastUsedAt)) : t.unused} ·{" "}
+            {uses && lastUsedAt ? t.used(uses, day(lastUsedAt)) : unused} ·{" "}
             {t.changed(day(skill.changedAt))}
           </small>
         </summary>
-        {draft?.name === name ? (
+        {draft ? (
           <form
             onSubmit={(event) => {
               event.preventDefault();
               void change({ action: "edit", ...draft });
             }}
           >
-            {field("title", t.name, 1)}
-            {field("description", t.what, 3)}
-            {field("procedure", t.how, 14)}
+            {field(draft, "title", t.name, 1)}
+            {field(draft, "description", t.what, 3)}
+            {field(draft, "procedure", t.how, 14)}
             <div className="learned-skills__actions">
               <Button type="submit" disabled={busy}>
                 {t.save}
               </Button>
-              <Button type="button" variant="ghost" disabled={busy} onClick={() => open()}>
+              <Button type="button" variant="ghost" disabled={busy} onClick={() => open(name)}>
                 {t.cancel}
               </Button>
             </div>
@@ -208,7 +222,7 @@ export function LearnedSkillsSetting({ api }: { api: LearnedSkillsApi }) {
                     variant="outline"
                     size="sm"
                     disabled={busy}
-                    onClick={() => open({ name, version, title, description, procedure })}
+                    onClick={() => open(name, { name, version, title, description, procedure })}
                   >
                     {t.edit}
                   </Button>

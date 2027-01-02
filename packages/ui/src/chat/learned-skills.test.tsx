@@ -1,5 +1,10 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import type { LearnedSkill, LearnedSkillChange, LearnedSkills } from "@overseer/protocol";
+import type {
+  LearnedSkill,
+  LearnedSkillChange,
+  LearnedSkills,
+  VoiceLocale,
+} from "@overseer/protocol";
 import { elementTree, mountComponent } from "../component-fixture.ts";
 import { LearnedSkillsSetting } from "./learned-skills.tsx";
 
@@ -35,14 +40,17 @@ const trains: LearnedSkill = {
   isSetAside: false,
 };
 
-async function mount(answer: (change: LearnedSkillChange) => LearnedSkills) {
+async function mount(
+  answer: (change: LearnedSkillChange) => LearnedSkills,
+  saved: LearnedSkills = { skills: [trains] },
+  language: VoiceLocale = "en",
+) {
   const changes: LearnedSkillChange[] = [];
-  const saved = { skills: [trains] };
   const view = mountComponent(
     LearnedSkillsSetting,
     {
       api: {
-        language: () => "en",
+        language: () => language,
         openThread() {},
         learnedSkills: async () => saved,
         async changeLearnedSkill(change) {
@@ -75,12 +83,10 @@ async function mount(answer: (change: LearnedSkillChange) => LearnedSkills) {
       const area = all().filter(({ type }) => type === "textarea")[at]!;
       view.fire(area, "onChange", { currentTarget: { value } });
     },
-    async submit() {
-      view.fire(
-        all().find(({ type }) => type === "form")!,
-        "onSubmit",
-        { preventDefault() {} },
-      );
+    async submit(form = 0) {
+      view.fire(all().filter(({ type }) => type === "form")[form]!, "onSubmit", {
+        preventDefault() {},
+      });
       await settle();
     },
     async look() {
@@ -133,3 +139,50 @@ test("a skill is set aside and brought back with one press each", async () => {
     { action: "bring-back", name: trains.name },
   ]);
 });
+
+test("a draft stays until it is saved or cancelled, whatever happens to another skill", async () => {
+  const boats: LearnedSkill = { ...trains, name: "boats", title: "Boats" };
+  const planes: LearnedSkill = { ...trains, name: "planes", title: "Planes" };
+  const skills = [trains, boats, planes];
+  let refused: LearnedSkills["refused"] = "stale";
+  const at = await mount(() => ({ skills, ...(refused && { refused }) }), { skills });
+  const titles = () =>
+    at
+      .areas()
+      .filter((_, index) => index % 3 === 0)
+      .map(({ props }) => props.value);
+  await at.press("Edit");
+  at.write(0, "Trains, corrected");
+  await at.submit();
+  expect(at.alert()).toContain("changed in the meantime");
+
+  await at.press("Edit");
+  at.write(3, "Boats, corrected");
+  refused = undefined;
+  await at.press("Set aside");
+  expect(at.changes.at(-1)).toMatchObject({ action: "set-aside", name: "planes" });
+  expect(titles()).toEqual(["Trains, corrected", "Boats, corrected"]);
+
+  await at.submit(1);
+  expect(at.changes.at(-1)).toMatchObject({ name: "boats", title: "Boats, corrected" });
+  expect(titles()).toEqual(["Trains, corrected"]);
+  await at.press("Cancel");
+  expect(titles()).toEqual([]);
+});
+
+test.each([
+  ["en", "No use counted since Jan 1, 2027", "No use counted yet"],
+  ["es-ES", "Ningún uso contado desde el 1 ene 2027", "Aún no se ha contado ningún uso"],
+  ["it-IT", "Nessun uso dall’inizio del conteggio (1 gen 2027)", "Nessun uso contato finora"],
+] as const)(
+  "in %s a skill without a counted use is not called unused",
+  async (locale, since, none) => {
+    const { lastUsedAt: _, ...never } = { ...trains, uses: 0 };
+    const look = async (counted: Partial<LearnedSkills>) => {
+      const at = await mount(() => ({ skills: [] }), { skills: [never], ...counted }, locale);
+      return at.texts().join("\n");
+    };
+    expect(await look({ countedSince: "2027-01-01T10:00:00.000Z" })).toContain(since);
+    expect(await look({})).toContain(none);
+  },
+);

@@ -135,8 +135,9 @@ put away or switched off stays that way until then, also if she learns the same 
 Settings → Memory and skills lists what she has learned, on every device. You can read each
 procedure, correct it, set it aside and bring it back. The list also says how often she or a
 worker opened one for a request, and when last. The daemon keeps these counts in
-`.overseer-learning/uses.json` in the workspace. If a procedure changed while you were correcting
-it, your text stays in the form and the newer one is not replaced.
+`.overseer-learning/uses.json` in the workspace, from the first use that it counted. Use before that
+is unknown, and the list and the daily review say so. If a procedure changed while you were
+correcting it, your text stays in the form and the newer one is not replaced.
 
 Once a day she also looks back at her own work, if [you have switched that on](#the-daily-review).
 

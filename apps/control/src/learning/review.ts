@@ -52,9 +52,13 @@ const inOrder = ({ tasks, calls }: Recent) =>
   [...tasks, ...calls].toSorted((a, b) => Date.parse(a.at) - Date.parse(b.at));
 
 /** What she has, with what tells her whether it is of use. */
-const inventory = (skills: readonly LearnedSkill[], since: string | undefined) =>
+const inventory = (skills: readonly LearnedSkill[], countedSince: string | undefined) =>
   skills.length
-    ? `The skills you taught yourself, with how often you opened each${since ? ` since ${since}` : ""}:
+    ? `The skills you taught yourself, with how often you opened each. ${
+        countedSince
+          ? `This is counted since ${countedSince}. What you opened before then is unknown, so 0 only means that it was not opened since.`
+          : "No opening has been counted yet, and what you opened before is unknown, so 0 says nothing about a skill."
+      }
 ${JSON.stringify(
   skills.map(({ name, title, description, changedAt, uses, lastUsedAt }) => ({
     name,

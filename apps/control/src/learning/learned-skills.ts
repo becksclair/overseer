@@ -22,31 +22,34 @@ const learned = (all: Stored[]) => all.filter((each) => each.learned);
 export function learnedSkills(workspace: string) {
   const { bringBack } = procedureWriting(workspace);
 
-  async function list(): Promise<LearnedSkill[]> {
+  async function list(): Promise<Omit<LearnedSkills, "refused">> {
     // The first save makes the folder, and looking must not.
-    if (!existsSync(workspace)) return [];
-    const { skills } = await skillUses(workspace).read();
-    const shown = (directory: string, isArchived: boolean) => async (each: Stored) => {
-      const { name, content } = each;
-      const fields = parseSkillFrontmatter(content);
-      const { mtime } = await stat(join(workspace, directory, name, "SKILL.md"));
-      const used = skills[name];
-      return {
-        name,
-        version: sha256(content),
-        title: fields?.title || name,
-        description: fields?.description ?? "",
-        procedure: content.slice(frontmatterOf(content)?.[0].length ?? 0).trim(),
-        changedAt: mtime.toISOString(),
-        uses: used?.count ?? 0,
-        ...(used && { lastUsedAt: used.lastAt }),
-        isSetAside: isArchived || isSwitchedOff(content),
+    if (!existsSync(workspace)) return { skills: [] };
+    const { skills: used, since } = await skillUses(workspace).read();
+    const shown =
+      (directory: string, isArchived: boolean) =>
+      async (each: Stored): Promise<LearnedSkill> => {
+        const { name, content } = each;
+        const fields = parseSkillFrontmatter(content);
+        const { mtime } = await stat(join(workspace, directory, name, "SKILL.md"));
+        const use = used[name];
+        return {
+          name,
+          version: sha256(content),
+          title: fields?.title || name,
+          description: fields?.description ?? "",
+          procedure: content.slice(frontmatterOf(content)?.[0].length ?? 0).trim(),
+          changedAt: mtime.toISOString(),
+          uses: use?.count ?? 0,
+          ...(use && { lastUsedAt: use.lastAt }),
+          isSetAside: isArchived || isSwitchedOff(content),
+        };
       };
-    };
-    return Promise.all([
+    const skills = await Promise.all([
       ...learned(await listSkillContents(workspace)).map(shown(".agents/skills", false)),
       ...learned(await listArchivedSkillContents(workspace)).map(shown(ARCHIVE_DIRECTORY, true)),
     ]);
+    return { skills, ...(since && { countedSince: since }) };
   }
 
   async function apply(change: LearnedSkillChange): Promise<LearnedSkills["refused"]> {
@@ -78,7 +81,7 @@ export function learnedSkills(workspace: string) {
         if (!(error instanceof SkillWriteError)) throw error;
         refused = error.code === "invalid" ? "unreadable" : "stale";
       }
-      return { skills: await list(), ...(refused && { refused }) };
+      return { ...(await list()), ...(refused && { refused }) };
     },
   };
 }
