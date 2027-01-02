@@ -55,7 +55,7 @@ final class AssistantScreenCapture {
             String result = null;
             try {
                 var bytes = new ByteArrayOutputStream();
-                if (image.compress(Bitmap.CompressFormat.JPEG, 95, bytes))
+                if (image.compress(Bitmap.CompressFormat.JPEG, 80, bytes))
                     result = Base64.encodeToString(bytes.toByteArray(), Base64.NO_WRAP);
             } catch (RuntimeException unavailable) {
                 // Keep any text Android supplied.

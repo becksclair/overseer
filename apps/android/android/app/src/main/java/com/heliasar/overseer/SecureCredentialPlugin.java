@@ -2876,7 +2876,7 @@ public class SecureCredentialPlugin extends Plugin {
                                                 };
                                                 controlTimer.postDelayed(guarded, delay);
                                                 return () -> controlTimer.removeCallbacks(guarded);
-                                            }, socket::send, socket::cancel);
+                                            }, socket::send, socket::queueSize, socket::cancel);
                                         }
                                         if (target.voiceCallId != null)
                                             socket.send(CallLocality.sharingFrame(target.sessionId, target.epoch,
