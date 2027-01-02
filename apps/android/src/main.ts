@@ -100,6 +100,7 @@ import {
   type PhotoDecoder,
 } from "./chat-photo.ts";
 import {
+  ANDROID_URI,
   type AndroidPick,
   mountComposerAttachments,
   pickedAttachment,
@@ -364,7 +365,15 @@ type NativeBridge = {
     eventName: "uploadProgress",
     listener: (progress: { id: string; sent: number; total: number }) => void,
   ): Promise<PluginListenerHandle>;
+  chatTransfer(options: {
+    id: string;
+    start?: boolean;
+    uri?: string;
+    filename?: string;
+    release?: boolean;
+  }): Promise<{ sent?: number; total?: number; hash?: string }>;
   uploadChatAttachment(options: {
+    hash?: string;
     id: string;
     uri?: string;
     sessionId: string;
@@ -4249,11 +4258,68 @@ async function addSelectedFiles(added: File[]) {
   renderSelectedFiles();
 }
 
-async function uploadFile(file: File, session: OwningClientSession, route: Route, status: Text) {
+const staged = new Map<string, string>();
+async function stageFiles(
+  { commandId, files }: UnsentMessage,
+  signal: AbortSignal,
+  progress: (value: string) => void,
+) {
+  for (const [index, file] of files.entries()) {
+    if (file.type !== ANDROID_URI) continue;
+    const id = commandId + "-" + index;
+    const uri = await file.text();
+    if (signal.aborted) return;
+    signal.addEventListener(
+      "abort",
+      () => {
+        staged.delete(id);
+        // A missed cleanup expires on the daemon as well.
+        void Native.chatTransfer({ id, release: true }).catch(() => {});
+      },
+      { once: true },
+    );
+    progress("Uploading");
+    let start = true;
+    while (!signal.aborted) {
+      try {
+        const { sent, total, hash } = await Native.chatTransfer({
+          id,
+          uri,
+          filename: file.name,
+          start,
+        });
+        if (signal.aborted) return;
+        start = false;
+        if (hash) {
+          if (hash !== "legacy") staged.set(id, hash);
+          break;
+        }
+        if (sent !== undefined)
+          progress(
+            total && total > 0
+              ? Math.floor((sent * 100) / total) + "%"
+              : (sent / 1048576).toFixed(1) + " MiB",
+          );
+      } catch (error) {
+        if ((error as { code?: string }).code !== "TRANSPORT_ERROR")
+          throw new Error(uploadProblem(file.name, error), { cause: error });
+      }
+      await new Promise((resolve) => setTimeout(resolve, 1000));
+    }
+  }
+}
+
+async function uploadFile(
+  file: File,
+  session: OwningClientSession,
+  route: Route,
+  status: Text,
+  id: string,
+) {
   const source = await uploadSource(file);
-  const id = crypto.randomUUID();
+  const hash = staged.get(id);
   const updates =
-    "uri" in source
+    !hash && "uri" in source
       ? await Native.addListener("uploadProgress", (event) => {
           if (event.id !== id) return;
           const amount =
@@ -4270,7 +4336,7 @@ async function uploadFile(file: File, session: OwningClientSession, route: Route
       sessionId: session.sessionId,
       connectionEpoch: session.connectionEpoch,
       filename: file.name,
-      ...source,
+      ...(hash ? { hash } : source),
     });
     return attachment.id;
   } catch (error) {
@@ -4361,6 +4427,7 @@ async function askElsewhere(command: MessageCommand) {
 }
 const outbox = createOutbox({
   store: deviceUnsentStore(),
+  stage: isAndroid ? stageFiles : undefined,
   keep: draft.save,
   warn: setResult,
   // One that was on its way before can be in the chat already, once that has everything.
@@ -4389,7 +4456,7 @@ const outbox = createOutbox({
 const OTHER_LEG =
   "This table is from an earlier part of your conversation, so it cannot be changed any more. Say what should be different instead.";
 
-/** Files belong to one connection, so each new command brings them again. */
+/** Claim staged originals on the same connection as the message. */
 async function prepareMessage(
   { taskId, commandId, text, files, sessionId, repeats }: UnsentMessage,
   route: Route,
@@ -4397,11 +4464,11 @@ async function prepareMessage(
   if (sessionId !== undefined && sessionId !== route.sessionId) throw new Error(OTHER_LEG);
   const session = thread.identity!;
   const attachmentIds = [];
-  for (const file of files) {
+  for (const [index, file] of files.entries()) {
     const status = document.createTextNode(`Uploading ${file.name}…`);
     uploadStatus.replaceChildren(status);
     try {
-      attachmentIds.push(await uploadFile(file, session, route, status));
+      attachmentIds.push(await uploadFile(file, session, route, status, commandId + "-" + index));
     } finally {
       status.remove();
     }

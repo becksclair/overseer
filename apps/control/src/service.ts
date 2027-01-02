@@ -4151,6 +4151,33 @@ export function createControlService(options: ControlServiceOptions = {}) {
           return errorResponse("not_found", "Asset not found", 404);
         }
       }
+      const transfer = url.pathname.match(
+        /^\/v1\/android\/devices\/self\/uploads\/([a-z0-9-]+)$/i,
+      )?.[1];
+      if (transfer && authenticated.kind === "device") {
+        const owner = "android:" + authenticated.deviceId;
+        try {
+          if (request.method === "DELETE") {
+            await attachments.dropParts(owner, transfer);
+            return json({ ok: true });
+          }
+          if (request.method === "GET")
+            return json({ offset: await attachments.partSize(owner, transfer) });
+          if (request.method === "PUT") {
+            bunServer.timeout(request, 120);
+            const offset = Number(request.headers.get("x-upload-offset"));
+            return json({
+              offset: await attachments.appendPart(owner, transfer, offset, request.body),
+            });
+          }
+        } catch (error) {
+          return requestFailure(
+            error,
+            "invalid_request",
+            (error as NodeJS.ErrnoException).code === "ENOSPC" ? 507 : 409,
+          );
+        }
+      }
       const attachmentMatch = url.pathname.match(
         /^\/v1\/sessions\/([^/]+)\/attachments(?:\/([^/]+))?$/,
       );
@@ -4201,6 +4228,21 @@ export function createControlService(options: ControlServiceOptions = {}) {
           // on that same control socket, so a dropped socket still goes quiet immediately.
           const heartbeat = request.headers.get("x-upload-heartbeat") === "1";
           let nextReceipt = 0;
+          const staged = request.headers.get("x-transfer-id");
+          const filename = request.headers.has("x-filename-encoded")
+            ? decodeURIComponent(request.headers.get("x-filename-encoded")!)
+            : (request.headers.get("x-filename") ?? "attachment");
+          if (staged && authenticated.kind === "device") {
+            const meta = await attachments.fromParts({
+              sessionId,
+              ownerId: clientId,
+              epoch,
+              filename,
+              transfer: staged,
+              expectedHash: request.headers.get("x-file-sha256") ?? "",
+            });
+            return json({ attachment: meta }, 201);
+          }
           const meta = await attachments.upload({
             sessionId,
             ownerId: clientId,
@@ -4214,9 +4256,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
               nextReceipt = performance.now() + 2000;
               liveSocket()?.send(JSON.stringify({ type: "control.alive" }));
             },
-            filename: request.headers.has("x-filename-encoded")
-              ? decodeURIComponent(request.headers.get("x-filename-encoded")!)
-              : (request.headers.get("x-filename") ?? "attachment"),
+            filename,
             assertLive: () => {
               if (!liveSocket())
                 throw new Error("Attachment fence is no longer an active client connection");

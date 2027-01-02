@@ -16,7 +16,46 @@ import { PhoneFiles, phoneFileReference } from "./phone-files.ts";
 import { decodesHeic, HEIC_PHOTO, lookOf, phonePhoto, sharp } from "./photo-fixture.ts";
 import { type Call, send, startTypedWork, waitsAgain } from "./typed-work-fixture.ts";
 
+import { textPdf } from "./pdf-fixture.ts";
+import { PAGE_CHARS } from "./worker-files.ts";
+
 useBrainDaemon();
+
+test("several long documents open in parts and leave only their references for next turn", async () => {
+  const app = await startTypedWork();
+  const owner = await app.owner("large");
+  const ids = [];
+  for (const name of ["one", "two", "three", "four", "five"])
+    ids.push(await owner.upload(name + ".txt", name + "-start" + "a".repeat(300_000) + "-end"));
+  const file = "overseer-file:" + ids[0];
+  const [first, opened, later] = await owner.say("documents", "What did they send?", ids, [
+    ["open_attachments"],
+    ["open_attachments", { file, offset: 300_000 }],
+  ]);
+  expect(first?.text).toContain(file);
+  expect(first?.text).not.toContain("one-start");
+  expect(opened?.text).toContain("one-start");
+  expect(opened?.text).toContain(String(PAGE_CHARS));
+  expect(opened?.text).not.toContain("-end");
+  expect(later?.text).toContain("aaaaaaaaa-end");
+  expect(later?.text).not.toContain("one-start");
+  const [next] = await owner.say("follow", "Thanks", [], []);
+  expect(next?.text).toContain(file);
+  expect(next?.text).not.toContain("aaaaaaaaa-end");
+});
+
+test.skipIf(process.platform !== "darwin" && !Bun.which("/usr/bin/pdftotext"))(
+  "a large PDF opens from disk and only its text reaches Brain",
+  async () => {
+    const app = await startTypedWork();
+    const owner = await app.owner("pdf");
+    const id = await owner.upload("quote.pdf", textPdf("Price 340 EUR", 40 * 1024 * 1024));
+    const [first, opened] = await owner.say("quote", "How much?", [id], [["open_attachments"]]);
+    expect(first?.text).toContain("overseer-file:" + id);
+    expect(first?.text).not.toContain("Price 340 EUR");
+    expect(opened?.text).toContain("Price 340 EUR");
+  },
+);
 
 const PHONE = "22222222-2222-4222-8222-222222222222";
 let revision = 0;
@@ -567,4 +606,51 @@ test("a request whose file cannot be read any more says so to the app", async ()
     { type: "TaskFailed", payload: { code: "operator_rejected", retryable: false } },
   ]);
   expect(requests).toEqual([]);
+});
+
+test("the phone finishes an upload with no chat connection and submits it once on the new one", async () => {
+  const app = await startTypedWork((ledger) => {
+    enrollPhone(ledger, PHONE);
+    return {};
+  });
+  const first = await app.owner("film", PHONE);
+  const base = "http://127.0.0.1:" + app.runtime.port;
+  const transfer = crypto.randomUUID() + "-0";
+  const path = base + "/v1/android/devices/self/uploads/" + transfer;
+  const headers = { "x-client-id": "android:" + PHONE };
+  const part = async (offset: number, body: string) => {
+    const response = await fetch(path, {
+      method: "PUT",
+      headers: { ...headers, "x-upload-offset": String(offset) },
+      body,
+    });
+    expect(response.status).toBe(200);
+  };
+  const prefix = "0000ftypisom";
+  await part(0, prefix);
+  first.socket.close();
+  expect(await (await fetch(path, { headers })).json()).toEqual({ offset: prefix.length });
+  await part(prefix.length, "film");
+  const owner = await app.owner("film", PHONE);
+  const sha256 = new Bun.CryptoHasher("sha256").update(prefix + "film").digest("hex");
+  const response = await fetch(base + "/v1/sessions/film/attachments", {
+    method: "POST",
+    headers: {
+      ...headers,
+      "x-transfer-id": transfer,
+      "x-file-sha256": sha256,
+      "x-filename": "film.mp4",
+      "x-connection-epoch": String(owner.socket.epoch),
+    },
+  });
+  expect(response.status).toBe(201);
+  const { attachment } = (await response.json()) as { attachment: { id: string } };
+  const [request] = await owner.say("movie", "Watch this", [attachment.id], []);
+  expect(request?.text).toContain("overseer-file:" + attachment.id);
+  expect((await fetch(path, { method: "DELETE", headers })).ok).toBeTrue();
+  const file = await app.runtime.videoUpload("film", attachment.id);
+  expect(await Bun.file(file!.path).text()).toBe(prefix + "film");
+  expect(app.ledger.replay("film", 0).events.filter((e) => e.type === "TaskAccepted")).toHaveLength(
+    1,
+  );
 });

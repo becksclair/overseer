@@ -3,7 +3,7 @@ import { isPhoto, readBase64 } from "./chat-photo.ts";
 // Keep the picker grant with the message in the outbox. Only photos need WebView bytes
 // for the existing resize and thumbnail path.
 export type AndroidPick = { name: string; uri: string; mime?: string };
-const ANDROID_URI = "application/x-overseer-android-uri";
+export const ANDROID_URI = "application/x-overseer-android-uri";
 
 export async function pickedAttachment(
   { name, uri, mime }: AndroidPick,

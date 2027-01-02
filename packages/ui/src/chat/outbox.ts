@@ -98,6 +98,12 @@ export function createOutbox(options: {
    * change, before anything is sent.
    */
   keep(unstored: Unstored): boolean;
+  /** Upload independently of the connection. Only the ready message takes a turn on the leg. */
+  stage?(
+    message: UnsentMessage,
+    signal: AbortSignal,
+    progress: (value: string) => void,
+  ): Promise<void>;
   /** Whether this message can go now. */
   canSend(message: UnsentMessage): boolean;
   /** The way out for messages, which decides to which leg they go. */
@@ -198,7 +204,49 @@ export function createOutbox(options: {
     }
     return isKept;
   }
+  const staging = new Map<
+    UnsentMessage,
+    { controller: AbortController; progress: string; ready: boolean }
+  >();
+  function ready(message: UnsentMessage) {
+    if (!isComplete(message)) return false;
+    if (!options.stage || message.command || !message.files.length || message.lostFiles?.length)
+      return true;
+    const existing = staging.get(message);
+    if (existing) return existing.ready;
+    const state = { controller: new AbortController(), progress: "", ready: false };
+    const { signal } = state.controller;
+    staging.set(message, state);
+    waited.add(message);
+    const progress = (value: string) => {
+      if (signal.aborted) return;
+      state.progress = value;
+      quietly(options.onChange, undefined);
+    };
+    void options.stage(message, signal, progress).then(
+      () => {
+        if (signal.aborted) return;
+        state.ready = true;
+        progress("");
+        void flush();
+      },
+      (error) => {
+        if (signal.aborted || cancelled.has(message)) return;
+        if (error instanceof Interrupted) {
+          staging.delete(message);
+          setTimeout(() => void flush(), RETRY_MS);
+        } else {
+          quietly(() => options.onSettled(message, error), undefined);
+          drop(message);
+          changed();
+        }
+      },
+    );
+    return false;
+  }
   function forget(message: UnsentMessage) {
+    staging.get(message)?.controller.abort();
+    staging.delete(message);
     messages = messages.filter((other) => other !== message);
     waited.delete(message);
     if (tried === message) tried = undefined;
@@ -362,7 +410,7 @@ export function createOutbox(options: {
     isFlushing = true;
     try {
       for (;;) {
-        const message = due().find(isComplete);
+        const message = due().find(ready);
         if (!message || !quietly(() => options.canSend(message), false)) break;
         attempts = message === tried ? attempts + 1 : 1;
         tried = message;
@@ -408,6 +456,8 @@ export function createOutbox(options: {
     clearTimeout(goOn);
     for (const { resolve } of cancelled.values()) resolve(true);
     cancelled.clear();
+    for (const state of staging.values()) state.controller.abort();
+    staging.clear();
     waited.clear();
     messages = [];
     stored = new Map();
@@ -547,6 +597,7 @@ export function createOutbox(options: {
         .map((message) => ({
           taskId: message.taskId,
           title: message.text,
+          progress: staging.get(message)?.progress,
           isEnding: cancelled.has(message),
           // The draft has at most their names or references.
           isLosingFiles:

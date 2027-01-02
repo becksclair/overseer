@@ -19,7 +19,12 @@ ownClock();
 const OWNER = "enrolment-1";
 
 /** A phone with its storage, and a daemon that takes messages while it can be reached. */
-function setup(store: UnsentStore = memory(), texts = new Texts(), filesAreReferences = false) {
+function setup(
+  store: UnsentStore = memory(),
+  texts = new Texts(),
+  filesAreReferences = false,
+  stage?: Parameters<typeof createOutbox>[0]["stage"],
+) {
   const phone = {
     /** What is in the composer. */
     typed: "",
@@ -58,6 +63,7 @@ function setup(store: UnsentStore = memory(), texts = new Texts(), filesAreRefer
   const files = new Map<string, string[]>();
   const outbox = createOutbox({
     store,
+    stage,
     keep: draft.save,
     canSend: () => phone.isConnected,
     leg: createLegConnection({
@@ -1113,3 +1119,38 @@ test("an empty file with a type of its own comes back exactly as it was", async 
   const [file] = found!.files;
   expect(file).toMatchObject({ name: "Über den Fluss.txt", type, size: 0, lastModified: 5 });
 });
+
+test.each([true, false])(
+  "sending a film leaves the chat free and the message can be cancelled: %s",
+  async (cancel) => {
+    const done = Promise.withResolvers<void>();
+    let stopped = false;
+    const { outbox, start, phone } = setup(
+      memory(),
+      new Texts(),
+      false,
+      (_message, signal, progress) => {
+        progress("film.mp4 45%");
+        signal.addEventListener("abort", () => {
+          stopped = true;
+        });
+        return done.promise;
+      },
+    );
+    await start();
+    const { taskId } = outbox.add("Watch this", [new File(["uri"], "film.mp4")]);
+    outbox.add("Another question", []);
+    await until(() => phone.arrived.length === 1);
+    expect(phone.arrived).toEqual(["Another question"]);
+    expect(outbox.waiting()[0]?.progress).toContain("45%");
+    if (cancel) {
+      expect(await outbox.cancel(taskId)).toBe(true);
+      expect(stopped).toBe(true);
+    }
+    done.resolve();
+    await until(() => outbox.isEmpty());
+    expect(phone.arrived).toEqual(
+      cancel ? ["Another question"] : ["Another question", "Watch this + film.mp4"],
+    );
+  },
+);

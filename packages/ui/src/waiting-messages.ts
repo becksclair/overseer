@@ -1,5 +1,8 @@
 import type { HeldTask } from "./chat-events.ts";
 
+const status = ({ isEnding, progress }: HeldTask) =>
+  isEnding ? "Cancelling" : progress || "Waiting";
+
 /**
  * Lists the messages that wait their turn, each with a button that takes it back. Stop cannot do
  * that while something else is running.
@@ -9,12 +12,14 @@ export function createWaitingMessages(
   cancel: (taskId: string) => Promise<unknown>,
 ) {
   let shown = "";
-
-  function row({ taskId, title, isEnding, isLosingFiles, unstoredFiles }: HeldTask) {
+  const labels = new Map<string, HTMLElement>();
+  function row(task: HeldTask) {
+    const { taskId, title, isEnding, isLosingFiles, unstoredFiles } = task;
     const item = document.createElement("li");
     const label = document.createElement("span");
     label.className = "waiting-messages__label";
-    label.textContent = isEnding ? "Cancelling" : "Waiting";
+    label.textContent = status(task);
+    labels.set(taskId, label);
     const text = document.createElement("bdi");
     text.className = "waiting-messages__text";
     text.textContent = title;
@@ -52,7 +57,15 @@ export function createWaitingMessages(
         unstoredFiles,
       ]),
     );
-    if (next === shown) return;
+    if (next === shown) {
+      // Changing progress must leave the Cancel button in place, even while it is pressed.
+      for (const task of held) {
+        const label = labels.get(task.taskId)!;
+        if (label.textContent !== status(task)) label.textContent = status(task);
+      }
+      return;
+    }
+    labels.clear();
     shown = next;
     list.replaceChildren(...held.map(row));
     list.hidden = !held.length;

@@ -939,13 +939,17 @@ test("upgrading a ledger keeps old messages and a new turn can bring a large vid
       }),
     });
     const turn = task(epoch, [video.id], "another");
-    upgraded.commitCommand(
+    const committed = upgraded.commitCommand(
       turn,
       () => [accepted("another")],
       undefined,
       undefined,
       "desktop-client",
     );
+    expect(committed.events[0]?.payload).toMatchObject({
+      submission: { attachments: [{ sizeBytes: 10 * 1024 * 1024 }] },
+    });
+    expect(upgraded.taskAttachmentRecords("another")[0]?.sizeBytes).toBe(video.sizeBytes);
     expect(upgraded.claimTaskDispatch("another")).toBeTruthy();
     expect(await reopened.resolve(upgraded.taskAttachmentRecords("another"))).toEqual([]);
     expect(await reopened.submittedPath("another-session", video.id)).toBeUndefined();
@@ -979,6 +983,39 @@ test("an incomplete upload leaves no usable attachment or partial original", asy
     ).rejects.toThrow("disk space");
     expect(ledger.attachmentIds()).toEqual([]);
     expect(readdirSync(store.root)).toEqual([]);
+  } finally {
+    await store.close();
+    ledger.close();
+  }
+});
+
+test("a message resumes on a different connection overnight, only from its own phone", async () => {
+  const { ledger, store, epoch } = setup();
+  const id = randomUUID();
+  const phone = "android:device";
+  try {
+    const movie = Buffer.from("0000ftypisom" + "x".repeat(10000));
+    const part = (offset: number, bytes: Buffer) =>
+      store.appendPart(phone, id, offset, body(bytes));
+    expect(await part(0, movie.subarray(0, 91))).toBe(91);
+    await store.sweep(Date.now() + 12 * 3600_000);
+    const back = new AttachmentStore(store.root, ledger);
+    expect(await back.partSize(phone, id)).toBe(91);
+    expect(await back.partSize("android:another", id)).toBe(0);
+    await expect(part(0, movie)).rejects.toThrow("offset");
+    expect(await back.appendPart(phone, id, 91, body(movie.subarray(91)))).toBe(movie.length);
+    const file = await back.fromParts({
+      sessionId: "session-1",
+      ownerId: phone,
+      epoch,
+      filename: "film.mp4",
+      transfer: id,
+      expectedHash: createHash("sha256").update(movie).digest("hex"),
+    });
+    await back.dropParts(phone, id);
+    expect(await back.partSize(phone, id)).toBe(0);
+    expect(readFileSync(join(store.root, file.id)).equals(movie)).toBeTrue();
+    await back.close();
   } finally {
     await store.close();
     ledger.close();

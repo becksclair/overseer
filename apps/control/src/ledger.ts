@@ -5713,7 +5713,9 @@ export class Ledger {
         id: mapped.id,
         filename: mapped.filename,
         mime: mapped.mime,
-        sizeBytes: mapped.sizeBytes,
+        // The released Mac and iPad reject an entire history page above this field's
+        // old maximum. The spool and every read use the actual length in attachments.
+        sizeBytes: Math.min(mapped.sizeBytes, 10 * 1024 * 1024),
         sha256: mapped.sha256,
       };
     });

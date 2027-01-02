@@ -622,7 +622,7 @@ public class SecureCredentialPlugin extends Plugin {
         }
     }
 
-    private static Request.Builder authenticated(DeviceConfig device, String path) {
+    static Request.Builder authenticated(DeviceConfig device, String path) {
         return new Request.Builder()
             .url(endpoint(device, path))
             .header("Authorization", "Bearer " + device.credential())
@@ -791,6 +791,7 @@ public class SecureCredentialPlugin extends Plugin {
                 ClipData many = data.getClipData();
                 for (int i = 0; i < (many == null ? 1 : many.getItemCount()); i++) {
                     Uri uri = many == null ? data.getData() : many.getItemAt(i).getUri();
+                    resolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION);
                     String name = uri.getLastPathSegment();
                     try (var row = resolver.query(uri, new String[]{OpenableColumns.DISPLAY_NAME}, null, null, null)) {
                         if (row != null && row.moveToFirst() && !row.isNull(0)) name = row.getString(0);
@@ -806,20 +807,34 @@ public class SecureCredentialPlugin extends Plugin {
     }
 
     @PluginMethod
+    public void chatTransfer(PluginCall call) {
+        runHttp(call, previewIo, device -> {
+            String id = call.getString("id");
+            if (call.getBoolean("release", false)) {
+                ChatUploadWorker.release(getContext(), device, id);
+                return new JSONObject();
+            }
+            return ChatUploadWorker.status(getContext(), id, call.getString("uri"),
+                call.getString("filename"), call.getBoolean("start", false));
+        });
+    }
+
+    @PluginMethod
     public void uploadChatAttachment(PluginCall call) {
         String sessionId = call.getString("sessionId");
         String filename = call.getString("filename");
         Integer epoch = call.getInt("connectionEpoch");
         String encoded = call.getString("base64");
         String uri = call.getString("uri");
-        if ((uri == null && encoded == null) || filename == null || filename.isBlank() || epoch == null) {
+        String hash = call.getString("hash");
+        if ((hash == null && uri == null && encoded == null) || filename == null || filename.isBlank() || epoch == null) {
             call.reject("Invalid attachment", "INVALID_ARGUMENT");
             return;
         }
         runHttp(call, previewIo, device -> {
             RequestBody body;
             try {
-                body = uri == null
+                body = hash != null ? RequestBody.create(new byte[0], null) : uri == null
                     ? RequestBody.create(Base64.decode(encoded, Base64.NO_WRAP), MediaType.get("application/octet-stream"))
                     : PhoneMedia.content(getContext(), Uri.parse(uri), (sent, total) ->
                         notifyListeners("uploadProgress", new JSObject().put("id", call.getString("id"))
@@ -827,7 +842,9 @@ public class SecureCredentialPlugin extends Plugin {
             } catch (IOException | SecurityException error) {
                 throw new IOException("FILE_UNAVAILABLE", error);
             }
-            Request request = new Request.Builder()
+            Request.Builder upload = new Request.Builder();
+            if (hash != null) upload.header("X-Transfer-Id", call.getString("id")).header("X-File-Sha256", hash);
+            Request request = upload
                 .url(endpoint(device, "/v1/sessions/" + encodePathComponent(sessionId) + "/attachments"))
                 .header("Authorization", "Bearer " + device.credential())
                 .header("X-Client-Id", "android:" + device.deviceId())
