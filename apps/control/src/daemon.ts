@@ -148,7 +148,7 @@ import { isWithheldFromMemory } from "./private-memory.ts";
 import { SpatialTraceRing } from "./analysis-spatial-trace.ts";
 import { SessionFlightRecorder } from "./analysis-flight-recorder.ts";
 import { defaultBrowser } from "./default-browser.ts";
-import { createSkyDesktop } from "./sky-desktop.ts";
+import { createSkyDesktop, openInstalledApp } from "./sky-desktop.ts";
 import { openFinderFiles } from "./finder-files.ts";
 import { createDesktopPreview } from "./desktop-preview.ts";
 import { desktopStatusEvidence, desktopTelemetry } from "./desktop-telemetry.ts";
@@ -620,6 +620,10 @@ async function startDaemon(
       ? (desktopInstance ?? crypto.randomUUID())
       : undefined;
   const browser = localDesktop ? defaultBrowser() : undefined;
+  const openBrowser = async () => {
+    const id = browser?.();
+    return id !== undefined && (await openInstalledApp(id));
+  };
   const diagnostics = openDiagnostics({
     ledgerPath,
     environment: process.env,
@@ -2146,7 +2150,7 @@ async function startDaemon(
     }),
     routineOwner,
     ...(process.env.OVERSEER_OBJECTIVES === "1" && {
-      objectiveBrain: { ...unattended, browse: localBrowse(), savedLogins },
+      objectiveBrain: { ...unattended, browse: localBrowse(process.env, openBrowser), savedLogins },
     }),
     callNotesBrain: unattended,
     handoffPush: process.env.OVERSEER_FCM_PROJECT_ID
