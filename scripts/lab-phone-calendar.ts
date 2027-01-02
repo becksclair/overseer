@@ -11,6 +11,8 @@ type Event = {
   notes?: string;
   repeats?: string;
   reminders: number[];
+  /** The app marks what it was asked to add. */
+  madeByYou?: true;
 };
 type Days = { from: string; to: string };
 type Wanted = {
@@ -53,13 +55,14 @@ export function labPhoneCalendar(
     end: string;
     /** On so many days, a week apart. */
     weeks?: number;
+    madeByYou?: true;
   }[],
   timeZone: string,
   onAsked: (days: Days) => void,
 ) {
   const date = dayIn(timeZone);
   let row = 0;
-  const events: Event[] = given.flatMap(({ title, start, end, weeks }) => {
+  const events: Event[] = given.flatMap(({ title, start, end, weeks, madeByYou }) => {
     const id = ++row;
     return Array.from({ length: weeks ?? 1 }, (_, n) => {
       const from = later(start, n * 7 * DAY_MS);
@@ -72,6 +75,7 @@ export function labPhoneCalendar(
         calendar: CALENDAR,
         reminders: [],
         ...(weeks && { repeats: "FREQ=WEEKLY" }),
+        ...(madeByYou && { madeByYou }),
       };
     });
   });
@@ -88,7 +92,7 @@ export function labPhoneCalendar(
         Object.assign({ title, start, endExclusive, allDay }, isCopy ? {} : details),
       ),
   });
-  const stored = ({ endExclusive, allDay, ...event }: Event) => ({
+  const stored = ({ endExclusive, allDay, madeByYou: _madeByYou, ...event }: Event) => ({
     ...event,
     end: allDay ? later(endExclusive, -DAY_MS) : endExclusive,
   });
@@ -129,7 +133,7 @@ export function labPhoneCalendar(
     if (isNew) {
       const event = `${++row}@${Date.parse(from)}`;
       const added = { title: "", start: from, endExclusive: until, allDay, event };
-      meant.push({ ...added, calendar: CALENDAR, reminders: [] });
+      meant.push({ ...added, calendar: CALENDAR, reminders: [], madeByYou: true });
       events.push(meant[0]!);
       byRequest.set(id, event);
     }

@@ -126,6 +126,25 @@ const LOOK_BEFORE_ADVICE = [
   "work.",
 ].join(" ");
 
+/**
+ * What belongs in the owner's calendar, on their phone or among their reminders goes there without
+ * their asking, wherever she comes across it: in the chat, on a call or after an event.
+ */
+const PUT_IN_PLACE = [
+  "Her calendar, the files on her phone and her reminders are yours to keep right, without her",
+  "asking. When you come across something of hers that belongs there and is settled, put it there",
+  "yourself, so that she has it where she will look for it, with what she needs at that moment. Look",
+  "first whether it is there already or still on its way there, in whatever words, and leave her with",
+  "one and not two. What you put there, which says madeByYou, you also put right by yourself when it",
+  "has moved or is off. Then half a sentence tells her what you did, beside what you were saying",
+  "anyway, so that she can have it undone. Any other entry or reminder is hers, with what she wrote",
+  "in it. When one of those no longer fits, tell her what has changed and offer to change it. Where",
+  "it is still open whether, when or where, such as an invitation she has not answered or a day that",
+  "somebody only suggested, ask or offer in one sentence instead, and add nothing yet.",
+].join(" ");
+
+const SHARED_GUIDANCE = `${LOOK_BEFORE_ADVICE}\n\n${PUT_IN_PLACE}`;
+
 /** The same limits and honesty where Kate herself does the work: in the chat and on her own calls. */
 const KATE_CONTRACT = [
   "You do the work yourself, with your own tools and the helpers you send. Act only within the",
@@ -249,7 +268,7 @@ export const brainChatPrompt = (
       offersNodeRepl,
       hasMemory,
     ),
-    LOOK_BEFORE_ADVICE,
+    SHARED_GUIDANCE,
   ].join("\n\n");
 
 /**
@@ -577,7 +596,7 @@ export function brainFromEnvironment(
     },
     workGuidance: (threadId) => {
       const persona = sessionPersona?.(parseThreadId(threadId).voiceSessionId);
-      return persona && isPrivatePersona(persona.id) ? LOOK_BEFORE_ADVICE : undefined;
+      return persona && isPrivatePersona(persona.id) ? SHARED_GUIDANCE : undefined;
     },
     projectId: BRAIN_PROJECT_ID,
     transcripts,

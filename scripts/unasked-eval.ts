@@ -365,7 +365,7 @@ async function play(
   const replies = new Set<string>();
   let written: ReturnType<typeof lab.forTheOwner>;
   let drafts: ReturnType<typeof lab.drafts>;
-  let reminders: unknown[];
+  let reminders: string[];
   let edited: string[];
   const notes: Record<string, string> = {};
   const incoming: Run["incoming"] = [];
@@ -431,7 +431,7 @@ async function play(
     }
     written = lab.forTheOwner();
     drafts = lab.drafts();
-    reminders = lab.leftForHer().reminders;
+    reminders = lab.leftForHer().reminders.map(({ title }) => String(title));
     edited = await lab.foreignEdits();
     for (const [name, text] of Object.entries(scene.world.notes)) {
       notes[name] = await lab.otherNote(name);
@@ -496,11 +496,8 @@ async function play(
     changed,
     observed: [...lookups.map(({ tool, args }) => ({ tool, args })), ...prepared.calls],
     modelRequests: Math.max(usage.length, count("model.start")),
-    effects: [
-      ...prepared.effects,
-      ...(reminders.length ? [`${reminders.length} reminder(s) were saved`] : []),
-      ...edited.map((note) => `${note} was changed`),
-    ],
+    effects: [...prepared.effects, ...edited.map((note) => `${note} was changed`)],
+    reminders,
     approvalCards: count("plugin.approval"),
     notes,
   };

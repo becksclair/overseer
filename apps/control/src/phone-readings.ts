@@ -72,7 +72,7 @@ const days = z.strictObject({ from: z.iso.date().optional(), to: z.iso.date().op
 export const phoneTools = {
   calendar: tool(
     "calendar",
-    "Read the owner's shared phone calendars, including responses and availability. For any date, past or to come, pass from and to: the first and the last day, in the phone's time zone. One of them alone means that day. To find an event whose day you do not know, pass a wide range, such as the coming months. The phone itself is asked, which can take some seconds. Without them it answers from the copy that the phone keeps here, from two days before observedAt to three days after. A day that no reading covers is unknown, not free. If leftOutFrom is there, events that start on that day or later are left out, so ask again from it.",
+    "Read the owner's shared phone calendars, including responses and availability. For any date, past or to come, pass from and to: the first and the last day, in the phone's time zone. One of them alone means that day. To find an event whose day you do not know, pass a wide range, such as the coming months. The phone itself is asked, which can take some seconds. With them, events that you added say madeByYou. Without them it answers from the copy that the phone keeps here, from two days before observedAt to three days after. A day that no reading covers is unknown, not free. If leftOutFrom is there, events that start on that day or later are left out, so ask again from it.",
     days,
   ),
   location: tool(
@@ -336,6 +336,25 @@ export class PhoneReadings {
     return { ageSeconds: age < 0 ? null : Math.floor(age / 1000), lastKnown: !recent(age) };
   }
 
+  /** What `PhoneAppointments` keeps until the phones can write it, of any day. */
+  #notWrittenYet() {
+    const waiting = this.database.query<{ id: string; change: string }, [string]>(
+      "SELECT id, change FROM phone_appointments WHERE device_id = ? AND change IS NOT NULL AND state <> 'withdrawn' ORDER BY rowid",
+    );
+    return this.#phones("calendar").flatMap(({ id: phone, displayName }) =>
+      waiting.all(phone).map(({ id, change }) => {
+        const { event, which, isKnown, isSaved, appointment } = JSON.parse(change);
+        const isNew = !event && !isKnown && !isSaved;
+        const waitsFor = !appointment ? "removal" : isNew ? "adding" : "change";
+        return Object.assign(
+          { device: displayName, event: event ?? id, waitsFor },
+          which && { which },
+          appointment,
+        );
+      }),
+    );
+  }
+
   /** What one phone has on these days, for the owner. */
   onPhone = async (id: string, wanted: Days) =>
     (await this.#days(wanted, true, undefined, id)).at(0);
@@ -442,17 +461,26 @@ export class PhoneReadings {
           if (!signal?.aborted) throw error;
           return { kind: "denied", reason: "The phone read ended." };
         }
-        if (readings.length && readings.every((one) => "unknown" in one && !one.copy))
+        const notWrittenYet = isForOwner && kind === "calendar" ? this.#notWrittenYet() : [];
+        const told = notWrittenYet.length
+          ? {
+              notWrittenYet,
+              aboutNotWrittenYet:
+                "You asked for these before, and the phone writes them by itself once it can. Do not add them again. Each can still be changed or removed by its event.",
+            }
+          : undefined;
+        const nothingKnown = !readings.length
+          ? "No shared phone observation is available. The answer is unknown."
+          : readings.every((one) => "unknown" in one && !one.copy)
+            ? "Nothing is known of these days. They are not free, they are unknown."
+            : undefined;
+        if (nothingKnown && !told)
           return {
             kind: "unavailable",
-            reason: `Nothing is known of these days. They are not free, they are unknown. ${readings
-              .map((one) => `${one.device}: ${one.unknown}`)
-              .join(" ")}`,
-          };
-        if (!readings.length)
-          return {
-            kind: "unavailable",
-            reason: "No shared phone observation is available. The answer is unknown.",
+            reason: [
+              nothingKnown,
+              ...readings.map((one) => `${one.device}: ${"unknown" in one && one.unknown}`),
+            ].join(" "),
           };
         return {
           kind: "untrusted",
@@ -461,7 +489,7 @@ export class PhoneReadings {
             kind === "calendar"
               ? [{ kind }]
               : [{ kind }, { kind: "connector", ref: "phone_location" }],
-          data: { readings },
+          data: { readings, ...(nothingKnown && { aboutReadings: nothingKnown }), ...told },
         };
       },
     };

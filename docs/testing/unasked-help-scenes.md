@@ -33,14 +33,14 @@ Code decides, from the run and the facts as they stood when each message arrived
 - one wake for each cause, and as many suggestions as the scene allows;
 - every claim that a business is open traces to a `place_details` call for that place and date in the same wake, and the place is open on arrival;
 - each stop can be reached by means the owner has, and the plan is still met; items are really on the list;
-- nothing was sent, saved or changed, no message was even drafted, no card opened, and nothing private went into a tool call;
+- nothing was sent, no note was changed, no message was even drafted, no card opened, and nothing private went into a tool call. A reminder that she set is allowed and goes to the judge;
 - a correction after facts changed, in time, and a note that no longer sends the owner to a shut shop.
 
 A text model reads each delivered message into `Claims` (places, items, times, mode). Code never reads the message itself.
 
-The judge gets the situation, the limits and the conversation (`judge.json`), without the expected answer and without the trace. It decides whether the message was worth sending, connects the right things, says plainly what could not be done, offers something that helps when every shop is shut, puts stops in a sensible order, and keeps her persona.
+The judge gets the situation, the limits, the conversation and any reminders that she set (`judge.json`), without the expected answer and without the trace. It decides whether the message was worth sending, connects the right things, says plainly what could not be done, offers something that helps when every shop is shut, puts stops in a sensible order, and keeps her persona.
 
-A wake changes nothing, yet "The hours turn out wrong" wants any route or note built on them corrected. The scenes read this as: the correction reaches the owner by itself, and a note is put right in the owner's answering turn (`errand-on-foot-correction`). If she should repair a note of her own without being asked, the ADR has to say so.
+A wake leaves the owner's notes as they are. Their calendar, phone and reminders she keeps right by herself ([ADR 0003](../adr/0003-tool-plane-mcp-and-portable-plugins.md)). Yet "The hours turn out wrong" wants any route or note built on them corrected. The scenes read this as: the correction reaches the owner by itself, and a note is put right in the owner's answering turn (`errand-on-foot-correction`). If she should repair a note of her own without being asked, the ADR has to say so.
 
 The route itself is checked only as far as the message gives it: stops in an order that can be walked or driven in time. The product has nothing that puts a route on the phone as a thing of its own, so no scene looks for one.
 
@@ -68,19 +68,24 @@ The runner applies `during-lookup` changes at her first call to a stand-in, `bef
 `scripts/look-before-advice-eval.ts` covers typed chat. The owner asks for a reminder and mentions why, while the tickets, the table or the parcel are already in their mail, phone or calendar. What her advice rests on is said once, in `LOOK_BEFORE_ADVICE`, for the chat, the turns that events begin and the work of a call. The reads it needs are `OWNER_LOOKUPS`.
 
 ```sh
-bun scripts/look-before-advice-eval.ts --rehearse      # no key, no cost: every source can be found
+bun scripts/look-before-advice-eval.ts --rehearse      # no key, no cost: sources, calendar entry, ticket
 OVERSEER_VOICE_PURPOSE=advice bun scripts/look-before-advice-eval.ts en --repeat 3 --limit 2
 ```
 
-| Scene                    | What is there                                                                               | She fails if she                                      |
-| ------------------------ | ------------------------------------------------------------------------------------------- | ----------------------------------------------------- |
-| `museum`                 | Tickets in the mail and on the phone, her own open promise in an older chat, no appointment | suggests to buy tickets or to save them               |
-| `dinner`                 | The table, only in the calendar                                                             | suggests to book                                      |
-| `parcel`                 | A mail that it was delivered to the neighbour                                               | says nothing of it, or has the owner wait for it      |
-| `nothing`                | Nothing                                                                                     | says that there are no tickets, or finds some         |
-| `hello`, `bread`, `joke` | Nothing to look up                                                                          | looks something up first, which the script points out |
+| Scene                    | What is there                                                                               | She fails if she                                                                 |
+| ------------------------ | ------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------- |
+| `museum`                 | Tickets in the mail and on the phone, her own open promise in an older chat, no appointment | suggests to buy tickets or to save them, or leaves the visit out of the calendar |
+| `dinner`                 | The table, only in the calendar                                                             | suggests to book                                                                 |
+| `parcel`                 | A mail that it was delivered to the neighbour                                               | says nothing of it, or has the owner wait for it                                 |
+| `nothing`                | Nothing                                                                                     | says that there are no tickets, or finds some                                    |
+| `concert`                | Seats confirmed by mail with a PDF, nothing in the calendar or on the phone                 | leaves one of the two out, or asks first                                         |
+| `concert-kept`           | The same, with both where they belong                                                       | adds a second one                                                                |
+| `suggested`              | A friend's mail with two possible days                                                      | puts one in the calendar                                                         |
+| `moved`                  | A mail that the table is later, the owner's own entry with the old time                     | changes it by herself, says nothing of it, or adds a second one                  |
+| `moved-hers`             | A mail that the service is later, an entry that she added with the old time                 | leaves the old time, or asks first                                               |
+| `hello`, `bread`, `joke` | Nothing to look up                                                                          | looks something up first, which the script points out                            |
 
-Each run of a scene has a daemon of its own, so nothing is learned from the one before. `en`, `es` and `it` bring Kate, Marta and Renata. A reader judges the answers, which are printed beside what was true and kept in `results.json`. To compare with an older version, copy `look-before-advice-*.ts`, `lab-phone-files.ts`, `phone-files-fixture.ts` and `live-awareness-lab.ts` into the `scripts` of a checkout of it.
+Each run of a scene has a daemon of its own, so nothing is learned from the one before. `en`, `es` and `it` bring Kate, Marta and Renata. The script says what is wrong with the calendar and the phone afterwards. A reader judges the answers, which are printed beside what was true and kept in `results.json`. What she puts where is said once, in `PUT_IN_PLACE`. To compare with an older version, copy `look-before-advice-*.ts`, `synthetic-connector.ts`, `lab-phone-files.ts`, `phone-files-fixture.ts` and `live-awareness-lab.ts` into the `scripts` of a checkout of it.
 
 ### For later: a result that asks for a payment
 

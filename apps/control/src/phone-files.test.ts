@@ -424,6 +424,21 @@ test("a file counts as saved only once the phone confirmed it", async () => {
   expect(f.reader.contentFor(f.blue, f.asked[0]!.query.id)).toBeUndefined();
 });
 
+test("the phone can tell a file that it has already, whatever it is called now", async () => {
+  const f = phones(({ id }) => ({ id, kind: "saved", file: file(1, "one.pdf"), wasThere: true }));
+  const save = (name: string, content: string) =>
+    f.reader.save([{ name, mime: "application/pdf", bytes: Buffer.from(content) }], {});
+  expect(await save("ticket.pdf", "seat 12")).toMatchObject({
+    files: [{ saved: true, wasThere: true, name: "one.pdf" }],
+  });
+  await save("ticket (from the mail).pdf", "seat 12");
+  await save("ticket.pdf", "seat 14");
+  const [first, again, other] = f.asked.map(({ query }) => "sha256" in query && query.sha256);
+  expect(first).toBe(new Bun.CryptoHasher("sha256").update("seat 12").digest("hex"));
+  expect(again).toBe(first!);
+  expect(other).not.toBe(first!);
+});
+
 test("a phone that shares neither photos nor files can still be given one", async () => {
   const f = phones(({ id }) => ({ id, kind: "saved", file: file(1, "one.png") }));
   f.reader.accept(f.blue, shares("off", "off"));
@@ -918,6 +933,13 @@ test("a public persona has none of it", async () => {
   }
   expect(s.saves).toEqual([]);
   expect(s.pushes).toEqual([]);
+  // Others can speak to it, so it saves no reminder of its own accord.
+  const describe = ({ tools }: ReturnType<typeof control.offered>) =>
+    tools.find(({ name }) => name === "save_reminder")!.description;
+  expect(describe(bound)).toContain("Only the owner's own request in this conversation counts");
+  control.finish("public");
+  await control.connect("private", "desktop");
+  expect(describe(control.offered("private"))).toContain("what you see yourself that they need");
 });
 
 test("only a phone whose app knows how to run commands is asked to", async () => {
