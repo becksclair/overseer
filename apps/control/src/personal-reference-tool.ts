@@ -79,7 +79,7 @@ class PersonalReferenceRead {
     directory?.[Symbol.dispose]();
   }
 
-  async readScrubbed(current: () => boolean) {
+  async #read(current: () => boolean, isOwner: boolean) {
     try {
       if (!(await this.#rootIsCurrent()) || !this.#directory || !current()) return;
       await using file = await this.#directory.openFile(PERSONAL_REFERENCE_NOTE_PATH);
@@ -110,6 +110,7 @@ class PersonalReferenceRead {
       if (!(await this.#rootIsCurrent()) || !current()) return;
 
       const rawText = new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(bytes);
+      if (isOwner) return { text: rawText, strippedSections: [] };
       const detailed = scrubPersonalDataDetailed(rawText, {
         extraSecrets: this.options.extraSecrets,
         extraScrubber: this.options.extraScrubber,
@@ -129,7 +130,11 @@ class PersonalReferenceRead {
     }
   }
 
-  bind(isCurrent: () => boolean): OperatorToolBinding | undefined {
+  /** As a call with somebody else reads it. The owner's own briefing gets the whole note and filters it. */
+  bind(
+    isCurrent: () => boolean,
+    { isOwner = false }: { isOwner?: boolean } = {},
+  ): OperatorToolBinding | undefined {
     if (!this.#directory) return;
     return {
       tools: [
@@ -148,7 +153,7 @@ class PersonalReferenceRead {
         if (name !== readPersonalReferenceToolName || !inputSchema.safeParse(args).success) {
           return invalid;
         }
-        const scrubbed = await this.readScrubbed(current);
+        const scrubbed = await this.#read(current, isOwner);
         if (!current()) return stale;
         if (!this.#directory || !scrubbed) return unavailable;
         return {

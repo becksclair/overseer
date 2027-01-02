@@ -105,7 +105,7 @@ What is kept out still ends the capture of replies for as long as the context ho
 
 Since 2 January 2027 a password lookup does not end anything (decided by the owner on that day). The conversation goes on in memory, on every device and on calls. Only the value that was looked up is left out: it is replaced with `[password]`, exactly and nothing else, before anything is saved to memory, recaps, logs, pointers and older conversations. Conversations that were withheld for a lookup before go on without a Reset.
 
-What she reads back later is whole as well (decided on the same day): results of helpers, older results and older conversations keep their codes, PINs, account and ID numbers. Only access keys, looked-up passwords and the passphrase of the phone line are left out.
+What she reads back later is whole as well (decided on the same day): results of helpers, older results and older conversations keep their codes, PINs, account and ID numbers. Only access keys, looked-up passwords and the passphrase of the phone line are left out. What her briefing has of the owner's reference note and Now note keeps door codes, PINs, account and ID numbers too. Passwords and card details stay out of it. Calls with other people read the reference note without PINs and passwords.
 
 This replaces the rule that a personal read ends the capture of replies until Reset. The owner chose it because those replies matter later and the memory service is their own. It accepts one risk: a misleading message can colour a reply that is then remembered. Source labels, recording claims as claims and the authority rule limit what that can do.
 

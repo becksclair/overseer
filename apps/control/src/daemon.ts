@@ -1944,8 +1944,8 @@ async function startDaemon(
       personalReference
         ? {
             briefingRevision: () => personalReference!.briefingRevision(),
-            bind: (isCurrent) => {
-              const bound = personalReference?.bind(isCurrent);
+            bind: (isCurrent, reader) => {
+              const bound = personalReference?.bind(isCurrent, reader);
               return bound && process.env.OVERSEER_SELFTEST_PHONE_TOOLS_LOG
                 ? observePhoneToolBinding(bound, sessionId ?? "phone-call", phoneToolsTelemetry)
                 : bound;

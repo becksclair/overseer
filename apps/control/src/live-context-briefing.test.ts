@@ -9,6 +9,7 @@ import { calendarCoverage } from "./personal-read-fixture.ts";
 import { reachItem } from "./device-calendar.ts";
 import { calendarNotCovered } from "./google-calendar-read.ts";
 import {
+  readPersonalReferenceToolName,
   configurePersonalReferenceRead,
   PERSONAL_REFERENCE_NOTE_PATH,
 } from "./personal-reference-tool.ts";
@@ -355,6 +356,49 @@ profile>>>`,
       expect(
         (await builder.prepareOwnerBriefing({ sessionId: "two" })).instructionsBlock,
       ).not.toContain("black coffee");
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  test("gives the owner the door codes and numbers of both notes, and a call with others no PIN", async () => {
+    const root = await mkdtemp(join(tmpdir(), "briefing-codes-"));
+    const codes = [
+      "Gate PIN: 7730",
+      "Alarm security code: 9912",
+      "Building door code: 4821#",
+      "DNI 12345678Z",
+      "IBAN ES91 2100 0418 4502 0005 1332",
+    ];
+    const secrets = ["4111 1111 1111 1111", "sk-live-abcdefghijklmnop1234", "hunter2"];
+    const list = [...codes, `Key ${secrets[1]}`].map((line) => `- ${line}`).join("\n");
+    const note = `## Home\n${list}\n\n## Cards\n- Visa ${secrets[0]}\n\n## Passwords\n- Router ${secrets[2]}\n`;
+    try {
+      for (const [path, text] of [
+        [PERSONAL_REFERENCE_NOTE_PATH, note],
+        [NOW_FOLLOWUP_NOTE_PATH, `## Waiting\n${list}\n`],
+      ] as const) {
+        await mkdir(dirname(join(root, path)), { recursive: true });
+        await writeFile(join(root, path), text);
+      }
+      using personal = (await configurePersonalReferenceRead(root, () => {}))!;
+      using obsidian = (await configureObsidianRead(root, () => {}))!;
+      for (const sources of [
+        { personalReference: () => personal },
+        { obsidianRead: () => obsidian },
+      ]) {
+        const builder = new LiveContextBriefingBuilder(sources);
+        const { instructionsBlock: block } = await builder.prepareOwnerBriefing({
+          sessionId: "one",
+        });
+        for (const code of codes) expect(block).toContain(code);
+        for (const secret of secrets) expect(block).not.toContain(secret);
+      }
+
+      const outside = await personal
+        .bind(() => true)!
+        .invoke(readPersonalReferenceToolName, {}, { toolCallId: "outside" });
+      expect(JSON.stringify(outside)).not.toMatch(/7730|9912|4111|abcdefghijklmnop|hunter2/u);
     } finally {
       await rm(root, { recursive: true, force: true });
     }
