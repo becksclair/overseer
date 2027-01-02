@@ -5180,7 +5180,7 @@ const BACKGROUND_CHOICES = [
   {
     value: "look_up",
     description:
-      "Background could make the answer or handling more helpful or correct, even if the owner only mentions something in passing, makes an indirect reference, or an app sent an event pointing to something to read. Earlier conversation, commitments and independent records can change what to say or do.",
+      "Something the owner can reach could help, even for a passing mention, indirect reference or app event. An old answer in the conversation is not proof it still holds. Independent records may add a detail, change a plan or show a promise was kept.",
   },
   {
     value: "no",
@@ -5211,7 +5211,8 @@ export function createBackgroundJudge(options: DecisionsOptions): BackgroundJudg
         [
           {
             name: "background",
-            instructions: "Could looking further help with this turn?",
+            instructions:
+              "Could anything in the owner's apps, notes or messages add to or change the answer to this turn, even if the conversation already seems to hold it?",
             choices: BACKGROUND_CHOICES,
           },
         ],

@@ -607,19 +607,12 @@ async function opensFreely(words: string, address: string, setup: Setup = {}, be
 }
 
 test("automatic notes leave her free to open an address of her own on this turn and the next", async () => {
-  const explorers = scriptedExplorers(async (tools) => {
-    await tools.invoke(
-      "obsidian_read_note",
-      { path: "House.md" },
-      { toolCallId: crypto.randomUUID() },
-    );
-    return "Inspections due on Friday.";
-  });
+  const explorers = scriptedExplorers([["obsidian_read_note", { path: "House.md" }]]);
   const { chat, opened } = await day("desktop", { runtime: { explorers } });
   for (const id of ["boilers", "radiators"]) {
     const url = `https://${id}.example/price`;
     const replies = await chat.say(id, `What do ${id} cost?`, [], [open(url)]);
-    expect(replies[0]!.text).toContain("Inspections due on Friday");
+    expect(replies[0]!.text).toContain("The boiler loses pressure.");
     expect(opened).toContain(url);
   }
 });

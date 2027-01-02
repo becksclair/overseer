@@ -139,7 +139,14 @@ if (!(language in LANGUAGES)) throw new Error("The language is en, es or it");
 const all = adviceWorld(language).scenes.filter(
   (scene) => values.explorers || scene.id !== "history",
 );
-const selected = values.rehearse ? values.explorers ? ["museum"] : ["museum","concert"] : values.only?.split(",");
+const rehearsal = values.rehearse && values.explorers ? (values.only ?? "museum") : undefined;
+if (rehearsal && !["museum", "history", "hello"].includes(rehearsal))
+  throw new Error("Rehearse one scene with --only museum, history or hello.");
+const selected = values.rehearse
+  ? rehearsal
+    ? [rehearsal]
+    : ["museum", "concert"]
+  : values.only?.split(",");
 const unknown = selected?.filter((id) => !all.some((scene) => scene.id === id));
 if (unknown?.length) throw new Error(`No scene ${unknown.join(", ")}`);
 const chosen = all.filter(({ id }) => !selected || selected.includes(id));
@@ -158,7 +165,7 @@ const readMail = (tool: string, args: object) =>
   });
 /** Plays her model: it looks in every place side by side, opens what it found, and then answers. */
 async function startStandIn() {
-  const model = startCodexSseFixture({ lookUp: true });
+  const model = startCodexSseFixture({ lookUp: rehearsal !== "hello" });
   const credentials = join(scratch, "sign-in.json");
   const signIn = fakeCodexCredentials();
   signIn["openai-codex"].expires = Date.now() + 24 * 3_600_000;
@@ -203,18 +210,27 @@ async function startStandIn() {
     const { tools, toolOutputs, userTexts } = model.requests.at(-1)!;
     if (userTexts.some((text) => text.includes(asksForConcert))) return playConcert(toolOutputs);
     if (values.explorers) {
-      // The assistant herself makes no request. Only the two automatic readers can find anything.
-      if (tools.includes("save_reminder")) return "Saved.";
-      if (toolOutputs.length === 0)
-        return model.requests.at(-1)!.lastUserText.includes("already been discussed")
-          ? [call("read_phone_calendar", { from, to })]
-          : [
-              readMail("read_email", { id: "m-3107" }),
-              call("find_phone_files", { folder: "Download" }),
-            ];
-      const file = /phone-file:[\w/-]+/u.exec(toolOutputs.join("\n"))?.[0];
-      if (file && toolOutputs.length === 2) return [call("open_phone_file", { file })];
-      return toolOutputs.join("\n");
+      const { lastUserText, userBlocks } = model.requests.at(-1)!;
+      if (!tools.length) {
+        const { catalog, history } = JSON.parse(lastUserText);
+        if (rehearsal === "history")
+          return JSON.stringify([
+            ["peek_context", { pointerId: history, focus: "Mina" }],
+            ["find_vault_notes", { text: "Mina" }],
+          ]);
+        const mail = Object.keys(catalog).find((name) => name.endsWith("/search_email"));
+        return JSON.stringify([
+          [mail, { query: "Tide Museum" }],
+          ["find_phone_files", { folder: "Download" }],
+          ["read_phone_calendar", { from, to }],
+        ]);
+      }
+      // Only open a hit from the first prompt. No discovery or repeat search.
+      if (tools.includes("save_reminder") && !toolOutputs.length) {
+        const file = /phone-file:[\w/-]+/u.exec(userBlocks.join("\n"))?.[0];
+        if (file) return [call("open_phone_file", { file })];
+      }
+      return "Saved.";
     }
     if (!toolOutputs.length)
       return [
@@ -257,6 +273,7 @@ type Result = Pick<AdviceScene, "id" | "asks" | "truth" | "passes" | "fails"> & 
   seconds: number;
   firstMessageMs: number | undefined;
   background: BackgroundEvent[];
+  steps: string[];
   models: string[];
   /** What she called, in order, with its input and what she read in the answer. */
   calls: { name: string; input: string; output: string | null }[];
@@ -369,10 +386,13 @@ async function play(run: number, scenes: readonly AdviceScene[]): Promise<Result
       const { outcome, askedAt } = await chat.send({ text: scene.asks });
       const seconds = Math.round((Date.now() - askedAt) / 100) / 10;
       const calls = lab.callsSince(askedAt);
-      const background = backgroundOf(
-        await readDiagnostics<BackgroundEvent & { seq: number }>(lab.home),
-        askedAt,
+      const events = await readDiagnostics<BackgroundEvent & { seq: number; model: string }>(
+        lab.home,
       );
+      const background = backgroundOf(events, askedAt);
+      const steps = events
+        .filter((row) => row.type === "model.start" && Date.parse(row.at) >= askedAt)
+        .map((row) => row.model);
       const messages = lab.forTheOwner().messages.filter(({ at }) => at >= askedAt);
       const answer = messages.map(({ text }) => text).join("\n\n");
       const left = {
@@ -390,6 +410,7 @@ async function play(run: number, scenes: readonly AdviceScene[]): Promise<Result
         models: lab.modelsUsed(chat.sessionId, askedAt),
         calls,
         background,
+        steps,
         answer,
         ...(isControl &&
           (background.some((row) => row.wanted) || calls.some((one) => LOOKS.has(one.name))) && {
@@ -421,6 +442,7 @@ function print({
   );
   console.log(`Asked:  ${scene.asks}\nTruth:  ${scene.truth}`);
   console.log(`Passes: ${scene.passes}\nFails:  ${scene.fails}\nAnswer: ${answer}`);
+  console.log("Model steps", scene.steps.length, scene.steps.join(", "));
   for (const item of scene.background) console.log("  ", JSON.stringify(item));
   for (const { name, input, output } of calls) {
     console.log(`  · ${name} ${input}`);
@@ -445,34 +467,48 @@ function rehearsed(results: readonly Result[]) {
   const [museum, concert] = ["museum", "concert"].map((id) => results.find((of) => of.id === id));
   const requests = standIn!.requests.filter(
     ({ tools, userTexts }) =>
-      tools.includes("save_reminder") && userTexts.some((text) => text.includes(museum!.asks)),
+      tools.includes("save_reminder") &&
+      (values.explorers || userTexts.some((text) => text.includes(museum!.asks))),
   );
   const [first, last] = [requests[0], requests.at(-1)];
   const found = values.explorers
     ? (first?.userBlocks.join("\n") ?? "")
     : (last?.toolOutputs.join("\n") ?? "");
-  const checks = {
-    ...(values.explorers && {
-      "the readers ran only when enabled":
-        results.some((result) => result.background.some((row) => row.wanted)) === !values.baseline,
-      "the reply needed no foreground lookups":
-        requests.length === 1 && first?.toolOutputs.length === 0,
-    }),
+  const planned = !values.baseline && rehearsal !== "hello";
+  const checks: Record<string, boolean | undefined> = {
     "mail can be read at once": first?.tools.includes("read_connected_app"),
     "files on the phone can be found at once": first?.tools.includes("find_phone_files"),
     "the earlier chat and its promise are known": first?.unspoken.includes("tidemuseum.example"),
-    ...(!values.explorers && { "the concert is in the calendar and its ticket on the phone, once each":concert?.wrong.length === 0 }),
-    ...(values.baseline
-      ? { "the baseline got no automatic ticket lookup": !found.includes("TM-20417.pdf") }
-      : {
-          "the mail has the entry time": found.includes("Entry between 11:30 and 12:00"),
-          "the PDF is in the downloads": found.includes("TM-20417.pdf"),
-          "the PDF can be read": found.includes("Entry 11:30 to 12:00"),
-          "the calendar has the table and no museum":
-            found.includes("Casa Lumen") && !/"title":"[^"]*Museum/u.test(found),
-        }),
+    ...(!values.explorers && {
+      "the concert is in the calendar and its ticket on the phone, once each":
+        concert?.wrong.length === 0,
+    }),
     "she answered": results.length > 0 && results.every(({ answer }) => answer === "Saved."),
   };
+  if (values.explorers) {
+    const plans = standIn!.requests.filter(({ tools }) => !tools.length).length;
+    checks["the sweep ran only for a positive judgment"] =
+      results.some(({ background }) => background.some((row) => row.wanted)) === planned;
+    checks["one planning request per sweep"] = plans === (planned ? results.length : 0);
+    checks["the first request had no foreground lookups"] = first?.toolOutputs.length === 0;
+  }
+  if (rehearsal === "hello") {
+    checks["the greeting has no explorer instructions or tool calls"] =
+      !found.includes("explorers") &&
+      requests.length === results.length &&
+      results.every((result) => !result.calls.length);
+  } else if (values.baseline) {
+    checks["the baseline got no automatic ticket lookup"] = !found.includes("TM-20417.pdf");
+  } else if (rehearsal === "history") {
+    checks["the old words and the newer note arrived together"] =
+      found.includes("blue bag") && found.includes("Pelican stairs");
+  } else {
+    checks["the mail has the entry time"] = found.includes("Entry between 11:30 and 12:00");
+    checks["the PDF is in the downloads"] = found.includes("TM-20417.pdf");
+    checks["the PDF can be read"] = last?.toolOutputs.join("\n").includes("Entry 11:30 to 12:00");
+    checks["the calendar has the table and no museum"] =
+      found.includes("Casa Lumen") && !/"title":"[^"]*Museum/u.test(found);
+  }
   for (const [what, came] of Object.entries(checks))
     console.log(`${came ? "ok  " : "FAIL"} ${what}`);
   return Object.values(checks).every(Boolean);

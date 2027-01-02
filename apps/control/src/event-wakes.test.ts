@@ -23,7 +23,7 @@ import { count, MAC, working } from "./chat-lane-fixture.ts";
 import { BURST, dm, friendWrites, now, owner } from "./event-wakes-fixture.ts";
 import { CHAT_BURST, wakePrompt } from "./event-wakes.ts";
 import { saveCall } from "./main-conversation-fixture.ts";
-import { scriptedExplorers } from "./explorers-fixture.ts";
+import { pairedReads, scriptedExplorers } from "./explorers-fixture.ts";
 import { googleCalendarRead } from "./google-calendar-read.ts";
 import { configureObsidianRead } from "./obsidian-read.ts";
 import { FakePhoneLines } from "./phone-runtime-fixture.ts";
@@ -1110,17 +1110,16 @@ test.each(["before", "after"])(
     using clock = stoppedClock();
     const tickets = Promise.withResolvers<void>();
     let look = true;
-    const explorers = scriptedExplorers(
-      async (tools, index) => {
+    const reads = pairedReads(
+      async (index) => {
         if (index <= 2) await tickets.promise;
-        await tools.invoke("read_open_matters", {}, { toolCallId: crypto.randomUUID() });
-        return index <= 2 ? "Museum entry TM-20417 at 11:30" : "Parcel waiting at the depot.";
+        return index === 1 ? "Museum entry TM-20417 at 11:30" : "Parcel waiting at the depot.";
       },
       () => look,
     );
-    const { work, typed, subscribe, deliver, settle } = await owner(clock, { explorers });
+    const { work, typed, subscribe, deliver, settle } = await owner(clock, reads);
     const first = typed("I'm off to the museum tomorrow", "Enjoy it.");
-    await clock.until(() => explorers.runs === 2);
+    await clock.until(() => reads.started === 2);
     await clock.skip(6000);
     expect(await clock.through(first)).not.toContain("TM-20417");
     if (when === "after") tickets.resolve();
@@ -1132,22 +1131,21 @@ test.each(["before", "after"])(
     look = false;
     const prompt = await clock.through(typed("What time should I leave?", "Leave at ten."));
     expect(count(prompt, "TM-20417")).toBe(1);
-    expect(explorers.asked.at(-1)).toContain("TM-20417");
-    expect(explorers.runs).toBe(4);
+    expect(reads.explorers.asked.at(-1)).toContain("TM-20417");
+    expect(reads.explorers.runs).toBe(2);
   },
 );
 
 test("a night of mail leaves only the latest finished lookup for the morning", async () => {
   using clock = stoppedClock();
   let look = true;
-  const explorers = scriptedExplorers(
-    async (tools, index) => {
-      await tools.invoke("read_open_matters", {}, { toolCallId: crypto.randomUUID() });
+  const reads = pairedReads(
+    async (index) => {
       return `Parcel reference PX-${index}.`;
     },
     () => look,
   );
-  const { work, typed, subscribe, deliver, settle } = await owner(clock, { explorers });
+  const { work, typed, subscribe, deliver, settle } = await owner(clock, reads);
   const mailbox = subscribe();
   for (let i = 1; i <= 20; i++) {
     work.follow([NOTHING]);
@@ -1157,7 +1155,7 @@ test("a night of mail leaves only the latest finished lookup for the morning", a
   expect(count(work.requests.at(-1)!.text, "Parcel reference")).toBe(2);
   look = false;
   const morning = await clock.through(typed("Good morning", "Morning!"));
-  expect(count(explorers.asked.at(-1)!, "Parcel reference")).toBe(2);
+  expect(count(reads.explorers.asked.at(-1)!, "Parcel reference")).toBe(2);
   expect(count(morning, "Parcel reference")).toBe(2);
   expect(morning).toContain("PX-40.");
 });
@@ -1166,20 +1164,19 @@ test("late mail findings skip later events and reach the next conversation once"
   using clock = stoppedClock();
   const delayed = Promise.withResolvers<void>();
   let look = true;
-  const explorers = scriptedExplorers(
-    async (tools, index) => {
+  const reads = pairedReads(
+    async (index) => {
       if (index <= 2) await delayed.promise;
-      await tools.invoke("read_open_matters", {}, { toolCallId: crypto.randomUUID() });
-      return index <= 2 ? "Late pickup code RZ-118." : `Parcel reference PX-${index}.`;
+      return index === 1 ? "Late pickup code RZ-118." : `Parcel reference PX-${index}.`;
     },
     () => look,
   );
-  const { work, typed, subscribe, deliver, settle } = await owner(clock, { explorers });
+  const { work, typed, subscribe, deliver, settle } = await owner(clock, reads);
   const mailbox = subscribe();
   work.follow([NOTHING]);
   await deliver(mailbox, "pickup", { mailbox: "kate" });
   await clock.pass(BURST);
-  await clock.until(() => explorers.runs === 2);
+  await clock.until(() => reads.started === 2);
   await clock.skip(6000);
   await settle(1);
   delayed.resolve();
@@ -1189,7 +1186,7 @@ test("late mail findings skip later events and reach the next conversation once"
     await settle(i);
     expect(work.requests.at(-1)!.text).not.toContain("RZ-118");
   }
-  expect(explorers.asked.at(-1)).not.toContain("RZ-118");
+  expect(reads.explorers.asked.at(-1)).not.toContain("RZ-118");
   look = false;
   for (const words of ["What's the pickup code?", "And the address?"]) {
     const prompt = await clock.through(typed(words, "Here it is."));
@@ -1200,14 +1197,13 @@ test("late mail findings skip later events and reach the next conversation once"
 test("an isolated event prompt does not mark its findings as seen by later call work", async () => {
   using clock = stoppedClock();
   let look = true;
-  const explorers = scriptedExplorers(
-    async (tools) => {
-      await tools.invoke("read_open_matters", {}, { toolCallId: crypto.randomUUID() });
-      return "Parcel collection code NP-129.";
+  const reads = pairedReads(
+    async (index) => {
+      return index === 1 ? "Parcel collection code NP-129." : "Collection at the depot.";
     },
     () => look,
   );
-  const { work, onCall, subscribe, deliver, settle } = await owner(clock, { explorers });
+  const { work, onCall, subscribe, deliver, settle } = await owner(clock, reads);
   work.follow([NOTHING]);
   await deliver(subscribe(), "delivery", { mailbox: "kate" });
   await settle(1);
@@ -1222,18 +1218,11 @@ test("an isolated event prompt does not mark its findings as seen by later call 
 test("readers can check the same lists and calendars for messages, groups and other events", async () => {
   using clock = stoppedClock();
   const vault = mkdtempSync(join(tmpdir(), "event-facts-"));
-  const explorers = scriptedExplorers(async (tools, index) => {
-    const read = async (name: string) => ({
-      name,
-      result: await tools
-        .invoke(name, {}, { toolCallId: crypto.randomUUID() })
-        .catch(() => ({ kind: "unavailable" })),
-    });
-    if (index % 2) return JSON.stringify(await read("read_errand_lists"));
-    return JSON.stringify(
-      await Promise.all([read("calendar_list_upcoming"), read("read_phone_calendar")]),
-    );
-  });
+  const explorers = scriptedExplorers([
+    ["read_errand_lists", {}],
+    ["calendar_list_upcoming", {}],
+    ["read_phone_calendar", {}],
+  ]);
   onCleanup(() => rmSync(vault, { recursive: true }));
   const list = (text: string) => writeFileSync(join(vault, "Groceries.md"), text);
   list("- [ ] fennel");
@@ -1266,7 +1255,7 @@ test("readers can check the same lists and calendars for messages, groups and ot
   expect(asked!.text).toContain("oat milk");
   expect(asked!.text).not.toContain("fennel");
   expect(asked!.text).toContain("Pottery");
-  expect(asked!.text).toMatch(/read_phone_calendar\W+result\W+kind\W+unavailable/u);
+  expect(asked!.text).toMatch(/read_phone_calendar\W+args\W+result\W+kind\W+unavailable/u);
 
   await deliver(whatsapp, "two", { ...dm, chat_id: "rowers", chat_kind: "group" });
   await settle(2);

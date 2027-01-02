@@ -1710,7 +1710,7 @@ async function startDaemon(
   const explorerModel = {
     instanceId: BRAIN_PROVIDER,
     model: DEFAULT_BRAIN_MODEL,
-    options: [{ id: "reasoningEffort", value: "low" }],
+    options: [{ id: "reasoningEffort", value: "none" }],
   };
   const runtime = await createOperatorRuntime({
     onStopDelayed,

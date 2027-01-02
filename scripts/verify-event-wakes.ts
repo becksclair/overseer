@@ -253,8 +253,8 @@ let asWorkerBegins: (() => void) | undefined;
 const call = (name: string, args: Json) => [{ name, args: JSON.stringify(args) }];
 codex.script(() => {
   const { tools, userTexts, userBlocks, toolOutputs } = codex.requests.at(-1)!;
-  if (tools.includes("read_open_matters") && !tools.includes("spawn_agent"))
-    return toolOutputs.length ? toolOutputs.join("\n") : call("read_errand_lists", {});
+  if (!tools.length && userTexts.at(-1)?.includes("read_errand_lists"))
+    return JSON.stringify([["read_errand_lists", {}]]);
   const isWorker = tools.includes("report_result");
   if (isWorker) {
     if (toolOutputs.length === 0) {

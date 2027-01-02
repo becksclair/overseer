@@ -1,5 +1,5 @@
 import { PluginApprovals } from "./plugin-approvals.ts";
-import { scriptedExplorers } from "./explorers-fixture.ts";
+import { pairedReads, scriptedExplorers } from "./explorers-fixture.ts";
 import { DeferredToolRegistry } from "./brain-tool-search.ts";
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -939,11 +939,8 @@ describe("external phone runtime integration", () => {
     });
 
     test("the owner gets readers on the unlocked phone line", async () => {
-      const explorers = scriptedExplorers(async (tools) => {
-        await tools.invoke("read_open_matters", {}, { toolCallId: crypto.randomUUID() });
-        return "Meeting at Pelican stairs.";
-      });
-      const fixture = await createRuntimeFixture({ explorers });
+      const reads = pairedReads(async () => "Meeting at Pelican stairs.");
+      const fixture = await createRuntimeFixture(reads);
       const gate = await lockedGate(makeVerifier().verifier, "owner-look");
       const voiceSessionId = "owner-look-voice";
       const { socket, providerSessionId } = await openExternalSession(
@@ -965,14 +962,14 @@ describe("external phone runtime integration", () => {
             fixture.realtime.backgrounds.some((b) => b.brief.includes("Pelican stairs")),
           );
         }
-        expect(explorers.runs).toBe(2);
+        expect(reads.explorers.runs).toBe(1);
       } finally {
         socket.close();
         await fixture.close();
       }
     });
     test("handleOpenAiFunctionCall locks owner actions and fences external_public delegation", async () => {
-      const explorers = scriptedExplorers(async () => "Not for a caller.");
+      const explorers = scriptedExplorers([]);
       const fixture = await createRuntimeFixture({ explorers });
       const lockedVerifier = makeVerifier().verifier;
       const publicVerifier = makeVerifier().verifier;

@@ -4226,13 +4226,7 @@ describe("brain driver", () => {
       statePath: join(directory, "learning.sqlite"),
     };
     let look = false;
-    const explorers = scriptedExplorers(
-      async (tools) => {
-        await tools.invoke("read_open_matters", {}, { toolCallId: crypto.randomUUID() });
-        return "No unfinished errands.";
-      },
-      () => look,
-    );
+    const explorers = scriptedExplorers([["read_open_matters", {}]], () => look);
     const { runtime } = await start(ledger, undefined, true, undefined, undefined, {
       explorers,
       procedureDiscovery: procedureDiscovery(paths.workspace),
@@ -4253,7 +4247,7 @@ describe("brain driver", () => {
       );
       await until(() => outcomes(ledger, "typed").length === 2);
       const last = fixture.requests.at(-1)!;
-      expect(last.userBlocks.join("\n")).toContain("No unfinished errands.");
+      expect(last.userBlocks.join("\n")).toMatch(/goals\W+:\[\],\W+errands\W+:\[\]/u);
       expect(last.toolOutputs.at(-1)).toContain("correction-recorded");
     } finally {
       socket.close();

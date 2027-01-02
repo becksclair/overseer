@@ -112,9 +112,7 @@ test("the same chat in two accounts is two chats", async () => {
 
 test("what the owner writes to her number is a request of theirs, and she answers there from it", async () => {
   using clock = stoppedClock();
-  const explorers = scriptedExplorers(async (tools) =>
-    JSON.stringify(await tools.invoke("read_chart", {}, { toolCallId: crypto.randomUUID() })),
-  );
+  const explorers = scriptedExplorers([["read_chart", {}]]);
   const app = await daemon(clock, whatsappConnector(), {
     explorers,
     ownerConnections: () => [

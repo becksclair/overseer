@@ -98,12 +98,22 @@ export type BackgroundEvent = {
   ms: number;
   wanted?: boolean;
   findings?: number;
+  tool?: string;
+  reads?: number;
 };
 
 export function backgroundOf(events: readonly BackgroundEvent[], since = 0) {
   return events
     .filter(({ type, at }) => type.startsWith("explorers.") && Date.parse(at) >= since)
-    .map(({ type, at, ms, wanted, findings }) => ({ type, at, ms, wanted, findings }));
+    .map(({ type, at, ms, wanted, findings, tool, reads }) => ({
+      type,
+      at,
+      ms,
+      wanted,
+      findings,
+      tool,
+      reads,
+    }));
 }
 
 export type Run = {

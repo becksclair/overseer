@@ -93,17 +93,21 @@ for (const enabled of [false, true])
   test(`unasked help on a rehearsal line, readers ${enabled ? "on" : "off"}`, async () => {
     const { mail, files, scenes } = adviceWorld("en");
     const waiting = Promise.withResolvers<void>();
-    const explorers = scriptedExplorers(async (tools, index) => {
-      if (index === 2) await waiting.promise;
-      return JSON.stringify(
-        await tools.invoke(index === 1 ? "mail" : "phone", {}, { toolCallId: crypto.randomUUID() }),
-      );
-    });
+    const explorers = scriptedExplorers([
+      ["mail", {}],
+      ["phone", {}],
+    ]);
     const { work, realtime, begin } = await chatSession({
       explorers,
       backgroundChecksEnabled: enabled,
       ownerConnections: () => [
-        inventedRecords({ mail: mail.map((m) => m.body), phone: files.map((f) => f.path) }),
+        inventedRecords({
+          mail: mail.map((m) => m.body),
+          phone: async () => {
+            await waiting.promise;
+            return files.map((f) => f.path).join("\n");
+          },
+        }),
       ],
     });
     const { hangUp } = await begin();

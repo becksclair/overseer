@@ -5,7 +5,6 @@ import type {
   OperatorEvent,
   OperatorResult,
 } from "@overseer/operator-contract";
-import type { Sources } from "@overseer/protocol";
 import type { SubagentBrainFactory } from "./brain-subagents.ts";
 
 /** Lightweight deterministic fake Brain operator for subagent coordinator tests. */
@@ -18,7 +17,6 @@ export function makeFakeBrainFactory(
     /** Ends with the turn. The real loop gives it to every call of a tool. */
     signal?: AbortSignal,
   ) => Promise<string> | string,
-  sources?: Sources,
 ): SubagentBrainFactory & {
   discarded: string[];
   created: string[];
@@ -124,7 +122,6 @@ export function makeFakeBrainFactory(
                 threadId,
                 messageID: `msg-${currentTurn}`,
                 text: reply,
-                ...(sources && { sources }),
                 finalized: true,
               });
               emit({ kind: "completed", eventId: `ev-${++eventSeq}`, threadId });

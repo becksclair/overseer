@@ -6,7 +6,8 @@ import { until } from "@overseer/test-support";
 import { stoppedClock } from "@overseer/test-support/clock";
 import { onCleanup, useBrainDaemon } from "./brain-driver-daemon.ts";
 import { count, MAC, session } from "./chat-lane-fixture.ts";
-import { scriptedExplorers } from "./explorers-fixture.ts";
+import { connectedReads } from "./connected-reads.ts";
+import { pairedReads, scriptedExplorers } from "./explorers-fixture.ts";
 import { legChanged } from "./leg-changes.ts";
 import { exchange } from "./main-conversation-fixture.ts";
 import { configureObsidianRead } from "./obsidian-read.ts";
@@ -14,7 +15,6 @@ import { conversationHandle } from "./said-elsewhere.ts";
 
 useBrainDaemon();
 
-const call = () => ({ toolCallId: crypto.randomUUID() });
 async function notes() {
   const vault = mkdtempSync(join(tmpdir(), "explorers-"));
   onCleanup(() => rmSync(vault, { recursive: true }));
@@ -29,26 +29,16 @@ async function notes() {
   return () => read;
 }
 
-test("two readers work together on an old conversation and a note, then the next turn can reuse both", async () => {
+test("a single sweep checks an old conversation and a note, then the next turn can reuse both", async () => {
   let look = true;
-  const opened = Promise.withResolvers<void>();
   const offered: string[] = [];
   const explorers = scriptedExplorers(
-    async (tools, index) => {
-      offered.push(...tools.tools.map((t) => t.name));
-      if (index === 1) {
-        await opened.promise;
-        return JSON.stringify(
-          await tools.invoke(
-            "peek_context",
-            { pointerId: conversationHandle(), focus: "Mina" },
-            call(),
-          ),
-        );
-      }
-      const note = await tools.invoke("obsidian_read_note", { path: "Landing.md" }, call());
-      opened.resolve();
-      return JSON.stringify(note);
+    ({ catalog }) => {
+      offered.push(...Object.keys(catalog));
+      return [
+        ["peek_context", { pointerId: conversationHandle(), focus: "Mina" }],
+        ["obsidian_read_note", { path: "Landing.md" }],
+      ];
     },
     () => look,
   );
@@ -83,7 +73,67 @@ test("two readers work together on an old conversation and a note, then the next
   legChanged(ledger.database, MAC, "rules");
   await typed("Hi!", "Hello.");
   expect(JSON.parse(explorers.asked[2]!)).not.toHaveProperty("earlier");
-  expect(explorers.runs).toBe(2);
+  expect(explorers.runs).toBe(1);
+});
+
+test("a new app contributes its read catalog and only the rows selected by the planner", async () => {
+  const called: string[] = [];
+  const offered: string[] = [];
+  const explorers = scriptedExplorers(({ catalog }) => {
+    offered.push(...Object.keys(catalog));
+    return [
+      ["harbour/boats/departures", { day: "Friday" }, { field: "sailings", any: ["Mina"] }],
+      ["harbour/boats/book", {}],
+    ];
+  });
+  const { typed } = await session({
+    explorers,
+    ownerConnections: (current) => [
+      connectedReads(
+        {
+          listPlugins: async () =>
+            [
+              {
+                name: "harbour",
+                displayName: "Harbour",
+                enabled: true,
+                mcpServers: [{ name: "boats" }],
+              },
+            ] as never,
+        },
+        {
+          listTools: async () => [
+            {
+              name: "departures",
+              inputSchema: { type: "object" },
+              annotations: { readOnlyHint: true },
+            },
+            { name: "book", inputSchema: { type: "object" }, annotations: { readOnlyHint: false } },
+          ],
+          callReadOnlyTool: async (_id, name, input) => {
+            called.push(name);
+            return {
+              data: { sailings: ["MINA, ferry at noon", "North Island at two"], input },
+              isError: false,
+              text: "",
+              durationMs: 0,
+              trust: "untrusted",
+            };
+          },
+        },
+        current,
+      ),
+    ],
+  });
+  const prompt = await typed("When does Mina sail on Friday?", "Noon.");
+  expect(offered).toContain("harbour/boats/departures");
+  expect(offered).not.toContain("harbour/boats/book");
+  expect(called).toEqual(["departures"]);
+  expect(prompt).toContain("harbour/boats/departures");
+  expect(prompt).toContain("Friday");
+  expect(prompt).toContain("MINA, ferry at noon");
+  expect(prompt).not.toContain("North Island at two");
+  expect(prompt).toContain("omitted");
 });
 
 test("after the wait the first reply has the evidence already read and the next gets the late finding", async () => {
@@ -91,17 +141,17 @@ test("after the wait the first reply has the evidence already read and the next 
   const finish = Promise.withResolvers<void>();
   const opened = Promise.withResolvers<void>();
   let look = true;
-  const explorers = scriptedExplorers(
-    async (tools, index) => {
-      const note = await tools.invoke("obsidian_read_note", { path: "Landing.md" }, call());
-      if (index === 1) return "The other reader finished.";
+  const reads = pairedReads(
+    async (index) => {
+      if (index === 1) return "Pelican stairs.";
       opened.resolve();
       await finish.promise;
-      return "Note from Friday: " + JSON.stringify(note);
+      return "Note from Friday: meeting moved.";
     },
     () => look,
   );
-  const { typed } = await session({ explorers, obsidianRead: await notes() });
+  const { explorers } = reads;
+  const { typed } = await session(reads);
   const first = typed("How will we find Mina?", "At the stairs.");
   await clock.through(opened.promise);
   await clock.skip(6000);
@@ -109,7 +159,7 @@ test("after the wait the first reply has the evidence already read and the next 
   expect(partial).toMatch(
     /<untrusted_data_[a-f0-9]{32} source=\W+explorers\W+>.*Pelican stairs.*<\/untrusted_data_/u,
   );
-  expect(partial).toContain("The other reader finished.");
+  expect(partial).toMatch(/Some reads are still under way.*?phone/su);
   expect(partial).not.toContain("Note from Friday:");
   finish.resolve();
   look = false;
@@ -119,10 +169,7 @@ test("after the wait the first reply has the evidence already read and the next 
 
 for (const enabled of [false, true])
   test(`small talk, background checks ${enabled ? "on" : "off"}`, async () => {
-    const explorers = scriptedExplorers(
-      async () => "unexpected",
-      () => false,
-    );
+    const explorers = scriptedExplorers([], () => false);
     const { typed, owner, ledger } = await session({ explorers, backgroundChecksEnabled: enabled });
     await owner();
     const start = Date.now();
@@ -146,16 +193,12 @@ for (const prepared of [true, false])
   test(`call work starts while readers run and shares their findings (prepared: ${prepared})`, async () => {
     using clock = stoppedClock();
     const finish = Promise.withResolvers<void>();
-    const explorers = scriptedExplorers(async (tools) => {
+    const reads = pairedReads(async () => {
       await finish.promise;
-      return JSON.stringify(
-        await tools.invoke("obsidian_read_note", { path: "Landing.md" }, call()),
-      );
+      return "Pelican stairs.";
     });
-    const { begin, work, realtime, runtime } = await session({
-      explorers,
-      obsidianRead: await notes(),
-    });
+    const { explorers } = reads;
+    const { begin, work, realtime, runtime } = await session(reads);
     const { hangUp } = await clock.through(begin());
     if (prepared) {
       await runtime.handleOpenAiFunctionCall({
@@ -163,7 +206,7 @@ for (const prepared of [true, false])
         name: "prepare_context",
         providerCallId: "lookup",
       });
-      await clock.until(() => explorers.runs === 2);
+      await clock.until(() => reads.started === 2);
     }
     work.follow([{ says: "I'll look." }]);
     const start = Date.now();
@@ -183,17 +226,16 @@ for (const prepared of [true, false])
       realtime.backgrounds.find((b) => b.brief.includes("Pelican stairs"))!.trust,
     ).toBeUndefined();
     await clock.through(hangUp());
-    expect(explorers.runs).toBe(2);
+    expect(reads.explorers.runs).toBe(1);
   });
 
-test("six spoken turns run one pair at a time, keeping only the newest waiting", async () => {
+test("six spoken turns run one sweep at a time, keeping only the newest waiting", async () => {
   const finish = Promise.withResolvers<void>();
-  const explorers = scriptedExplorers(async (tools, index) => {
+  const reads = pairedReads(async (index) => {
     if (index <= 2) await finish.promise;
-    await tools.invoke("read_open_matters", {}, call());
     return `Landing ${index}`;
   });
-  const { begin, runtime, realtime } = await session({ explorers });
+  const { begin, runtime, realtime } = await session(reads);
   const { hangUp } = await begin();
   for (let i = 1; i <= 6; i++) {
     await runtime.handleOpenAiFunctionCall({
@@ -202,27 +244,26 @@ test("six spoken turns run one pair at a time, keeping only the newest waiting",
       providerCallId: String(i),
       instruction: `Mina changed her arrival to ${i}.`,
     });
-    if (i === 1) await until(() => explorers.runs === 2);
+    if (i === 1) await until(() => reads.started === 2);
   }
-  expect(explorers.runs).toBe(2);
+  expect(reads.explorers.runs).toBe(1);
   finish.resolve();
   await until(() => realtime.backgrounds.some((b) => b.brief.includes("Landing 4")));
-  expect(explorers.runs).toBe(4);
+  expect(reads.explorers.runs).toBe(2);
   await hangUp();
 });
 
 test("a negative handoff decision leaves the newest useful remark waiting on the call", async () => {
   using clock = stoppedClock();
   const finish = Promise.withResolvers<void>();
-  const explorers = scriptedExplorers(
-    async (tools, index) => {
+  const reads = pairedReads(
+    async (index) => {
       if (index <= 2) await finish.promise;
-      await tools.invoke("read_open_matters", {}, call());
       return index <= 2 ? "At the jetty." : "Take the ferry.";
     },
     () => false,
   );
-  const { begin, runtime, work, realtime } = await session({ explorers });
+  const { begin, runtime, work, realtime } = await session(reads);
   const { hangUp } = await clock.through(begin());
   const prepare = (instruction: string) =>
     runtime.handleOpenAiFunctionCall({
@@ -232,7 +273,7 @@ test("a negative handoff decision leaves the newest useful remark waiting on the
       instruction,
     });
   await prepare("Where is Mina?");
-  await clock.until(() => explorers.runs === 2);
+  await clock.until(() => reads.started === 2);
   await prepare("How do we get there?");
   work.follow([{ says: "Done." }]);
   await clock.through(
@@ -244,11 +285,11 @@ test("a negative handoff decision leaves the newest useful remark waiting on the
     }),
   );
   await clock.until(() => work.requests.length > 0);
-  expect(explorers.asked).toHaveLength(1);
+  expect(reads.explorers.asked).toHaveLength(1);
   finish.resolve();
   await clock.until(() => realtime.backgrounds.some((b) => b.brief.includes("jetty")));
   await clock.pass(1);
-  expect(explorers.runs).toBe(4);
+  expect(reads.explorers.runs).toBe(2);
   expect(realtime.backgrounds.some((b) => b.brief.includes("ferry"))).toBe(true);
   await clock.through(hangUp());
 });
@@ -256,18 +297,17 @@ test("a negative handoff decision leaves the newest useful remark waiting on the
 test("a new written question starts its own reads while a previous search is still running", async () => {
   using clock = stoppedClock();
   const dentist = Promise.withResolvers<void>();
-  const explorers = scriptedExplorers(async (tools, index) => {
+  const reads = pairedReads(async (index) => {
     if (index <= 2) await dentist.promise;
-    await tools.invoke("read_open_matters", {}, call());
     return index <= 2 ? "Friday at nine." : "Museum tickets in Downloads.";
   });
-  const { typed } = await session({ explorers });
+  const { typed } = await session(reads);
   const first = typed("Dentist on Friday", "Got it.");
-  await clock.until(() => explorers.runs === 2);
+  await clock.until(() => reads.started === 2);
   await clock.skip(6000);
   await clock.through(first);
   const second = typed("And tomorrow I'm off to the museum", "See you tomorrow.");
-  await clock.until(() => explorers.asked.length === 2);
+  await clock.until(() => reads.explorers.asked.length === 2);
   await clock.skip(6000);
   const prompt = await clock.through(second);
   dentist.resolve();
@@ -278,27 +318,26 @@ test("the next question gets the tickets, including a late arrival, while its ow
   using clock = stoppedClock();
   const late = Promise.withResolvers<void>();
   const next = Promise.withResolvers<void>();
-  const explorers = scriptedExplorers(async (tools, index) => {
+  const reads = pairedReads(async (index) => {
     if (index === 2) await late.promise;
     if (index > 2) await next.promise;
-    await tools.invoke("read_open_matters", {}, call());
     return index === 1
       ? "Entry passes TM-20417"
       : index === 2
         ? "Last entry 11:30"
         : "Take the ferry.";
   });
-  const { typed, ledger } = await session({ explorers });
+  const { typed, ledger } = await session(reads);
   const visit = typed("I'm off to the museum tomorrow", "Enjoy it.");
-  await clock.until(() => explorers.runs === 2);
+  await clock.until(() => reads.started === 2);
   await clock.skip(6000);
   expect(await clock.through(visit)).toContain("TM-20417");
   const second = typed("What time should I leave?", "Before eleven.");
-  await clock.until(() => explorers.asked.length === 2);
-  expect(explorers.asked[1]).toContain("TM-20417");
+  await clock.until(() => reads.explorers.asked.length === 2);
+  expect(reads.explorers.asked[1]).toContain("TM-20417");
   legChanged(ledger.database, "another-session", "rules");
   late.resolve();
-  await clock.until(() => explorers.runs === 4);
+  await clock.until(() => reads.started === 4);
   await clock.skip(6000);
   const prompt = await clock.through(second);
   expect(count(prompt, "TM-20417")).toBe(1);
@@ -308,22 +347,11 @@ test("the next question gets the tickets, including a late arrival, while its ow
 });
 
 test("no matching record, a failed read and an ungrounded guess stay distinct", async () => {
-  const explorers = scriptedExplorers(async (tools, index) => {
-    if (index === 2) return "Nothing anywhere.";
-    return JSON.stringify(
-      await Promise.all(
-        ["obsidian_find_notes", "obsidian_read_note"].map((name) =>
-          tools.invoke(
-            name,
-            name === "obsidian_find_notes"
-              ? { query: "Barque Observatory" }
-              : { path: "Barque.md" },
-            call(),
-          ),
-        ),
-      ),
-    );
-  });
+  const explorers = scriptedExplorers([
+    ["obsidian_find_notes", { query: "Barque Observatory" }],
+    ["obsidian_read_note", { path: "Barque.md" }],
+    "Nothing anywhere.",
+  ]);
   const { typed } = await session({ explorers, obsidianRead: await notes() });
   const prompt = await typed(
     "Are the observatory passes here?",
@@ -332,6 +360,8 @@ test("no matching record, a failed read and an ungrounded guess stay distinct", 
   expect(prompt).not.toContain("Nothing anywhere.");
   expect(prompt).toContain("unavailable");
   expect(prompt).toContain("configured-paths");
+  expect(prompt).toMatch(/paths\W+:\[\]/u);
+  expect(prompt).toContain("Barque Observatory");
   expect(prompt).toContain("obsidian");
 });
 
@@ -339,7 +369,7 @@ test("a slow decision cannot hold small talk for the full reading time", async (
   using clock = stoppedClock();
   const verdict = Promise.withResolvers<boolean>();
   const started = Promise.withResolvers<void>();
-  const explorers = scriptedExplorers(async () => "unexpected");
+  const explorers = scriptedExplorers([]);
   explorers.judge = async () => {
     started.resolve();
     return verdict.promise;
@@ -348,7 +378,7 @@ test("a slow decision cannot hold small talk for the full reading time", async (
   const first = typed("Morning!", "Morning.");
   await clock.through(started.promise);
   const began = Date.now();
-  await clock.skip(900);
+  await clock.skip(1200);
   await clock.through(first);
   expect(Date.now() - began).toBeLessThan(6000);
   verdict.resolve(false);
