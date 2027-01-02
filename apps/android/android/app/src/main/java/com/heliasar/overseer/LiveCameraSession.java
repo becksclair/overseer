@@ -27,26 +27,48 @@ import android.util.Size;
 import android.view.Display;
 import android.view.Surface;
 import androidx.annotation.NonNull;
+import androidx.camera.core.Camera;
+import androidx.camera.core.CameraInfo;
 import androidx.camera.core.CameraSelector;
+import androidx.camera.core.FocusMeteringAction;
 import androidx.camera.core.ImageAnalysis;
+import androidx.camera.core.ImageCapture;
+import androidx.camera.core.ImageCaptureException;
 import androidx.camera.core.ImageProxy;
+import androidx.camera.core.MeteringPoint;
 import androidx.camera.core.Preview;
+import androidx.camera.core.SurfaceOrientedMeteringPointFactory;
+import androidx.camera.core.ZoomState;
+import androidx.camera.core.resolutionselector.AspectRatioStrategy;
 import androidx.camera.core.resolutionselector.ResolutionSelector;
 import androidx.camera.core.resolutionselector.ResolutionStrategy;
 import androidx.camera.lifecycle.ProcessCameraProvider;
 import androidx.camera.view.PreviewView;
 import androidx.core.content.ContextCompat;
 import androidx.lifecycle.LifecycleOwner;
+import com.google.android.gms.tasks.Tasks;
 import com.google.common.util.concurrent.ListenableFuture;
+import com.google.mlkit.vision.common.InputImage;
+import com.google.mlkit.vision.face.Face;
+import com.google.mlkit.vision.face.FaceDetection;
+import com.google.mlkit.vision.face.FaceDetector;
+import com.google.mlkit.vision.face.FaceDetectorOptions;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.nio.ByteBuffer;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BiConsumer;
 import livekit.org.webrtc.JavaI420Buffer;
 import livekit.org.webrtc.VideoFrame;
 import okhttp3.MediaType;
@@ -58,7 +80,7 @@ import org.json.JSONException;
 import org.json.JSONObject;
 
 /**
- * Owns CameraX (~4 fps), SensorManager IMU orientation/gyroscope, foreground fused GPS,
+ * Owns CameraX (~4 fps, plus full pictures on request), SensorManager IMU orientation/gyroscope, foreground fused GPS,
  * on-device luma+IMU filtering, optional dev trace recording, and single-flight uploads to
  * {@code /v1/sessions/:id/camera}. All raw frames and coordinates stay in RAM (unless the
  * user explicitly opted into the local dev trace recorder).
@@ -72,6 +94,14 @@ final class LiveCameraSession {
         default void onOwnerTrackLost() {}
     }
 
+    /** Who stands in front of the camera while a picture is being prepared. Called on the main thread. */
+    interface PhotoWatch {
+        void onFraming(PhotoFraming framing);
+    }
+
+    /** One full picture as the camera wrote it. */
+    record Still(byte[] jpeg, long atMs, double straighten, Location place) {}
+
     interface VideoFrameSink {
         void onCameraStarted(Object sourceToken);
         void onCameraStopped(Object sourceToken);
@@ -82,6 +112,10 @@ final class LiveCameraSession {
     private static final long MIN_FRAME_INTERVAL_MS = 230L; // ~4 fps target for HTTP frame ring
     static final long MIN_VIDEO_FRAME_INTERVAL_MS = 80L; // ~12.5 fps target for WebRTC H.264
     private static final long MIN_FACE_DETECT_INTERVAL_MS = 60L;
+    private static final long PHOTO_FRAMING_INTERVAL_MS = 150L;
+    /** At 640 pixels, someone a few metres away is too small for the face detector. */
+    private static final Size PHOTO_ANALYSIS = new Size(1280, 960);
+    private static final Size LIVE_ANALYSIS = new Size(640, 480);
     private static final long KEEPALIVE_INTERVAL_MS = 2_000L; // Keep below server FROZEN_AFTER_MS (3s)
     private static final long MAX_CACHED_LOCATION_AGE_MS = 15L * 60_000L;
     private static final int LUMA_TARGET_WIDTH = 160;
@@ -157,6 +191,13 @@ final class LiveCameraSession {
     private boolean cameraPausedForBurst = false;
     private ProcessCameraProvider cameraProvider;
     private ImageAnalysis activeImageAnalysis;
+    private Camera camera;
+    private ImageCapture imageCapture;
+    /** Set while a picture is being prepared. */
+    private volatile PhotoWatch photoWatch;
+    private volatile PhotoLevel level;
+    private volatile int frameRotation;
+    private FaceDetector framingDetector; // Face thread only.
     private DisplayManager displayManager;
     private final DisplayManager.DisplayListener displayListener = new DisplayManager.DisplayListener() {
         @Override public void onDisplayAdded(int displayId) {}
@@ -166,7 +207,8 @@ final class LiveCameraSession {
             int rot = readDisplaySurfaceRotation();
             displayRotation = rot;
             ImageAnalysis analysis = activeImageAnalysis;
-            if (analysis != null) {
+            // Pictures follow gravity, as a phone that is propped up may keep its screen in portrait.
+            if (analysis != null && photoWatch == null) {
                 analysis.setTargetRotation(rot);
             }
         }
@@ -191,6 +233,7 @@ final class LiveCameraSession {
                     System.arraycopy(tmp, 0, rotationMatrix, 0, 9);
                     hasRotation = true;
                 }
+                if (photoWatch != null) turnTo(tmp);
             } else if (event.sensor.getType() == Sensor.TYPE_GYROSCOPE && event.values.length >= 3) {
                 double vel = CameraPoseMath.angularVelocityDegPerSec(
                     event.values[0], event.values[1], event.values[2]
@@ -290,7 +333,123 @@ final class LiveCameraSession {
         this.traceRecorder = rec;
     }
 
+    /**
+     * Gets the camera ready for full pictures next to the live view, or back to the live view alone with null.
+     * The live view pauses for a moment while the camera changes over.
+     */
+    void prepare(String nextFacing, PhotoWatch watch) throws Exception {
+        boolean sameLens = nextFacing == null || nextFacing.equals(facing);
+        boolean same = (watch == null) == (photoWatch == null);
+        photoWatch = watch;
+        if (same && sameLens || closed.get()) return;
+        lastFaceDetectElapsedMs = 0L;
+        if (!sameLens) {
+            // It binds the other lens for what is wanted now.
+            switchFacing(nextFacing);
+            return;
+        }
+        // Another localization would take the camera away.
+        cancelActiveBurst(false);
+        if (cameraPausedForBurst) return;
+        bindUseCases();
+    }
+
+    private void turnTo(float[] matrix) {
+        PhotoLevel next = PhotoLevel.of(matrix, "user".equals(facing), level);
+        level = next;
+        ImageAnalysis analysis = activeImageAnalysis;
+        ImageCapture capture = imageCapture;
+        if (capture == null || capture.getTargetRotation() == next.surfaceRotation()) return;
+        capture.setTargetRotation(next.surfaceRotation());
+        if (analysis != null) analysis.setTargetRotation(next.surfaceRotation());
+    }
+
+    /** The zoom that the lens really has, which can be less than what was asked for. */
+    double zoom(Double wanted) {
+        Camera lens = camera;
+        ZoomState can = lens == null ? null : lens.getCameraInfo().getZoomState().getValue();
+        if (can == null) return 1;
+        if (wanted == null) return can.getZoomRatio();
+        float ratio = Math.max(can.getMinZoomRatio(), Math.min(can.getMaxZoomRatio(), wanted.floatValue()));
+        lens.getCameraControl().setZoomRatio(ratio);
+        return ratio;
+    }
+
+    boolean canShoot() { return imageCapture != null && !closed.get(); }
+
+    /** The lamp of the rear camera, which people see who cannot see the screen. */
+    void lamp(boolean on) {
+        Camera lens = camera;
+        if (lens != null && "environment".equals(facing) && lens.getCameraInfo().hasFlashUnit())
+            lens.getCameraControl().enableTorch(on);
+    }
+
+    /** Sets focus and exposure for these faces. */
+    void focusOn(List<OwnerFaceIdentityDetector.NormalizedBox> faces) {
+        Camera lens = camera;
+        if (lens == null || faces.isEmpty()) return;
+        var points = new SurfaceOrientedMeteringPointFactory(1f, 1f);
+        FocusMeteringAction.Builder action = null;
+        for (var face : faces) {
+            double[] at = PhotoFraming.onSensor(frameRotation,
+                (face.xMin() + face.xMax()) / 2, (face.yMin() + face.yMax()) / 2);
+            MeteringPoint point = points.createPoint((float) at[0], (float) at[1]);
+            // The phone uses as many as its lens can.
+            if (action == null) action = new FocusMeteringAction.Builder(point);
+            else action.addPoint(point);
+        }
+        lens.getCameraControl().startFocusAndMetering(action.setAutoCancelDuration(8, TimeUnit.SECONDS).build());
+    }
+
+    /** Takes them one after the other. `done` gets those that worked, on the given thread, and what went wrong. */
+    void shoot(int count, Executor executor, Runnable onShutter, BiConsumer<List<Still>, String> done) {
+        var stills = new ArrayList<Still>();
+        var failure = new AtomicReference<String>();
+        var left = new AtomicInteger(count);
+        for (int i = 0; i < count; i++) {
+            imageCapture.takePicture(executor, new ImageCapture.OnImageCapturedCallback() {
+                private PhotoLevel held;
+                private long atMs = System.currentTimeMillis();
+
+                @Override public void onCaptureStarted() {
+                    atMs = System.currentTimeMillis();
+                    held = level;
+                    onShutter.run();
+                }
+
+                @Override public void onCaptureSuccess(@NonNull ImageProxy image) {
+                    byte[] jpeg;
+                    try (image) {
+                        jpeg = withoutPadding(image.getPlanes()[0].getBuffer());
+                    }
+                    PhotoLevel now = held == null ? level : held;
+                    stills.add(new Still(jpeg, atMs, now == null ? 0 : now.straighten(), lastLocation));
+                    finish();
+                }
+
+                @Override public void onError(@NonNull ImageCaptureException error) {
+                    failure.compareAndSet(null, error.getMessage());
+                    finish();
+                }
+
+                private void finish() {
+                    if (left.decrementAndGet() == 0) done.accept(stills, failure.get());
+                }
+            });
+        }
+    }
+
+    /** Some phones hand over a buffer that is longer than the picture. */
+    static byte[] withoutPadding(ByteBuffer buffer) {
+        byte[] bytes = new byte[buffer.remaining()];
+        buffer.get(bytes);
+        int end = bytes.length;
+        while (end > 2 && bytes[end - 1] == 0) end--;
+        return end == bytes.length ? bytes : Arrays.copyOf(bytes, end);
+    }
+
     String cameraId() { return cameraId; }
+    String sessionId() { return sessionId; }
     String facing() { return facing; }
     boolean isRecordingTrace() { return traceRecorder != null; }
 
@@ -349,6 +508,8 @@ final class LiveCameraSession {
         pendingUpload.set(null);
         stopSensorsAndLocation();
         activeImageAnalysis = null;
+        imageCapture = null;
+        photoWatch = null;
         if (cameraProvider != null) {
             try {
                 cameraProvider.unbindAll();
@@ -364,7 +525,10 @@ final class LiveCameraSession {
         // Close ML Kit's JNI detector on the same single-threaded faceExecutor after any
         // in-flight detectNv21() completes so native resources are never closed mid-inference.
         try {
-            faceExecutor.execute(faceDetector::close);
+            faceExecutor.execute(() -> {
+                faceDetector.close();
+                if (framingDetector != null) framingDetector.close();
+            });
         } catch (RejectedExecutionException ignored) {
             faceDetector.close();
         }
@@ -407,28 +571,80 @@ final class LiveCameraSession {
 
         int targetRotation = readDisplaySurfaceRotation();
         displayRotation = targetRotation;
+        // The other lens leans the other way.
+        if (photoWatch != null) synchronized (rotationMatrix) {
+            level = hasRotation ? PhotoLevel.of(rotationMatrix, "user".equals(facing), level) : null;
+        }
 
         Preview preview = new Preview.Builder()
             .setTargetRotation(targetRotation)
             .build();
         preview.setSurfaceProvider(previewView.getSurfaceProvider());
 
-        ResolutionSelector resolutionSelector = new ResolutionSelector.Builder()
-            .setResolutionStrategy(new ResolutionStrategy(
-                new Size(640, 480),
-                ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER
-            ))
-            .build();
+        imageCapture = null;
+        if (photoWatch == null) {
+            camera = provider.bindToLifecycle(lifecycleOwner, selector, preview,
+                analysis(LIVE_ANALYSIS, targetRotation, gen));
+        } else {
+            bindForPhotos(provider, selector, preview, level == null ? targetRotation : level.surfaceRotation(), gen);
+        }
+    }
+
+    private ImageAnalysis analysis(Size size, int rotation, long generation) {
         ImageAnalysis analysis = new ImageAnalysis.Builder()
-            .setTargetRotation(targetRotation)
-            .setResolutionSelector(resolutionSelector)
+            .setTargetRotation(rotation)
+            .setResolutionSelector(new ResolutionSelector.Builder()
+                .setResolutionStrategy(new ResolutionStrategy(
+                    size,
+                    ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER
+                ))
+                .build())
             .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
             .build();
         final String boundFacing = facing;
-        analysis.setAnalyzer(analysisExecutor, image -> analyzeImage(image, boundFacing, gen));
+        analysis.setAnalyzer(analysisExecutor, image -> analyzeImage(image, boundFacing, generation));
         activeImageAnalysis = analysis;
+        return analysis;
+    }
 
-        provider.bindToLifecycle(lifecycleOwner, selector, preview, analysis);
+    /**
+     * Live view, analysis and the largest 4:3 picture at once. Every Camera2 phone has this combination, but not
+     * every one with HDR or with larger frames to look for faces in.
+     */
+    private void bindForPhotos(
+        ProcessCameraProvider provider,
+        CameraSelector selector,
+        Preview preview,
+        int rotation,
+        long generation
+    ) {
+        CameraInfo lens = provider.getCameraInfo(selector);
+        boolean hdr = ImageCapture.getImageCaptureCapabilities(lens).getSupportedOutputFormats()
+            .contains(ImageCapture.OUTPUT_FORMAT_JPEG_ULTRA_HDR);
+        IllegalArgumentException refused = null;
+        for (int attempt = hdr ? 0 : 1; attempt < 3; attempt++) {
+            ImageCapture capture = new ImageCapture.Builder()
+                .setTargetRotation(rotation)
+                .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
+                .setJpegQuality(97)
+                .setOutputFormat(attempt == 0
+                    ? ImageCapture.OUTPUT_FORMAT_JPEG_ULTRA_HDR : ImageCapture.OUTPUT_FORMAT_JPEG)
+                .setResolutionSelector(new ResolutionSelector.Builder()
+                    .setAspectRatioStrategy(AspectRatioStrategy.RATIO_4_3_FALLBACK_AUTO_STRATEGY)
+                    .setResolutionStrategy(ResolutionStrategy.HIGHEST_AVAILABLE_STRATEGY)
+                    .build())
+                .build();
+            try {
+                camera = provider.bindToLifecycle(lifecycleOwner, selector, preview,
+                    analysis(attempt == 2 ? LIVE_ANALYSIS : PHOTO_ANALYSIS, rotation, generation), capture);
+                imageCapture = capture;
+                return;
+            } catch (IllegalArgumentException unsupported) {
+                refused = unsupported;
+                provider.unbindAll();
+            }
+        }
+        throw refused;
     }
 
     private static boolean hasCamera(ProcessCameraProvider provider, CameraSelector selector) {
@@ -645,7 +861,7 @@ final class LiveCameraSession {
     }
 
     private void maybeTriggerGeospatialBurst(String boundFacing, long nowMs, long version) {
-        if (version != locationGeneration || lastLocation == null) return;
+        if (version != locationGeneration || lastLocation == null || photoWatch != null) return;
         if (closed.get() || !"environment".equals(boundFacing) || !BuildConfig.OVERSEER_ARCORE_CONFIGURED) {
             return;
         }
@@ -682,7 +898,7 @@ final class LiveCameraSession {
     }
 
     private boolean canStartBurst(long version) {
-        return !closed.get() && "environment".equals(facing) && cameraProvider != null
+        return !closed.get() && photoWatch == null && "environment".equals(facing) && cameraProvider != null
             && version == locationGeneration && CallLocality.enabled(activity);
     }
 
@@ -1029,8 +1245,15 @@ final class LiveCameraSession {
                 i420.getStrideV()
             );
             int rotation = normalizeVideoRotation(image.getImageInfo().getRotationDegrees());
-            frame = new VideoFrame(i420, rotation, SystemClock.elapsedRealtimeNanos());
+            VideoFrame.Buffer shown = i420;
+            if (width > LIVE_ANALYSIS.getWidth()) {
+                // Larger frames are for the face detector. The call keeps its usual size.
+                shown = i420.cropAndScale(0, 0, width, height,
+                    LIVE_ANALYSIS.getWidth(), LIVE_ANALYSIS.getWidth() * height / width);
+                i420.release();
+            }
             i420 = null;
+            frame = new VideoFrame(shown, rotation, SystemClock.elapsedRealtimeNanos());
             sink.pushVideoFrame(frame);
         } catch (RuntimeException ignored) {
             // Never let a transient WebRTC video frame error disrupt the HTTP frame-ring path.
@@ -1200,7 +1423,8 @@ final class LiveCameraSession {
         return !closed.get()
             && !terminalCallbackSent.get()
             && !faceDetectInFlight.get()
-            && (lastFaceDetectElapsedMs == 0L || nowMs - lastFaceDetectElapsedMs >= MIN_FACE_DETECT_INTERVAL_MS);
+            && (lastFaceDetectElapsedMs == 0L || nowMs - lastFaceDetectElapsedMs
+                >= (photoWatch == null ? MIN_FACE_DETECT_INTERVAL_MS : PHOTO_FRAMING_INTERVAL_MS));
     }
 
     /**
@@ -1239,7 +1463,8 @@ final class LiveCameraSession {
             byte[] nv21 = sharedNv21 != null ? sharedNv21 : fillFaceBuffer(image);
             faceExecutor.execute(() -> {
                 try {
-                    detectFaces(nv21, frame, atMs);
+                    if (photoWatch == null) detectFaces(nv21, frame, atMs);
+                    else measureFraming(nv21, frame);
                 } catch (Exception ignored) {
                     // Never disrupt live camera streaming on a transient face-detection error.
                 } finally {
@@ -1281,6 +1506,33 @@ final class LiveCameraSession {
         ownerTrackGate.register(frame);
         if (result.faceCount() == 0) revokeOwnerTrack();
         callbacks.onIdentityHint(identityHintEvent(result, cameraId, frame));
+    }
+
+    private void measureFraming(byte[] nv21, OwnerTrackGate.Frame frame) throws Exception {
+        if (framingDetector == null) framingDetector = FaceDetection.getClient(new FaceDetectorOptions.Builder()
+            .setPerformanceMode(FaceDetectorOptions.PERFORMANCE_MODE_FAST).setMinFaceSize(0.05f).build());
+        List<Face> found;
+        try {
+            found = Tasks.await(framingDetector.process(InputImage.fromByteArray(nv21, frame.width(), frame.height(),
+                frame.rotationDegrees(), InputImage.IMAGE_FORMAT_NV21)), 2, TimeUnit.SECONDS);
+        } catch (TimeoutException slow) {
+            // It may still be reading this buffer, so never refill it.
+            faceBuffer = null;
+            return;
+        }
+        boolean portrait = frame.rotationDegrees() % 180 != 0;
+        double width = portrait ? frame.height() : frame.width(), height = portrait ? frame.width() : frame.height();
+        var faces = PhotoFraming.posing(found.stream().map(Face::getBoundingBox)
+            .map(box -> new OwnerFaceIdentityDetector.NormalizedBox(
+                box.left / width, box.top / height, box.right / width, box.bottom / height)).toList());
+        Double[] light = PhotoFraming.light(nv21, frame.width(), frame.height(), frame.rotationDegrees(), faces);
+        activity.runOnUiThread(() -> {
+            PhotoWatch watch = photoWatch;
+            if (watch == null || !isCurrentSource(frame.generation())) return;
+            frameRotation = frame.rotationDegrees();
+            watch.onFraming(new PhotoFraming("user".equals(facing) ? "front" : "rear", zoom(null), portrait, faces,
+                level, light[0], light[1]));
+        });
     }
 
     private boolean isCurrentSource(long generation) {

@@ -25,6 +25,7 @@ import androidx.core.view.WindowInsetsControllerCompat;
 import androidx.lifecycle.Lifecycle;
 import com.getcapacitor.BridgeActivity;
 import com.getcapacitor.JSObject;
+import java.util.function.Consumer;
 import com.getcapacitor.WebViewListener;
 
 public class MainActivity extends BridgeActivity {
@@ -58,6 +59,20 @@ public class MainActivity extends BridgeActivity {
         new ActivityResultContracts.RequestPermission(), result -> phoneActions.permissionResult());
     private final ActivityResultLauncher<String> activityRecognitionGrant = registerForActivityResult(
         new ActivityResultContracts.RequestPermission(), result -> phoneActions.motionPermissionResult());
+
+    private Consumer<Boolean> cameraAnswer;
+    private final ActivityResultLauncher<String> cameraGrant = registerForActivityResult(
+        new ActivityResultContracts.RequestPermission(), granted -> {
+            Consumer<Boolean> answer = cameraAnswer;
+            cameraAnswer = null;
+            if (answer != null) answer.accept(granted);
+        });
+
+    /** For a camera that the assistant turns on. The button in the app asks through its plugin. */
+    void requestCamera(Consumer<Boolean> answer) {
+        cameraAnswer = answer;
+        cameraGrant.launch(Manifest.permission.CAMERA);
+    }
 
     void requestPhoneLocation() {
         locationGrant.launch(new String[] {Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION});

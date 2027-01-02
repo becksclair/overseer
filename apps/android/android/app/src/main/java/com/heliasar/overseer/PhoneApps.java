@@ -33,7 +33,7 @@ final class PhoneApps {
     private static final String CHANNEL = "phone-actions";
     private static final Set<String> KINDS =
         Set.of("open_link", "walk_to", "find_intents", "run_intent", "cancel_after_call_playback",
-            PhoneCommands.KIND);
+            PhoneCommands.KIND, PhotoRequest.USE, PhotoRequest.TAKE, PhotoRequest.STOP, PhotoRequest.FINISH);
     /** Android tells of a refusal while the start is still under way. This leaves it ample time. */
     private static final long REFUSED_WITHIN_MS = 1_000;
     /** The SDK does not name this class. */
@@ -131,6 +131,13 @@ final class PhoneApps {
                     else runRequest(sessionId, voiceCallId, action, current, finish);
                 }
                 case PhoneCommands.KIND -> PhoneCommands.run(app, action.command(), finish);
+                case PhotoRequest.FINISH -> PhotoFinish.run(app, action, finish);
+                // Nothing counts down while the app is not in front.
+                case PhotoRequest.STOP -> finish.accept(new JSObject().put("status", "nothing_to_stop"));
+                // The camera needs the app in front. The computer asks again once it is there.
+                case PhotoRequest.USE, PhotoRequest.TAKE -> launch(new Destination(action.id(),
+                    new Intent(app, MainActivity.class), CallPersona.language(app).text("Open the camera in Overseer",
+                        "Abrir la cámara en Overseer", "Apri la fotocamera in Overseer")), "opening", finish);
                 default -> open(action, finish);
             }
         } catch (ActivityNotFoundException | SecurityException error) {

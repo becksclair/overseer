@@ -2720,6 +2720,18 @@ public class SecureCredentialPlugin extends Plugin {
         }
     }
 
+    /** What the computer wants to know at once while a picture is being prepared. */
+    static void reportCamera(String sessionId, String what, JSONObject measured) {
+        SecureCredentialPlugin plugin = current;
+        if (plugin == null) return;
+        synchronized (plugin) {
+            ControlResume session = plugin.resume;
+            if (session == null || !session.ready || plugin.controlSocket == null || !session.sessionId.equals(sessionId)) return;
+            plugin.sendOnControl(plugin.controlSocket, new JSObject().put("type", "camera." + what).put("sessionId", sessionId)
+                .put("connectionEpoch", session.epoch).put("measured", measured).toString());
+        }
+    }
+
     private synchronized boolean ownsMedia(String sessionId, int epoch, String voiceCallId) {
         return resume != null && resume.ownsMedia(sessionId, epoch, voiceCallId, CallAudioPlugin.ownsCall(voiceCallId));
     }
@@ -2769,7 +2781,7 @@ public class SecureCredentialPlugin extends Plugin {
                             device -> currentAssistantLocation(socket, generation, target, binding, device),
                             reply)) return;
                     }
-                    activity.phoneActions.run(target.sessionId, target.voiceCallId, action,
+                    activity.phoneActions.run(target.sessionId, target.voiceCallId, epoch, action,
                         () -> currentPhoneAction(socket, generation, target, epoch), reply);
                 }
             });

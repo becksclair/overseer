@@ -14,7 +14,7 @@ import java.time.format.DateTimeFormatter;
 
 /** Writes files into the shared storage of the phone. An app needs no permission for files of its own. */
 final class PhoneFiles {
-    enum Place { GALLERY, DOWNLOADS }
+    enum Place { GALLERY, CAMERA, DOWNLOADS }
 
     private static final String ALBUM = "Overseer";
     private static final DateTimeFormatter NOW = DateTimeFormatter.ofPattern("yyyy-MM-dd HH.mm.ss.SSS");
@@ -31,6 +31,8 @@ final class PhoneFiles {
     /** Where a file of this type goes. Null if the gallery does not take it. */
     static String folder(String mime, Place place) {
         if (place == Place.DOWNLOADS) return Environment.DIRECTORY_DOWNLOADS;
+        // Where the phone keeps its own photos, which is also what most backups copy.
+        if (place == Place.CAMERA) return isPicture(mime) || isVideo(mime) ? Environment.DIRECTORY_DCIM + "/Camera" : null;
         if (isPicture(mime)) return Environment.DIRECTORY_PICTURES + "/" + ALBUM;
         return isVideo(mime) ? Environment.DIRECTORY_MOVIES + "/" + ALBUM : null;
     }
