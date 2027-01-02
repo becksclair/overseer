@@ -1861,7 +1861,7 @@ async function startDaemon(
       cue: (sessionId, text) => openAiRealtime.cueFraming(sessionId, text),
       locale: sessionLocale,
     }),
-    ownerConnections: (current, sessionId) => [
+    ownerConnections: (current, sessionId, isWithOthers) => [
       watchVideo({
         pool: pluginMcpPool,
         ledger: ledger.database.filename,
@@ -1869,6 +1869,7 @@ async function startDaemon(
         upload: async (id) => voice?.videoUpload(sessionId, id),
         read: readVideo,
         current,
+        isWithOthers,
       }),
       connectedReads(brainSubagents, pluginMcpPool, current),
       ownerFiles(

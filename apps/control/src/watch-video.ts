@@ -8,7 +8,7 @@ import { connectedReadFailure, connectedToolKind } from "./connected-reads.ts";
 import { note } from "./diagnostic-note.ts";
 import { isPhoneFile, type PhoneFiles } from "./phone-files.ts";
 import type { PortableMcpPool } from "./portable-mcp-pool.ts";
-import { validatePublicWebUrl } from "./public-web-verify.ts";
+import { isAtHome, validateWebUrl } from "./public-web-verify.ts";
 import { pluginSources } from "./source-labels.ts";
 import { probeVideo, videoCommand, type createVideoReader } from "./video-reader.ts";
 import { expandFilePath } from "./worker-files.ts";
@@ -44,6 +44,8 @@ type Options = {
   upload: (id: string) => Promise<{ path: string; sha256: string } | undefined>;
   read: ReturnType<typeof createVideoReader>;
   current: () => boolean;
+  /** A call with somebody else, which opens only public addresses. */
+  isWithOthers?: boolean;
 };
 
 async function fromFile(file: string, path: string, options: Options, signal: AbortSignal) {
@@ -92,7 +94,7 @@ async function fromApp(
   return result;
 }
 
-const download = [
+const downloadWith = (isHome: boolean) => [
   "yt-dlp",
   "--ignore-config",
   "--no-cache-dir",
@@ -100,15 +102,24 @@ const download = [
   "--no-warnings",
   "-S",
   "res:720",
+  // What is at home signs its own certificate.
+  ...(isHome ? ["--no-check-certificates"] : []),
 ];
 type About = { source: string; seconds?: number; title?: string; description?: string };
 const endOf = (seconds: number, request: Request) => Math.min(seconds, request.to ?? seconds);
 const longer = (seconds: number, request: Request) =>
   !request.watchLonger && endOf(seconds, request) - (request.from ?? 0) > 16 * 60;
 
-async function linkedVideo(directory: string, request: Request, about: About, signal: AbortSignal) {
-  const checked = await validatePublicWebUrl(about.source, { purpose: "video" });
+async function linkedVideo(
+  directory: string,
+  request: Request,
+  about: About,
+  isWithOthers: boolean | undefined,
+  signal: AbortSignal,
+) {
+  const checked = await validateWebUrl(about.source, { purpose: "video", isWithOthers });
   if (!checked.ok) throw new Refused(checked.reason);
+  const download = downloadWith(isAtHome(checked.resolvedIps));
   const info = await videoCommand(directory, signal, [
     ...download,
     "--flat-playlist",
@@ -175,7 +186,13 @@ export function watchVideo(options: Options): OperatorToolBinding {
         let path = join(directory, "original");
         let sha256: string | undefined;
         if (url) {
-          const downloaded = await linkedVideo(directory, request, about, signal);
+          const downloaded = await linkedVideo(
+            directory,
+            request,
+            about,
+            options.isWithOthers,
+            signal,
+          );
           if (!downloaded) return tooLong();
           path = downloaded;
         } else if (file?.startsWith("overseer-file:")) {

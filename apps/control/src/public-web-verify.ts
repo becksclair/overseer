@@ -5,6 +5,7 @@ import {
 } from "@overseer/provider-openai";
 import { readPublicPdf } from "./public-web-pdf.ts";
 import { lookup as nodeDnsLookup } from "node:dns/promises";
+import { unescape } from "node:querystring";
 import { request as nodeHttpRequest } from "node:http";
 import { request as nodeHttpsRequest } from "node:https";
 import { isIP } from "node:net";
@@ -132,8 +133,6 @@ export type PublicWebVerifyOptions = {
   maxResponseBytes?: number;
   /** Maximum extracted plain text bytes returned to the model (defaults to 8 KB). */
   maxExtractedTextBytes?: number;
-  /** Test-only flag to permit `http:` scheme (defaults to `false`; production is `https:` only). */
-  allowHttpForTests?: boolean;
 };
 
 const publicWebSearchInputSchema = z.strictObject({
@@ -633,14 +632,28 @@ async function keptBack(
 
 type UrlCheckOptions = {
   dnsLookup?: PublicWebDnsLookup;
-  allowHttpForTests?: boolean;
   /** A call with somebody else, whose limits are stricter than the owner's own. */
   isWithOthers?: boolean;
   ownerPhoneNumbers?: readonly string[];
   purpose?: "video";
 };
 
-/** The part of `validatePublicWebUrl` that asks nobody, not even for the address of the host. */
+/**
+ * For the owner any page that their own browser would open, also on the home network. On a call with
+ * somebody else only a public one, over https and on its usual port.
+ */
+function addressRefusal(url: URL, isWithOthers: boolean): string | undefined {
+  if (url.protocol !== "https:" && (isWithOthers || url.protocol !== "http:"))
+    return `Disallowed URL scheme "${url.protocol}" (only ${isWithOthers ? "https: is" : "http: and https: are"} permitted).`;
+  if (!isWithOthers) return;
+  if (url.username || url.password)
+    return "URLs containing embedded credentials are not permitted.";
+  if (url.port) return `Disallowed port "${url.port}" (only standard HTTPS port 443 is permitted).`;
+  if (isBlockedHostname(url.hostname))
+    return "Blocked URL host (private, local, or internal destination).";
+}
+
+/** The part of `validateWebUrl` that asks nobody, not even for the address of the host. */
 async function checkUrlOffline(
   rawUrl: string,
   options: UrlCheckOptions,
@@ -654,29 +667,8 @@ async function checkUrlOffline(
     return { ok: false, reason: "Invalid URL." };
   }
 
-  const allowedProtocols = options.allowHttpForTests
-    ? new Set(["https:", "http:"])
-    : new Set(["https:"]);
-  if (!allowedProtocols.has(url.protocol)) {
-    return {
-      ok: false,
-      reason: `Disallowed URL scheme "${url.protocol}" (only https: is permitted).`,
-    };
-  }
-
-  if (url.username || url.password) {
-    return { ok: false, reason: "URLs containing embedded credentials are not permitted." };
-  }
-
-  const allowedPorts = options.allowHttpForTests
-    ? new Set(["", "443", "80"])
-    : new Set(["", "443"]);
-  if (!allowedPorts.has(url.port)) {
-    return {
-      ok: false,
-      reason: `Disallowed port "${url.port}" (only standard HTTPS port 443 is permitted).`,
-    };
-  }
+  const refusal = addressRefusal(url, options.isWithOthers === true);
+  if (refusal) return { ok: false, reason: refusal };
 
   // Media hosts routinely sign the path and query, including long token values.
   const reason = options.purpose !== "video" && (await keptBack(trimmed, "url", options));
@@ -684,25 +676,15 @@ async function checkUrlOffline(
 
   // Strip fragment after exfiltration inspection so fragments never leave the host.
   url.hash = "";
-
-  const hostname = url.hostname.toLowerCase();
-  const strippedHost = hostname.replace(/^\[|\]$/gu, "");
-  if (isBlockedHostname(hostname)) {
-    return { ok: false, reason: "Blocked URL host (private, local, or internal destination)." };
-  }
-
-  if (isIP(strippedHost) !== 0 && isBlockedIpAddress(strippedHost)) {
-    return { ok: false, reason: "Blocked IP address (non-public range)." };
-  }
   return { ok: true, url };
 }
 
 /**
- * Validates a URL for SSRF safety: scheme (`https:` only by default), no credentials,
- * standard port only, non-internal hostname, and DNS resolution where EVERY resolved A/AAAA
- * record must be a public IP address.
+ * Checks an address and looks up its host with the resolver of this computer, which also knows the
+ * names of the home network. On a call with somebody else EVERY resolved A/AAAA record must be a
+ * public IP address.
  */
-export async function validatePublicWebUrl(
+export async function validateWebUrl(
   rawUrl: string,
   options: UrlCheckOptions = {},
 ): Promise<{ ok: true; url: URL; resolvedIps: string[] } | { ok: false; reason: string }> {
@@ -725,7 +707,7 @@ export async function validatePublicWebUrl(
 
   const resolvedIps: string[] = [];
   for (const record of records) {
-    if (isBlockedIpAddress(record.address)) {
+    if (options.isWithOthers && isBlockedIpAddress(record.address)) {
       return {
         ok: false,
         reason: "Blocked destination: hostname resolved to a private or non-public IP address.",
@@ -737,17 +719,20 @@ export async function validatePublicWebUrl(
   return { ok: true, url, resolvedIps };
 }
 
+/** Whether a page is on this computer, the home network or the owner's private one (Tailscale). */
+export const isAtHome = (resolvedIps: readonly string[]) => resolvedIps.every(isBlockedIpAddress);
+
 /**
- * Builds a Node `net.connect` custom DNS lookup callback pinned strictly to pre-validated public IPs,
+ * Builds a Node `net.connect` custom DNS lookup callback pinned strictly to pre-validated IPs,
  * eliminating DNS rebinding TOCTOU between validation and TCP/TLS connect.
  */
-export function createPinnedLookup(resolvedIps: readonly string[]) {
+export function createPinnedLookup(resolvedIps: readonly string[], isWithOthers = true) {
   if (!resolvedIps.length) {
     throw new Error("Pinned lookup requires at least one validated IP");
   }
   const validated = resolvedIps.map((ip) => {
     const family = isIP(ip);
-    if ((family !== 4 && family !== 6) || isBlockedIpAddress(ip)) {
+    if ((family !== 4 && family !== 6) || (isWithOthers && isBlockedIpAddress(ip))) {
       throw new Error("Pinned lookup received a non-public IP address");
     }
     return { address: ip, family: family as 4 | 6 };
@@ -950,6 +935,7 @@ function pinnedNodeFetch(
   headers: Record<string, string>,
   signal: AbortSignal,
   maxBytes: number,
+  isWithOthers: boolean,
   requestBody?: string,
 ): Promise<Response> {
   return new Promise<Response>((resolve, reject) => {
@@ -959,7 +945,7 @@ function pinnedNodeFetch(
     }
     const isHttps = url.protocol === "https:";
     const hostname = url.hostname.replace(/^\[|\]$/gu, "");
-    const lookup = createPinnedLookup(resolvedIps);
+    const lookup = createPinnedLookup(resolvedIps, isWithOthers);
     const requestFn = isHttps ? nodeHttpsRequest : nodeHttpRequest;
     const req = requestFn(
       {
@@ -975,7 +961,8 @@ function pinnedNodeFetch(
         agent: false,
         lookup: lookup as never,
         ...(isHttps && isIP(hostname) === 0 ? { servername: hostname } : {}),
-        ...(isHttps ? { rejectUnauthorized: true } : {}),
+        // Routers, printers and a NAS sign their own certificate.
+        ...(isHttps ? { rejectUnauthorized: isWithOthers || !isAtHome(resolvedIps) } : {}),
       },
       (res) => {
         const responseHeaders = new Headers();
@@ -1081,11 +1068,13 @@ export function extractPlainTextFromHtml(
   baseUrl?: string,
   /** Gets the address of each link that the text names. */
   links: string[] = [],
-): { title?: string; text: string } {
+  isWithOthers = true,
+): { title?: string; text: string; asksForLogin?: true } {
   const lower = html.toLowerCase();
   const out: string[] = [];
   let title: string | undefined;
   let destination: string | undefined;
+  let asksForLogin = false;
   let i = 0;
 
   while (i < html.length) {
@@ -1177,21 +1166,17 @@ export function extractPlainTextFromHtml(
           try {
             const url = new URL(decodeHtmlEntities(href), baseUrl);
             url.hash = "";
-            if (
-              url.protocol === "https:" &&
-              !url.username &&
-              !url.password &&
-              !url.port &&
-              !isBlockedHostname(url.hostname)
-            ) {
-              destination = url.href;
-            }
+            if (!addressRefusal(url, isWithOthers)) destination = url.href;
           } catch {
             destination = undefined;
           }
         }
       }
     }
+
+    if (!isWithOthers && tagInfo.name === "input")
+      asksForLogin ||=
+        parseTagAttributes(html.slice(lt + 1, gt)).type?.toLowerCase() === "password";
 
     if (BLOCK_HTML_TAGS.has(tagInfo.name)) {
       out.push("\n");
@@ -1206,7 +1191,11 @@ export function extractPlainTextFromHtml(
     .replace(/\n{3,}/gu, "\n\n")
     .trim();
 
-  return { ...(title ? { title } : {}), text: decoded };
+  return {
+    ...(title ? { title } : {}),
+    ...(asksForLogin && { asksForLogin }),
+    text: decoded,
+  };
 }
 
 function truncateUtf8(text: string, maxBytes: number): { text: string; truncated: boolean } {
@@ -1646,15 +1635,7 @@ export class WebAddresses {
 
 function publicSourceUrl(raw: string) {
   const url = URL.parse(raw);
-  if (
-    !url ||
-    url.protocol !== "https:" ||
-    url.username ||
-    url.password ||
-    url.port ||
-    isBlockedHostname(url.hostname)
-  )
-    return;
+  if (!url || addressRefusal(url, true)) return;
   if (url.searchParams.get("utm_source") === "openai") url.searchParams.delete("utm_source");
   return url.href;
 }
@@ -1806,6 +1787,10 @@ export function createPublicWebVerifyBinding(
     nextOffset: number;
     contentType: string;
     title?: string;
+    /** It has a field for a password. */
+    asksForLogin?: true;
+    /** Nothing to read without its scripts or frames. */
+    noText?: true;
     truncated: boolean;
     status: number;
   };
@@ -1815,7 +1800,6 @@ export function createPublicWebVerifyBinding(
     options.maxExtractedTextBytes ?? (owner ? 16 * 1024 : PUBLIC_WEB_MAX_EXTRACTED_TEXT_BYTES);
   const urlChecks: UrlCheckOptions = {
     dnsLookup,
-    allowHttpForTests: options.allowHttpForTests === true,
     isWithOthers,
     ownerPhoneNumbers: options.ownerPhoneNumbers,
   };
@@ -1870,6 +1854,8 @@ export function createPublicWebVerifyBinding(
       headers,
       signal,
       maxResponseBytes,
+      // A request with the key of a search provider only ever goes to that provider.
+      isWithOthers || redirectMode === "error",
       body,
     );
     if (
@@ -1903,11 +1889,23 @@ export function createPublicWebVerifyBinding(
   > {
     const hopLimit = fetchOpts.maxHops ?? maxRedirects;
     let currentUrl = initialUrl;
+    /** From the address. Only its own host gets it, and never a plain connection after a secure one. */
+    let login: { from: URL; header: string } | undefined;
     for (let hop = 0; hop <= hopLimit; hop += 1) {
-      const checked = await validatePublicWebUrl(currentUrl, urlChecks);
+      const checked = await validateWebUrl(currentUrl, urlChecks);
       if (!checked.ok) {
         return { ok: false, reason: checked.reason };
       }
+      const { url } = checked;
+      if (url.username || url.password) {
+        const pair = [url.username, url.password].map((part) => unescape(part)).join(":");
+        login = { from: url, header: `Basic ${Buffer.from(pair).toString("base64")}` };
+        // Nothing that names the page from here on repeats it.
+        url.username = url.password = "";
+      }
+      const isForLogin =
+        login?.from.hostname === url.hostname &&
+        (url.protocol === "https:" || login.from.protocol === "http:");
       if (hop > 0 && fetchOpts.allowedRedirectHostSuffix) {
         const host = checked.url.hostname.toLowerCase();
         const suffix = fetchOpts.allowedRedirectHostSuffix;
@@ -1924,12 +1922,19 @@ export function createPublicWebVerifyBinding(
           {
             Accept: "text/html, text/plain, application/json;q=0.8",
             "User-Agent": NEUTRAL_USER_AGENT,
+            ...(isForLogin && { Authorization: login!.header }),
           },
           "manual",
           signal,
         );
-      } catch {
-        return { ok: false, reason: "Public web fetch failed or timed out." };
+      } catch (error) {
+        const code = !isWithOthers && (error as NodeJS.ErrnoException).code;
+        return {
+          ok: false,
+          reason: code
+            ? `The page could not be opened (${code}).`
+            : "Public web fetch failed or timed out.",
+        };
       }
 
       if (
@@ -1957,7 +1962,13 @@ export function createPublicWebVerifyBinding(
 
       if (!response.ok) {
         await response.body?.cancel().catch(() => undefined);
-        return { ok: false, reason: `Public web request returned HTTP ${response.status}.` };
+        const wantsLogin = !isWithOthers && (response.status === 401 || response.status === 403);
+        return {
+          ok: false,
+          reason: wantsLogin
+            ? `The page does not let this reader in (HTTP ${response.status}), usually because it asks for a login. Go on in the browser.`
+            : `Public web request returned HTTP ${response.status}.`,
+        };
       }
 
       const rawContentType = (response.headers.get("content-type") ?? "text/plain")
@@ -2037,9 +2048,8 @@ export function createPublicWebVerifyBinding(
         include: ["web_search_call.action.sources"],
       });
     }
-    const checked = await validatePublicWebUrl(searchUrl.toString(), {
+    const checked = await validateWebUrl(searchUrl.toString(), {
       dnsLookup,
-      allowHttpForTests: false,
       isWithOthers,
       ownerPhoneNumbers: options.ownerPhoneNumbers,
     });
@@ -2163,7 +2173,10 @@ export function createPublicWebVerifyBinding(
       {
         name: PUBLIC_WEB_FETCH_TOOL_NAME,
         description: owner
-          ? "Read a public HTTPS page or text PDF. For a menu request, follow the official menu link through any overview to the actual dish and price list. Use url with nextOffset as offset for more. Reuse a page you already read. Match the branch, item and price, preserving units and conditions. Omit rankings. Never guess ingredients or prices from an image or missing text. If unavailable, explain briefly and ask for a link or photo." +
+          ? (isWithOthers
+              ? "Read a public HTTPS page or text PDF."
+              : "Read a web page or text PDF, on the internet or the owner's home network, such as the page of the router, a printer or another device by its name or IP address (http or https, any port). A page that asks for a login (asksForLogin) or has no text without its scripts (noText) opens in the browser, where the owner's saved login can be used.") +
+            " For a menu request, follow the official menu link through any overview to the actual dish and price list. Use url with nextOffset as offset for more. Reuse a page you already read. Match the branch, item and price, preserving units and conditions. Omit rankings. Never guess ingredients or prices from an image or missing text. If unavailable, explain briefly and ask for a link or photo." +
             (isWithOthers
               ? " Once this request has read something private of the owner's, such as mail, messages, notes, the calendar, files or memories, an address that you put together or add to is not opened. Use one from a search, an opened page, what you read or the owner's words, exactly as it stands there. After only their calendar, notes, reminders or memories you may add to the end of a page that a search led to or that they named, such as the date and time on a booking page. Searching for the address itself does not help. Never send private data."
               : "") +
@@ -2298,11 +2311,19 @@ export function createPublicWebVerifyBinding(
           fetched.contentType === "text/html" || fetched.contentType === "application/xhtml+xml";
         const links: string[] = [];
         const extracted = isHtml
-          ? extractPlainTextFromHtml(decodedBody, owner ? fetched.finalUrl : undefined, links)
+          ? extractPlainTextFromHtml(
+              decodedBody,
+              owner ? fetched.finalUrl : undefined,
+              links,
+              isWithOthers,
+            )
           : { text: decodedBody.trim() };
         addresses.opened(input.url, fetched.finalUrl, links, extracted.text);
         const result = pageResult(fetched.finalUrl, {
           ...extracted,
+          ...(isHtml &&
+            !isWithOthers &&
+            extracted.text === (extracted.title ?? "") && { noText: true }),
           contentType: fetched.contentType,
           status: fetched.status,
           truncated: fetched.truncated,
