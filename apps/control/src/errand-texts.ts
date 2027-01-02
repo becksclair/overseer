@@ -260,20 +260,7 @@ const EN = {
     venue: "the venue",
     checkNumber: (venue: string) => `The number for ${venue} needs verification.`,
     confirmNumber: (venue: string, numbers: string) =>
-      `Please confirm the number for ${venue} before I call. The available details are unverified, out of date or conflicting: ${numbers}.`,
-    foundNumber: (venue: string, goal: string, numbers: string) =>
-      `Before calling ${venue} (${goal}), I found ${numbers} only in email, WhatsApp or a single web page, and nothing confirms it.`,
-    dialNumber: (numbers: string) => `Should I dial ${numbers}?`,
-    dialAndUsual: (numbers: string) =>
-      `Should I dial ${numbers}, and what "the usual" order is there?`,
-    dialAndOrder: (numbers: string, order: string) =>
-      `Should I dial ${numbers} and order "${order}"?`,
-    checkOrder: (venue: string) => `Please confirm the order for ${venue}.`,
-    whatToOrder: (venue: string) =>
-      `What should I order at ${venue}? I could not verify your current usual order.`,
-    foundOrder: (venue: string, goal: string) =>
-      `Before calling ${venue} (${goal}), I found the order only in email or WhatsApp receipts, and nothing confirms it.`,
-    orderThat: (order: string) => `Should I order "${order}" and remember it as your usual?`,
+      `Please confirm the number for ${venue}. The listing doesn’t match: ${numbers}.`,
     missing: (venue: string, goal: string) =>
       `Before calling ${venue} (${goal}), I could not find out everything I need.`,
     numberOf: (venue: string) => `the phone number for ${venue}`,
@@ -715,18 +702,7 @@ const ES: ErrandTexts = {
     venue: "ese local",
     checkNumber: (venue) => `Hay que comprobar el número de ${venue}.`,
     confirmNumber: (venue, numbers) =>
-      `Confírmame el número de ${venue} antes de que llame. Lo que hay está sin comprobar, anticuado o se contradice: ${numbers}.`,
-    foundNumber: (venue, goal, numbers) =>
-      `Antes de llamar a ${venue} (${goal}): solo he encontrado ${numbers} en correos, WhatsApp o una única página web, y nada lo confirma.`,
-    dialNumber: (numbers) => `¿Llamo al ${numbers}?`,
-    dialAndUsual: (numbers) => `¿Llamo al ${numbers}? ¿Y qué es «lo de siempre» allí?`,
-    dialAndOrder: (numbers, order) => `¿Llamo al ${numbers} y pido «${order}»?`,
-    checkOrder: (venue) => `Confírmame el pedido de ${venue}.`,
-    whatToOrder: (venue) =>
-      `¿Qué pido en ${venue}? No he podido comprobar qué es ahora lo de siempre.`,
-    foundOrder: (venue, goal) =>
-      `Antes de llamar a ${venue} (${goal}): el pedido solo aparece en recibos de correo o WhatsApp, y nada lo confirma.`,
-    orderThat: (order) => `¿Pido «${order}» y lo recuerdo como lo de siempre?`,
+      `¿Es ${numbers} el número de ${venue}? Los datos no coinciden.`,
     missing: (venue, goal) =>
       `Antes de llamar a ${venue} (${goal}): no he podido averiguar todo lo que necesito.`,
     numberOf: (venue) => `el teléfono de ${venue}`,
@@ -1163,19 +1139,7 @@ const IT: ErrandTexts = {
     howToGoOn: "Come vuoi che proceda?",
     venue: "il locale",
     checkNumber: (venue) => `C’è da verificare il numero di ${venue}.`,
-    confirmNumber: (venue, numbers) =>
-      `Mi confermi il numero di ${venue} prima che chiami? Ho trovato informazioni incerte, datate o discordanti: ${numbers}.`,
-    foundNumber: (venue, goal, numbers) =>
-      `Prima di chiamare ${venue} (${goal}), ho cercato il numero. Ho trovato ${numbers} solo nelle email, su WhatsApp o su un’unica pagina web, senza altre conferme.`,
-    dialNumber: (numbers) => `Chiamo il ${numbers}?`,
-    dialAndUsual: (numbers) => `Chiamo il ${numbers}? E lì cosa prendi di solito?`,
-    dialAndOrder: (numbers, order) => `Chiamo il ${numbers} e ordino «${order}»?`,
-    checkOrder: (venue) => `Mi confermi cosa vuoi ordinare da ${venue}?`,
-    whatToOrder: (venue) =>
-      `Cosa ti ordino da ${venue}? Non ho potuto verificare il tuo ordine abituale.`,
-    foundOrder: (venue, goal) =>
-      `Prima di chiamare ${venue} (${goal}), ho trovato l’ordine solo nelle ricevute arrivate per email o su WhatsApp, senza altre conferme.`,
-    orderThat: (order) => `Ordino «${order}» e me lo segno come il tuo solito?`,
+    confirmNumber: (venue, numbers) => `È ${numbers} il numero di ${venue}? I dati non coincidono.`,
     missing: (venue, goal) => `Per chiamare ${venue} (${goal}) mi manca ancora qualche dettaglio.`,
     numberOf: (venue) => `il numero di telefono di ${venue}`,
     whichNumber: (venue, numbers) =>

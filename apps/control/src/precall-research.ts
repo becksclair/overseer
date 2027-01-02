@@ -431,7 +431,7 @@ export type PreCallResearchResult = Readonly<{
   unverifiedPhoneCandidates: readonly ProvenancedFact<string>[];
   /** Authoritative usual order (`owner_instruction` ONLY). */
   usualOrder?: ProvenancedFact<string>;
-  /** Unverified order candidates (email/WhatsApp receipts, web snippets) that NEVER auto-trust. */
+  /** Claims kept separate from standing preferences. Receipts can answer a request for the usual. */
   unverifiedOrderCandidates: readonly ProvenancedFact<string>[];
   openingHours?: ProvenancedFact<string>;
   address?: ProvenancedFact<string>;
