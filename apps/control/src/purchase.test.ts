@@ -1466,7 +1466,8 @@ test("she and her helpers know which step needs this card, and that a message ha
   for (const text of [askToBuyTool.description, work.workers[0]!.prompt])
     for (const part of [
       "Right before the click, key or command that buys, pays or places a binding order, stop and ask here",
-      "also in a messaging app, with full access or if nothing is charged today",
+      "also in a messaging app, with full access or if the charge comes later",
+      "neither does something free that never charges anything",
       "Nor does a message that asks somebody for something, such as an order from a shop",
       "it has the approval that messages have",
     ])

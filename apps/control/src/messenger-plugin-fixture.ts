@@ -11,6 +11,7 @@ import { PortableMcpPool } from "./portable-mcp-pool.ts";
 import { resolvePortableMcpTarget } from "./portable-mcp-target.ts";
 
 const MAILBOX = "/mail";
+const LISTS = "/lists";
 /** What is attached to a message that starts with "Pictured". */
 const PICTURE = {
   name: "lamp.png",
@@ -103,6 +104,17 @@ function startMessenger() {
       const server = new McpServer({ name: "messenger", version: "1.0.0" });
       if (new URL(request.url).pathname === MAILBOX) {
         mailTools(server, (mail) => done("send_email", mail));
+        const transport = new WebStandardStreamableHTTPServerTransport({});
+        await server.connect(transport);
+        return transport.handleRequest(request);
+      }
+      if (new URL(request.url).pathname === LISTS) {
+        // Says nothing of what it may do, as many plugins.
+        server.registerTool(
+          "add_row",
+          { description: "Add a row to a list.", inputSchema: { text: z.string() } },
+          async ({ text }) => done("add_row", text),
+        );
         const transport = new WebStandardStreamableHTTPServerTransport({});
         await server.connect(transport);
         return transport.handleRequest(request);
@@ -475,6 +487,15 @@ export async function installMessenger(dir: string, ledger: Ledger) {
     changeKey: () => installMessaging({ Authorization: "Bearer another" }),
     /** The same tools once more, as another plugin that the owner gives full access. */
     installBrowser: () => install("browser", "Uses web pages.", "full_access"),
+    /** The owner's lists, with no way to open a page. */
+    installLists: () =>
+      install(
+        "lists",
+        "Keeps lists.",
+        "full_access",
+        undefined,
+        new URL(LISTS, messenger.url).href,
+      ),
     /** A mail app beside it, whose mails need the owner's OK or their word. */
     installMail: () =>
       install(

@@ -128,6 +128,7 @@ async function request(permissionTier: (typeof TIERS)[number]) {
       if (typeof look !== "string") look.joins();
     },
     installBrowser: messenger.installBrowser,
+    installLists: messenger.installLists,
     turnEnds: (worker: string, isClear: boolean) => authorize.turnEnded!({ worker, isClear }),
     /** A call that was allowed and then never reached the plugin. */
     comesToNothing: (by: string, outcome = Promise.resolve<"not_run">("not_run")) =>
@@ -842,11 +843,27 @@ describe("once the job with the approval has ended its turn after a possible cli
     expect(await step(at, "other")).toEqual(["went", 1]);
     expect(at.reason()).toContain(NAMED);
     expect(await step(at, "other")).toEqual(["went", 0]);
-    // From a look on every other plugin counts too, and each has its own card.
+    // From a look on every other browser counts too, and each has its own card.
     expect(await step(at, "other", "browser")).toEqual(["went", 1]);
     expect(at.reason()).toContain(`the same job goes on with "browser" ${ONE_CARD}`);
     expect(await step(at, "other", "browser")).toEqual(["went", 0]);
     at.ends();
+    expect(await step(at, "other")).toEqual(["stayed", 0]);
+  });
+
+  // "Buy the notebooks and add them to my expenses." The shop's page hangs after the click.
+  test("what has nothing to do with the shop goes on, also during a look and after the request", async () => {
+    const at = await request("full_access");
+    await at.installLists();
+    const adds = (text: string) => step(at, "other", "lists", "add_row", { text });
+    const approvalId = await buys(at, "buyer", false);
+    expect(await adds("Notebooks")).toEqual(["went", 0]);
+    expect(at.lookAfter(approvalId)).toBeFunction();
+    expect(await adds("Pens")).toEqual(["went", 0]);
+    at.declines();
+    expect(await step(at, "other")).toEqual(["stayed", 1]);
+    at.ends();
+    expect(await adds("Ink")).toEqual(["went", 0]);
     expect(await step(at, "other")).toEqual(["stayed", 0]);
   });
 

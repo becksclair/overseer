@@ -682,6 +682,11 @@ const shareOne = (some: readonly string[], others: readonly string[]) =>
   some.some((one) => others.includes(one));
 
 type ToolOfServer = { plugin: string; server: string; tool: CachedMcpTool };
+type LimitedCall = ToolOfServer & {
+  arguments: Record<string, unknown>;
+  by?: string | undefined;
+  browses?: boolean | undefined;
+};
 
 /** A call that was allowed, or that the owner declined, and what has become of it so far. */
 type Acted = {
@@ -2488,11 +2493,8 @@ export class PluginApprovals {
      * used, nor for one that the owner let go on. With `named` it says whether it would still be so
      * after the owner's yes to a card that names those, so a card promises just what a yes gives.
      */
-    const mayPayTwice = (
-      call: ToolOfServer & { arguments: Record<string, unknown>; by?: string | undefined },
-      named: readonly Click[] = [],
-    ): Click[] | undefined => {
-      const { plugin, tool, arguments: args, by } = call;
+    const mayPayTwice = (call: LimitedCall, named: readonly Click[] = []): Click[] | undefined => {
+      const { plugin, tool, arguments: args, by, browses } = call;
       if (
         !hasBought() ||
         isCodingThreadCall(call, tool.name, args) ||
@@ -2504,11 +2506,14 @@ export class PluginApprovals {
         acted.some((what) => what.purchase?.worker === by && !what.purchase?.outcome && holds(what))
       )
         return;
-      const accepted = new Set([...acceptedBy(call), ...named]);
-      const purchases = callsSoFar().flatMap(({ state, purchase }) =>
-        purchase && state === "approved" && !accepted.has(purchase) ? purchase : [],
+      const approved = callsSoFar().flatMap(({ state, purchase }) =>
+        purchase && state === "approved" ? purchase : [],
       );
-      // From a look on, every plugin counts and not only those that the click can be made with.
+      // What cannot open a shop, and was not used for the purchase either, pays for nothing there.
+      if (!browses && !approved.some((click) => mayBeMade(click, plugin))) return;
+      const accepted = new Set([...acceptedBy(call), ...named]);
+      const purchases = approved.filter((click) => !accepted.has(click));
+      // From a look on, any browser counts and not only the plugins that the click can be made with.
       const unclear = purchases.filter(
         (click) =>
           (click.outcome === "unclear" || click.isLookedAfter === "this") &&
@@ -2536,7 +2541,6 @@ export class PluginApprovals {
         tool: shownLine(tool.name, "tool"),
         taskId: scope.taskId,
       });
-    type LimitedCall = ToolOfServer & { arguments: Record<string, unknown>; by?: string };
     /** Why a call needs more than the plugin's own access here. */
     const limitOf = (call: LimitedCall) => {
       // It is compared with the card that they approved, also where full access would not ask.
@@ -2566,6 +2570,7 @@ export class PluginApprovals {
       isOwnTool,
       ownArgs,
       isOneOfSeveral,
+      browses,
       purchase,
       subject,
       refuse,
@@ -2595,7 +2600,7 @@ export class PluginApprovals {
         thread || withMessage || decision !== "allow" || tool.annotations?.readOnlyHint === true;
       const valid = () =>
         !signal.aborted && (current() || (outlivesTurn && options.ownerStays?.() === true));
-      const thisCall = { plugin, server, tool, arguments: toolArgs, by };
+      const thisCall = { plugin, server, tool, arguments: toolArgs, by, browses };
       const exactCall = {
         plugin,
         server,

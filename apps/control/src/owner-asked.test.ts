@@ -3052,7 +3052,7 @@ test("an entry in the owner's own calendar needs no card, but the same one again
   expect(at.chat.calendar).toHaveLength(2);
 });
 
-test("an entry that they asked for gets a card once somebody looks after a purchase", async () => {
+test("an entry that they asked for goes without a card, also once somebody looks after a purchase", async () => {
   const at = await owner("Order two blue notebooks, and put the dentist into my calendar");
   let approvalId = "";
   at.state.first = async (tools) => {
@@ -3070,7 +3070,7 @@ test("an entry that they asked for gets a card once somebody looks after a purch
   await buying;
   at.state.first = undefined;
 
-  // Before any look the statement is enough.
+  // The statement is enough before a look, and after one.
   at.state.script = adds();
   await at.goes(event());
   expect(at.chat.calendar).toEqual([ADDED]);
@@ -3079,10 +3079,8 @@ test("an entry that they asked for gets a card once somebody looks after a purch
   await at.goes(undefined, "spawn_agent", { look_after_purchase: approvalId });
   at.state.script = adds({ title: "Optician" });
   const optician = event({ arguments: { ...EVENT, title: "Optician" } });
-  expect((await at.refusedOnCard(optician)).exact).toContain(
-    "You approved a purchase in the same request",
-  );
-  expect(at.chat.calendar).toEqual([ADDED]);
+  await at.goes(optician);
+  expect(at.chat.calendar).toHaveLength(2);
 });
 
 test("somebody whom they named is invited without a card", async () => {

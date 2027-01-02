@@ -102,7 +102,7 @@ import {
   type PortableMcpServerId,
   type PortableMcpTarget,
 } from "./portable-mcp-target.ts";
-import type { Reopening } from "./purchase-look.ts";
+import { canBrowse, type Reopening } from "./purchase-look.ts";
 import type { PurchaseOrder } from "./purchase-order.ts";
 import { pictureForResult, type ResultPicture } from "./image-fit.ts";
 import { isPlainRecord } from "./node-repl-worker.ts";
@@ -533,6 +533,8 @@ export type PortableMcpCallAuthorization = ((invocation: {
   details?: ActionDetails;
   /** The plugin has other servers, which can offer a tool of the same name. */
   isOneOfSeveral?: boolean;
+  /** The tool belongs to a browser, which can open the page of any shop. */
+  browses?: boolean;
   /** Overseer's own tool. Its card leaves out credentials alone, and no other long data. */
   isOwnTool?: boolean;
   /**
@@ -583,7 +585,7 @@ export type PortableMcpCallAuthorization = ((invocation: {
    * and nobody knows whether it went through, or the owner has said something since, so only they
    * know whether they want it again. `harmless`: only a tool that says it is harmless goes without a
    * card, whatever their settings. That holds where a call could pay once more for a purchase that the
-   * owner approved, until they let that helper go on with that plugin. It also holds in a follow-up
+   * owner approved, until they let that helper go on with that plugin. `browses`: it can open any shop. It also holds in a follow-up
    * while they have said nothing since the last reply, for what their request does not ask for.
    * `low_risk`: they want to see it first, so full access does not cover what would need approval
    * without it. `by` is the helper that makes the call, if one does.
@@ -595,6 +597,7 @@ export type PortableMcpCallAuthorization = ((invocation: {
         tool: CachedMcpTool;
         arguments: Record<string, unknown>;
         by?: string;
+        browses?: boolean;
       }) => "ask" | "harmless" | "low_risk" | undefined)
     | undefined;
   /**
@@ -1805,9 +1808,10 @@ export class PortableMcpPool {
         return "require_approval";
       return evaluatePluginToolPermission(tier, tool.annotations);
     };
+    const browses = canBrowse(conn.tools);
     const limit = thread
       ? undefined
-      : options.authorize?.followUpLimit?.({ ...id, tool, arguments: args.shown });
+      : options.authorize?.followUpLimit?.({ ...id, tool, arguments: args.shown, browses });
     const decision =
       (!thread && requestChanged) ||
       limit === "ask" ||
@@ -1859,6 +1863,7 @@ export class PortableMcpPool {
             tool,
             account: signInOf(conn),
             arguments: structuredClone(args.shown),
+            browses,
             ...(args.used.length && {
               attached: args.used.map(({ ref, from, photo, base64 }) => ({
                 file: { ref: photo?.of ?? ref, from },
