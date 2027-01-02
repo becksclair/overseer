@@ -3,6 +3,8 @@ import { CollectiveMemory } from "./hindsight-collective.ts";
 import type { HindsightMemory } from "./hindsight-memory.ts";
 
 export type Claim = {
+  speaker?: string;
+  listener?: string;
   text: string;
   context?: string;
   domain?: string;

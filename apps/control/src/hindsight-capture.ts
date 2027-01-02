@@ -60,6 +60,8 @@ type Binding = {
 };
 type RetainResult = { kind: "retain"; documentId: string; status: RetainOutcome };
 export type HindsightBackgroundItem = {
+  speaker?: string;
+  listener?: string;
   text: string;
   domain?: string;
   sourceRole?: "user" | "assistant";
@@ -104,6 +106,7 @@ export class HindsightIntegration {
   }
 
   olderCalls?: OlderCalls;
+  personaName?: (sessionId: string) => string;
 
   enableOlderCalls(ledger: Ledger, busy: () => boolean) {
     if (!(this.memory instanceof CollectiveMemory) || !ledger.conversation.id) return;
@@ -404,6 +407,8 @@ export class HindsightIntegration {
         text,
         ...(domain !== undefined && { domain }),
         ...(sourceRole && { sourceRole }),
+        ...(entry.speaker &&
+          entry.listener && { speaker: entry.speaker, listener: entry.listener }),
         ...(sourceAuthor && { sourceAuthor }),
         ...(entry.othersWrotePart && { othersWrotePart: true }),
         ...(eventTime !== undefined && { eventTime }),
@@ -460,6 +465,8 @@ export class HindsightIntegration {
         { content },
         {
           captureRole: capture?.role,
+          persona:
+            request.origin === "capture" ? this.personaName?.(request.scope.sessionId) : undefined,
           sources: capture?.sources,
           session: createHash("sha256").update(JSON.stringify(request.scope)).digest("hex"),
           occurredAt: capture?.occurredAt,

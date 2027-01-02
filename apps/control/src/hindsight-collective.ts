@@ -152,6 +152,20 @@ const recallBytes = 2 * 1024 * 1024;
 // JSON can expand a byte to a six-byte escape before evidence is added.
 const reducedRecallLimit = Math.floor(recallBytes / (6 * captureBytes));
 
+// Collective requires account IDs in its byline. Keep both voices next to
+// the words as well, so consolidation can resolve the apparent conflict.
+const dialogueLine = (speaker: string, listener: string) =>
+  `The byline identifies storage accounts. In the actual conversation, ${speaker} told ${listener}: `;
+
+export function readStatement(content: string, record: Record<string, unknown>): Claim {
+  const claim = readClaimLine(content);
+  const { speaker, listener } = record;
+  if (typeof speaker !== "string" || typeof listener !== "string") return claim;
+  const prefix = dialogueLine(speaker, listener);
+  if (!claim.text.startsWith(prefix)) return claim;
+  return { ...claim, speaker, listener, text: claim.text.slice(prefix.length) };
+}
+
 type Found = z.infer<typeof recalled>["items"][number];
 type Shown = {
   claim: Claim;
@@ -186,7 +200,7 @@ function displayClaim(found: Found, peer: string): Shown | undefined {
   const text = item.text.slice(header[0].length);
   // Others write to these banks too. Only what this daemon saved has a line that names its sources.
   const isOwn = record.system === "overseer" && (record.author === "bex" || record.author === peer);
-  const own = { ...item, ...(isOwn ? readClaimLine(text) : { text }) };
+  const own = { ...item, ...(isOwn ? readStatement(text, record) : { text }) };
   const sourceRole =
     record.author === "bex" ? "user" : record.author === peer ? "assistant" : undefined;
   // Preserve the source's date and authorship as untrusted data so two
@@ -583,6 +597,7 @@ export class CollectiveMemory {
     { content }: { content: string },
     options: {
       captureRole?: "user" | "assistant";
+      persona?: string;
       sources?: readonly SourceLabel[];
       session: string;
       occurredAt?: string;
@@ -603,7 +618,13 @@ export class CollectiveMemory {
     const user = options.captureRole === "user";
     const turnBytes = Buffer.byteLength(content);
     // Each part can be recalled without the others, so each says what it draws on.
-    const line = claimLine(content, options.sources ?? []);
+    const dialogue = options.persona && {
+      speaker: user ? "Bex" : options.persona,
+      listener: user ? options.persona : "Bex",
+    };
+    const line =
+      claimLine(content, options.sources ?? []) +
+      (dialogue ? dialogueLine(dialogue.speaker, dialogue.listener) : "");
     const describe = (originalId: string, text: string, place?: Record<string, string>) =>
       JSON.stringify({
         system: "overseer",
@@ -612,6 +633,7 @@ export class CollectiveMemory {
         text,
         scope: "agent_private",
         owner: peer,
+        ...dialogue,
         author: user ? "bex" : peer,
         observer: peer,
         observed: null,

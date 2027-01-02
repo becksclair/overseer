@@ -26,7 +26,7 @@ import { chromium, type Page } from "playwright-core";
 import { createAndroidCommand } from "../apps/android/src/control.ts";
 import { createDesktopCommand } from "../apps/desktop/src/desktop-state.ts";
 import { CallRecords } from "../apps/control/src/call-records.ts";
-import { readClaimLine } from "../apps/control/src/claim-line.ts";
+import { readStatement } from "../apps/control/src/hindsight-collective.ts";
 import { HindsightSpeech } from "../apps/control/src/hindsight-live.ts";
 import { HindsightReceipts } from "../apps/control/src/hindsight-receipts.ts";
 import { resolveSharpModulePath } from "../apps/control/src/image-fit.ts";
@@ -411,7 +411,7 @@ export async function collective(
       ];
       const order = rankMemories(
         [
-          ...kept.map(({ content }) => readClaimLine(content).text),
+          ...kept.map(({ content, record }) => readStatement(content, JSON.parse(record)).text),
           ...memories.map(({ text }) => text),
         ],
         query,
@@ -432,8 +432,9 @@ export async function collective(
     stop: () => server.stop(true),
     saved: (): Saved[] =>
       kept.map(({ content, record }) => {
-        const { author } = JSON.parse(record) as { author: string };
-        const { text, sources = [] } = readClaimLine(content);
+        const metadata = JSON.parse(record);
+        const { author } = metadata;
+        const { text, sources = [] } = readStatement(content, metadata);
         const from = sources.map(({ kind, name }) => name ?? kind);
         const by = author === "bex" ? "owner" : "assistant";
         return { by, text, from: from.length ? from : undefined };

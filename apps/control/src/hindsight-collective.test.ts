@@ -7,7 +7,7 @@ import { type SourceLabel } from "@overseer/protocol";
 import { stoppedClock } from "@overseer/test-support/clock";
 import { until } from "@overseer/test-support";
 import { brainThreadId } from "./brain-transcript-store.ts";
-import { collectiveSettings, type CollectiveFetch } from "./hindsight-collective.ts";
+import { collectiveSettings, readStatement, type CollectiveFetch } from "./hindsight-collective.ts";
 import { SAVED_BY_ITSELF } from "./hindsight-capture.ts";
 import { configureHindsight, startHindsightCapture } from "./hindsight-daemon.ts";
 import { HindsightMemory } from "./hindsight-memory.ts";
@@ -1806,4 +1806,46 @@ describe("a reply with outside sources", () => {
       [mira, { kind: "whatsapp", isCarried: true }],
     ]);
   });
+});
+
+test("every independently recalled part keeps the session voices and the outside source", async () => {
+  using source = setup();
+  const { open, capture, batches } = batchCapture(source);
+  const text = "They fixed the date. ".repeat(480);
+  const memory = open();
+  source.commit(text, "assistant", [{ kind: "web" }]);
+  memory.personaName = (id) => source.ledger.personaSnapshot(id).displayName;
+  try {
+    await capture(memory);
+    const parts = batches[0]!.items;
+    expect(parts.length).toBeGreaterThan(1);
+    const words = parts.map(({ content, metadata }) => {
+      const record = JSON.parse(metadata.record);
+      expect(record).toMatchObject({
+        speaker: "Kate",
+        listener: "Bex",
+        owner: "kate-dev",
+        author: "kate-dev",
+        recipient: "bex",
+      });
+      const part = readStatement(content, record);
+      expect(part).toMatchObject({ speaker: "Kate", listener: "Bex", sources: [{ kind: "web" }] });
+      return part.text;
+    });
+    expect(words.join("")).toBe(text);
+  } finally {
+    await memory.close();
+  }
+});
+
+test("identical words from two different personas stay distinct on a call", () => {
+  const items = ["Kate", "Marta"].map((speaker) => ({
+    speaker,
+    listener: "Bex",
+    text: "The studio is open.",
+  }));
+  expect(formatHindsightMemories(items).map((i) => i.text)).toEqual([
+    "(memory; Kate → Bex) The studio is open.",
+    "(memory; Marta → Bex) The studio is open.",
+  ]);
 });
