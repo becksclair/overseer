@@ -1743,6 +1743,32 @@ test("whoever reads a finished call chooses the calendar for what it still has t
   expect(rung.addedTo).toEqual([calendar]);
 });
 
+test.each([
+  ["another one", "Ana (ana@example.com)", false, 2],
+  ["the same one again", "Club", false, 1],
+  ["another one, but an earlier try may have saved it", "Ana (ana@example.com)", true, 2],
+])("after a calendar was refused, the reader names %s", async (_, calendar, isUnsure, sends) => {
+  const calendars = ["Ana (ana@example.com)", "Work (ana@work.example)"];
+  const asked: object[] = [];
+  const phone = (args: unknown) => {
+    asked.push(args as object);
+    if (isUnsure && asked.length === 1)
+      return { kind: "unavailable", reason: "Nobody knows.", unconfirmed: true };
+    return (args as { calendar: string }).calendar === "Club"
+      ? { kind: "unavailable", reason: "Not done.", calendars }
+      : { kind: "untrusted", data: { eventId: "entry", calendarName: "Ana", ...slot } };
+  };
+  const call = await bookingCall({
+    phone,
+    reading: { appointment: "settled", event: { ...slot, calendar } },
+    owns: { found: "missing", calendars },
+  });
+  for (let n = 0; n < (isUnsure ? 2 : 1); n++) await call.save({ calendar: "Club" });
+  const told = await call.hangUp();
+  expect(told.includes('Event saved in "Ana" for')).toBe(!isUnsure && sends === 2);
+  expect(asked).toHaveLength(sends);
+});
+
 test("a save whose answer was lost is never reported as failed", async () => {
   const unknown = "its result is unknown. Check the calendar.";
   // The event got through, and the reader estimates a longer dinner than she did.

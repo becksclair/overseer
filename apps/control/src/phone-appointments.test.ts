@@ -516,6 +516,73 @@ function pairSecond(f: ReturnType<typeof fixture>) {
   return deviceId;
 }
 
+const readingOf = (...calendars: PhoneCalendar[]) => JSON.stringify({ calendars });
+test("an event goes to a phone that has the calendar it belongs in", async () => {
+  await using f = fixture();
+  const other = pairSecond(f);
+  const [personal, work] = [onPhone("Personal", "ana@example.com"), PRIVATE_AND_WORK[0]!];
+  // The one with only the work account was heard from last.
+  const appointments = new PhoneAppointments(f.ledger.database, () => [
+    { id: other, token: null, displayName: "Second", reading: readingOf(work) },
+    { id: f.device, token: null, displayName: "First", reading: readingOf(work, personal) },
+  ]);
+  const names = ["Personal (ana@example.com)", "Work (ana@work.example)"];
+  expect(appointments.calendars()).toEqual(names);
+  const { description } = calendarOf(appointments.saveTool()).properties.calendar;
+  for (const name of names) expect(description).toContain(`"${name}"`);
+  expect(await appointments.save(optician)).toMatchObject({ calendars: names });
+  // However she writes it, as the phone takes all of these.
+  for (const calendar of [names[0]!, "personal", "ana@example.com"])
+    await appointments.save({ ...optician, calendar });
+  expect(appointments.open(f.device)).toHaveLength(3);
+  expect(appointments.open(other)).toEqual([]);
+  await appointments.save({ ...optician, calendar: names[1]! });
+  expect(appointments.open(other)).toHaveLength(1);
+
+  // A phone cannot move an event to a calendar that only another one has.
+  const event = eventOn(other, inCalendar.event);
+  expect(await appointments.save({ event, calendar: names[0]! })).toMatchObject({
+    kind: "denied",
+    reason: expect.stringContaining("another phone"),
+  });
+  expect(appointments.open(other)).toHaveLength(1);
+});
+
+test("what one phone refused can go to another, and what it saved stays with it", async () => {
+  await using f = fixture();
+  const other = pairSecond(f);
+  const phones = [
+    { id: other, name: "Work" },
+    { id: f.device, name: "Ana" },
+  ].map(({ id, name }) => ({
+    id,
+    token: null,
+    displayName: name,
+    reading: readingOf(onPhone(name, "ana@example.com")),
+  }));
+  const appointments = new PhoneAppointments(f.ledger.database, () => phones);
+  const binding = appointments.bindCall(() => true)!;
+  const save = (calendar: string, calendarEventId: string) =>
+    binding.invoke(
+      paCalendarCreateEventToolName,
+      { ...optician, calendar },
+      { toolCallId: "call", calendarEventId },
+    );
+  const [refused, done] = ["a".repeat(32), "b".repeat(32)] as const;
+  for (const id of [refused, done]) await save("Work", id);
+  for (const { id, revision } of appointments.open(other))
+    appointments.answer(other, {
+      id,
+      revision,
+      outcome: id === done ? saved : { kind: "notThat", calendars: [] },
+    });
+  // Opening it again changes nothing of that.
+  expect(appointments.open(other)).toEqual([]);
+  for (const id of [refused, done]) await save("Ana", id);
+  expect(appointments.open(f.device).map(({ id }) => id)).toEqual([refused]);
+  expect(appointments.open(other).map(({ id }) => id)).toEqual([done]);
+});
+
 test("an event is changed on the phone that it was read from, and on no other", async () => {
   await using f = fixture();
   const other = pairSecond(f);

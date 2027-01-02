@@ -22,7 +22,7 @@ const phoneCalendar = z.strictObject({
   account: z.string(),
   isOn: z.boolean(),
   isSynced: z.boolean(),
-  /** An older app does not say. */
+  /** An older app does not say, and an older daemon takes no reading with it. */
   canWrite: z.boolean().optional(),
 });
 export type PhoneCalendar = z.infer<typeof phoneCalendar>;
@@ -151,15 +151,14 @@ function eventsOf({ events, timeZone }: Calendar, { from, to }: Days, phone?: st
 }
 
 /**
- * The calendars that an event can be saved in, each by a name that the phone finds it by. They are
- * those of the last reading, so that nobody has to wait for the phone to choose one.
+ * The calendars of a phone that an event can be saved in. They are those of its last reading, so that
+ * nobody has to wait for the phone to choose one. `full` is the only name that is always clear.
  */
-export function writableCalendars(reading: string | null | undefined): string[] {
+export function writableCalendars({ reading }: { reading?: string | null }) {
   const { calendars = [] } = JSON.parse(reading ?? "{}") as Partial<Calendar>;
   return calendars
     .filter(({ isOn, isSynced, canWrite = true }) => isOn && isSynced && canWrite)
-    .map(({ name, account }) => `${name} (${account})`)
-    .toSorted();
+    .map(({ name, account }) => ({ name, account, full: `${name} (${account})` }));
 }
 
 /** Which calendars the phone has, for the owner only, and what that says of one that is not seen. */

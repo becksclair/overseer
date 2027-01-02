@@ -25,7 +25,6 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
-import java.util.function.Predicate;
 import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
@@ -49,7 +48,7 @@ final class PhoneAppointments {
     private static final String[] REMINDER = {Reminders.MINUTES, Reminders.METHOD};
 
     /** A calendar that is shown on this phone. */
-    record Target(long id, String name, String account, boolean local, boolean main, boolean writable) {
+    record Target(long id, String name, String account, boolean writable) {
         private boolean called(String wanted) {
             return wanted.equalsIgnoreCase(name) || wanted.equalsIgnoreCase(account) || wanted.equalsIgnoreCase(full());
         }
@@ -106,14 +105,12 @@ final class PhoneAppointments {
     static String ref(long id, long begin) { return id + "@" + begin; }
 
     /**
-     * The one with this name, or null if that is not clear. Without a name, the main one of an account before one
-     * that stays on this phone. Of several main ones none is chosen here, as only their owner's assistant can tell.
+     * The one with this name, or null if that is not clear. Without a name, the only one that can be written.
+     * Of several none is chosen here, as only the owner's assistant can tell where the event belongs.
      */
     static Target choose(List<Target> calendars, String wanted) {
-        List<Target> usable = calendars.stream().filter(Target::writable).toList();
-        if (wanted != null) usable = usable.stream().filter(calendar -> calendar.called(wanted)).toList();
-        else for (Predicate<Target> better : List.<Predicate<Target>>of(calendar -> !calendar.local(), Target::main))
-            if (usable.stream().anyMatch(better)) usable = usable.stream().filter(better).toList();
+        List<Target> usable = calendars.stream()
+            .filter(calendar -> calendar.writable() && (wanted == null || calendar.called(wanted))).toList();
         return usable.size() == 1 ? usable.get(0) : null;
     }
 
@@ -442,13 +439,13 @@ final class PhoneAppointments {
         return reminders;
     }
 
-    /** The calendar that was named. Otherwise the one that the event is in, or the owner's main one. */
+    /** The calendar that was named. Otherwise the one that the event is in, or the only one. */
     private static Target target(Context app, JSONObject wanted, Event event) throws JSONException, Refused {
         List<Target> calendars = calendars(app);
         String name = wanted.has("calendar") ? wanted.getString("calendar") : null;
         Target here = event == null ? null
             : calendars.stream().filter(one -> one.id() == event.calendar()).findFirst()
-                .orElse(new Target(event.calendar(), "", "", false, false, true));
+                .orElse(new Target(event.calendar(), "", "", true));
         if (here != null && (name == null || here.called(name))) return here;
         Target target = choose(calendars, name);
         if (target == null) throw new Refused(kind(name == null ? "notMain" : "notThat")
@@ -586,7 +583,7 @@ final class PhoneAppointments {
     /** Those that the owner sees, as only their events are read. Without syncing, an account would lose the event. */
     private static List<Target> calendars(Context app) {
         String[] columns = {Calendars._ID, Calendars.CALENDAR_DISPLAY_NAME, Calendars.ACCOUNT_NAME,
-            Calendars.IS_PRIMARY, Calendars.CALENDAR_ACCESS_LEVEL, Calendars.ACCOUNT_TYPE};
+            Calendars.CALENDAR_ACCESS_LEVEL};
         List<Target> calendars = new ArrayList<>();
         try (Cursor rows = query(app, Calendars.CONTENT_URI, columns, Calendars.VISIBLE + " = 1 AND "
                 + Calendars.DELETED + " = 0 AND (" + Calendars.SYNC_EVENTS + " = 1 OR "
@@ -594,8 +591,7 @@ final class PhoneAppointments {
             while (rows.moveToNext()) {
                 String account = rows.getString(2) == null ? "" : rows.getString(2);
                 calendars.add(new Target(rows.getLong(0), rows.isNull(1) ? account : rows.getString(1), account,
-                    CalendarContract.ACCOUNT_TYPE_LOCAL.equals(rows.getString(5)), rows.getInt(3) != 0,
-                    rows.getInt(4) >= Calendars.CAL_ACCESS_CONTRIBUTOR));
+                    rows.getInt(3) >= Calendars.CAL_ACCESS_CONTRIBUTOR));
             }
         }
         return calendars;

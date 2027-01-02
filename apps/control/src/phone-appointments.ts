@@ -31,7 +31,7 @@ const quoted = (names: string[]) => names.map((name) => `"${name}"`).join(", ");
 const whichCalendar = (names: string[]) =>
   names.length > 1
     ? `The calendar where it belongs, by what it is and what you know of the owner and of these: ${quoted(names)}.`
-    : "Name of the calendar. Without it, it goes to their main one.";
+    : "Name of the calendar. Without one, the answer says if there are several to choose from.";
 const appointment = createEventInputSchema.extend({ calendar: calendarName.optional() });
 const time = z.union([z.iso.datetime({ offset: true }), z.iso.date()]).optional();
 export const saveAppointment = {
@@ -152,7 +152,7 @@ function refusal(
 ) {
   switch (outcome.kind) {
     case "notMain":
-      return `No calendar was named, and this phone has no single main one that can be written. ${usable(outcome.calendars)}`;
+      return `No calendar was named, and this phone does not have exactly one that can be written. ${usable(outcome.calendars)}`;
     case "notThat":
       return `No single calendar with that name can be written on this phone. ${usable(outcome.calendars)}`;
     case "readOnly":
@@ -265,9 +265,10 @@ export class PhoneAppointments {
     return this.phones().length > 0;
   }
 
-  /** Those that a new event can go to, if they are known. */
+  /** Those of all phones that a new event can go to, as far as they are known. */
   calendars() {
-    return writableCalendars(this.phones()[0]?.reading);
+    const all = this.phones().flatMap((phone) => writableCalendars(phone).map(({ full }) => full));
+    return [...new Set(all)].toSorted();
   }
 
   /** The tool, with the calendars that there are to choose from. */
@@ -286,6 +287,14 @@ export class PhoneAppointments {
     return { kind: "unavailable", reason, calendars: names } as const;
   }
 
+  /** Why this event cannot move to that calendar, if only another phone has it. */
+  #notOnItsPhone(known: string, calendar: string) {
+    const phones = this.phones();
+    const its = phones.find((one) => eventOn(one.id, known.replace(PHONE, "")) === known);
+    if (!its || !writableCalendars(its).length || has(its, calendar)) return;
+    if (phones.some((one) => has(one, calendar))) return ON_ANOTHER_PHONE;
+  }
+
   /** The phone that one of these was saved on, or else the one that a new event goes to. */
   phoneOf(events: readonly string[]) {
     const devices = new Set(events.map((id) => this.#row(id)?.device));
@@ -302,7 +311,9 @@ export class PhoneAppointments {
       )
       .run(device);
     this.database
-      .query("UPDATE phone_appointments SET state = 'sent' WHERE device_id = ?")
+      .query(
+        "UPDATE phone_appointments SET state = 'sent' WHERE device_id = ? AND change IS NOT NULL",
+      )
       .run(device);
     return this.#open(device).map(({ id, revision, change }) => {
       const { event: known, ...rest } = JSON.parse(change) as Change;
@@ -359,7 +370,10 @@ export class PhoneAppointments {
     const row = this.#row(id);
     if (row?.device !== device || row.revision !== revision || row.change === null) return;
     this.#tell(id, revision, outcome);
-    this.database.query("UPDATE phone_appointments SET change = NULL WHERE id = ?").run(id);
+    // Only what was saved is on that phone. Anything else can be asked of another one.
+    this.database
+      .query("UPDATE phone_appointments SET change = NULL, state = ? WHERE id = ?")
+      .run(outcome.kind === "saved" ? "sent" : "waiting", id);
   }
 
   #tell(id: string, revision: number, outcome: Exclude<Outcome, { kind: "notAllowed" }>) {
@@ -402,7 +416,7 @@ export class PhoneAppointments {
     // An event is only on the phone that it was read from.
     const phone = known
       ? phones.find((one) => eventOn(one.id, known) === wanted.event)
-      : (phones.find((one) => one.id === before?.device) ?? phones[0]);
+      : phoneFor(phones, wanted.appointment?.calendar, before);
     if (!phone) return { kind: "gone" };
     const revision = (before?.revision ?? 0) + 1;
     this.database
@@ -490,6 +504,8 @@ export class PhoneAppointments {
       return denied("Not done. One day cannot repeat by itself. Use which with later or all.");
     if (start && end && !isAfter(start, end))
       return denied("Not done. It would end before it starts.");
+    const notThere = known && wanted.calendar && this.#notOnItsPhone(known, wanted.calendar);
+    if (notThere) return notThere;
     const notChosen = !known && this.#notChosen(wanted);
     if (notChosen) return notChosen;
     const about = known ? this.#about(known, days) : { id: idOf(wanted), change: {} };
@@ -614,6 +630,23 @@ export class PhoneAppointments {
   }
 }
 
+/** Whether it can save in the calendar that is called this, in any of the ways that it takes itself. */
+const has = (phone: Phone, calendar: string) =>
+  writableCalendars(phone).some((one) =>
+    Object.values(one).some((name) => name.toLowerCase() === calendar.toLowerCase()),
+  );
+
+/** The phone that has the entry already, or else one with the calendar that it goes to. */
+function phoneFor(phones: readonly Phone[], calendar: string | undefined, before: Row | null) {
+  const its = phones.find(({ id }) => id === before?.device);
+  const hasNothing = before?.change === null && before.state === "waiting";
+  if (its && !hasNothing) return its;
+  const able = phones.filter((one) =>
+    calendar ? has(one, calendar) : writableCalendars(one).length,
+  );
+  return able.find((one) => one === its) ?? able[0] ?? phones[0];
+}
+
 /** What is left to do if this is asked for while the phone still has to do something else. */
 function upon(earlier: string | null | undefined, change: Change): Change {
   const {
@@ -670,6 +703,9 @@ const ofCalendar = <T>(data: T) =>
     data,
   }) as const;
 const denied = (reason: string) => ({ kind: "denied", reason }) as const;
+const ON_ANOTHER_PHONE = denied(
+  "Not done. This event was read from a phone without that calendar, and another phone has it. If read_phone_calendar shows the event on that phone as well, move it by the event from there. Otherwise add it to that calendar and then remove this one.",
+);
 const NOT_THERE_YET = denied(
   "Not done. This one is still to be added, so none of its days can be changed by itself. Change all of it, or ask again once it is in the calendar.",
 );

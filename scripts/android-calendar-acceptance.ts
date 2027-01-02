@@ -251,6 +251,13 @@ try {
   check("Those to choose from", !/shifts|school/u.test(choice.join()), choice);
   const unnamed: Data = await phoneAppointments.save(eyes);
   check("She has to choose", Bun.deepEquals(unnamed.calendars, choice), unnamed);
+  // With a list that is missing here, the phone is asked, and it chooses none of them either.
+  ledger.database.run("UPDATE phone_readings SET reading = json_remove(reading, '$.calendars')");
+  await phone.shell(`pm grant ${APP} android.permission.WRITE_CALENDAR`);
+  const unlisted = await save("no calendar, and no list", { ...eyes, calendar: undefined });
+  check("The phone does not choose", unlisted.calendars?.length > 1, unlisted);
+  check("Nothing is there", !(await inCalendar(eyes.title)).length, unlisted);
+  await phone.shell(`pm revoke ${APP} android.permission.WRITE_CALENDAR`);
   const inHome = choice.find((name) => name === `home (${ACCOUNT})`);
   const early = await save("save, not allowed yet", { ...eyes, calendar: inHome });
   check("It waits", early.isKept && early.reason.includes("open Overseer"), early);

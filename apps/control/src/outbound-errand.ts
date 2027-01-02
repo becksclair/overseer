@@ -4833,9 +4833,9 @@ export class OutboundErrandOrchestrator {
     const earlier = this.#store.getEffect(`calendar_upsert:${errandId}`)?.status ?? "failed";
     if (earlier !== "failed" || brief?.rehearsal || !this.#options.readBooking) return known;
 
-    // The phone still saves what it kept, and has said why it cannot save in that calendar.
+    // The phone still saves what it kept.
     const failed = session?.notSaved?.get(errandId);
-    if (failed?.state === "kept" || failed?.calendars) return known;
+    if (failed?.state === "kept") return known;
 
     if (brief?.mandate?.action !== "transaction" || !call.turns.length) return known;
     const mayStill = () => this.#stillStands(errandId, call.connectedAt);
@@ -4859,7 +4859,11 @@ export class OutboundErrandOrchestrator {
     )
       return unsaved;
     const { title, start, end, location, notes } = reading.event;
-    const calendar = failed?.calendar ?? (takesCalendar(binding) && reading.event.calendar);
+    const chosen = takesCalendar(binding) ? reading.event.calendar : undefined;
+    // It was told why nothing can be saved in the calendar that she named, so only another one helps.
+    const isOther = chosen && chosen !== failed?.calendar && !session?.saveUnconfirmed;
+    if (failed?.calendars && !isOther) return unsaved;
+    const calendar = failed?.calendars ? chosen : (failed?.calendar ?? chosen);
     const args = {
       title,
       start,

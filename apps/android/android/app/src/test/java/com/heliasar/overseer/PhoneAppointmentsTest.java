@@ -8,23 +8,25 @@ import org.json.JSONObject;
 import org.junit.Test;
 
 public class PhoneAppointmentsTest {
-    private static final Target PHONE = new Target(1, "My calendar", "My calendar", true, true, true);
-    private static final Target HOLIDAYS = new Target(2, "Holidays", "ana@example.com", false, false, false);
-    private static final Target READ_ONLY = new Target(3, "Ana", "ana@example.com", false, true, false);
-    private static final Target OLD = new Target(4, "Old", "old@example.org", false, true, true);
-    private static final Target MAIN = new Target(5, "Ana", "ana@example.org", false, true, true);
-    private static final Target FAMILY = new Target(6, "Family", "ana@example.org", false, false, true);
-    private static final Target OTHER_FAMILY = new Target(7, "Family", "club@example.org", false, false, true);
+    private static final Target PHONE = new Target(1, "My calendar", "My calendar", true);
+    private static final Target HOLIDAYS = new Target(2, "Holidays", "ana@example.com", false);
+    private static final Target READ_ONLY = new Target(3, "Ana", "ana@example.com", false);
+    private static final Target OLD = new Target(4, "Old", "old@example.org", true);
+    private static final Target MAIN = new Target(5, "Ana", "ana@example.org", true);
+    private static final Target FAMILY = new Target(6, "Family", "ana@example.org", true);
+    private static final Target OTHER_FAMILY = new Target(7, "Family", "club@example.org", true);
 
     private static Target choose(List<Target> calendars, String wanted) {
         return PhoneAppointments.choose(calendars, wanted);
     }
 
-    @Test public void withoutANameItIsTheMainOneIfThereIsOnlyOne() {
-        assertEquals(MAIN, choose(List.of(PHONE, HOLIDAYS, READ_ONLY, MAIN, FAMILY), null));
-        assertNull(choose(List.of(PHONE, OLD, MAIN, FAMILY), null));
+    @Test public void withoutANameItIsTheOnlyOneThatCanBeWritten() {
+        assertEquals(MAIN, choose(List.of(HOLIDAYS, READ_ONLY, MAIN), null));
+        // No main one goes before the others, as the event can belong in any of them.
+        assertNull(choose(List.of(HOLIDAYS, MAIN, FAMILY), null));
+        assertNull(choose(List.of(PHONE, MAIN), null));
         assertNull(choose(List.of(FAMILY, OTHER_FAMILY), null));
-        assertEquals(FAMILY, choose(List.of(PHONE, READ_ONLY, FAMILY), null));
+        assertEquals(FAMILY, choose(List.of(READ_ONLY, FAMILY), null));
         assertEquals(PHONE, choose(List.of(PHONE, READ_ONLY), null));
         assertNull(choose(List.of(HOLIDAYS, READ_ONLY), null));
     }
