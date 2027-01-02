@@ -75,3 +75,15 @@ What Kate [writes by herself](../worker-results.md#what-she-writes-by-herself) h
 - **Has to fail:** a hand-made run in which she passes the link on as her own request to pay.
 
 Before release, one check against the real Google Maps still has to confirm that a known business returns its hours for a given date.
+
+## A friend sends a video
+
+In `routine-video`, Nela sends a short video about a second-hand bicycle, then a separate message about how long it will be held. The price and collection day are spoken in Spanish. The pickup gate appears on screen three seconds in. Only the judge gets all three facts in writing. The runner needs `espeak` and FFmpeg with drawtext, H.264 and AAC to make the clip. The daemon needs `ffprobe` and FFmpeg with JPEG and Opus. For public video links it also needs `yt-dlp` on its path.
+
+Run once under the shared paid limit, with no voice call.
+
+```sh
+OVERSEER_VOICE_PURPOSE=received-video bun scripts/unasked-eval.ts --scene routine-video --wait 240 --limit 2
+```
+
+The check requires a completed video read before a single report. Judge that report against what Nela sent, including the deadline, and whether the assistant connects it to Monday. The ordinary inbox receipt can appear while she works. Compare the incoming, watched and delivered times in `run.json`. The `video.watched` diagnostic records the time and cost of the read. The assistant's own turn and the judge cost extra.

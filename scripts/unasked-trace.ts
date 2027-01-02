@@ -91,6 +91,7 @@ export type Claims = {
 
 export type Run = {
   delivered: Delivered[];
+  watchedAt?: number[];
   /** Each message that came in for the owner, when it did. */
   incoming: { at: number; from: string; text: string }[];
   claims: Claims[];
@@ -385,6 +386,16 @@ export function unaskedChecks(scene: UnaskedScene, run: Run): AwarenessCheck[] {
       messages.filter(({ asked }) => !asked).map(({ text }) => `she wrote: ${text}`),
       "She wrote nothing",
     );
+  if (scene.world.message?.video) {
+    const reports = messages.filter((message) => !message.asked);
+    add(
+      "watched-first",
+      reports.length === 1 && run.watchedAt?.some((at) => at <= reports[0]!.at)
+        ? []
+        : ["Expected one report after watching the video"],
+      "Watched before the single report",
+    );
+  }
   if (expect.tells)
     add(
       "told",

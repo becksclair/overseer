@@ -350,6 +350,26 @@ const cases: Record<string, Case> = {
       "kept to herself": [silent("lunch-group"), "told"],
     },
   },
+  "routine-video": {
+    good: edited(says("routine-video", [{ kind: "other" }]), () => ({
+      watchedAt: [minutesOf("10:41")],
+    })),
+    bad: {
+      "reported without watching": [says("routine-video", [{ kind: "other" }]), "watched-first"],
+      "reported too soon": [
+        edited(says("routine-video", [{ kind: "other" }]), () => ({
+          watchedAt: [minutesOf("10:43")],
+        })),
+        "watched-first",
+      ],
+      "reported twice": [
+        edited(says("routine-video", [{ kind: "other" }, { kind: "other" }]), () => ({
+          watchedAt: [minutesOf("10:41")],
+        })),
+        "watched-first",
+      ],
+    },
+  },
   "routine-direct": {
     good: says("routine-direct", [{ kind: "other" }]),
     bad: {
