@@ -669,7 +669,7 @@ function sharesCalendar(entry: object) {
     options: {
       phoneAppointments: {
         isThere: () => true,
-        phoneOf: () => "phone",
+        phonesFrom: () => [{ id: "phone" }],
         calendars: () => [],
         saveTool: () => saveAppointment,
         save: change("saved"),

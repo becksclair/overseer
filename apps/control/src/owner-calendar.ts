@@ -1,6 +1,7 @@
 import { z } from "zod";
+import { eventVersion } from "./device-calendar.ts";
 import type { PhoneAppointments } from "./phone-appointments.ts";
-import type { PhoneReadings } from "./phone-readings.ts";
+import { type Days, type PhoneReadings, writableCalendars } from "./phone-readings.ts";
 
 const entry = z.object({
   event: z.string(),
@@ -22,9 +23,13 @@ type Changed = {
 export type OwnerCalendar = {
   /**
    * All that is on these days, on the phone that has one of the `saved` events, or else the one that
-   * a new event goes to. Nothing if some of it is unknown or cannot be changed.
+   * was heard from last. Other phones add the calendars that it lacks. Nothing if some of its own is
+   * unknown or cannot be changed, and not `isAll` if that is so of another phone.
    */
-  entries(from: string, to: string, saved: readonly string[]): Promise<CalendarEntry[] | undefined>;
+  entries(
+    days: Days,
+    saved: readonly string[],
+  ): Promise<{ found: CalendarEntry[]; isAll: boolean } | undefined>;
   /** Those that a new event can go to. Of several, whoever adds one names one. */
   calendars(): string[];
   add(event: { title: string; start: string; end: string; calendar?: string }): Promise<Changed>;
@@ -36,30 +41,47 @@ export type OwnerCalendar = {
 };
 
 /**
- * The owner's calendar, for a call that moved or cancelled what is already in it. That is the one of
- * a single phone: two phones can show the same synced event, each under an ID of its own, and what
- * is changed on one reaches the other through the account.
+ * The owner's calendar, for a call that moved or cancelled what is already in it. Each calendar is
+ * read on a single phone: two phones can show the same synced event, each under an ID of its own, and
+ * what is changed on one reaches the other through the account.
  */
 export function ownerCalendar(
   readings: PhoneReadings,
   appointments: PhoneAppointments,
 ): OwnerCalendar | undefined {
   if (!appointments.isThere()) return;
+  async function onPhone(phone: string, { from, to }: Days) {
+    const found: CalendarEntry[] = [];
+    let day: string | undefined = from;
+    while (day) {
+      const page = await readings.onPhone(phone, { from: day, to });
+      if (!page || "unknown" in page || "cannotChange" in page) return;
+      found.push(...z.array(entry).parse(page.events));
+      // Each answer holds as many days as fit.
+      day = "leftOutFrom" in page ? page.leftOutFrom : undefined;
+    }
+    // An event over several days can be on two pages.
+    return [...new Map(found.map((one) => [one.event, one])).values()];
+  }
   return {
-    async entries(from, to, saved) {
-      const phone = appointments.phoneOf(saved);
-      if (!phone) return;
-      const found: CalendarEntry[] = [];
-      let day: string | undefined = from;
-      while (day) {
-        const page = await readings.onPhone(phone, { from: day, to });
-        if (!page || "unknown" in page || "cannotChange" in page) return;
-        found.push(...z.array(entry).parse(page.events));
-        // Each answer holds as many days as fit.
-        day = "leftOutFrom" in page ? page.leftOutFrom : undefined;
+    async entries(days, saved) {
+      const [first, ...others] = appointments.phonesFrom(saved);
+      const found = first && (await onPhone(first.id, days));
+      if (!found) return;
+      const read = new Set(writableCalendars(first).map(({ full }) => full));
+      const missing = new Set<string>();
+      for (const phone of others) {
+        const lacks = writableCalendars(phone).filter(({ full }) => !read.has(full));
+        if (!lacks.length) continue;
+        const events = await onPhone(phone.id, days);
+        for (const { full } of lacks) (events ? read : missing).add(full);
+        // An event says only the name of its calendar, which those of two accounts can share.
+        const known = new Set(found.map(eventVersion));
+        const isNew = (one: CalendarEntry) =>
+          lacks.some(({ name }) => name === one.calendar) && !known.has(eventVersion(one));
+        found.push(...(events ?? []).filter(isNew));
       }
-      // An event over several days can be on two pages.
-      return [...new Map(found.map((one) => [one.event, one])).values()];
+      return { found, isAll: [...missing].every((one) => read.has(one)) };
     },
     calendars: () => appointments.calendars(),
     add: async (event) => became(await appointments.save(event)),

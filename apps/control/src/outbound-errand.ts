@@ -4712,18 +4712,19 @@ export class OutboundErrandOrchestrator {
     const day = (inDays: number) =>
       zonedIso(new Date(began + inDays * DAY_MS).toISOString(), this.#timeZone()).slice(0, 10);
     const entries = await calendar.entries(
-      day(0),
-      day(EARLIER_ENTRY_DAYS),
+      { from: day(0), to: day(EARLIER_ENTRY_DAYS) },
       saved.flatMap(({ event }) => event ?? []),
     );
-    const known = entries?.map(({ event, title, location, calendar: calendarName, ...one }) => ({
-      event,
-      title,
-      location,
-      calendarName,
-      from: { start: this.#onLineClock(one.start), end: this.#onLineClock(one.endExclusive) },
-      isFromCall: saved.some(({ start }) => isAt(start, one.start)),
-    }));
+    const known = entries?.found.map(
+      ({ event, title, location, calendar: calendarName, ...one }) => ({
+        event,
+        title,
+        location,
+        calendarName,
+        from: { start: this.#onLineClock(one.start), end: this.#onLineClock(one.endExclusive) },
+        isFromCall: saved.some(({ start }) => isAt(start, one.start)),
+      }),
+    );
     const found =
       known &&
       (await this.#options.readEarlierEntry?.(
@@ -4753,7 +4754,7 @@ export class OutboundErrandOrchestrator {
     const old = found.isClear && before.length === 1 ? before[0] : undefined;
     const news: EarlierEntry = {};
     if (before.length && !old) news.old = { state: "unclear", entries: before };
-    else if (!named(found.old).length) news.old = { state: "missing" };
+    else if (!named(found.old).length) news.old = { state: entries!.isAll ? "missing" : "unread" };
 
     let stays = slot && again.find(isNew);
     if (stays) {

@@ -86,6 +86,8 @@ type Change = {
   which?: z.infer<typeof which>;
   /** It changes one that was added with this ID and has to be there. */
   isKnown?: true;
+  /** It was saved on its phone before, so that is where it stays. The phone is not told. */
+  isSaved?: true;
 };
 
 const calendars = z.array(z.string());
@@ -295,11 +297,12 @@ export class PhoneAppointments {
     if (phones.some((one) => has(one, calendar))) return ON_ANOTHER_PHONE;
   }
 
-  /** The phone that one of these was saved on, or else the one that a new event goes to. */
-  phoneOf(events: readonly string[]) {
+  /** All phones, from the one that one of these was saved on, or else that was heard from last. */
+  phonesFrom(events: readonly string[]) {
     const devices = new Set(events.map((id) => this.#row(id)?.device));
     const phones = this.phones();
-    return (phones.find(({ id }) => devices.has(id)) ?? phones[0])?.id;
+    const its = phones.find(({ id }) => devices.has(id));
+    return its ? [its, ...phones.filter((one) => one !== its)] : phones;
   }
 
   /** What the phone still has to do, now that it asks. */
@@ -316,7 +319,7 @@ export class PhoneAppointments {
       )
       .run(device);
     return this.#open(device).map(({ id, revision, change }) => {
-      const { event: known, ...rest } = JSON.parse(change) as Change;
+      const { event: known, isSaved: _, ...rest } = JSON.parse(change) as Change;
       // The phone knows it without the part that says which phone it is on.
       const onPhone = known && { event: known.replace(PHONE, "") };
       return Object.assign({ id, revision }, rest, onPhone);
@@ -370,10 +373,12 @@ export class PhoneAppointments {
     const row = this.#row(id);
     if (row?.device !== device || row.revision !== revision || row.change === null) return;
     this.#tell(id, revision, outcome);
-    // Only what was saved is on that phone. Anything else can be asked of another one.
+    // What is not on that phone can be asked of another one. A refused change leaves it there.
+    const isGone = outcome.kind === "removed" || outcome.kind === "gone";
+    const isThere = outcome.kind === "saved" || (!isGone && isSaved(row));
     this.database
       .query("UPDATE phone_appointments SET change = NULL, state = ? WHERE id = ?")
-      .run(outcome.kind === "saved" ? "sent" : "waiting", id);
+      .run(isThere ? "sent" : "waiting", id);
   }
 
   #tell(id: string, revision: number, outcome: Exclude<Outcome, { kind: "notAllowed" }>) {
@@ -411,7 +416,10 @@ export class PhoneAppointments {
     const phones = this.phones();
     if (!phones.length) return { kind: "off" };
     const before = this.#row(id);
-    const wanted = upon(before?.change, change);
+    const wanted = {
+      ...upon(before?.change, change),
+      ...(before && isSaved(before) && { isSaved: true }),
+    };
     const known = wanted.event?.replace(PHONE, "");
     // An event is only on the phone that it was read from.
     const phone = known
@@ -636,11 +644,14 @@ const has = (phone: Phone, calendar: string) =>
     Object.values(one).some((name) => name.toLowerCase() === calendar.toLowerCase()),
   );
 
+/** Whether its phone has saved it, whatever is still to be changed of it. */
+const isSaved = ({ change, state }: Row) =>
+  change === null ? state !== "waiting" : !!(JSON.parse(change) as Change).isSaved;
+
 /** The phone that has the entry already, or else one with the calendar that it goes to. */
 function phoneFor(phones: readonly Phone[], calendar: string | undefined, before: Row | null) {
   const its = phones.find(({ id }) => id === before?.device);
-  const hasNothing = before?.change === null && before.state === "waiting";
-  if (its && !hasNothing) return its;
+  if (before && its && (before.change !== null || isSaved(before))) return its;
   const able = phones.filter((one) =>
     calendar ? has(one, calendar) : writableCalendars(one).length,
   );

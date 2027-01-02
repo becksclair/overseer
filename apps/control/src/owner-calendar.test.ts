@@ -27,14 +27,20 @@ const moved: AppointmentChange = { change: "moved", earlier: "The dentist on the
 const told = ({ title, start }: { title: string; start: string }) =>
   `${title} ${new Date(start).toISOString()}`;
 
-/** Two phones with one account, so each shows every event of it under an ID of its own. */
-function phones() {
+type Synced = typeof DENTIST & { calendar?: string };
+/**
+ * Two phones with one account, so each shows every event of it under an ID of its own. With `has`,
+ * each shows only those of these calendars, and the dentist is in Personal.
+ */
+function phones(has?: { daily: string[]; drawer: string[] }) {
   const ledger = new Ledger(":memory:");
   /** The events of the account, by the row that the first phone has them under. */
-  const synced = new Map([[1, { ...DENTIST }]]);
+  const synced = new Map<number, Synced>([
+    [1, { ...DENTIST, ...(has && { calendar: "Personal" }) }],
+  ]);
   let rows = 1;
   let revision = 0;
-  const made = ["daily", "drawer"].map((name, index) => {
+  const made = (["daily", "drawer"] as const).map((name, index) => {
     const deviceId = crypto.randomUUID();
     const { payload } = ledger.createAndroidEnrollmentTicket({
       origin: "https://fixture.invalid",
@@ -44,14 +50,29 @@ function phones() {
     const credential = name.padEnd(43, "a");
     ledger.enrollAndroidDevice({ ticket, deviceId, credential, displayName: name });
     new AndroidHandoffs(ledger.database).register(deviceId, name);
-    return { name, id: deviceId, first: index * 100, isOn: true, refuses: false, asked: 0 };
+    return {
+      name,
+      id: deviceId,
+      first: index * 100,
+      calendars: has?.[name],
+      isOn: true,
+      refuses: false,
+      asked: 0,
+    };
   });
   const [daily, drawer] = made as [(typeof made)[number], (typeof made)[number]];
   /** Which phone changed something, and how. */
   const changes: string[] = [];
 
   function wake(phone: typeof daily, observedAt = new Date().toISOString()) {
-    const reading = { observedAt, timeZone: "Etc/UTC", events: [] };
+    const calendars = phone.calendars?.map((name) => ({
+      name,
+      account: `${name}@example.com`,
+      isOn: true,
+      isSynced: true,
+      canWrite: true,
+    }));
+    const reading = { observedAt, timeZone: "Etc/UTC", events: [], calendars };
     const update = { kind: "calendar" as const, revision: ++revision, canRefresh: true, reading };
     readings.accept(phone.id, update, true);
     for (const { id, revision: at, appointment, ...known } of appointments.open(phone.id)) {
@@ -62,9 +83,13 @@ function phones() {
     }
     for (const { id } of readings.asked(phone.id)) {
       phone.asked++;
-      const events = [...synced].map(([row, { title, start, end }]) => ({
+      const shown = [...synced].filter(
+        ([, { calendar }]) => !calendar || phone.calendars?.includes(calendar),
+      );
+      const events = shown.map(([row, { title, start, end, calendar }]) => ({
         title,
         start,
+        calendar,
         event: `${row + phone.first}@${Date.parse(start)}`,
         endExclusive: end,
         allDay: false as const,
@@ -72,7 +97,7 @@ function phones() {
       readings.answer(phone.id, { id, reading: { ...reading, events } });
     }
   }
-  function change(phone: typeof daily, event?: string, wanted?: Partial<typeof DENTIST>) {
+  function change(phone: typeof daily, event?: string, wanted?: Partial<Synced>) {
     const row = event ? Number(event.split("@")[0]) - phone.first : ++rows;
     const was = synced.get(row);
     if (event && !was) return { kind: "gone" as const };
@@ -84,10 +109,11 @@ function phones() {
     const start = wanted.start ?? was!.start;
     const lasts = was ? Date.parse(was.end) - Date.parse(was.start) : 0;
     const end = wanted.end ?? new Date(Date.parse(start) + lasts).toISOString();
-    const one = { title: wanted.title ?? was!.title, start, end };
+    const calendar = wanted.calendar ?? was?.calendar;
+    const one = { title: wanted.title ?? was!.title, start, end, calendar };
     synced.set(row, one);
     const now = { ...one, event: `${row + phone.first}@${Date.parse(start)}`, reminders: [] };
-    return { kind: "saved" as const, calendar: "Family", now };
+    return { kind: "saved" as const, calendar: calendar ?? "Family", now };
   }
 
   const push = async (token: string) => {
@@ -128,13 +154,17 @@ function phones() {
     return { entry, report: earlierEntryNews(entry!, "en") };
   }
   /** She saves the new time while the caller is on the line. */
-  async function saves(): Promise<CallAppointment> {
+  async function saves(calendar?: string): Promise<CallAppointment> {
     const event = "c".repeat(32);
     const binding = appointments.bindCall(() => true)!;
-    const result = await binding.invoke(paCalendarCreateEventToolName, NEW, {
-      toolCallId: "save",
-      calendarEventId: event,
-    });
+    const result = await binding.invoke(
+      paCalendarCreateEventToolName,
+      { ...NEW, calendar },
+      {
+        toolCallId: "save",
+        calendarEventId: event,
+      },
+    );
     return { ...NEW, event, state: "isKept" in (result as object) ? "kept" : "saved" };
   }
   return {
@@ -211,4 +241,41 @@ test("the old entry goes once the phone has added what it kept during the call",
   expect(report).toContain(
     '"Dentist" has moved in your calendar, from Tuesday, 10 March 2026, 09:00–09:30 to Thursday, 12 March 2026, 10:00–11:00.',
   );
+});
+
+const WORK_AND_BOTH = { daily: ["Work"], drawer: ["Work", "Personal"] };
+test.each([
+  ["moved", moved, false, [told({ ...NEW, title: "Dentist" })], ["drawer changes"]],
+  ["moved and saved on the call", moved, true, [told(NEW)], ["daily adds", "drawer removes"]],
+  ["cancelled", { change: "cancelled", earlier: "The dentist" }, false, [], ["drawer removes"]],
+] as const)(
+  "an appointment that only the other phone shows is %s there",
+  async (_what, heard, isSaved, stands, did) => {
+    using f = phones(WORK_AND_BOTH);
+    const saved = isSaved ? [await f.saves("Work")] : [];
+    const { report } = await f.rings({ ...heard }, saved);
+    expect(f.stands()).toEqual([...stands]);
+    expect(f.changes).toEqual([...did]);
+    expect(report).toContain('"Dentist"');
+  },
+);
+
+test("an appointment of a calendar that both phones show is found once", async () => {
+  using f = phones({ daily: ["Personal"], drawer: ["Work", "Personal"] });
+  await f.rings(moved);
+  expect(f.stands()).toEqual([told({ ...NEW, title: "Dentist" })]);
+  expect(f.changes).toEqual(["daily changes"]);
+});
+
+test("while the other phone is off, what the first one shows is changed and the rest is unknown", async () => {
+  using found = phones({ daily: ["Personal"], drawer: ["Work", "Personal"] });
+  found.drawer.isOn = false;
+  await found.rings(moved);
+  expect(found.changes).toEqual(["daily changes"]);
+
+  using f = phones(WORK_AND_BOTH);
+  f.drawer.isOn = false;
+  const { report } = await f.rings({ change: "cancelled", earlier: "The dentist" });
+  expect(f.changes).toEqual([]);
+  expect(report).toContain("I could not read all of your calendar.");
 });

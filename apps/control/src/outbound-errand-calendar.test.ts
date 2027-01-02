@@ -241,7 +241,8 @@ async function bookingCall(
       ownerCalendar: () =>
         options.owns && {
           calendars: () => options.owns!.calendars ?? [],
-          entries: async () => (options.owns!.isUnread ? undefined : [...inCalendar]),
+          entries: async () =>
+            options.owns!.isUnread ? undefined : { found: [...inCalendar], isAll: true },
           add: async ({ end, calendar: named, ...event }) => {
             if (named) addedTo.push(named);
             inCalendar.push({ event: "added", ...event, endExclusive: end });

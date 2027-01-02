@@ -3,7 +3,12 @@ import type { z } from "zod";
 import { AndroidHandoffs } from "./android-handoffs.ts";
 import { DeferredToolRegistry } from "./brain-tool-search.ts";
 import { ownerCalendar } from "./owner-calendar.ts";
-import { PhoneAppointments, removeAppointment, saveAppointment } from "./phone-appointments.ts";
+import {
+  type appointmentAnswer,
+  PhoneAppointments,
+  removeAppointment,
+  saveAppointment,
+} from "./phone-appointments.ts";
 import { paCalendarCreateEventToolName } from "./phone-calendar-tools.ts";
 import { eventOn, type PhoneCalendar, PhoneReadings } from "./phone-readings.ts";
 import { toolService } from "./control-service-fixture.ts";
@@ -240,9 +245,12 @@ test("a call finds and changes what the owner had in their calendar", async () =
   expect(ownerCalendar(f.readings, f.appointments)).toBeUndefined();
   await f.upload();
   const calendar = ownerCalendar(f.readings, f.appointments)!;
-  const entries = await calendar.entries("2026-03-06", "2026-09-05", []);
+  const entries = await calendar.entries({ from: "2026-03-06", to: "2026-09-05" }, []);
   const event = eventOn(f.device, now.event);
-  expect(entries).toMatchObject([{ event, title: "Check-up", start: "2026-03-19T16:00:00Z" }]);
+  expect(entries).toMatchObject({
+    found: [{ event, title: "Check-up", start: "2026-03-19T16:00:00Z" }],
+    isAll: true,
+  });
 
   const start = "2026-03-20T09:00:00Z";
   expect(await calendar.change(event, { start })).toMatchObject({ became: "done", end: now.end });
@@ -270,8 +278,8 @@ test("a call sees all that the owner has, also what does not fit in one answer",
   }));
   await f.upload();
   const calendar = ownerCalendar(f.readings, f.appointments)!;
-  const all = await calendar.entries(dayOf(0), dayOf(182), []);
-  expect(all?.map(({ title }) => title.split(" ")[1])).toEqual(
+  const all = await calendar.entries({ from: dayOf(0), to: dayOf(182) }, []);
+  expect(all?.found.map(({ title }) => title.split(" ")[1])).toEqual(
     f.phone.has.map((_, index) => `${index}`),
   );
 });
@@ -581,6 +589,51 @@ test("what one phone refused can go to another, and what it saved stays with it"
   for (const id of [refused, done]) await save("Ana", id);
   expect(appointments.open(f.device).map(({ id }) => id)).toEqual([refused]);
   expect(appointments.open(other).map(({ id }) => id)).toEqual([done]);
+});
+
+test("what is saved stays with its phone when a change of it is refused", async () => {
+  await using f = fixture();
+  const other = pairSecond(f);
+  const phones = [
+    { id: other, name: "Work" },
+    { id: f.device, name: "Ana" },
+  ].map(({ id, name }) => ({
+    id,
+    token: null,
+    displayName: name,
+    reading: readingOf(onPhone(name, "ana@example.com")),
+  }));
+  const appointments = new PhoneAppointments(f.ledger.database, () => phones);
+  const binding = appointments.bindCall(() => true)!;
+  const save = (calendar: string, title = optician.title) =>
+    binding.invoke(
+      paCalendarCreateEventToolName,
+      { ...optician, calendar, title },
+      { toolCallId: "call", calendarEventId: "a".repeat(32) },
+    );
+  const answers = (outcome: z.infer<typeof appointmentAnswer>["outcome"]) => {
+    for (const { id, revision, ...change } of appointments.open(other)) {
+      // Where it is saved is not for the phone to hear.
+      expect(Object.keys(change)).toEqual(["appointment"]);
+      appointments.answer(other, { id, revision, outcome });
+    }
+  };
+  await save("Work");
+  answers(saved);
+  // The second time two changes wait, and both are refused at once.
+  for (const titles of [["Optician"], ["Eye test", "Optician"]]) {
+    for (const title of titles) await save("Ana", title);
+    expect(appointments.open(f.device)).toEqual([]);
+    answers({ kind: "notThat", calendars: ["Work"] });
+  }
+  await save("Ana");
+  expect(appointments.open(f.device)).toEqual([]);
+  expect(appointments.open(other)).toHaveLength(1);
+
+  // Once it is out of that calendar, it can go to the other phone.
+  answers({ kind: "removed" });
+  await save("Ana");
+  expect(appointments.open(f.device)).toHaveLength(1);
 });
 
 test("an event is changed on the phone that it was read from, and on no other", async () => {
