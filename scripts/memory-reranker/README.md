@@ -51,3 +51,5 @@ on Vesper. Restore the original local provider before
 
 Run the offline protocol tests with
 `python3 -B -m unittest discover -s scripts/memory-reranker`.
+
+If the graphics driver fails and the helper keeps returning 503, run `systemctl --user restart overseer-reranker`.
