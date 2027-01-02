@@ -5,7 +5,7 @@
  */
 import { join, resolve } from "node:path";
 import { sharp } from "../apps/control/src/photo-fixture.ts";
-import type { PhotoAnswer, PhotoFraming } from "../apps/control/src/photo-wire.ts";
+import type { PhotoAnswer, PhotoCrop, PhotoFraming } from "../apps/control/src/photo-wire.ts";
 import type { LiveFrame } from "./lab-camera.ts";
 import type { LabCaller } from "./live-awareness-lab.ts";
 
@@ -74,23 +74,35 @@ type Look = { isFriend?: boolean; hasEyesClosed?: boolean; isCovered?: boolean }
 type Posing = { place: Place } & Look;
 const lid = (at: number) =>
   `<ellipse cx="${at}" cy="276" rx="40" ry="20" fill="#c48062"/><path d="M${at - 34} 282q34 20 68 0" stroke="#3c1e14" stroke-width="5" fill="none"/>`;
+/** Head, hair and neck in the picture of Kate, without the room behind her and her hand. */
+const OUTLINE =
+  "M150 640V470L190 440Q226 424 238 400Q216 330 212 262Q214 150 262 78Q316 10 388 10Q468 20 508 92Q540 150 536 222Q512 244 506 290Q498 350 508 392Q560 410 568 470L560 640Z";
+/** A top that goes on behind the counter, so that nobody ends in the middle of the wall. */
+const TOP =
+  "M-30 1400V520Q20 440 120 424L196 436Q214 556 356 566Q500 560 566 470Q640 500 676 590V1400Z";
 /** One person in a square of 640, whose face is a little above its middle. */
 function person({ place, isFriend, hasEyesClosed, isCovered }: Posing) {
   const size = 3.4 * faceHeight(place);
   const at = `${xOf(place) * WIDTH - 317 * size} ${Y * HEIGHT - 256 * size}`;
   return `<g transform="translate(${at}) scale(${isFriend ? -size : size} ${size})${isFriend ? " translate(-640 0)" : ""}">
-    <image href="data:image/jpeg;base64,${avatar}" width="640" height="640" ${isFriend ? 'filter="url(#pale)"' : ""}/>
+    <image href="data:image/jpeg;base64,${avatar}" width="640" height="640" mask="url(#person)" ${isFriend ? 'filter="url(#pale)"' : ""}/>
+    <path d="${TOP}" fill="${isFriend ? "#27405e" : "#7a2f3a"}"/>
     ${hasEyesClosed ? lid(295) + lid(414) : ""}
     ${isCovered ? '<path d="M180 620C200 380 330 340 560 330C560 480 430 640 180 620Z" fill="#2f7d3b"/><path d="M210 600L540 345" stroke="#1d5527" stroke-width="8"/>' : ""}
   </g>`;
 }
-const drawing = (people: Posing[], isBlurred = false) =>
-  `<defs><filter id="pale"><feColorMatrix type="saturate" values="0.45"/></filter><filter id="soft"><feGaussianBlur stdDeviation="9"/></filter></defs>
+/** People in a room, behind a counter. The zoom enlarges the room too, as it does them. */
+const drawing = (people: Posing[], zoom: number, isBlurred = false) => {
+  const room = `transform="translate(${WIDTH / 2} ${Y * HEIGHT}) scale(${zoom}) translate(${-WIDTH / 2} ${-Y * HEIGHT})"`;
+  return `<defs><filter id="pale"><feColorMatrix type="saturate" values="0.45"/></filter><filter id="soft"><feGaussianBlur stdDeviation="9"/></filter><filter id="edge"><feGaussianBlur stdDeviation="2"/></filter><mask id="person"><path d="${OUTLINE}" fill="#fff" filter="url(#edge)"/></mask></defs>
   <g transform="rotate(${LEAN} ${WIDTH / 2} ${HEIGHT / 2})" ${isBlurred ? 'filter="url(#soft)"' : ""}>
-    <rect x="-200" y="-200" width="2000" height="1150" fill="#9fb4bd"/><rect x="-200" y="900" width="2000" height="600" fill="#5f5046"/>
-    <path d="M-200 900H1800M300 -200V900M1300 -200V900" stroke="#dfe7ea" stroke-width="10"/>
+    <g ${room}><rect x="-400" y="-400" width="2400" height="2000" fill="#9fb4bd"/>
+      <path d="M300 -400V900M1300 -400V900" stroke="#dfe7ea" stroke-width="10"/></g>
     ${people.map(person).join("")}
+    <g ${room}><rect x="-400" y="840" width="2400" height="1200" fill="#5f5046"/>
+      <path d="M-400 840H2000" stroke="#dfe7ea" stroke-width="10"/></g>
   </g>`;
+};
 const jpeg = (inside: string, width = WIDTH, height = HEIGHT) => {
   if (!sharp) throw new Error("Pictures need the sharp that Sky CUA installs");
   const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${width} ${height}" width="${width}" height="${height}">${inside}</svg>`;
@@ -125,7 +137,7 @@ export const SHOTS: readonly Shot[] = [
 ];
 
 /** The burst, and the sheet with the faces of each picture side by side. */
-async function burst({ owner, friend }: Record<keyof Moves, Place>) {
+async function burst({ owner, friend }: Record<keyof Moves, Place>, zoom = 1) {
   const pictures = await Promise.all(
     SHOTS.map((shot) =>
       jpeg(
@@ -134,6 +146,7 @@ async function burst({ owner, friend }: Record<keyof Moves, Place>) {
             { place: owner, ...shot.owner },
             { place: friend, isFriend: true, ...shot.friend },
           ],
+          zoom,
           shot.isBlurred,
         ),
       ),
@@ -157,6 +170,51 @@ async function burst({ owner, friend }: Record<keyof Moves, Place>) {
   return { pictures, faces };
 }
 
+/** The middle of something as wide as `room`, moved until it is inside. */
+const inside = (at: number, room: number, of: number) =>
+  Math.max(room / 2, Math.min(of - room / 2, at * of));
+const WHOLE: PhotoCrop = { left: 0, top: 0, width: 1, height: 1 };
+/**
+ * Where the phone would cut, as `PhotoCrop.java` does: the cut gets smaller until no empty corner shows,
+ * and turns less if a head would leave it. It does not grow round a head that the crop itself cuts.
+ */
+export function cutOf(
+  { left, top, width, height } = WHOLE,
+  degrees: number,
+  faces: PhotoFraming["faces"],
+) {
+  const heads = faces
+    .map(({ x, y, faceHeight: high }) => ({
+      across: [x - high * 0.32, x + high * 0.32] as const,
+      down: [y - high * 0.75, y + high * 0.5] as const,
+    }))
+    .filter(
+      ({ across, down }) =>
+        across[0] >= left && across[1] <= left + width && down[0] >= top && down[1] <= top + height,
+    );
+  for (let quarters = 4; ; quarters--) {
+    const turn = (degrees * quarters) / 4;
+    const [cos, sin] = [Math.cos((turn * Math.PI) / 180), Math.sin((turn * Math.PI) / 180)];
+    /** How much of the picture a turned cut needs. */
+    const reach = (w: number, h: number) =>
+      [w * cos + h * Math.abs(sin), w * Math.abs(sin) + h * cos] as const;
+    const [needsX, needsY] = reach(width * WIDTH, height * HEIGHT);
+    const scale = Math.min(1, WIDTH / needsX, HEIGHT / needsY);
+    const [w, h] = [Math.floor(width * WIDTH * scale), Math.floor(height * HEIGHT * scale)];
+    const [acrossX, acrossY] = reach(w, h);
+    const x = inside(left + width / 2, acrossX, WIDTH);
+    const y = inside(top + height / 2, acrossY, HEIGHT);
+    const isShown = (atX: number, atY: number) => {
+      const [dx, dy] = [atX * WIDTH - x, atY * HEIGHT - y];
+      return Math.abs(dx * cos - dy * sin) <= w / 2 && Math.abs(dx * sin + dy * cos) <= h / 2;
+    };
+    const isKept = heads.every(({ across, down }) =>
+      across.every((atX) => down.every((atY) => isShown(atX, atY))),
+    );
+    if (isKept || !quarters) return { x, y, width: w, height: h, turn };
+  }
+}
+
 /** The originals count from 1, and the finished pictures from here. */
 const FIRST_FINISHED = 100;
 const nameOf = (id: number) => `IMG_${id}.jpg`;
@@ -170,6 +228,7 @@ export function photoScene({ evidence, note }: { evidence: string; note: (what: 
   let movedAt = Date.now();
   let frame: Promise<LiveFrame> | undefined;
   let taken: Buffer<ArrayBuffer>[] = [];
+  let photographed: PhotoFraming["faces"] = [];
   let finished = FIRST_FINISHED;
   /** What the phone is at. A newer request or a stop ends it. */
   let current: Job = { isOver: true, takes: false };
@@ -179,7 +238,7 @@ export function photoScene({ evidence, note }: { evidence: string; note: (what: 
   const draw = async () => {
     const { owner, friend } = seen();
     return {
-      jpeg: await jpeg(drawing([{ place: owner }, { place: friend, isFriend: true }])),
+      jpeg: await jpeg(drawing([{ place: owner }, { place: friend, isFriend: true }], zoom)),
       width: WIDTH,
       height: HEIGHT,
     };
@@ -213,27 +272,19 @@ export function photoScene({ evidence, note }: { evidence: string; note: (what: 
       note(JSON.stringify(action));
       if (action.kind === "finish_photo") {
         const id = Number(action.file.split("/")[1]);
-        const { left, top, width, height } = action.crop ?? {
-          left: 0,
-          top: 0,
-          width: 1,
-          height: 1,
-        };
-        const [x = 0, y = 0, across = WIDTH, down = HEIGHT] = [
-          left * WIDTH,
-          top * HEIGHT,
-          width * WIDTH,
-          height * HEIGHT,
-        ].map(Math.round);
-        const turn = action.straighten ?? -LEAN;
+        const { x, y, width, height, turn } = cutOf(
+          action.crop,
+          action.straighten ?? -LEAN,
+          photographed,
+        );
         const bytes = await jpeg(
-          `<svg viewBox="${x} ${y} ${across} ${down}"><g transform="rotate(${turn} ${x + across / 2} ${y + down / 2})"><image href="data:image/jpeg;base64,${taken[id - 1]!.toString("base64")}" width="${WIDTH}" height="${HEIGHT}"/></g></svg>`,
-          across,
-          down,
+          `<g transform="translate(${width / 2} ${height / 2}) rotate(${turn}) translate(${-x} ${-y})"><image href="data:image/jpeg;base64,${taken[id - 1]!.toString("base64")}" width="${WIDTH}" height="${HEIGHT}"/></g>`,
+          width,
+          height,
         );
         finished++;
         await send(action.upload, "photo", bytes);
-        const about = file(finished, nameOf(finished), bytes.length, across, down);
+        const about = file(finished, nameOf(finished), bytes.length, width, height);
         return { status: "photo", file: about, straightenedDegrees: turn };
       }
 
@@ -274,8 +325,9 @@ export function photoScene({ evidence, note }: { evidence: string; note: (what: 
       await Bun.sleep(countdownSeconds * 1_000);
       if (mine.isOver) return { status: "stopped" };
       const { faces } = framing();
-      const { pictures, faces: sheet } = await burst(seen());
+      const { pictures, faces: sheet } = await burst(seen(), zoom);
       taken = pictures;
+      photographed = faces;
       report({ type: "camera.taken", measured: { upload: action.upload, shots: SHOTS.length } });
       note("taken");
       for (const [index, bytes] of pictures.entries())
