@@ -32,6 +32,7 @@ import {
   readSharedTurns,
   type SharedTurn,
 } from "./conversation-history.ts";
+import type { Ledger } from "./ledger.ts";
 import { type Opened, recordLegReads } from "./leg-reads.ts";
 import {
   EVENT_BEHIND,
@@ -2061,6 +2062,32 @@ export function talkThrough(
   const isEnd = ({ sessionId, event }: (typeof newest)[number]) =>
     sessionId === end.sessionId && event.sequence === end.sequence;
   return newest.some(isEnd) ? asSaid(database, newest) : [];
+}
+
+/**
+ * The same for words on a phone line that the owner unlocked. The line is no part of their
+ * conversation, so what was said there stands beside it. What was said before the unlock is not in it.
+ */
+export function talkOnLine(
+  { database, conversation, objectives: { purchases } }: Ledger,
+  end: { sessionId: string; createdAt: string },
+): EarlierSaid[] {
+  const last = purchases.lastOnPhone();
+  if (last?.sessionId !== end.sessionId) return [];
+  const isBefore = ({ at }: { at: string }) => at <= end.createdAt;
+  const onLine = purchases.phoneDialogue(last.sessionId, last.call).filter(isBefore);
+  if (!onLine.some(({ role, at }) => role === "user" && at === end.createdAt)) return [];
+  const elsewhere = conversation.id ? talkUpToNow(database, conversation.id)?.said : undefined;
+  const line = onLine.map(({ id, role, text, at }): EarlierSaid => {
+    if (role === "user") return { by: "owner", text, at };
+    const reply: EarlierSaid = { by: "assistant", text, at };
+    const sources = eventSources(database, last.sessionId, [{ eventId: id }]);
+    if (!areOnly(sources, OWNERS_OWN)) reply.isOutside = true;
+    return reply;
+  });
+  return [...(elsewhere ?? []).filter(isBefore), ...line].toSorted((one, other) =>
+    one.at < other.at ? -1 : one.at > other.at ? 1 : 0,
+  );
 }
 
 /**

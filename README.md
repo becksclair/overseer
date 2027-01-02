@@ -1584,8 +1584,7 @@ says what went to whom. "Tell Ilse Tuesday works and Oskar noon is fine" sends b
 message on a card first if she worded any of it and you have not seen it, or if it is unclear who or
 what you meant. A group, a file, a copy, an answer to a certain message and a reaction go out in the
 same way when they match what you said or the draft you saw. Sending without a card works
-in chat and on your own calls in the app. On your own call to the phone line, review the card in your
-app before the message goes out. If you choose **Ask every time** for the plugin, you get a
+in chat and on your own calls, in the app or on the phone line once it is yours. If you choose **Ask every time** for the plugin, you get a
 card even for a clear message.
 
 Overseer checks the recipient against the plugin's own data. It sends without a card to a phone number

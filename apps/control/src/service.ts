@@ -563,7 +563,7 @@ import {
   UnjudgedToolError,
 } from "./silent-owner-cards.ts";
 import { ContextPointerStore, withoutCredentials } from "./context-pointers.ts";
-import { readConversation, type RequestWords, talkThrough } from "./said-elsewhere.ts";
+import { readConversation, type RequestWords, talkOnLine, talkThrough } from "./said-elsewhere.ts";
 import {
   askedReminderTool,
   type SavedReminder,
@@ -10226,8 +10226,12 @@ export function createControlService(options: ControlServiceOptions = {}) {
         const earlierTurns = (said = readEarlier()) => earlierToJudge(said, ownerClock.timeZone);
         type Words = NonNullable<ReturnType<typeof wordsToJudge>>;
         /** All that was said on any device up to their last words, after what went out before. */
-        const readTalk = ({ last }: Words, after = 0) =>
-          last ? talkThrough(ledger.database, last).filter(({ at }) => Date.parse(at) > after) : [];
+        const readTalk = ({ last }: Words, after = 0) => {
+          if (!last) return [];
+          const isOnLine = unlocked && last.sessionId === sessionId;
+          const said = isOnLine ? talkOnLine(ledger, last) : talkThrough(ledger.database, last);
+          return said.filter(({ at }) => Date.parse(at) > after);
+        };
         /**
          * What is asked about a message. The owner either gave the words themselves or agreed to a draft
          * that she showed. She says which. Without her word for it, a text that stands in one of her
@@ -10419,7 +10423,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
       };
       const approve = ephemeralReplay
         ? undefined
-        : bindApprovals({ ...(isOwnerAlone && { ownerAsks }), isInRequest });
+        : bindApprovals({ ...((isOwnerAlone || unlocked) && { ownerAsks }), isInRequest });
       const authorizePluginCall =
         ownerVisuals && approve
           ? authorizeSceneTools(
@@ -10591,7 +10595,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
               bindOptions.requestChanges,
               cardsLive,
               (...use) => registry.invoke(...use),
-              isOwnerAlone,
+              isOwnerAlone || unlocked,
             )
           : undefined;
       const askOwner = bindOptions?.askOwner && bindAskOwner(bindOptions.askOwner);

@@ -1737,7 +1737,7 @@ test("the owner's own app call can ask for one, judged by what they said there",
   expect(read.chat.sent).toHaveLength(1);
 });
 
-test("only the owner alone can: no phone line, no wake or routine, no replay, no public persona", async () => {
+test("only the owner alone can: no line that is not unlocked, no wake or routine, no replay, no public persona", async () => {
   const at = await owner();
   const takes = (from: From) => {
     const tool = at.bind(from).tools.find(({ name }) => name === "spawn_agent");
@@ -1756,7 +1756,7 @@ test("only the owner alone can: no phone line, no wake or routine, no replay, no
     "a replay": takes({ replay: true }),
   };
   at.state.onPhoneLine = true;
-  others["the phone line"] = takes(call);
+  others["a phone line that is not unlocked"] = takes(call);
   // Stating it anyway starts nothing.
   at.as(call);
   expect(await at.goes(asked())).toMatchObject({ kind: "denied" });
