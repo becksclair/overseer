@@ -9,15 +9,16 @@ public class AssistantUnlockStateTest {
     private static final long TIMEOUT = PRESS + AssistantLaunchState.TTL_MILLIS;
 
     private String prompt(long now) {
-        String id = state.begin(true, now);
+        String id = state.begin(now);
         assertTrue(state.open(id, now));
         return id;
     }
 
-    @Test public void disabledDoesNotArmUnlock() {
-        assertNull(state.begin(false, PRESS));
-        assertFalse(state.unlocked(null, true, PRESS));
-        assertFalse(state.claim(null, PRESS));
+    @Test public void lockedPressNeedsNoSetupAndOnlyStartsAfterUnlock() {
+        String id = prompt(PRESS);
+        assertFalse(state.claim(id, PRESS));
+        assertTrue(state.unlocked(id, true, PRESS));
+        assertTrue(state.claim(id, PRESS));
     }
 
     @Test public void fingerprintBeforeDismissalOrWithoutCallbackOpensOnePanel() {
@@ -38,7 +39,7 @@ public class AssistantUnlockStateTest {
     }
 
     @Test public void anActivityThatNeverOpenedCannotBlockTheNextPress() {
-        String id = state.begin(true, PRESS);
+        String id = state.begin(PRESS);
         assertFalse(state.open(id, TIMEOUT));
         assertNotNull(prompt(TIMEOUT));
     }
@@ -65,7 +66,7 @@ public class AssistantUnlockStateTest {
 
     @Test public void aSlowPinAndASecondPressKeepTheSameOpenPrompt() {
         String id = prompt(PRESS);
-        assertNull(state.begin(true, PRESS + 15_000));
+        assertNull(state.begin(PRESS + 15_000));
         assertTrue(state.unlocked(id, true, PRESS + 16_000));
         assertTrue(state.claim(id, PRESS + 16_001));
     }

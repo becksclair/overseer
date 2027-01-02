@@ -2008,6 +2008,7 @@ describe("Autonomous guardrails: business hours, retry cap, alternate venues + s
       fees: [{ description: "Handling", amountEur: 5 }],
       substitutions: [{ original: "metallic pads", replacement: "organic pads" }],
       otherTerms: [],
+      booking: { fits: true, payment: "none" as const },
     };
     const escalate = (
       escalationId: string,

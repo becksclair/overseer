@@ -5,13 +5,13 @@ import { provenanceRecordSchema } from "./provenance.ts";
 
 const loneSurrogate = /\p{Surrogate}/u;
 
-const boundedSafeString = (max: number) =>
-  z
-    .string()
-    .trim()
-    .min(1)
-    .max(max)
-    .refine((value) => !loneSurrogate.test(value) && !value.includes("\0"));
+const safeString = z
+  .string()
+  .trim()
+  .min(1)
+  .refine((value) => !loneSurrogate.test(value) && !value.includes("\0"));
+
+const boundedSafeString = (max: number) => safeString.max(max);
 
 export const PHONE_ERRAND_STATES = [
   "pending_dial",
@@ -219,7 +219,7 @@ export const phoneErrandBriefSnapshotSchema = z
     personaId: z.enum(["marta-public", "kate-public", "renata-public"]),
     personaDisplayName: boundedSafeString(128),
     voice: boundedSafeString(64).nullable().optional(),
-    orderOrDetails: boundedSafeString(1_000),
+    orderOrDetails: safeString,
     theUsual: boundedSafeString(600).optional(),
     preferredTime: boundedSafeString(160).optional(),
     openingHours: boundedSafeString(PHONE_ERRAND_OPENING_HOURS_MAX_CHARS).optional(),
@@ -227,7 +227,7 @@ export const phoneErrandBriefSnapshotSchema = z
     officialBusiness: z.boolean(),
     clientNameForExternalParty: boundedSafeString(120),
     sourcesConsulted: z.array(boundedSafeString(40)).max(8).optional(),
-    ownerInstructions: z.array(boundedSafeString(400)).max(16).optional(),
+    ownerInstructions: z.array(boundedSafeString(400)).optional(),
     rehearsal: z.literal(true).optional(),
     mandate: phoneErrandMandateSchema.optional(),
     planDigest: z.string().length(64).optional(),

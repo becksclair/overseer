@@ -338,7 +338,6 @@ import {
   areNamed,
   asCarried,
   ContextSources,
-  holdsOutsideText,
   joinSources,
   type SourceKind,
   type SourceLabel,
@@ -460,6 +459,7 @@ import {
 import {
   callOf,
   ambientSources,
+  holdsOutsideCallText,
   eventSources,
   lentSources,
   recordedSources,
@@ -3903,6 +3903,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         `${options.hindsight!.savedMemories ?? 0} ${lastRuleChange(ledger.database)}`,
       recallGrant,
     }),
+    phoneDataScrubber: options.phoneDataScrubber,
     personalReference: () => options.personalReference?.(),
     obsidianRead: () => options.obsidianRead?.(),
     dashboardRead: options.dashboardRead,
@@ -5628,7 +5629,6 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const reader = driver === "brain" && ledger.isFromCall(task) && REPLY_IS_FOR_VOICE;
     const screen =
       driver === "brain" &&
-      options.visionLane &&
       taskTrustTier(task) === "owner" &&
       mayUsePrivateMemory(ledger, sessionId) &&
       callWithScreen(sessionId) !== undefined &&
@@ -5653,43 +5653,34 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       const voice = isPrivateConversation(id) && openAiConnections.get(id);
       return voice && sharesScreen(id, voice);
     });
-  /**
-   * What the reader makes of the phone screen that this call shares. It has no tools, and nobody
-   * else is given the text of the screen. Nothing comes back once the phone has taken it back.
-   */
-  async function readPhoneScreen(sessionId: string, question: string, stop?: AbortSignal) {
-    const { visionLane } = options;
-    const voice = openAiConnections.get(sessionId);
-    const screen = voice?.screen;
-    if (!visionLane || !voice || !screen) return;
-    const isShared = () => voice.screen === screen && sharesScreen(sessionId, voice);
-    if (!isShared()) return;
-    const locale = sessionLocale(sessionId);
-    const screenText = await screen.read();
-    if (!isShared()) return;
-    if (!screenText) return { ok: false, text: controlPrompts(locale).visualNoScreenText };
-    const result = await visionLane.inspect({
-      usageOwner: { voiceSessionId: sessionId, providerSessionId: voice.providerSessionId },
-      question,
-      snapshots: [],
-      screenText,
-      locale,
-      signal: stop ? AbortSignal.any([screen.signal, stop]) : screen.signal,
-    });
-    if (isShared()) return { ok: result.ok, text: result.ok ? result.summary : result.message };
-  }
-  /** The same for work that finds that it needs the screen, whatever was made of the words before. */
   async function lookAtPhoneScreen(
     sessionId: string,
-    question: string,
     signal?: AbortSignal,
   ): Promise<PhoneScreenAnswer> {
     const call = callWithScreen(sessionId);
-    const answer = call !== undefined && (await readPhoneScreen(call, question, signal));
-    if (!answer) return NO_PHONE_SCREEN;
-    return answer.ok
-      ? { kind: "untrusted", source: "phone-screen", data: { answer: answer.text } }
-      : { kind: "denied", reason: answer.text };
+    if (!call) return NO_PHONE_SCREEN;
+    const voice = openAiConnections.get(call);
+    const screen = voice?.screen;
+    if (!voice || !screen || signal?.aborted) return NO_PHONE_SCREEN;
+    const text = await screen.read();
+    if (signal?.aborted || voice.screen !== screen || !sharesScreen(call, voice))
+      return NO_PHONE_SCREEN;
+    if (!text && !screen.jpeg && !screen.protectedWindow)
+      return { kind: "denied", reason: controlPrompts(sessionLocale(call)).visualNoScreenText };
+    const lines = text.split("\n").map((line) => {
+      const [label, box] = line.split("\t");
+      return { label: label!, box };
+    });
+    return {
+      kind: "untrusted",
+      source: "phone-screen",
+      data: {
+        capturedAt: screen.capturedAt,
+        lines: text ? lines : [],
+        ...(screen.jpeg && { images: [{ mimeType: "image/jpeg", data: screen.jpeg }] }),
+        ...(screen.protectedWindow && { protectedWindow: true }),
+      },
+    };
   }
 
   /** By session, whether the last turn of its Brain thread had no tools. Lost with the daemon. */
@@ -8035,6 +8026,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     task: ActiveTask,
     operator: OperatorContract,
     trustTier: ReturnType<typeof sessionTrustTier>,
+    steerId?: string,
   ): OperatorDispatchContext => {
     if (!("effort" in task)) {
       // An event is for the assistant herself, as what the owner types is, wherever its turn runs.
@@ -8047,6 +8039,14 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     task.isChat ??= driverOf(operator.target) === "brain" && isOwnerChat(task);
     return {
       ...(task.isChat && { isChat: true }),
+      replyGuidance: () => {
+        // A live addition has its own message. Held additions arrive with the initial prompt.
+        const last = steerId ?? task.additions?.at(-1);
+        const addition = last && ledger.delegationSteer(last);
+        const message = addition && isTypedAddition(addition) ? typedAt(addition) : task;
+        if (message?.watchDictation)
+          return controlPrompts(sessionLocale(task.sessionId)).wristDictation;
+      },
       ...(model && { model }),
       ...(task.wake && trustTier === "owner" && { ownContext: conversationNow(task) }),
       ...(phoneCallMeta.get(task.sessionId)?.rehearsal !== "venue" &&
@@ -8161,7 +8161,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   ): boolean => {
     const { sessionId, sources } = work;
     const isElsewhere = id !== sessionId;
-    if (!isPrivateConversation(id) || service.onFullLinePhone(id)) return false;
+    if (!isPrivateConversation(id)) return false;
     if (isElsewhere && !(isOwnersPart(id) && isOwnersPart(sessionId))) return false;
     if (!sources || !areNamed(sources)) return false;
     if (!work.taskId) return true;
@@ -10580,7 +10580,12 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           if (safeAction.deviceContext)
             recordTold(task, driverOf(operator.target), [deviceSources(task.sessionId)]);
           result = await operator.dispatch(safeAction, {
-            ...taskContext(task, operator, followupTrustTier),
+            ...taskContext(
+              task,
+              operator,
+              followupTrustTier,
+              isSteer ? action.commandId : undefined,
+            ),
             ...(followupTrustTier === "owner" &&
               driverOf(operator.target) === "brain" && {
                 background: (told) => {
@@ -11235,7 +11240,6 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       !desktopAccess ||
       !options.desktop ||
       desktopAccess.mode(owner) !== "on" ||
-      q.androidScreen ||
       !q.question.trim()
     ) {
       deliver("I can't reach that computer from this call just now, so I haven't started.");
@@ -12452,7 +12456,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       },
       showFiles,
       ...(options.phoneFiles && { saveToPhone }),
-      ...(options.visionLane && { lookAtPhoneScreen }),
+      lookAtPhoneScreen(sessionId) {
+        if (callWithScreen(sessionId) === undefined) return;
+        // A share may be cleared or replaced after the model receives its tools.
+        return (signal) => lookAtPhoneScreen(sessionId, signal);
+      },
       writeInChat(askedIn, text, sources) {
         const sessionId = ownerSession(askedIn);
         if (sessionId) postToOwner(sessionId, text, sources, undefined)();
@@ -13744,12 +13752,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
               // What such a call says is not the owner's own word alone, so its recap is outside
               // text for the calls after it, and no other call forks from it.
               const privateStartup = Boolean(
-                surroundings.location ||
                 ownerBriefing?.hasUntrustedExternal ||
                 tellsOutsideRecap(ledger.database, ownerBriefing?.included.get("episodes")) ||
                 // What this session said before can repeat a recap that is no longer told.
                 snapshotSources(ledger.database, sessionId, captured.snapshot, later).some(
-                  holdsOutsideText,
+                  holdsOutsideCallText,
                 ) ||
                 (typed && drawsOnOutside(typed.sources)) ||
                 callers ||
@@ -13814,8 +13821,15 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                   ? [personaAccent(today, voice)].filter(Boolean)
                   : [];
               };
+              const callLocale = personaLanguage(callPersona);
+              const deviceFacts = () =>
+                localDeviceContext(
+                  service.conversationDeviceContext(sessionId, undefined, callDevice),
+                  surroundings,
+                  callLocale,
+                );
               const ownerInstructions = () => {
-                const locale = personaLanguage(callPersona);
+                const locale = callLocale;
                 const contracts = personaContracts(locale);
                 const accent = accentOf(
                   callPersona,
@@ -13838,7 +13852,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                     ...accent,
                     ...startBriefing(),
                   ].join("\n\n");
-                const base = `${ledger.privateLivePrompt(persona)}${rules}\n\n${contracts.openAiLiveCallRules}${desktopAccess?.mode(effectiveToolContext) ? `\n\n${contracts.openAiLiveDesktopRules}` : ""}\n\n${contracts.spokenFarewellRule}\n\n${localDeviceContext(service.conversationDeviceContext(sessionId, undefined, callDevice), surroundings, locale)}${ambientGuidance(persona.id)}${visitGuidance(persona.id, contracts)}${afterCallGuidance(persona.id, contracts)}`;
+                const base = `${ledger.privateLivePrompt(persona)}${rules}\n\n${contracts.openAiLiveCallRules}${desktopAccess?.mode(effectiveToolContext) ? `\n\n${contracts.openAiLiveDesktopRules}` : ""}\n\n${contracts.spokenFarewellRule}\n\n${deviceFacts()}${ambientGuidance(persona.id)}${visitGuidance(persona.id, contracts)}${afterCallGuidance(persona.id, contracts)}`;
                 return [base, ...accent, ...startBriefing()].join("\n\n");
               };
               const startBriefing = () =>
@@ -13932,7 +13946,13 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                 recordOffer();
                 return {
                   effectiveLiveInstructions: ownerInstructions(),
-                  briefing: startBriefing().join("\n\n"),
+                  // A fork receives only this update, without the device facts in the full prompt.
+                  briefing: [
+                    ...(forkFrom
+                      ? [controlPrompts(callLocale).resumedLocalFacts, deviceFacts()]
+                      : []),
+                    ...startBriefing(),
+                  ].join("\n\n"),
                   ...startContext(),
                 };
               };
@@ -15075,12 +15095,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           mayWriteUnasked(sessionId) === "yes" &&
           !heldByApproval(lineOf.work) &&
           generation !== undefined &&
-          ledger.isCurrentGeneration(sessionId, generation) &&
-          !service.onFullLinePhone(sessionId),
+          ledger.isCurrentGeneration(sessionId, generation),
         tell: (sessionId, dedupeKey) => jobAlerts.tellItem(sessionId, dedupeKey),
       },
       reachesOwnerPhone: () => service.reachesPhone(),
-      onFullLinePhone: (sessionId) => service.onFullLinePhone(sessionId),
       nowFollowup: () => options.nowFollowup?.(),
       injectLiveCallContext: ({ phoneSessionId, brief, trust, withdraws }) => {
         const conn = openAiConnections.get(phoneSessionId);
@@ -15156,7 +15174,6 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           const conn = openAiConnections.get(id);
           if (
             ownerChatPosted &&
-            !service.onFullLinePhone(id) &&
             conn?.state === "ready" &&
             outcome.status === "confirmed" &&
             outcome.price &&
@@ -19695,7 +19712,6 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         sources,
         isCurrent: () => pointerConnection(call) === connection && valid(),
       });
-    if (hasLocation()) connection.privateStartup = true;
     sendFact(
       service.conversationDeviceContext(call.voiceSessionId, undefined, connection.callDevice),
       () => true,
@@ -22840,8 +22856,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         });
         return;
       }
-      if (question.desktopMode && !question.androidScreen)
-        return spokenDesktopRequest(question, true);
+      if (question.desktopMode) return spokenDesktopRequest(question, true);
       const usageOwner = {
         voiceSessionId: question.voiceSessionId,
         providerSessionId: question.providerSessionId,
@@ -22880,12 +22895,6 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         const voice = openAiConnections.get(question.voiceSessionId);
         if (voice?.state !== "ready" || voice.providerSessionId !== question.providerSessionId)
           return;
-        if (question.androidScreen) {
-          if (voice.screen !== question.androidScreen) return;
-          const answer = await readPhoneScreen(question.voiceSessionId, question.question);
-          if (answer) deliver(answer.text);
-          return;
-        }
         if (
           voice.owner === "desktop" &&
           options.desktop &&

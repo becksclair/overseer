@@ -95,6 +95,11 @@ export const areOnly = (sources: Sources, kinds: ReadonlySet<SourceKind>): boole
 export const asOutside = (sources: Sources): Sources =>
   areNamed(sources) && !holdsOutsideText(sources) ? [...sources, { kind: "outside" }] : sources;
 
+/** A device location can carry into the next call without becoming an instruction or losing its label. */
+const CALL_CONTEXT: readonly SourceKind[] = [...OWN_KINDS, "location"];
+export const holdsOutsideCallText = (sources: Sources) =>
+  areNamed(sources) && sources.some(({ kind }) => !CALL_CONTEXT.includes(kind));
+
 /** Recaps of calls with the owner that turn out to hold the words of someone else. */
 const MARK_OUTSIDE = `
   UPDATE context_pointers SET trust = 'untrusted_external', forkable = 0
@@ -117,7 +122,7 @@ export function markOutsideRecaps(database: Database): void {
             AND json_extract(sources, label.fullkey || '.name') IS NOT NULL)
       )
     `)
-    .run(JSON.stringify([...OWN_KINDS]));
+    .run(JSON.stringify(CALL_CONTEXT));
 }
 
 /** What a briefing about these items draws on. Memories, recaps and reports bring what they were made from. */
@@ -648,7 +653,7 @@ export function labelPointer(
     `)
     .all(sessionId, kind, refId, JSON.stringify(sources));
   // It can repeat what its call was told, however the call began.
-  if (kind === "episode" && holdsOutsideText(sources))
+  if (kind === "episode" && holdsOutsideCallText(sources))
     database
       .query(`${MARK_OUTSIDE} AND parent_session_id = ? AND ref_id = ?`)
       .run(sessionId, refId);
