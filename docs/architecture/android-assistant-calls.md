@@ -2,7 +2,7 @@
 
 The phone's assistant button starts a call over whatever is on the screen, without opening the app. The owner must always see that a call is on, whom they talk to, and how to end it with one tap.
 
-On a locked phone the button asks the owner to unlock first. An optional switch next to **Default digital assistant** lets the same press start the call after Android confirms the unlock. A fingerprint can unlock the phone before the prompt appears. The request stays valid while the prompt is open, even if the owner presses again. Cancelling, turning the screen off or getting an error while still locked discards the request. The panel gets no screen text from a locked press.
+As decided on 2 January 2027, a press on a locked phone opens Android’s unlock prompt and starts the call automatically once Android confirms the unlock. Calls from the watch still start without unlocking the phone. A fingerprint can unlock the phone before the prompt appears. The request stays valid while the prompt is open, even if the owner presses again. Cancelling, turning the screen off or getting an error while still locked discards the request. The panel gets no screen context from a locked press.
 
 ## What shows the call
 
@@ -24,7 +24,7 @@ A call that began in the app shows in the same ways while the owner is in anothe
 
 The window takes no focus. **End** ends whatever call runs on the phone, also while there is no connection to the server. Back, the keyboard and the system bars belong to the app below, and only the painted part takes touches. It is part of screenshots, because a protected window would black out every screenshot that the owner takes during a call.
 
-A second press shows the same call again and offers the text of the new screen. In Overseer itself the window leaves again after a moment. A press for a call that ends in the same moment shows the end and does not start another call. See [screen context](android-assistant-screen-context.md).
+A second press shows the same call again and offers the new screen. In Overseer itself the window leaves again after a moment. A press for a call that ends in the same moment shows the end and does not start another call. See [screen context](android-assistant-screen-context.md).
 
 ## Opening other apps
 

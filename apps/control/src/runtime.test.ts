@@ -3279,9 +3279,6 @@ describe("operator runtime", () => {
     "Android screen read is bound to the paired socket through %s",
     async (end) => {
       const offered = Promise.withResolvers<AndroidScreenOffer>();
-      const inspecting = Promise.withResolvers<void>();
-      const finishInspection = Promise.withResolvers<void>();
-      const answers: string[] = [];
       const gateway = Object.assign(new FakeOpenAiRealtime(), {
         offerAndroidScreen(
           _sessionId: string,
@@ -3291,28 +3288,14 @@ describe("operator runtime", () => {
           offered.resolve(capture);
           return true;
         },
-        deliverVisualAnswer({ summary }: { summary: string }) {
-          answers.push(summary);
-          return true;
-        },
       });
       const ledger = t3Ledger(":memory:");
       const operator = new FakeOperator();
-      const received: string[] = [];
       const runtime = await createT3OperatorRuntime({
         ledger,
         operators: managerFor(operator),
         openAiRealtime: gateway,
         authenticate: () => ({ kind: "device", deviceId: "phone" }),
-        visionLane: {
-          model: "test",
-          async inspect({ screenText }) {
-            received.push(screenText!);
-            inspecting.resolve();
-            await finishInspection.promise;
-            return { ok: true, summary: "Spoken answer", model: "test", latencyMs: 0 };
-          },
-        },
       });
       try {
         const inbox = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
@@ -3351,37 +3334,19 @@ describe("operator runtime", () => {
         expect(await inbox.type("error")).toMatchObject({ error: { code: "invalid_message" } });
         frame("offer");
         const capture = await offered.promise;
-        const question = {
-          voiceSessionId: sessionId,
-          providerSessionId: "rtc_voice_1",
-          trigger: "voice" as const,
-          turnId: "ask-screen",
-          question: "What does this mean?",
-          androidScreen: capture,
-        };
-        const reading = runtime.handleVisualQuestion(question);
+        const reading = capture.read();
         const read = await inbox.type("android.screen.read");
         expect(read).toMatchObject({ sessionId, connectionEpoch, captureId });
         frame("result", { requestId: "wrong", text: "wrong response" });
         frame("result", { requestId: read.requestId, captureId: "wrong", text: "wrong capture" });
-        if (end === "oversize") {
-          frame("result", { requestId: read.requestId, text: "界".repeat(3000) });
-          await reading;
-          expect(received).toEqual([]);
-          expect(answers).toEqual(["I couldn't read any text from that screen."]);
-          inbox.socket.close();
-          return;
-        }
-        frame("result", { requestId: read.requestId, text: "Screen-canary on the phone" });
-        await inspecting.promise;
+        const text = end === "oversize" ? "界".repeat(3000) : "Screen-canary on the phone";
         if (end === "clear") frame("clear");
         if (end === "hangup") expect((await signal("DELETE")).ok).toBeTrue();
-        if (end !== "answer")
-          expect(await inbox.type("android.screen.consumed")).toMatchObject({ captureId });
-        finishInspection.resolve();
-        await reading;
-        expect(received).toEqual(["Screen-canary on the phone"]);
-        expect(answers).toEqual(end === "answer" ? ["Spoken answer"] : []);
+        const gone = end === "clear" || end === "hangup";
+        if (gone) expect(await inbox.type("android.screen.consumed")).toMatchObject({ captureId });
+        frame("result", { requestId: read.requestId, text });
+        expect(await reading).toBe(gone ? "" : text);
+        expect(await capture.read()).toBe(gone ? "" : text);
         expect(operator.actions).toHaveLength(0);
         expect(JSON.stringify(ledger.replay(sessionId, 0))).not.toContain("Screen-canary");
         inbox.socket.close();

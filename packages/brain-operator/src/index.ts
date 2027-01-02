@@ -5745,6 +5745,7 @@ function argumentRefusal(content: AgentToolResult["content"]): string {
 const WITH_PICTURES: ReadonlySet<string> = new Set([
   "node-repl",
   "phone_files",
+  "phone-screen",
   "pictures",
   "portable-mcp",
 ]);
@@ -5761,6 +5762,18 @@ const MAX_PICTURES = 50;
 
 /** A result as the thread keeps it. A picture is for the run that is under way, like an attachment. */
 function withoutPictures(message: AgentMessage): AgentMessage {
+  // A phone screen may include passwords. Keep the tool receipt, never the raw screen in the thread.
+  if (
+    message.role === "toolResult" &&
+    message.toolName === "look_at_phone_screen" &&
+    !message.isError
+  )
+    return {
+      ...message,
+      content: [
+        { type: "text", text: "[Phone screen viewed during a call. Look again for its contents.]" },
+      ],
+    };
   if (message.role !== "toolResult" || !message.content.some(({ type }) => type === "image"))
     return message;
   return {

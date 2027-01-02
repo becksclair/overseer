@@ -10,7 +10,7 @@ const ready = (id: string) => ({
   available: true,
   captureId: id,
   appName: "Browser",
-  expiresAt: Date.now() + 30_000,
+  capturedAt: Date.now() - 600_000,
 });
 
 function harness() {
@@ -92,15 +92,14 @@ test("replacement clears an in-flight read and stale consumed messages cannot di
   expect(h.frames).toHaveLength(4);
 });
 
-test("Clear discards even before the callback and expired or withdrawn text cannot be read", () => {
-  for (const reason of ["cleared", "expired", "withdrawn", "disconnected"]) {
+test("Clear discards even before the callback and withdrawn text cannot be read", () => {
+  for (const reason of ["cleared", "withdrawn", "disconnected"]) {
     const h = harness();
     h.current(call);
     h.share.arm("id");
     h.share.bind("id", call);
     if (reason === "cleared") h.share.clear();
     h.share.status(ready("id"));
-    if (reason === "expired") h.share.status({ ...ready("id"), expiresAt: 1 });
     if (reason === "withdrawn") h.share.status({ ...ready("id"), systemAllowed: false });
     if (reason === "disconnected") h.current();
     h.share.receive({ ...call, type: "android.screen.read", captureId: "id", requestId: "r" });
