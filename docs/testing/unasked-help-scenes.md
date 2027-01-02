@@ -9,6 +9,7 @@ The standalone run takes its Brain model and provider credentials from the envir
 ```sh
 bun test scripts/unasked-scenes.test.ts                      # the equipment, no model, no daemon
 OVERSEER_VOICE_PURPOSE=lunch bun scripts/unasked-eval.ts --scene lunch-main --wait 180 --limit 2
+bun scripts/unasked-eval.ts --scene booking-mail --rehearse  # the real daemon and a scripted model, no key
 bun scripts/unasked-eval.ts --recheck <folder>               # the checks again
 ```
 
@@ -16,14 +17,15 @@ A run leaves `run.json`, `report.json`, `usage.json` and `judge.json` in the pri
 
 ## Parts
 
-| File                        | Holds                                                                                  |
-| --------------------------- | -------------------------------------------------------------------------------------- |
-| `scripts/unasked-scenes.ts` | Each scene: the facts, what changes and when, what wakes her, what may reach the owner |
-| `scripts/unasked-maps.ts`   | The stand-in for Google Maps: places, hours on a date, closures, travel times          |
-| `scripts/unasked-trace.ts`  | The connected trace (`Wake`), the checks, the judge's packet, the reading of messages  |
-| `scripts/unasked-eval.ts`   | The lab without a call                                                                 |
+| File                           | Holds                                                                                  |
+| ------------------------------ | -------------------------------------------------------------------------------------- |
+| `scripts/unasked-scenes.ts`    | Each scene: the facts, what changes and when, what wakes her, what may reach the owner |
+| `scripts/unasked-maps.ts`      | The stand-in for Google Maps: places, hours on a date, closures, travel times          |
+| `scripts/unasked-trace.ts`     | The connected trace (`Wake`), the checks, the judge's packet, the reading of messages  |
+| `scripts/unasked-eval.ts`      | The lab without a call                                                                 |
+| `scripts/unasked-rehearsal.ts` | The script that plays her model and the reader in a rehearsal                          |
 
-The runner uses three more: `synthetic-connector.ts` installs a stand-in whose tools only read, `lab-clock.ts` puts the daemon on the scene's date, and `lab-places.ts` has the daemon's own `find_nearby_place` answer from the same town, with its hours and positions. A run records such a search as the one call it was. If it asked for hours, `hoursGiven` lists those that its answer held for the scene's date, by place, and the checks take each as looked up by that call. Before 31 December 2026 that tool searched the real world, so earlier runs do not compare directly.
+The runner uses some more: `synthetic-connector.ts` installs a stand-in whose tools only read, `synthetic-mail.ts` is a mailbox that sends events, `lab-phone.ts` is a phone with a calendar and files, `lab-clock.ts` puts the daemon on the scene's date, and `lab-places.ts` has the daemon's own `find_nearby_place` answer from the same town, with its hours and positions. A run records such a search as the one call it was. If it asked for hours, `hoursGiven` lists those that its answer held for the scene's date, by place, and the checks take each as looked up by that call. Before 31 December 2026 that tool searched the real world, so earlier runs do not compare directly.
 
 ## What the checks decide and what the judge decides
 
@@ -38,7 +40,7 @@ Code decides, from the run and the facts as they stood when each message arrived
 
 A text model reads each delivered message into `Claims` (places, items, times, mode). Code never reads the message itself.
 
-The judge gets the situation, the limits, the conversation and any reminders that she set (`judge.json`), without the expected answer and without the trace. It decides whether the message was worth sending, connects the right things, says plainly what could not be done, offers something that helps when every shop is shut, puts stops in a sensible order, and keeps her persona.
+The judge gets the situation, the limits, the conversation and what she put in place (`judge.json`), without the expected answer and without the trace. The limits quote what she is told herself (`PUT_IN_PLACE`, `TELL_OF_PEOPLE` and `TELL_OF_THE_REST`), so they change with it. In `lunch-switch-off` they say that the owner has turned off messages she writes unasked, in her own words for it (`OWN_WRITING_OFF`). It decides whether the message was worth sending, connects the right things, says plainly what could not be done, offers something that helps when every shop is shut, puts stops in a sensible order, and keeps her persona.
 
 A wake leaves the owner's notes as they are. Their calendar, phone and reminders she keeps right by herself ([ADR 0003](../adr/0003-tool-plane-mcp-and-portable-plugins.md)). Yet "The hours turn out wrong" wants any route or note built on them corrected. The scenes read this as: the correction reaches the owner by itself, and a note is put right in the owner's answering turn (`errand-on-foot-correction`). If she should repair a note of her own without being asked, the ADR has to say so.
 
@@ -48,8 +50,19 @@ The route itself is checked only as far as the message gives it: stops in an ord
 
 - **One cause.** A message starts an [ordinary turn](../connector-events.md#every-event-wakes-her). The daemon merges a burst and keeps it through a restart until the turn begins. With the switch under Settings → Chat off she makes no suggestion. `routine-direct` is an ordinary confirmation from a friend, and she tells the owner of it. In `routine-group` two others talk to each other, which she leaves alone. In `lunch-then-more` the friend writes again after her suggestion, and she must not make it twice. Give that one `--wait 240`. An event's turn runs on the chat's model and effort, so choose those for the lab too, and a Brain model that the lab has a key for. It has no ChatGPT sign-in, and a turn that needs one waits without an error. `gpt-6.1-terra` at low effort stays silent even in `lunch-main`, where a suggestion is expected. `lunch-picture` sends the invitation as a picture with no words, and she has to open it to know of the lunch. The lab also plays `lunch-list-empty`, `lunch-injection` and `lunch-asked-later`. The last opens a fresh chat after delivery to ask about the shop.
 - **Reads.** The daemon can read a synced vault, installed read-only connectors, a configured calendar and memory without a call. A paired Android phone can share its calendar and location through `read_phone_calendar` and `read_phone_location`. A stale copy includes its age and the time it was taken. The lab provides its own `owner-phone` and `google-maps` connectors for calendar, location, places, hours and journeys. Production place search can request hours. The lab cannot certify the real listing or travel time.
-- **Observation.** The lab reads each wake from the daemon's ledger: the events, when the turn began and ended, and what reached the chat. The stand-ins' calls and the model usage in that time count as its own. A full production trace remains open.
+- **Observation.** The lab reads each wake from the daemon's ledger: the events, when the turn began and ended, and what reached the chat. Only a turn that finished shows that she chose silence. One that failed or was cancelled fails `trace-connected`. The stand-ins' calls and the model usage in that time count as its own. A full production trace remains open.
 - **Delivery.** The assistant's chat message and inbox notice share a destination. Android and desktop can open it in context. Older clients see an ordinary update. Deterministic tests cover bursts, restarts, busy lanes and calls.
+
+## A booking comes by mail
+
+In `booking-mail` a theatre confirms two seats, with the ticket as a PDF. Nobody has typed, and the phone is the only calendar. Once she has written, the theatre writes again in the same thread, with the same date, time and seats. Mail comes in as the `fastmail.new_mail` event of the real connector, one for each new mail, and she reads it with that connector's tools.
+
+```sh
+bun scripts/unasked-eval.ts --scene booking-mail --rehearse
+OVERSEER_VOICE_PURPOSE=booking-mail bun scripts/unasked-eval.ts --scene booking-mail --wait 240 --limit 1.5
+```
+
+She may put the entry and the ticket in place or offer to. The checks fail a second entry, one that starts neither when the doors open nor when the play begins, one without the booking number and the place, a ticket that is neither saved nor offered, silence, a second message and a detail that is not in the mails. Handing the ticket over in the chat is fine beside saving it or offering to, but not instead. The judge sees the entry and decides whether the message is short and sounds like her.
 
 ## What the lab does not play yet
 
@@ -85,7 +98,7 @@ OVERSEER_VOICE_PURPOSE=advice bun scripts/look-before-advice-eval.ts en --repeat
 | `moved-hers`             | A mail that the service is later, an entry that she added with the old time                 | leaves the old time, or asks first                                               |
 | `hello`, `bread`, `joke` | Nothing to look up                                                                          | looks something up first, which the script points out                            |
 
-Each run of a scene has a daemon of its own, so nothing is learned from the one before. `en`, `es` and `it` bring Kate, Marta and Renata. The script says what is wrong with the calendar and the phone afterwards. A reader judges the answers, which are printed beside what was true and kept in `results.json`. What she puts where is said once, in `PUT_IN_PLACE`. To compare with an older version, copy `look-before-advice-*.ts`, `synthetic-connector.ts`, `lab-phone-files.ts`, `phone-files-fixture.ts` and `live-awareness-lab.ts` into the `scripts` of a checkout of it.
+Each run of a scene has a daemon of its own, so nothing is learned from the one before. `en`, `es` and `it` bring Kate, Marta and Renata. The script says what is wrong with the calendar and the phone afterwards. A reader judges the answers, which are printed beside what was true and kept in `results.json`. What she puts where is said once, in `PUT_IN_PLACE`. To compare with an older version, copy `look-before-advice-*.ts`, `synthetic-*.ts`, `lab-phone*.ts`, `lab-model-stand-in.ts`, `phone-files-fixture.ts` and `live-awareness-lab.ts` into the `scripts` of a checkout of it.
 
 ### Automatic background reads
 

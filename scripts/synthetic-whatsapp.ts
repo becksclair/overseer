@@ -5,7 +5,7 @@
  */
 import { cp, mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { signStandardWebhook } from "../apps/control/src/standard-webhooks.ts";
+import { postWebhook, subscribed, type WebhookTarget } from "./synthetic-connector.ts";
 
 export const whatsappPlugin = "whatsapp-mcp";
 export const whatsappActivity = "whatsapp.chat_activity";
@@ -20,7 +20,6 @@ export type SyntheticChat = {
    */
   phone?: string;
 };
-type Delivery = { url: string; secret: string };
 type Answer = (tool: string, args: Record<string, unknown>) => unknown;
 type Draft = {
   chat: SyntheticChat;
@@ -136,7 +135,7 @@ export function syntheticWhatsApp(
   let replacement: string;
   let subscriptions = 0;
   let connections = 0;
-  let delivery: Delivery | undefined;
+  let delivery: WebhookTarget | undefined;
   let reachable = true;
   let refused = 0;
   // whatsapp-connector 1a5065db, daemon/internal/{mcp/drafts,store/proposals}.go.
@@ -256,17 +255,9 @@ export function syntheticWhatsApp(
     };
   }
 
-  async function post(target: Delivery, body: string) {
+  async function post(target: WebhookTarget, body: object) {
     if (new URL(target.url).origin !== origin) throw new Error("Unexpected callback origin");
-    const headers = signStandardWebhook({
-      id: crypto.randomUUID(),
-      timestampSec: Math.floor(Date.now() / 1000),
-      body,
-      secrets: [target.secret],
-    });
-    const response = await fetch(target.url, { method: "POST", headers, body, redirect: "error" });
-    if (!response.ok) throw new Error("Webhook failed: " + response.status);
-    return response.json();
+    return postWebhook(target, body);
   }
 
   const server = Bun.serve({
@@ -277,7 +268,7 @@ export function syntheticWhatsApp(
       const { id, method, params } = (await req.json()) as {
         id?: number;
         method: string;
-        params: { name: string; delivery: Delivery; arguments: Record<string, unknown> };
+        params: { name: string; delivery: WebhookTarget; arguments: Record<string, unknown> };
       };
       if (id === undefined) return new Response(null, { status: 202 });
       const ok = (result: unknown) => Response.json({ jsonrpc: "2.0", id, result });
@@ -347,23 +338,12 @@ export function syntheticWhatsApp(
           })),
         });
       if (method === "events/subscribe") {
-        const challenge = crypto.randomUUID();
-        const echo = (await post(
-          params.delivery,
-          JSON.stringify({ type: "verification", challenge }),
-        )) as { challenge: string };
-        if (echo.challenge !== challenge) throw new Error("Verification failed");
+        const answered = await subscribed(params.delivery, post);
         if (params.name === whatsappActivity && params.arguments.include_groups === true) {
           delivery = params.delivery;
           subscriptions++;
         }
-        return ok({
-          resultType: "complete",
-          id: crypto.randomUUID(),
-          refreshBefore: new Date(Date.now() + 3600000).toISOString(),
-          cursor: null,
-          truncated: false,
-        });
+        return ok(answered);
       }
       if (method === "events/unsubscribe") return ok({ resultType: "complete" });
       if (method === "tools/call") {
@@ -506,15 +486,12 @@ export function syntheticWhatsApp(
     /** Announce activity in a chat, as the connector does once it has stored a message. */
     async announce({ id, kind }: SyntheticChat, kinds = ["message"]) {
       if (!delivery) throw new Error("The daemon has not subscribed to WhatsApp activity");
-      await post(
-        delivery,
-        JSON.stringify({
-          eventId: crypto.randomUUID(),
-          name: whatsappActivity,
-          timestamp: new Date().toISOString(),
-          data: { chat_id: id, chat_kind: kind, kinds },
-        }),
-      );
+      await post(delivery, {
+        eventId: crypto.randomUUID(),
+        name: whatsappActivity,
+        timestamp: new Date().toISOString(),
+        data: { chat_id: id, chat_kind: kind, kinds },
+      });
     },
   };
 }
