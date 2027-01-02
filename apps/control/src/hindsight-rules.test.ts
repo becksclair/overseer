@@ -381,9 +381,11 @@ for (const isOn of [true, false])
       expect(first.value.page?.continuation).toBeString();
       service.items.splice(0, service.items.length, friday);
       const call = await hindsight.recallBackground("pottery");
-      expect(call.find((r) => r.text === "The class is on Friday.")?.sources).toEqual([
-        { kind: "web" },
-      ]);
+      expect(call.find((r) => r.text === "The class is on Friday.")).toMatchObject({
+        speaker: "Kate",
+        listener: "Bex",
+        sources: [{ kind: "web" }],
+      });
       expect(call.filter((r) => r.sourceRole === "user").flatMap((r) => r.sources ?? [])).toEqual(
         [],
       );
