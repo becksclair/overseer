@@ -7,7 +7,7 @@ import { stoppedClock } from "@overseer/test-support/clock";
 import { onCleanup, useBrainDaemon } from "./brain-driver-daemon.ts";
 import { count, MAC, session } from "./chat-lane-fixture.ts";
 import { connectedReads } from "./connected-reads.ts";
-import { pairedReads, scriptedExplorers } from "./explorers-fixture.ts";
+import { inventedRecords, pairedReads, scriptedExplorers } from "./explorers-fixture.ts";
 import { legChanged } from "./leg-changes.ts";
 import { exchange } from "./main-conversation-fixture.ts";
 import { configureObsidianRead } from "./obsidian-read.ts";
@@ -105,7 +105,11 @@ test("a new app contributes its read catalog and only the rows selected by the p
           listTools: async () => [
             {
               name: "departures",
-              inputSchema: { type: "object" },
+              inputSchema: {
+                type: "object",
+                required: ["day"],
+                properties: { day: { type: "string" } },
+              },
               annotations: { readOnlyHint: true },
             },
             { name: "book", inputSchema: { type: "object" }, annotations: { readOnlyHint: false } },
@@ -134,6 +138,71 @@ test("a new app contributes its read catalog and only the rows selected by the p
   expect(prompt).toContain("MINA, ferry at noon");
   expect(prompt).not.toContain("North Island at two");
   expect(prompt).toContain("omitted");
+});
+
+test("a missing catalog names its app without holding the other readers up", async () => {
+  using clock = stoppedClock();
+  const waiting = Promise.withResolvers<never>();
+  const called = Promise.withResolvers<void>();
+  const explorers = scriptedExplorers([["mail"]]);
+  const { typed } = await session({
+    explorers,
+    ownerConnections: (current) => [
+      inventedRecords({ mail: ["Mina sails on Friday"] }),
+      connectedReads(
+        {
+          listPlugins: async () =>
+            ["harbour", "flights"].map((name) => ({
+              name,
+              displayName: name,
+              enabled: true,
+              mcpServers: [{ name }],
+            })) as never,
+        },
+        {
+          listTools: async ({ plugin }) => {
+            if (plugin === "flights") throw new Error("offline");
+            called.resolve();
+            return waiting.promise;
+          },
+          callReadOnlyTool: async () => {
+            throw new Error("unexpected read");
+          },
+        },
+        current,
+      ),
+    ],
+  });
+  const answer = typed("How will Mina travel?", "She sails.");
+  await clock.through(called.promise);
+  await clock.pass(1000);
+  await clock.until(() => explorers.runs === 1);
+  const prompt = await clock.through(answer);
+  expect(prompt).toContain("Mina sails on Friday");
+  expect(prompt).toContain("harbour: tool list still unavailable");
+  expect(prompt).toContain("flights/flights: The app server could not be reached.");
+});
+
+test("large findings show the matching passage, its extent and how to get the rest", async () => {
+  const records = Object.fromEntries(
+    Array.from({ length: 6 }, (_, i) => [
+      "archive" + i,
+      ["later ".repeat(600) + " Pelican stairs " + "earlier ".repeat(400)],
+    ]),
+  );
+  const explorers = scriptedExplorers(Object.keys(records).map((name) => [name]));
+  const { typed } = await session({
+    explorers,
+    ownerConnections: () => [inventedRecords(records)],
+  });
+  const answer = await typed("Who's at Pelican stairs?", "Mina.");
+  const block =
+    answer.match(
+      /<untrusted_data_[a-f0-9]{32} source=\W+explorers\W+>(.*?)<\/untrusted_data_/su,
+    )?.[1] ?? "";
+  expect(count(block, "Pelican stairs")).toBe(6);
+  expect(count(block, "repeat the read for the rest")).toBe(6);
+  expect(block.length).toBeLessThan(7000);
 });
 
 test("after the wait the first reply has the evidence already read and the next gets the late finding", async () => {
@@ -251,6 +320,30 @@ test("six spoken turns run one sweep at a time, keeping only the newest waiting"
   await until(() => realtime.backgrounds.some((b) => b.brief.includes("Landing 4")));
   expect(reads.explorers.runs).toBe(2);
   await hangUp();
+});
+
+test("three remarks send one short dated finding to the voice for unchanged records", async () => {
+  using clock = stoppedClock();
+  const reads = pairedReads(async () => "Pelican stairs. " + "background ".repeat(1700));
+  const { begin, runtime, realtime } = await session(reads);
+  const { hangUp } = await clock.through(begin());
+  for (let i = 1; i <= 3; i++) {
+    await runtime.handleOpenAiFunctionCall({
+      ...voice,
+      name: "prepare_context",
+      providerCallId: String(i),
+      instruction: "What about Mina on day " + i + "?",
+    });
+    await clock.until(() => reads.explorers.runs === i);
+    await clock.pass(1000);
+  }
+  await clock.until(() => realtime.backgrounds.some((b) => b.brief.includes("Pelican stairs")));
+  expect(reads.explorers.summaries).toHaveLength(1);
+  const heard = realtime.backgrounds.map((b) => b.brief).join(" ");
+  expect(heard).toContain("mail on Friday");
+  expect(heard).not.toContain("background background");
+  expect(heard).not.toContain('"args"');
+  await clock.through(hangUp());
 });
 
 test("a negative handoff decision leaves the newest useful remark waiting on the call", async () => {

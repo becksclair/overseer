@@ -89,7 +89,7 @@ type Options = Pick<
   | "fetchLocalWeather"
 >;
 type Run =
-  | { sessionId: string; signal: AbortSignal }
+  | { sessionId: string; signal: AbortSignal; forOwner?: boolean }
   /** A call with somebody else. The owner is not on the line, so it has none of their cards. */
   | { sessionId: string; isCurrent: () => boolean }
   | {
@@ -248,7 +248,7 @@ export function ownerReads(options: Options, ledger: Ledger, run: Run): Operator
     options.googleCalendarRead?.bind(isCurrent),
     options.fastmailRead?.bind(isCurrent),
     options.gmailLabelRead?.bind(scope, isCurrent),
-    options.phoneReadings?.bind("scope" in run),
+    options.phoneReadings?.bind("scope" in run || ("signal" in run && run.forOwner)),
     options.phoneTexts?.bind(isCurrent),
     options.phoneContacts?.bind(isCurrent),
     options.phoneFiles?.bind(isCurrent, sessionId),

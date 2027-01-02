@@ -1160,6 +1160,37 @@ test("a night of mail leaves only the latest finished lookup for the morning", a
   expect(morning).toContain("PX-40.");
 });
 
+test("one slow phone per event never brings all the quick mail back", async () => {
+  using clock = stoppedClock();
+  const delayed = Promise.withResolvers<void>();
+  let look = true;
+  const reads = pairedReads(
+    async (index) => {
+      if (index % 2 === 1) return "Quick mail code " + index;
+      await delayed.promise;
+      return "Late phone code " + index;
+    },
+    () => look,
+  );
+  const { work, typed, subscribe, deliver, ends } = await owner(clock, reads);
+  const mailbox = subscribe();
+  for (let i = 1; i <= 5; i++) {
+    work.follow([NOTHING]);
+    await deliver(mailbox, "parcel-" + i, { mailbox: "kate" });
+    await clock.pass(BURST);
+    await clock.until(() => reads.explorers.runs === i);
+    await clock.skip(6000);
+    await clock.until(() => ends().length === i);
+    expect(count(work.requests.at(-1)!.text, "Quick mail code")).toBe(1);
+  }
+  delayed.resolve();
+  await clock.pass(1);
+  look = false;
+  const morning = await clock.through(typed("How are those parcels doing?", "Here they are."));
+  expect(count(morning, "Quick mail code")).toBe(1);
+  expect(count(morning, "Late phone code")).toBe(5);
+});
+
 test("late mail findings skip later events and reach the next conversation once", async () => {
   using clock = stoppedClock();
   const delayed = Promise.withResolvers<void>();

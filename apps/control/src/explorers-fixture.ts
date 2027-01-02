@@ -3,19 +3,35 @@ import type { OperatorToolBinding } from "@overseer/operator-contract";
 import { makeFakeBrainFactory } from "./brain-subagents-fixture.ts";
 import type { ExplorerRoute } from "./explorers.ts";
 
-/** Only the search plan is scripted. Each read goes through the runtime binding. */
+/** Models stand in for planning and call summaries. Each read goes through the runtime binding. */
 export function scriptedExplorers(
   plan: unknown[] | ((request: { catalog: Record<string, unknown>; words: string }) => unknown[]),
   wanted = () => true,
 ) {
   const asked: string[] = [];
   let runs = 0;
+  const summaries: string[][] = [];
   const brain = makeFakeBrainFactory((_id, prompt) => {
+    const request = JSON.parse(prompt);
+    if (request.results) {
+      summaries.push(request.results);
+      return request.results
+        .map((row: string) => {
+          const { name, result } = JSON.parse(row);
+          return (
+            name +
+            " on Friday: " +
+            (Array.isArray(result) ? result.join(" ") : result.split(". ")[0])
+          );
+        })
+        .join("\n");
+    }
     runs++;
-    return JSON.stringify(typeof plan === "function" ? plan(JSON.parse(prompt)) : plan);
+    return JSON.stringify(typeof plan === "function" ? plan(request) : plan);
   });
   return {
     asked,
+    summaries,
     get runs() {
       return runs;
     },
@@ -26,7 +42,7 @@ export function scriptedExplorers(
       asked.push(dialogue.at(-1)!.text);
       return wanted();
     },
-  } satisfies ExplorerRoute & { asked: string[]; runs: number };
+  } satisfies ExplorerRoute & { asked: string[]; runs: number; summaries: string[][] };
 }
 
 export const inventedRecords = (

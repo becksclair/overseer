@@ -89,15 +89,19 @@ Each run of a scene has a daemon of its own, so nothing is learned from the one 
 
 ### Automatic background reads
 
-The event lab records explorer decisions, planning time, individual read times and finding counts in the `background` field of `run.json`. The chat lab keeps the same fields beside each answer in `results.json`. Neither trace goes to the judge.
+The event lab records explorer decisions, planning time, individual read times, finding counts and the number of characters sent to the answering model in the `background` field of `run.json`. The chat lab keeps the same fields beside each answer in `results.json`. Neither trace goes to the judge.
 
-The free comparison measures from submission to the first message in the ledger. A loopback model chooses one batch of parallel reads. Only their results can put the ticket email, phone PDF reference and calendar in the first prompt. The answering model opens the PDF it was given. The history scene checks that the old promise and the newer note arrive in the first prompt. The greeting keeps the earlier promise in view with and without checks. A negative judgment must add no instructions and start no sweep. Each run prints the model steps in order.
+The free comparison measures from submission to the first message in the ledger. A loopback model chooses one batch of parallel reads. Only their results can put the ticket email, phone PDF reference and calendar in the first prompt. The sweep opens the matching mail. The answering model opens the PDF and saves one visit. The concert scenes check that a broad mail result opens only the relevant hit and that the calendar entry and ticket are saved once, including when both are already there. An empty search is visible in the festival scene. The history scene checks that the old promise and the newer note arrive in the first prompt. The greeting keeps the earlier promise in view with and without checks. A negative judgment must add no instructions and start no sweep. Each run prints the model steps in order.
 
 ```sh
 bun --no-env-file scripts/look-before-advice-eval.ts --rehearse --explorers --baseline
 bun --no-env-file scripts/look-before-advice-eval.ts --rehearse --explorers
 bun --no-env-file scripts/look-before-advice-eval.ts --rehearse --explorers --only history
+bun --no-env-file scripts/look-before-advice-eval.ts --rehearse --explorers --only concert
+bun --no-env-file scripts/look-before-advice-eval.ts --rehearse --explorers --only concert-kept
+bun --no-env-file scripts/look-before-advice-eval.ts --rehearse --explorers --only nothing
 bun --no-env-file scripts/look-before-advice-eval.ts --rehearse --explorers --only hello
+bun --no-env-file scripts/look-before-advice-eval.ts --rehearse --explorers --only hello --baseline
 bun --no-env-file scripts/verify-event-wakes.ts
 bun --no-env-file test --timeout=300000 apps/control/src/explorers.test.ts apps/control/src/whatsapp-accounts.test.ts scripts/voice-rehearsal.test.ts
 ```

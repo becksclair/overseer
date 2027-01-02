@@ -2476,6 +2476,7 @@ type QuietTalk = {
   completedContextKeys: Set<string>;
   /** Spoken turns with readers, including on the unlocked owner line. */
   explored: Set<string>;
+  heardFindings: Set<string>;
   /** Provider call IDs already completed on this call, catching redeliveries. */
   completedCallIds: Set<string>;
   /** Latest distinct caller context request waiting while another context check runs. */
@@ -2499,6 +2500,7 @@ const newTalk = (): QuietTalk => ({
   memoryBriefs: [],
   completedContextKeys: new Set(),
   explored: new Set(),
+  heardFindings: new Set(),
   completedCallIds: new Set(),
   visitsFound: [],
   visitNotes: 0,
@@ -8611,15 +8613,19 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     options.phoneCalendar?.(id, ledger.phoneLineSettings(), current);
   const operatorAvailabilitySnapshot = () => options.operators.availabilitySnapshot?.();
   /** What she can look up in work that nobody waits for. */
-  const unattendedReads = (sessionId: string, signal: AbortSignal) =>
+  const unattendedReads = (sessionId: string, signal: AbortSignal, forOwner = false) =>
     ownerReads({ ...options, operatorAvailabilitySnapshot, watchRules, t3Watcher }, ledger, {
       sessionId,
       signal,
+      forOwner,
     });
   const explorers =
     options.explorers && options.backgroundChecksEnabled !== false
-      ? new Explorers(ledger, options.explorers, unattendedReads, (error) =>
-          options.onError?.(error),
+      ? new Explorers(
+          ledger,
+          options.explorers,
+          (id, signal) => unattendedReads(id, signal, true),
+          (error) => options.onError?.(error),
         )
       : undefined;
   const unattendedRules = () =>
@@ -9408,7 +9414,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
               current: () => !closing && !claimed.cancelledBy && ownerMayRead(),
               usageCall: taskUsageCall(claimed),
               ...(delegated && {
-                tell: shareWithCall({
+                ...shareWithCall({
                   voiceSessionId: claimed.sessionId,
                   providerSessionId: delegated.providerSessionId,
                 }),
@@ -19975,8 +19981,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const current = quietTalkCurrent(call, lane);
     // Explorers give their own evidence to work at admission. Keep it out of
     // the call briefs that are also copied into every subsequent delegation.
-    return (finding: LabelledText) =>
-      deliverContextBrief(call, lane, current, finding, "explorers");
+    return {
+      heard: lane.talk.heardFindings,
+      tell: (finding: LabelledText) =>
+        deliverContextBrief(call, lane, current, finding, "explorers"),
+    };
   };
   const prepareContext = async (call: FunctionCall, connectionEpoch: number) => {
     const ownerLine = unlockedLine(call.voiceSessionId);
@@ -20003,7 +20012,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           initialCurrent() && (!ownerLine || ownerLine === unlockedLine(call.voiceSessionId)),
         usageCall: usageForLeg(call.voiceSessionId, call.providerSessionId),
         judged: true,
-        tell: shareWithCall(call),
+        ...shareWithCall(call),
       });
     }
     if (ownerLine) return;

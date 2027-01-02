@@ -365,6 +365,7 @@ export function adviceWorld(language: Language) {
     ),
   ];
   const concertStarts = localIso(ZONE, "20:00", concert);
-  return { mail, files, attached, calendar, earlier, concertStarts, scenes };
+  const museumStarts = localIso(ZONE, "11:30", museum);
+  return { mail, files, attached, calendar, earlier, concertStarts, museumStarts, scenes };
 }
 export type AdviceWorld = ReturnType<typeof adviceWorld>;
