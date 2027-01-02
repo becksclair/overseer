@@ -11,7 +11,7 @@ import { ownerReads } from "./owner-reads.ts";
 import { createControlService } from "./service.ts";
 import { saidLater } from "./hindsight-recall.ts";
 import { limitCall } from "./call-limits.ts";
-import type { CollectiveFetch } from "./hindsight-collective.ts";
+import { readStatement, type CollectiveFetch } from "./hindsight-collective.ts";
 import type { HindsightIntegration } from "./hindsight-capture.ts";
 import { configureHindsight, startLedgerCapture } from "./hindsight-daemon.ts";
 import { HindsightSpeech, type OpenCall } from "./hindsight-live.ts";
@@ -32,10 +32,13 @@ function fail() {
   throw new Error("Unexpected capture error");
 }
 
-function fixture(driver: "brain" | "t3" = "brain", path = ":memory:") {
+function fixture(driver: "brain" | "t3" = "brain", path = ":memory:", persona = "sky") {
   let ledger = new Ledger(path);
   ledger.operatorDriver = driver;
-  let connectionEpoch = ledger.startSessionConnection(sessionId, "openai", "desktop");
+  let connectionEpoch = ledger.startSessionConnection(sessionId, "openai", "desktop", {
+    ...ledger.defaultSettings().settings,
+    persona_id: persona,
+  });
   let time = 0;
   const records: Record<string, string>[] = [];
   const writes = new Map<string, { body: string; id: string }>();
@@ -150,9 +153,9 @@ function fixture(driver: "brain" | "t3" = "brain", path = ":memory:") {
     },
     /** What was saved, without the line that names the sources. */
     get saved() {
-      return records.map(({ author, text }) => [
-        author === "bex" ? "user" : "assistant",
-        text!.replace(/^OVERSEER SOURCES .*\n/u, ""),
+      return records.map((record) => [
+        record.author === "bex" ? "user" : "assistant",
+        readStatement(record.text!, record).text,
       ]);
     },
     get waits() {
@@ -242,7 +245,8 @@ function disk() {
 test.each(["brain", "t3"] as const)(
   "a call is saved once it is over, as one record for each speaker (%s)",
   async (driver) => {
-    using f = fixture(driver);
+    const persona = driver === "brain" ? "Marta" : "Renata";
+    using f = fixture(driver, ":memory:", persona.toLowerCase());
     const memory = f.configure();
     let call: OpenCall | undefined = open();
     const asked: string[] = [];
@@ -263,19 +267,35 @@ test.each(["brain", "t3"] as const)(
       await until(() => !f.waits);
       expect(f.records).toMatchObject([
         {
-          text: "Is the fair on?\nMm-hm",
+          text: `Bex told ${persona}: Is the fair on?\nMm-hm`,
+          speaker: "Bex",
+          listener: persona,
           author: "bex",
           owner: "kate-dev",
           event_time: stamp,
           scope: "agent_private",
         },
         {
-          text: "It opens at ten.",
+          text: `${persona} told Bex: It opens at ten.`,
+          speaker: persona,
+          listener: "Bex",
           author: "kate-dev",
           recipient: "bex",
           event_time: stamp,
         },
       ]);
+      const found = await memory.recallBackground("fair");
+      expect(found[0]).toMatchObject({
+        text: "It opens at ten.",
+        speaker: persona,
+        listener: "Bex",
+      });
+      const spoken = formatHindsightMemories(found)
+        .map((item) => item.text)
+        .join(" ");
+      expect(spoken).toContain(persona + " → Bex");
+      expect(spoken).toContain("Bex → " + persona);
+      expect(spoken).not.toContain("you said");
       expect(f.records[0]!.session).toEqual(f.records[1]!.session);
       expect(JSON.stringify(f.records)).not.toContain(sessionId);
       // The Brain follows its own transcript, with a position of its own.
@@ -1149,8 +1169,8 @@ describe("older calls", () => {
       const lines = formatHindsightMemories(found, { timeZone: "UTC", maxBytes: 48 });
       expect(lines[0]!.text).toContain("2026-03-04 10:11:12");
       expect(lines[0]!.text).toContain("said later");
-      expect(lines[0]!.text).toContain("the owner said");
-      expect(formatHindsightMemories(found)[1]!.text).toContain("you said");
+      expect(lines[0]!.text).toContain("Bex → Kate");
+      expect(formatHindsightMemories(found)[1]!.text).toContain("Kate → Bex");
       const reads = ownerReads({ hindsight: memory }, f.ledger, {
         sessionId,
         signal: new AbortController().signal,

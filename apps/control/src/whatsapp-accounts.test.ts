@@ -6,7 +6,7 @@ import { expect, test } from "bun:test";
 import { stoppedClock } from "@overseer/test-support/clock";
 import { useBrainDaemon } from "./brain-driver-daemon.ts";
 import { task } from "./brain-driver-fixture.ts";
-import { MAC } from "./chat-lane-fixture.ts";
+import { MAC, working } from "./chat-lane-fixture.ts";
 import { BURST, owner } from "./event-wakes-fixture.ts";
 import { inventedRecords, scriptedExplorers } from "./explorers-fixture.ts";
 import { CHAT_BURST } from "./event-wakes.ts";
@@ -312,6 +312,39 @@ test("the same answer to two questions goes out twice", async () => {
   await sent(["Done.", "Done."]);
   // The connector takes the same words for the same message, unless they answer another one.
   expect(whatsapp.sent[1]!.reply).toBeDefined();
+});
+
+test("event news waits for the answer to the owner's WhatsApp message", async () => {
+  using clock = stoppedClock();
+  const { work, subscribe, deliver, write, sent, answers, ends, settle } = await daemon(clock);
+  const finishWork = work.holdWorkers();
+  work.follow([working("library")]);
+  await deliver(subscribe(), "loan", { book: "The Winter Garden" });
+  await clock.pass(BURST);
+  await clock.until(() => work.workers.length === 1);
+
+  const question = "Which bus goes to the pool?";
+  const answer = "The number twelve.";
+  const waiting = work.holdNextDispatch();
+  work.followInChat([{ says: answer }]);
+  await write({ text: question });
+  const finishAnswer = await clock.through(waiting);
+  const news = "Your book is ready to collect.";
+  work.follow([{ says: "The library wrote." }, { says: news }]);
+  finishWork();
+  await clock.until(
+    () => ends().length > 0 || work.ledger.queuedTaskDispatches().some(({ wake }) => wake),
+  );
+  await clock.pass(BURST);
+  const before = answers();
+  finishAnswer();
+  await sent([answer]);
+  await settle(1);
+
+  expect(before).toEqual([]);
+  expect(answers()).toEqual([answer, news]);
+  for (const text of [question, answer])
+    expect(work.requests.at(-1)!.text.includes(text), text).toBe(true);
 });
 
 test("without the app, and while another request is answered, a message waits its turn", async () => {

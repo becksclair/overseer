@@ -15,11 +15,6 @@ import {
 import { withSpokenCodes } from "@overseer/provider-openai";
 import { callClock } from "./call-clock.ts";
 import type { InboundCallbackContext } from "./outbound-errand.ts";
-import {
-  buildValidatedPhoneCallLessonsSection,
-  type BuildValidatedPhoneCallLessonsOptions,
-  type ValidatedPhoneCallLesson,
-} from "./phone-call-learning.ts";
 import { PHONE_CLOCK, PHONE_VOICE, PHONE_WORK } from "./phone-call-rules.ts";
 import type { PhoneLineSettingsRecord } from "./phone-line-settings.ts";
 import type { PhoneLockoutReason } from "./phone-trust-gate.ts";
@@ -146,8 +141,6 @@ export function buildExternalPublicPhoneInstructions(
     standingRules?: string;
     /** Defaults to the present moment. */
     now?: Date;
-    validatedLessons?: readonly ValidatedPhoneCallLesson[];
-    validatedLessonsOptions?: BuildValidatedPhoneCallLessonsOptions;
   },
 ): { instructions: string; assistantName: string; locale: CallLanguage } {
   const locale = personaCallLanguage(input.persona);
@@ -166,12 +159,6 @@ export function buildExternalPublicPhoneInstructions(
       time && PHONE_VOICE.time[locale],
       input.standingRules,
       brief && withSpokenCodes(brief, locale),
-      input.validatedLessons?.length &&
-        buildValidatedPhoneCallLessonsSection(input.validatedLessons, {
-          ...input.validatedLessonsOptions,
-          locale,
-          direction: input.callDirection,
-        }),
     ]
       .filter(Boolean)
       .join("\n\n"),

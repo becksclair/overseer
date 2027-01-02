@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import { contextSnapshotSchema, type ContextSnapshot } from "@overseer/protocol";
 import { ownClock } from "@overseer/test-support/clock";
 import { until } from "@overseer/test-support";
@@ -4719,6 +4719,42 @@ describe("OpenAiLiveGateway with the camera on", () => {
     expect(JSON.stringify(logged)).not.toContain("on the left");
     expect(socket.sent.some(({ type }) => type === "session.commentary.append")).toBe(false);
     gateway.closeAll();
+  });
+
+  test("directs people for a photo in a pause, and only informs her while somebody speaks", async () => {
+    const { gateway, socket } = await setupCall();
+    const clock = spyOn(Date, "now");
+    try {
+      let now = Date.now();
+      clock.mockImplementation(() => now);
+      const note = () => gateway.noteFraming("sess-vis", "One face, cut off.");
+      const cue = () => gateway.cueFraming("sess-vis", "Guide them.");
+      expect([note(), cue()]).toEqual([false, false]);
+      gateway.noteCamera("sess-vis", { kind: "on" });
+
+      now += 1_000;
+      const before = silentNotes(socket).length;
+      expect([note(), cue()]).toEqual([true, false]);
+      now += 5_000;
+      expect(told(socket)).toEqual([]);
+      expect([note(), cue()]).toEqual([true, true]);
+      expect(told(socket)).toEqual(["Guide them."]);
+      expect(silentNotes(socket).slice(before)).toEqual([
+        expect.stringContaining("One face, cut off."),
+        expect.stringContaining("One face, cut off."),
+      ]);
+
+      socket.emit({ type: "session.input_transcript.delta", delta: "Is this", start_ms: 0 });
+      now += 5_000;
+      expect([note(), cue()]).toEqual([true, false]);
+      expect(told(socket)).toHaveLength(1);
+
+      gateway.noteCamera("sess-vis", { kind: "off" });
+      expect([note(), cue()]).toEqual([false, false]);
+    } finally {
+      clock.mockRestore();
+      gateway.closeAll();
+    }
   });
 
   test("re-syncs camera state silently on session.resumed when toggled during standby", async () => {

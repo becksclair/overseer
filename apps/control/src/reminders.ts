@@ -324,6 +324,18 @@ function foregroundDefinition(reminder: ReminderDefinition, madeByYou: boolean) 
   };
 }
 
+function foregroundRoutine(row: RoutineRow & { action: string }) {
+  return {
+    title: row.title,
+    runs: JSON.parse(row.action) as RoutineAction,
+    cron: row.cron!,
+    timezone: row.timezone,
+    ...(row.paused_at === null
+      ? { state: "active" as const, nextDueAt: iso(row.next_due_at!) }
+      : { state: "paused" as const }),
+  };
+}
+
 /** With the `u` flag a valid surrogate pair is one code point, so this matches only lone halves. */
 const LONE_SURROGATE = /\p{Cs}/u;
 
@@ -1282,21 +1294,17 @@ export class ReminderStore {
       .map(reminderItem);
   }
 
-  /** Anonymous action schedules only. Reading them must not settle due slots or inspect runs. */
+  /** The owner's routines. Reading them must not settle due slots. */
   foregroundRoutines() {
-    const rows = this.#database
-      .query<Pick<RoutineRow, "paused_at" | "next_due_at">, [number]>(
-        `SELECT paused_at, next_due_at FROM routines
+    return this.#database
+      .query<RoutineRow & { action: string }, []>(
+        `SELECT ${ROUTINE_COLUMNS} FROM routines
           WHERE action IS NOT NULL AND (next_due_at IS NOT NULL OR paused_at IS NOT NULL)
             AND ${IS_ROUTINE}
-          ORDER BY created_at DESC, routine_id ASC LIMIT ?`,
+          ORDER BY created_at DESC, routine_id ASC`,
       )
-      .all(FOREGROUND_LIST_LIMIT + 1);
-    return foregroundPage(rows, (row) =>
-      row.paused_at === null
-        ? { state: "active" as const, nextDueAt: iso(row.next_due_at!) }
-        : { state: "paused" as const },
-    );
+      .all()
+      .map(foregroundRoutine);
   }
 
   /** Current reminder state for the foreground tool, with no scheduler side effects. */

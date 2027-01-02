@@ -67,6 +67,17 @@ ANDROID_SERIAL=emulator-5554 bun test ./scripts/android-assistant-call-lab.ts
 
 It serves until it is stopped. Press the assistant key with `adb shell input keyevent KEYCODE_ASSIST`, or hold the power button. `curl localhost:8931/state` gives the state of each call, the microphone frames that arrived and the epoch of each session. `/say` adds a turn to the transcript and `/hangup` ends the call as she would. `/ask` starts a request in the call, and `/act` uses one of her tools in the latest request, such as `open_link`. The head of the script lists them all.
 
+The lab has a camera too. Start the emulator with `-camera-back imagefile:<jpg>` and `-camera-front imagefile:<jpg>` to have people in front of it. It loads each picture once, and upright it shows about the left half of one that is 2100 by 2800. `adb emu sensor set acceleration 1.02:9.75:0` leans the phone by 6 degrees. After `/ask`, take a photo with `/act` and `{"tool":"take_photo","args":{"people":2}}`. `/told` lists what the voice heard meanwhile.
+
+Go through these after a change to how photos are taken. No picture may appear in the gallery where it says so:
+
+1. Take one with each camera, upright and lying, from the call view, from another app, and in a call from the assistant button with Overseer closed. Look at the countdown, and that the live view goes on afterwards.
+2. During a long countdown go Home, lock the phone, break off the request, open the camera app, and take the camera away with `adb shell cmd media.camera set-uid-state com.heliasar.overseer.dev idle` (`reset-uid-state` gives it back). Each answers within seconds why there is no picture. The next request works.
+3. Ask for more people than there are, with `"waitSeconds":5`. Once she is told that it did not work, the view is small again, the screen may go dark, and `/told` gets no more about how people stand. The next request starts it again.
+4. Take the camera away in a running call with `adb shell pm revoke com.heliasar.overseer.dev android.permission.CAMERA`, which ends the app, call again and ask for a photo. Allow it in the dialog. The photo is taken without asking again. `PhotoPermissionTest` covers the rest of that dialog: a photo taken back, the end of the call and the way to another app. It runs only while the camera is not allowed, so revoke it before each of its tests. The lab itself allows the camera when it starts.
+5. Finish one with `finish_photo`, pull it and its original, and compare `exiv2 -pa` of both. They differ in orientation, size and the small preview only.
+6. Ask for one with `"zoom":1` and one with `"zoom":3`. Everything is three times as large in the second. Ask for a third without a zoom: it stays at 3, also if the live view was zoomed before any photo. `LiveCameraZoomTest` covers that on an emulator with `-camera-back emulated`, as its other cameras cannot zoom. On a phone with several lenses compare `exiv2 -g FocalLength` of the originals. A longer one shows that Android changed the lens. It decides that itself and may enlarge the picture of the wide lens instead, in poor light or up close.
+
 Go through these after a change to the window, the notification or who runs the call:
 
 1. Start over the camera and over another full-screen app. Go Back, Home, to recent apps and into another app, and turn the phone. The window stays or comes back.

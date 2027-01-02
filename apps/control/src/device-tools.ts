@@ -12,6 +12,7 @@ import {
 } from "./phone-places.ts";
 import { NODE_REPL_JS_TOOL_NAME } from "./node-repl-worker.ts";
 import type { PhoneCommandSetup } from "./phone-commands.ts";
+import type { PhotoAction, PhotoAnswer } from "./photo-wire.ts";
 import type { HoursFrom } from "./prompts/en.ts";
 import { controlPrompts } from "./prompts/index.ts";
 
@@ -48,6 +49,7 @@ export type PhoneAction =
       artist?: string;
     }
   | AndroidRequest
+  | PhotoAction
   /** In Termux. `start` goes on by itself, and the answer is what `look` prints within `seconds`. */
   | {
       kind: "run_command";
@@ -58,7 +60,7 @@ export type PhoneAction =
   | { kind: "location" }
   | { kind: "local_context" }
   /** Session-scoped desktop-only visual triggers; never exposed as a tool. */
-  | { kind: "capture_window_snapshot"; allowMessaging: false }
+  | { kind: "capture_window_snapshot" }
   | { kind: "read_selection" }
   | {
       kind: "walk_to";
@@ -100,6 +102,7 @@ export type PhoneResult = {
     | "selected_text"
     | "queued"
     | "ran"
+    | "photography"
     | "unavailable";
   /** Set if it is not the device that asked. */
   device?: "paired_phone";
@@ -116,6 +119,8 @@ export type PhoneResult = {
   observedAt?: string;
   weatherCenter?: { latitude: number; longitude: number };
   motion?: CallMotion;
+  /** What became of something asked of its camera. */
+  photo?: PhotoAnswer;
   /** What a command printed. */
   stdout?: string;
   /** Whether the phone has Termux:API. */
@@ -147,7 +152,7 @@ export const deviceTools = [
   {
     name: "open_link",
     description:
-      "Open an HTTPS link on the device running this conversation, or on their paired phone if that has no screen to open it. An Android phone opens it in the app it belongs to, also over another app and while a call goes on. To open directions or show a place on the map, use open_map. opened means that it is on their screen. awaiting_tap means that the phone was locked or did not allow it, so a notification waits for their tap. in_chat means that no device could open it and the link is in their chat.",
+      "Open a link on the device running this conversation, or on their paired phone if that has no screen to open it. An Android phone opens it in the app it belongs to, also over another app and while a call goes on. To open directions or show a place on the map, use open_map. opened means that it is on their screen. awaiting_tap means that the phone was locked or did not allow it, so a notification waits for their tap. in_chat means that no device could open it and the link is in their chat.",
     validateRawArguments: true as const,
     inputSchema: z.strictObject({ url: z.string().max(4096) }),
   },
@@ -465,10 +470,10 @@ export function createDeviceActions<Asker>(options: {
       }
       case "open_link": {
         if (!hasKeys(args, ["url"]) || typeof args.url !== "string" || args.url.length > 4096)
-          return failure("Supply an HTTPS URL.");
+          return failure("Supply an HTTP or HTTPS URL.");
         const url = URL.parse(args.url);
-        if (!url || url.protocol !== "https:" || url.username || url.password)
-          return failure("Supply an HTTPS URL without embedded credentials.");
+        if (!url || !/^https?:$/u.test(url.protocol) || url.username || url.password)
+          return failure("Supply an HTTP or HTTPS URL without embedded credentials.");
         return open(asker, { kind: "open_link", url: url.href }, url.href, signal);
       }
       case "find_nearby_place": {

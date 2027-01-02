@@ -1224,13 +1224,11 @@ function createWindow() {
           ? await captureDesktopRegionSnapshot({
               bundleRoot,
               excludePid: process.pid,
-              allowMessaging: true,
               policy: parsePolicyFromEnv(process.env),
             })
           : await captureDesktopWindowSnapshot({
               bundleRoot,
               excludePid: process.pid,
-              allowMessaging: true,
               policy: parsePolicyFromEnv(process.env),
             });
     } finally {
@@ -1597,12 +1595,12 @@ function createWindow() {
   );
   window.webContents.ipc.handle("settings-standing-get", (event) =>
     fromDesktopPage(event)
-      ? controlHttpRequest("/v1/settings/standing-instructions")
+      ? controlHttpRequest("/v1/settings/standing-instructions?sources=1")
       : { available: false, reason: "Open standing instructions from the desktop window." },
   );
   window.webContents.ipc.handle("settings-standing-put", (event, body) =>
     fromDesktopPage(event)
-      ? controlHttpRequest("/v1/settings/standing-instructions", {
+      ? controlHttpRequest("/v1/settings/standing-instructions?sources=1", {
           method: "PUT",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify(body),
@@ -1975,7 +1973,6 @@ ipcMain.handle("control-connect", async (event, request) => {
                 const captured = await captureDesktopWindowSnapshot({
                   bundleRoot: snapBundleRoot,
                   excludePid: process.pid,
-                  allowMessaging: false,
                   policy: parsePolicyFromEnv(process.env),
                 });
                 const midGen = snapshotUiByWindow.get(event.sender.id)?.generation();

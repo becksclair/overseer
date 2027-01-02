@@ -2,14 +2,12 @@ import { describe, expect, test } from "bun:test";
 import { GIVE_UP_MS, until } from "@overseer/test-support";
 import {
   createDecisionsClassifier,
-  createRuleChangeJudge,
   createPurchaseJudge,
   createToolIntentJudge,
   SHOWN_DRAFT,
   createWhatsAppReplyJudge,
   TOOL_INTENT_LIMITS,
   type EarlierTurn,
-  type RuleChangeLine,
   type ToolIntentJudge,
 } from "./index.ts";
 import {
@@ -2223,83 +2221,6 @@ test("once the call is over, a promise to end it is met, and in doubt a job is n
   expect(await afterTheCall({ choice: "nothing", confidence: 0.9 })).toBe(false);
   expect(await afterTheCall({ choice: "nothing", confidence: 0.6 })).toBe(true);
   expect(await afterTheCall({ choice: "more", confidence: 0.9 })).toBe(true);
-});
-
-test("only a rule that the owner wants themselves is changed, and a failure is not taken for a no", async () => {
-  const errors: unknown[] = [];
-  const ask = (answers: { choice: string; confidence: number }[], before?: string) =>
-    createRuleChangeJudge({
-      apiKey: "dummy-key",
-      fetch: answering(answers).fetcher,
-      onError: (error) => errors.push(error),
-    })({
-      dialogue: [{ role: "user", text: "The Marlin, I meant." }],
-      before,
-      after: "Order the Marlin.",
-    });
-  const HERON = "Order the Heron.";
-  expect(await ask([{ choice: "new", confidence: 0.6 }], HERON)).toBe(true);
-  expect(await ask([{ choice: "old", confidence: 0.6 }], HERON)).toBe(false);
-  expect(await ask([{ choice: "other", confidence: 0.6 }], HERON)).toBe(false);
-  expect(await ask([{ choice: "theirs", confidence: 0.6 }])).toBe(true);
-  expect(await ask([{ choice: "not_theirs", confidence: 0.6 }])).toBe(false);
-  expect(await ask([])).toBeUndefined();
-});
-
-/** What a change to a rule is asked with, or its deletion where nothing comes after. */
-async function changeQuestion(after?: string) {
-  const mock = answering([{ choice: "new", confidence: 0.6 }]);
-  await createRuleChangeJudge({ apiKey: "dummy-key", fetch: mock.fetcher })({
-    dialogue: [{ role: "user", text: "I don't need the coffee rule any more." }],
-    before: "Order the Heron.",
-    after,
-  });
-  return JSON.stringify(mock.bodies);
-}
-test("a rule that would be deleted is not asked about as one that says something else", async () => {
-  const deleted = await changeQuestion();
-  expect(deleted).toContain("That the rule above under Rule now is gone.");
-  expect(deleted).toContain("only other rules gone");
-  expect(deleted).not.toContain("What the changed rule says.");
-  const changed = await changeQuestion("Order the Marlin.");
-  expect(changed).toContain("What the changed rule says.");
-  expect(changed).not.toContain("under Rule now is gone.");
-  expect(changed).not.toContain("only other rules gone");
-});
-
-/** What the judge of a rule reads of a conversation. */
-const ruleQuestion = async (dialogue: readonly RuleChangeLine[], before?: string) => {
-  const mock = answering([{ choice: "not_theirs", confidence: 0.9 }]);
-  await createRuleChangeJudge({ apiKey: "dummy-key", fetch: mock.fetcher })({
-    dialogue,
-    ...(before && { before }),
-    after: "Order the Heron.",
-  });
-  return JSON.stringify(mock.bodies).replaceAll("\\", "");
-};
-test("the judge of a rule is told what changed outside the conversation, and only then what that is", async () => {
-  const said = { role: "user", text: "The Heron from now on." } as const;
-  expect(await ruleQuestion([said])).not.toContain("A line that begins with settings");
-  const told = await ruleQuestion([
-    said,
-    { role: "settings", action: "update" },
-    { role: "settings", action: "delete" },
-    { role: "not_shown" },
-  ]);
-  for (const line of [
-    "A line that begins with settings is a change that the user made",
-    "settings: the user changed a rule by hand",
-    "settings: the user deleted a rule by hand",
-    "user: (words that are not shown here)",
-  ])
-    expect(told).toContain(line);
-
-  const saved = await ruleQuestion(
-    [said, { role: "settings", action: "update" }],
-    "Order the Finch.",
-  );
-  expect(saved).toContain("settings: the user set the rule by hand to what it says now");
-  expect(saved).toContain("It counts over everything that they said before that line");
 });
 
 const CAT: Job = { id: "cat", request: "Feed the cat", isCalls: true };

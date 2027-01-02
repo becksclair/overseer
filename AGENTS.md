@@ -43,6 +43,10 @@ Ordinary secure engineering that the owner never notices needs no question: sign
 
 Put this rule in every build and review brief.
 
+## Scripted memory setups
+
+Keep invented statements in a local fixture or the verified `kate-dev` peer. Use [the test setup](docs/testing/README.md#scripted-memory) for Android, desktop and call rehearsals. Never type a setup into the owner's normal conversation. It is captured as real speech or chat.
+
 ## Preserve intelligence by design
 
 Overseer is an intelligent assistant. Give it objectives, context, memory, capabilities and clearly defined authority. Trust it to reason, adapt and choose how to accomplish its goals.

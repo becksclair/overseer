@@ -6,7 +6,7 @@ import { fakeMac } from "./desktop-fixture.ts";
 import { BRAIN_PROJECT_ID, DEFAULT_BRAIN_MODEL } from "./operator-drivers.ts";
 import type { DesktopFiles } from "./desktop-files.ts";
 import { skyDesktop } from "./sky-desktop.ts";
-import { bindUseComputer, ComputerTurns } from "./use-computer.ts";
+import { bindUseComputer, ComputerTurns, type OwnComputer } from "./use-computer.ts";
 
 const cleanups: (() => unknown)[] = [];
 afterEach(async () => {
@@ -278,4 +278,13 @@ test.each([
     afterUnknown,
     step: expect.any(Function),
   });
+});
+
+test.each([true, false])("she knows whether it can log in: %p", (hasLogins) => {
+  const binding = bindUseComputer(() => ({ hasLogins }) as OwnComputer, {
+    isCurrent: () => true,
+    admitted: Promise.resolve(true),
+    said: () => [],
+  });
+  expect(binding.tools[0]!.description.includes("1Password")).toBe(hasLogins);
 });

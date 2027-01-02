@@ -15,6 +15,8 @@ export type Claim = {
   part?: number;
   parts?: number;
   sourceRole?: "user" | "assistant";
+  speaker?: string;
+  listener?: string;
   sourceAuthor?: string;
   /** `sourceAuthor` wrote some of what it was made from, and not all of it or nobody knows. */
   othersWrotePart?: true;

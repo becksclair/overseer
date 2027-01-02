@@ -199,6 +199,8 @@ export type OperatorEvent =
       threadId: string;
       messageID?: string;
       lastPromptId?: string;
+      /** It had to wrap up at its turn limit, so some of its work can be left. */
+      atTurnLimit?: true;
     }
   | {
       kind: "failed";
@@ -444,8 +446,6 @@ export type OperatorToolBinding = {
      * that neither its records nor the model's next request nor the tool gets the rest.
      */
     withoutSecrets?: (args: unknown) => unknown;
-    /** A public lookup may repeat this named subject from the owner's current request. */
-    publicSubjectField?: string;
     /**
      * Whether a call with these arguments can only read: it changes and sends nothing, so it does
      * not wait for something that was added to the request and that the model has not read.

@@ -1,7 +1,8 @@
 /**
- * Places that no file tool opens for a worker or for the Brain: Overseer's own data, and stores
- * that exist to hold keys and sign-ins. What these tools read goes to the provider of a model, and
- * a worker reads text that others wrote.
+ * Places that no file tool opens for a worker or for the Brain: Overseer's own data, and files that
+ * exist to hold keys and sign-ins. What these tools read goes to the provider of a model, and a
+ * worker reads text that others wrote. History, bookmarks, settings and Overseer's diagnostics are
+ * open, also beside such files (owner decision, 2 January 2027).
  *
  * Each entry is a place that a program defines for this purpose. Nothing is guessed from the name
  * of a file elsewhere, so the owner's documents and projects stay readable.
@@ -29,9 +30,6 @@ export class Closed extends Refused {
 const SYSTEM = ["/proc", "/dev", "/Library/Keychains"];
 /** Below the home folder. */
 const HOME = [
-  ".overseer",
-  // Keys
-  ".ssh",
   ".gnupg",
   // Password managers and the keyrings of macOS, GNOME and KDE
   "Library/Keychains",
@@ -49,10 +47,6 @@ const HOME = [
   // Keys that sops decrypts with, on macOS
   "Library/Application Support/sops/age",
   // Cloud and command-line sign-ins
-  ".aws",
-  ".azure",
-  ".docker",
-  ".kube",
   ".cargo/credentials",
   ".cargo/credentials.toml",
   ".claude/.credentials.json",
@@ -64,6 +58,30 @@ const HOME = [
   ".terraform.d/credentials.tfrc.json",
   ".vault-token",
 ];
+/** Everything in a folder, except these. The expression is for the path below it, in lower case. */
+const allBut = (...names: string[]) => new RegExp(`^/(?!(?:${names.join("|")})(?:$|/)).`, "u");
+/** Folders below the home folder that hold keys beside other things, and what is closed in them. */
+const PARTS: [folder: string, closed: RegExp][] = [
+  [
+    ".ssh",
+    allBut("config", "config\\.d", "known_hosts(?:\\.old)?", "authorized_keys", "[^/]+\\.pub"),
+  ],
+  [".aws", allBut("config")],
+  [".azure", allBut("config", "azureprofile\\.json")],
+  [
+    ".docker",
+    /^\/(?:config\.json|\.token_seed|contexts\/tls|trust\/private|machine|(?:.*\/)?[^/]+\.pem)/u,
+  ],
+  // Each settings file of a cluster holds the key to it, whatever it is called.
+  [".kube", allBut("kuberc", "cache(?!/)", "cache/(?:discovery|http)")],
+];
+/** The same below `~/.config` or `XDG_CONFIG_HOME`. */
+const CONFIG_PARTS: typeof PARTS = [
+  ["gcloud", allBut("active_config", "configurations", "logs")],
+  ["gh", allBut("config\\.yml")],
+];
+/** Overseer's own folders. */
+const OWN = allBut("diagnostics");
 /** Below `~/.config` or `XDG_CONFIG_HOME`. "Overseer" is the desktop app's profile on Linux. */
 const CONFIG = [
   "Overseer",
@@ -73,17 +91,15 @@ const CONFIG = [
   "Bitwarden CLI",
   "sops/age",
   "containers/auth.json",
-  "gcloud",
-  "gh",
   "git/credentials",
   "rclone/rclone.conf",
 ];
 /** Below `~/.local/share` or `XDG_DATA_HOME`. */
 const DATA = ["keyrings", "kwalletd", "opencode/auth.json", "opencode/mcp-auth.json"];
 /**
- * Browser profiles below the home folder, with their cookies and saved sign-ins. Downloads are not
- * in them. The names with a hyphen or a dot also stand for other channels and for web apps, such as
- * "google-chrome-beta" and "com.apple.Safari.WebApp". Those with a space are named one by one.
+ * Browser profiles below the home folder. SIGN_INS says what is closed in them. The names with a
+ * hyphen or a dot also stand for other channels, such as "google-chrome-beta". Those with a space
+ * are named one by one.
  */
 const BROWSERS = [
   "Library/Application Support/Google/Chrome",
@@ -107,8 +123,6 @@ const BROWSERS = [
   "Library/Application Support/Firefox",
   "Library/Application Support/zen",
   "Library/Safari",
-  "Library/Cookies",
-  "Library/Containers/com.apple.Safari",
   ".mozilla/firefox",
   ".zen",
   "snap/firefox/common/.mozilla/firefox",
@@ -137,6 +151,43 @@ const CONFIG_BROWSERS = [
   "vivaldi",
   "zen",
 ];
+/** What a browser keeps as cookies, passwords and the storage of sites and extensions. */
+const SIGN_INS = new RegExp(
+  `^(?:[-.][^/]*)?/(?:[^/]+/)*(?:${[
+    // Chromium
+    "(?:safe browsing |extension )?cookies",
+    "login data",
+    "web data",
+    "account web data",
+    "(?:local|sync) extension settings",
+    "extension state",
+    "local storage",
+    "session storage",
+    "webstorage",
+    "indexeddb",
+    "service worker",
+    "file system",
+    "sync data",
+    "trust tokens",
+    "device bound sessions",
+    "gcm store",
+    // Firefox. What restores its windows holds cookies too.
+    "logins",
+    "signons",
+    "key[34]\\.db",
+    "signedinuser",
+    "sessionstore",
+    "storage",
+    "webappsstore",
+    "browser-extension-data",
+    // Safari
+    "localstorage",
+    "databases",
+  ].join("|")})`,
+  "u",
+);
+/** Cookies and what sites store, for Safari and its web apps. Its history is in `~/Library/Safari`. */
+const SITE_DATA = ["Library/Cookies", "Library/Containers/com.apple.Safari"];
 /** Settings whose value is a file with a key, a sign-in or settings of the daemon. */
 const FILE_SETTING =
   /^(?:OVERSEER_[A-Z0-9_]+|GOOGLE_APPLICATION)_(?:CREDENTIALS?|KEY_FILE|CONFIG)$/u;
@@ -150,7 +201,6 @@ const BESIDE_LEDGER = [
   SHARED_FACE_FILE,
   "plugin-state",
   "js-variables",
-  "diagnostics",
 ];
 
 /** What may follow the path of a closed place for a path to be closed with it. */
@@ -164,7 +214,7 @@ const LEDGER = new RegExp(
   `${COPIES.source}|^(?:-(?:wal|shm|journal)$|\\.(?:attachments|v\\d+-[^/]+)(?:$|/))`,
   "u",
 );
-/** Also other channels and web apps, such as "google-chrome-beta". */
+/** Also web apps, such as "com.apple.Safari.WebApp". */
 const PROFILES = /^(?:$|[-./])/u;
 /** The settings accept a 1Password token in any such file below the folder of the ledger. */
 const TOKENS = /^\/(?:.*\/)?(?:[^/]+\.token|\.tmp-op-[^/]+)$/u;
@@ -207,6 +257,15 @@ function closedPaths({ ledger, environment = process.env, home = homedir() }: Cl
     return [join(home, usual), ...(set && isAbsolute(set) ? [set] : [])];
   };
   const [mac, linux] = [macLedgerPaths(home), linuxLedgerPaths(home, environment)];
+  const parts = (folders: string[], within: typeof PARTS) =>
+    within.map(([folder, rest]) => ({ paths: below(folders, [folder]), rest }));
+  const own = [
+    join(home, ".overseer"),
+    // An upgrade can leave an earlier ledger at any of these.
+    ...[mac.installed, mac.previous, linux.installed, linuxLedgerPaths(home, {}).installed].map(
+      (path) => dirname(path),
+    ),
+  ];
   const places = [
     ...SYSTEM,
     ...below([home], HOME),
@@ -214,10 +273,6 @@ function closedPaths({ ledger, environment = process.env, home = homedir() }: Cl
     ...below(roots("XDG_DATA_HOME", ".local/share"), DATA),
     ...below(roots("CODEX_HOME", ".codex"), ["auth.json"]),
     ...below(roots("T3CODE_HOME", ".t3"), ["userdata/secrets", "userdata/cloud-auth-token.json"]),
-    // An upgrade can leave an earlier ledger at any of these.
-    ...[mac.installed, mac.previous, linux.installed, linuxLedgerPaths(home, {}).installed].map(
-      (path) => dirname(path),
-    ),
   ];
   const profiles = [
     ...below([home], BROWSERS),
@@ -239,17 +294,21 @@ function closedPaths({ ledger, environment = process.env, home = homedir() }: Cl
     files.push(...below([folder], BESIDE_LEDGER));
     tokenFolders.push(folder);
     // The one Overseer makes in a project. The usual folders of the app are listed above.
-    if (plain(basename(folder)) === ".overseer") places.push(folder);
+    if (plain(basename(folder)) === ".overseer") own.push(folder);
   }
   return {
     closed: [
       { paths: places, rest: INSIDE },
-      { paths: profiles, rest: PROFILES },
+      { paths: below([home], SITE_DATA), rest: PROFILES },
       { paths: files, rest: COPIES },
       { paths: ledgers, rest: LEDGER },
     ],
     // The paths here only begin a closed name. What is at them is not closed.
     names: [
+      { paths: own, rest: OWN },
+      { paths: profiles, rest: SIGN_INS },
+      ...parts([home], PARTS),
+      ...parts(roots("XDG_CONFIG_HOME", ".config"), CONFIG_PARTS),
       { paths: tokenFolders, rest: TOKENS },
       {
         paths: files.map((path) => join(dirname(path), `.${basename(path)}`)),
