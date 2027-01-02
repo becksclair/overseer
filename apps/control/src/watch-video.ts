@@ -11,7 +11,7 @@ import type { PortableMcpPool } from "./portable-mcp-pool.ts";
 import { validatePublicWebUrl } from "./public-web-verify.ts";
 import { pluginSources } from "./source-labels.ts";
 import { probeVideo, videoCommand, type createVideoReader } from "./video-reader.ts";
-import { expandFilePath, type ReadUpload } from "./worker-files.ts";
+import { expandFilePath } from "./worker-files.ts";
 
 const value = z.string().min(1).optional();
 const pendingDownload = z.object({
@@ -41,19 +41,13 @@ type Options = {
   pool: Pick<PortableMcpPool, "listTools" | "callReadOnlyTool">;
   ledger: string;
   phone: PhoneFiles["saveForWatch"];
-  upload: ReadUpload;
+  upload: (id: string) => Promise<{ path: string; sha256: string } | undefined>;
   read: ReturnType<typeof createVideoReader>;
   current: () => boolean;
 };
 
 async function fromFile(file: string, path: string, options: Options, signal: AbortSignal) {
   if (isPhoneFile(file)) return options.phone(file, path, signal);
-  if (file.startsWith("overseer-file:")) {
-    const result = await options.upload(file.slice("overseer-file:".length));
-    if (!result) throw new Refused("This file is unavailable.");
-    await writeFile(path, result.bytes, { signal });
-    return;
-  }
   const closed = await ClosedPlaces.now({ ledger: options.ledger });
   await using opened = await closed.open(await closed.follow(expandFilePath(file)));
   if (!(await opened.handle.stat()).isFile()) throw new Refused("This is not a file.");
@@ -179,10 +173,15 @@ export function watchVideo(options: Options): OperatorToolBinding {
       const directory = await mkdtemp(join(dirname(options.ledger), "overseer-video-"));
       try {
         let path = join(directory, "original");
+        let sha256: string | undefined;
         if (url) {
           const downloaded = await linkedVideo(directory, request, about, signal);
           if (!downloaded) return tooLong();
           path = downloaded;
+        } else if (file?.startsWith("overseer-file:")) {
+          const original = await options.upload(file.slice("overseer-file:".length));
+          if (!original) throw new Refused("This file is unavailable.");
+          ({ path, sha256 } = original);
         } else if (file) await fromFile(file, path, options, signal);
         else {
           const result = await fromApp(request, path, options, signal).catch((error: unknown) => {
@@ -208,6 +207,7 @@ export function watchVideo(options: Options): OperatorToolBinding {
         const { costUsd, ...result } = await options.read({
           directory,
           file: path,
+          sha256,
           range: { from, to: end },
           audio: probe.audio,
           close: request.from !== undefined || to !== undefined,

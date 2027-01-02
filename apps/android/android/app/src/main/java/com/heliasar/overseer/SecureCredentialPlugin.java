@@ -20,6 +20,8 @@ import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
+import android.provider.MediaStore;
+import android.provider.OpenableColumns;
 import android.provider.Settings;
 import android.security.keystore.KeyGenParameterSpec;
 import android.security.keystore.KeyProperties;
@@ -738,7 +740,7 @@ public class SecureCredentialPlugin extends Plugin {
     static String safeCode(Exception error) {
         if (error instanceof ComputerUnreachable) return "COMPUTER_UNREACHABLE";
         String value = error.getMessage();
-        return value != null && value.matches("HTTP_[0-9]{3}|REMINDER_EXPIRED|IN_CALL|UPLOAD_TIMEOUT") ? value : "TRANSPORT_ERROR";
+        return value != null && value.matches("HTTP_[0-9]{3}|REMINDER_EXPIRED|IN_CALL|UPLOAD_TIMEOUT|FILE_UNAVAILABLE") ? value : "TRANSPORT_ERROR";
     }
 
     private synchronized void requireForegroundSession(String sessionId, Integer epoch) throws IOException {
@@ -765,17 +767,66 @@ public class SecureCredentialPlugin extends Plugin {
     }
 
     @PluginMethod
+    public void pickChatFiles(PluginCall call) {
+        Intent picker = call.getBoolean("media", false)
+            ? new Intent(MediaStore.ACTION_PICK_IMAGES)
+                .putExtra(MediaStore.EXTRA_PICK_IMAGES_MAX, call.getInt("count"))
+            : new Intent(Intent.ACTION_OPEN_DOCUMENT).setType("*/*")
+                .addCategory(Intent.CATEGORY_OPENABLE).putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+        startActivityForResult(call, picker, "chatFilesChosen");
+    }
+
+    @ActivityCallback
+    private void chatFilesChosen(PluginCall call, ActivityResult result) {
+        if (call == null) return;
+        Intent data = result.getData();
+        if (result.getResultCode() != Activity.RESULT_OK || data == null) {
+            call.resolve();
+            return;
+        }
+        previewIo.execute(() -> {
+            try {
+                var files = new JSONArray();
+                var resolver = getContext().getContentResolver();
+                ClipData many = data.getClipData();
+                for (int i = 0; i < (many == null ? 1 : many.getItemCount()); i++) {
+                    Uri uri = many == null ? data.getData() : many.getItemAt(i).getUri();
+                    String name = uri.getLastPathSegment();
+                    try (var row = resolver.query(uri, new String[]{OpenableColumns.DISPLAY_NAME}, null, null, null)) {
+                        if (row != null && row.moveToFirst() && !row.isNull(0)) name = row.getString(0);
+                    }
+                    files.put(new JSONObject().put("name", name).put("uri", uri.toString())
+                        .put("mime", resolver.getType(uri)));
+                }
+                call.resolve(new JSObject().put("files", files));
+            } catch (Exception error) {
+                call.reject("Could not read the selected files", "PICK_FAILED", error);
+            }
+        });
+    }
+
+    @PluginMethod
     public void uploadChatAttachment(PluginCall call) {
         String sessionId = call.getString("sessionId");
         String filename = call.getString("filename");
         Integer epoch = call.getInt("connectionEpoch");
         String encoded = call.getString("base64");
-        if (encoded == null || encoded.length() > ((ChatPhoto.MAX_BYTES + 2) / 3) * 4 ||
-                filename == null || filename.isBlank() || filename.length() > 255 || epoch == null) {
+        String uri = call.getString("uri");
+        if ((uri == null && encoded == null) || filename == null || filename.isBlank() || epoch == null) {
             call.reject("Invalid attachment", "INVALID_ARGUMENT");
             return;
         }
         runHttp(call, previewIo, device -> {
+            RequestBody body;
+            try {
+                body = uri == null
+                    ? RequestBody.create(Base64.decode(encoded, Base64.NO_WRAP), MediaType.get("application/octet-stream"))
+                    : PhoneMedia.content(getContext(), Uri.parse(uri), (sent, total) ->
+                        notifyListeners("uploadProgress", new JSObject().put("id", call.getString("id"))
+                            .put("sent", sent).put("total", total)));
+            } catch (IOException | SecurityException error) {
+                throw new IOException("FILE_UNAVAILABLE", error);
+            }
             Request request = new Request.Builder()
                 .url(endpoint(device, "/v1/sessions/" + encodePathComponent(sessionId) + "/attachments"))
                 .header("Authorization", "Bearer " + device.credential())
@@ -783,7 +834,8 @@ public class SecureCredentialPlugin extends Plugin {
                 .header("X-Connection-Epoch", String.valueOf(epoch))
                 .header("X-Filename-Encoded", encodePathComponent(filename))
                 .header("X-Upload-Heartbeat", "1")
-                .post(RequestBody.create(Base64.decode(encoded, Base64.NO_WRAP), MediaType.get("application/octet-stream")))
+                .header("Content-Type", "application/octet-stream")
+                .post(body)
                 .build();
             ControlHeartbeat control = beginUpload(sessionId, epoch);
             try (Response response = Clients.UPLOAD.newCall(request).execute()) {

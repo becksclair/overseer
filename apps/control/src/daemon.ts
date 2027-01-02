@@ -1197,6 +1197,7 @@ async function startDaemon(
     | Pick<
         Awaited<ReturnType<typeof createOperatorRuntime>>,
         | "readUpload"
+        | "videoUpload"
         | "handleOpenAiFunctionCall"
         | "handleLastWordsDropped"
         | "handleOpenAiMemoryRecall"
@@ -1834,7 +1835,7 @@ async function startDaemon(
         pool: pluginMcpPool,
         ledger: ledger.database.filename,
         phone: phoneFiles.saveForWatch,
-        upload: async (id) => voice?.readUpload(sessionId, id),
+        upload: async (id) => voice?.videoUpload(sessionId, id),
         read: readVideo,
         current,
       }),

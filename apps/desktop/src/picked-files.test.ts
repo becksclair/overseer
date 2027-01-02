@@ -171,3 +171,35 @@ test("a file that is gone, or that another window picked, is missing", async () 
   });
   expect(app.uploads).toEqual([]);
 });
+
+test("the desktop shows progress and can send the same pick again after a dropped upload", async () => {
+  const connection = { sessionId: "film", connectionEpoch: 1 };
+  const percents: number[] = [];
+  const files = createPickedFiles({
+    connection: () => connection,
+    async upload(_window, session, source, size, progress) {
+      expect(source).toBe(path);
+      progress(size / 2);
+      if (session.connectionEpoch === 1) return { available: false, reason: "dropped" };
+      progress(size);
+      return {
+        available: true,
+        body: {
+          attachment: {
+            id: "sent",
+            filename: "film.mp4",
+            sizeBytes: size,
+            mime: "video/mp4",
+            sha256: "0".repeat(64),
+          },
+        },
+      };
+    },
+  });
+  const { uploadId } = files.add(WINDOW, path);
+  const send = () => files.upload(WINDOW, uploadId, (file) => percents.push(file.percent!));
+  expect((await send()).attachment).toBeUndefined();
+  connection.connectionEpoch++;
+  expect((await send()).attachment?.id).toBe("sent");
+  expect(percents).toEqual([50, 50, 100]);
+});

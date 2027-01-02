@@ -145,7 +145,7 @@ async function bindAndResolve(ledger: Ledger, store: AttachmentStore, epoch: num
     undefined,
     "desktop-client",
   );
-  return store.resolve(command.commandId);
+  return store.resolve(ledger.taskAttachmentRecords(command.commandId));
 }
 
 test.skipIf(!sharp)(
@@ -267,7 +267,9 @@ describe("daemon attachment spool", () => {
     const restored = new Ledger(backup);
     const reopened = new AttachmentStore(store.root, restored);
     try {
-      expect(await reopened.resolve("without-attachments")).toEqual([]);
+      expect(await reopened.resolve(restored.taskAttachmentRecords("without-attachments"))).toEqual(
+        [],
+      );
       const [resolved] = await bindAndResolve(restored, reopened, epoch, known);
       expect(Buffer.from(resolved!.dataBase64, "base64").toString()).toBe("kept");
       await reopened.upload({
@@ -675,10 +677,9 @@ describe("daemon attachment spool", () => {
       title: "Read",
       submission: { text: "Read these", attachments: [second, first] },
     });
-    expect((await store.resolve(command.commandId)).map(({ id }) => id)).toEqual([
-      second.id,
-      first.id,
-    ]);
+    expect(
+      (await store.resolve(ledger.taskAttachmentRecords(command.commandId))).map(({ id }) => id),
+    ).toEqual([second.id, first.id]);
     expect(
       ledger.commitCommand(command, () => [], undefined, undefined, "desktop-client").duplicate,
     ).toBe(true);
@@ -821,7 +822,7 @@ describe("attachments on a Brain generation", () => {
     expect(send("command-1").duplicate).toBe(false);
     expect(send("command-1").duplicate).toBe(true);
     expect(() => send("command-2")).toThrow(/already submitted/);
-    expect(await store.resolve("command-1")).toMatchObject([
+    expect(await store.resolve(ledger.taskAttachmentRecords("command-1"))).toMatchObject([
       { filename: "notes.txt", dataBase64: Buffer.from("synthetic notes").toString("base64") },
     ]);
     await store.close();
@@ -890,4 +891,96 @@ describe("attachments on a Brain generation", () => {
     await store.close();
     ledger.close();
   });
+});
+
+test("upgrading a ledger keeps old messages and a new turn can bring a large video by reference", async () => {
+  const { ledger, epoch, store } = brainSetup();
+  const notes = await uploadNotes(store, epoch);
+  await bindAndResolve(ledger, store, epoch, notes.id);
+  ledger.claimTaskDispatch("command-1");
+  ledger.transitionTaskDispatch("command-1", "dispatching", "completed");
+  const path = ledger.database.filename;
+  // Recreate the previous size constraint on a populated spool.
+  const table = ledger.database
+    .query<{ sql: string }, []>("SELECT sql FROM sqlite_master WHERE name='attachments'")
+    .get()!;
+  ledger.database.exec(`
+    CREATE TABLE old AS SELECT * FROM attachments;
+    DROP TABLE attachments;
+    ${table.sql.replace(/size_bytes INTEGER NOT NULL CHECK \([^)]+\)/, "size_bytes INTEGER NOT NULL CHECK (size_bytes >= 0 AND size_bytes <= 10485760)")};
+    INSERT INTO attachments SELECT * FROM old;
+    DROP TABLE old;
+    PRAGMA user_version = 101;
+  `);
+  await store.close();
+  ledger.close();
+
+  const upgraded = new Ledger(path);
+  const reopened = new AttachmentStore(store.root, upgraded);
+  try {
+    expect(await reopened.resolve(upgraded.taskAttachmentRecords("command-1"))).toMatchObject([
+      { filename: "notes.txt" },
+    ]);
+    const block = new Uint8Array(1024 * 1024);
+    let remaining = 21;
+    const video = await reopened.upload({
+      sessionId: "session-1",
+      ownerId: "desktop-client",
+      epoch,
+      filename: "trip.mp4",
+      body: new ReadableStream({
+        start(control) {
+          control.enqueue(Buffer.from("0000ftypisom"));
+        },
+        pull(control) {
+          if (remaining-- > 0) control.enqueue(block);
+          else control.close();
+        },
+      }),
+    });
+    const turn = task(epoch, [video.id], "another");
+    upgraded.commitCommand(
+      turn,
+      () => [accepted("another")],
+      undefined,
+      undefined,
+      "desktop-client",
+    );
+    expect(upgraded.claimTaskDispatch("another")).toBeTruthy();
+    expect(await reopened.resolve(upgraded.taskAttachmentRecords("another"))).toEqual([]);
+    expect(await reopened.submittedPath("another-session", video.id)).toBeUndefined();
+    const movie = await reopened.submittedPath("session-1", video.id);
+    expect(Bun.file(movie!.path).size).toBe(video.sizeBytes);
+    expect(upgraded.removedAttachmentIds()).toEqual([]);
+    expect(
+      upgraded.database
+        .query("SELECT name FROM sqlite_master WHERE type='trigger' AND name='attachment_removed'")
+        .get(),
+    ).toBeTruthy();
+  } finally {
+    await reopened.close();
+    upgraded.close();
+  }
+});
+
+test("an incomplete upload leaves no usable attachment or partial original", async () => {
+  const { ledger, epoch, store } = brainSetup();
+  try {
+    const input = { sessionId: "session-1", ownerId: "phone", epoch, filename: "short.mp4" };
+    await expect(
+      store.upload({ ...input, body: body(Buffer.from("0000ftypisom")), contentLength: 256 }),
+    ).rejects.toThrow("incomplete");
+    await expect(
+      store.upload({
+        ...input,
+        body: body(Buffer.from("movie")),
+        contentLength: Number.MAX_SAFE_INTEGER,
+      }),
+    ).rejects.toThrow("disk space");
+    expect(ledger.attachmentIds()).toEqual([]);
+    expect(readdirSync(store.root)).toEqual([]);
+  } finally {
+    await store.close();
+    ledger.close();
+  }
 });

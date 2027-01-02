@@ -2191,8 +2191,10 @@ export type SessionChatMessage = z.infer<typeof sessionChatMessageSchema>;
 export type SessionChatMessagesPage = z.infer<typeof sessionChatMessagesPageSchema>;
 
 export const MAX_ATTACHMENT_FILES = 5;
-export const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024;
-export const MAX_ATTACHMENT_TOTAL_BYTES = 20 * 1024 * 1024;
+// Chat uploads stream to disk. The wire must be able to describe the exact byte count.
+export const MAX_ATTACHMENT_BYTES = Number.MAX_SAFE_INTEGER;
+export const MAX_INLINE_IMAGE_BYTES = 10 * 1024 * 1024;
+export const MAX_REPORT_IMAGE_BYTES = 20 * 1024 * 1024;
 
 export const attachmentMimeSchema = z.enum([
   "image/png",
@@ -2237,7 +2239,7 @@ export const problemReportRequestSchema = z.strictObject({
         dataBase64: z
           .string()
           .min(4)
-          .max(4 * Math.ceil(MAX_ATTACHMENT_BYTES / 3)),
+          .max(4 * Math.ceil(MAX_INLINE_IMAGE_BYTES / 3)),
       }),
     )
     .max(MAX_ATTACHMENT_FILES),

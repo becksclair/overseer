@@ -12,6 +12,7 @@ export type PickedFile = {
   /** Without an attachment, a file that is ready is uploaded with its message. */
   state: "uploading" | "ready" | "failed" | "missing";
   sizeBytes?: number;
+  percent?: number;
   attachment?: AttachmentMetadata;
   error?: string;
 } & Partial<UploadConnection>;
@@ -39,7 +40,13 @@ const reasonOf = (error: unknown) =>
 export function createPickedFiles(options: {
   /** The connection of this window now, as a new object for each connection. */
   connection(windowId: number): UploadConnection | undefined;
-  upload(windowId: number, connection: UploadConnection, path: string): Promise<Answer>;
+  upload(
+    windowId: number,
+    connection: UploadConnection,
+    path: string,
+    sizeBytes: number,
+    progress: (bytes: number) => void,
+  ): Promise<Answer>;
 }) {
   type Picked = {
     windowId: number;
@@ -57,7 +64,11 @@ export function createPickedFiles(options: {
       return { uploadId, filename: basename(path), state: "uploading" };
     },
     /** Uploads a file over the connection of now. */
-    async upload(windowId: number, uploadId: string): Promise<PickedFile> {
+    async upload(
+      windowId: number,
+      uploadId: string,
+      publish?: (file: PickedFile) => void,
+    ): Promise<PickedFile> {
       const file = picked.get(uploadId);
       if (file?.windowId !== windowId) return { uploadId, filename: "", state: "missing" };
       const { path } = file;
@@ -82,10 +93,17 @@ export function createPickedFiles(options: {
       const waiting: PickedFile = { ...known, sizeBytes, state: "ready" };
       const connection = options.connection(windowId);
       if (!connection) return waiting;
-      const answer = await options.upload(windowId, connection, path);
+      let percent = 0;
+      const answer = await options.upload(windowId, connection, path, sizeBytes, (sent) => {
+        const next = Math.floor((sent * 100) / sizeBytes);
+        if (next <= percent) return;
+        percent = next;
+        publish?.({ ...known, state: "uploading", sizeBytes, percent });
+      });
       if (!answer.available) {
         const { status, reason } = answer;
         if (options.connection(windowId) !== connection || status === undefined) return waiting;
+        if (status === 507) return failed("The computer needs more disk space");
         if (isRefusal(status)) return failed(reason);
         const at = Date.now();
         const before =

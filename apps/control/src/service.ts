@@ -266,7 +266,11 @@ import {
 import { isKeptOutTask } from "./said-reads.ts";
 import { isTaskKeptOut, isWithheldFromMemory, mayUsePrivateMemory } from "./private-memory.ts";
 import { ProblemReports, ReportRequestError, type LaunchReport } from "./problem-reports.ts";
-import { AttachmentStore, UnsupportedAttachmentError } from "./attachments.ts";
+import {
+  AttachmentSpaceError,
+  AttachmentStore,
+  UnsupportedAttachmentError,
+} from "./attachments.ts";
 import { AndroidScreenCapture } from "./android-screen.ts";
 import { parseFramePose, type FramePose, type OwnerFaceBox } from "@overseer/camera-vision";
 import { summarizeFramePose } from "./analysis-spatial-trace.ts";
@@ -429,7 +433,7 @@ import {
   phoneLineSettingsUpdateSchema,
   phonesForCallsUpdateSchema,
   problemReportRequestSchema,
-  MAX_ATTACHMENT_TOTAL_BYTES,
+  MAX_REPORT_IMAGE_BYTES,
   draftMessageSchema,
   connectorEventsRefreshRequestSchema,
   connectorEventSubscriptionCreateRequestSchema,
@@ -1413,6 +1417,7 @@ async function readBoundedRequestBody(request: Request, maxBytes: number): Promi
 async function readBoundedRequestBytes(
   request: Request,
   maxBytes: number,
+  progress?: () => void,
 ): Promise<Uint8Array<ArrayBuffer>> {
   const declaredLength = request.headers.get("content-length");
   if (declaredLength !== null && Number(declaredLength) > maxBytes) {
@@ -1429,6 +1434,7 @@ async function readBoundedRequestBytes(
       if (done) break;
       if (!value) continue;
       total += value.byteLength;
+      if (value.byteLength) progress?.();
       if (total > maxBytes) {
         try {
           await reader.cancel("Request body is too large");
@@ -4200,6 +4206,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
             ownerId: clientId,
             epoch,
             body: request.body,
+            ...(request.headers.has("content-length") && {
+              contentLength: Number(request.headers.get("content-length")),
+            }),
             onProgress: () => {
               if (!heartbeat || performance.now() < nextReceipt) return;
               nextReceipt = performance.now() + 2000;
@@ -4215,7 +4224,12 @@ export function createControlService(options: ControlServiceOptions = {}) {
           });
           return json({ attachment: meta }, 201);
         } catch (error) {
-          const status = error instanceof UnsupportedAttachmentError ? 415 : 400;
+          const status =
+            error instanceof AttachmentSpaceError
+              ? 507
+              : error instanceof UnsupportedAttachmentError
+                ? 415
+                : 400;
           return requestFailure(error, "invalid_request", status);
         }
       }
@@ -5673,6 +5687,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             phoneFiles.fail(deviceId, { id: part });
             return errorResponse("invalid_request", "Invalid file", 400);
           }
+          bunServer.timeout(request, 120);
           const download = phoneFiles.download(deviceId, part, about, request);
           if (download)
             return (await download)
@@ -5680,7 +5695,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
               : errorResponse("invalid_request", "File transfer failed", 400);
           let bytes;
           try {
-            bytes = await readBoundedRequestBytes(request, MAX_FILE_BYTES);
+            bytes = await readBoundedRequestBytes(request, MAX_FILE_BYTES, () =>
+              phoneFiles.progress(deviceId, part),
+            );
           } catch (error) {
             if (!(error instanceof RequestBodyTooLarge)) throw error;
             phoneFiles.fail(deviceId, { id: part }, "tooLarge");
@@ -6959,7 +6976,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
         try {
           const body = await readBoundedRequestBody(
             request,
-            4 * Math.ceil(MAX_ATTACHMENT_TOTAL_BYTES / 3) + 128 * 1024,
+            4 * Math.ceil(MAX_REPORT_IMAGE_BYTES / 3) + 128 * 1024,
           );
           const parsed = problemReportRequestSchema.safeParse(JSON.parse(body));
           if (!parsed.success) return errorResponse("invalid_request", "Invalid problem report.");

@@ -1,4 +1,4 @@
-import { MAX_ATTACHMENT_BYTES } from "@overseer/protocol";
+import { MAX_INLINE_IMAGE_BYTES } from "@overseer/protocol";
 
 export type PhotoDecoder = (part: {
   base64: string;
@@ -45,10 +45,10 @@ async function webPhoto(file: File) {
   }
   try {
     let jpeg;
-    if (file.size > MAX_ATTACHMENT_BYTES) {
+    if (file.size > MAX_INLINE_IMAGE_BYTES) {
       for (let edge = 4096; edge >= 1024; edge /= 2) {
         jpeg = draw(edge, 0.92);
-        if (jpeg && jpeg.length * 0.75 <= MAX_ATTACHMENT_BYTES) break;
+        if (jpeg && jpeg.length * 0.75 <= MAX_INLINE_IMAGE_BYTES) break;
       }
     }
     return { jpeg, preview: draw(192, 0.84) };
@@ -67,7 +67,7 @@ export function createChatPhotos(decode?: PhotoDecoder) {
       try {
         return await androidPhoto(file, decode);
       } catch (error) {
-        if (file.size > MAX_ATTACHMENT_BYTES) throw error;
+        if (file.size > MAX_INLINE_IMAGE_BYTES) throw error;
         return webPhoto(file);
       }
     });
@@ -79,7 +79,7 @@ export function createChatPhotos(decode?: PhotoDecoder) {
   }
   return {
     async fit(file: File) {
-      if (file.size <= MAX_ATTACHMENT_BYTES || !isPhoto(file)) return file;
+      if (file.size <= MAX_INLINE_IMAGE_BYTES || !isPhoto(file)) return file;
       const { jpeg, preview } = await prepare(file);
       if (!jpeg) throw new Error("Missing photo");
       const binary = atob(jpeg);

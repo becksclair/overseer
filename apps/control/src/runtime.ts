@@ -9349,11 +9349,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     options.workGraph?.markDirty(claimed.sessionId);
     const callWeather = foregroundTools && weatherForDispatch(foregroundTools.scope);
     let result: OperatorResult | undefined;
-    let attachments: Awaited<ReturnType<typeof service.attachments.resolve>> = [];
+    const attachments = resumed ? [] : ledger.taskAttachmentRecords(claimed.commandId);
     let uploads: OperatorUploads["files"];
+    let readable: OperatorAttachment[] = [];
     try {
-      // It has had its files already.
-      if (!resumed) attachments = await service.attachments.resolve(claimed.commandId);
+      readable = await service.attachments.resolve(attachments);
       uploads = await service.attachments.describeSent(attachments);
     } catch (error) {
       options.onError?.(error);
@@ -9479,16 +9479,16 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       const byReference =
         operator &&
         driverOf(operator.target) === "brain" &&
-        foregroundTools?.trigger === "user" &&
         effectiveTrustTier === "owner" &&
-        !lookup &&
-        attachments.length > 0;
+        attachments.length > 0 &&
+        ((foregroundTools?.trigger === "user" && !lookup) ||
+          attachments.some((file) => file.mime.startsWith("video/")));
       const inline = attachments.length > 0 && !byReference;
       let preparedAttachments: OperatorAttachment[] = [];
       if (operator && !result && inline) {
         try {
           preparedAttachments = await fitImageAttachments(
-            attachments,
+            readable,
             driverOf(operator.target) === "brain",
           );
         } catch (error) {
@@ -9945,7 +9945,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                 ...(byReference && {
                   uploads: {
                     files: uploads!,
-                    open: () => fitImageAttachments(attachments, true),
+                    open: () => fitImageAttachments(readable, true),
                   },
                 }),
               });
@@ -22966,6 +22966,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       (sessionAuthState(sessionId) !== "owner_locked" && jobAlerts.hasCallWork(sessionId)),
     /** Whether the owner alone is in this session, also on a line that they have unlocked. */
     isOwnerIn: (sessionId: string) => isOwnerThere(sessionId) || !!unlockedLine(sessionId),
+    videoUpload: (sessionId: string, id: string) =>
+      service.attachments.submittedPath(sessionId, id),
     readUpload: (sessionId: string, id: string) =>
       service.attachments.submitted(sessionId, id, true),
     codingJobEnded: (sessionId: string) => jobChanged(sessionId),

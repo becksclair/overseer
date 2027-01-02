@@ -1,6 +1,34 @@
+import { isPhoto, readBase64 } from "./chat-photo.ts";
+
+// Keep the picker grant with the message in the outbox. Only photos need WebView bytes
+// for the existing resize and thumbnail path.
+export type AndroidPick = { name: string; uri: string; mime?: string };
+const ANDROID_URI = "application/x-overseer-android-uri";
+
+export async function pickedAttachment(
+  { name, uri, mime }: AndroidPick,
+  read: (uri: string) => Promise<Blob>,
+) {
+  const pointer = new File([uri], name, { type: ANDROID_URI });
+  if (!isPhoto(pointer) && !mime?.startsWith("image/")) return pointer;
+  const bytes = await read(uri);
+  return new File([bytes], name, { type: mime ?? bytes.type });
+}
+
+export async function uploadSource(file: File) {
+  return file.type === ANDROID_URI
+    ? { uri: await file.text() }
+    : { base64: await readBase64(file, file.name) };
+}
+
 /** Why a file was not attached. The native side passes on only the daemon's status. */
 export function uploadProblem(filename: string, error: unknown) {
   const code = (error as { code?: unknown })?.code;
+  if (code === "HTTP_507") return `${filename} was not sent. The computer needs more disk space.`;
+  if (code === "FILE_UNAVAILABLE")
+    return `${filename} is unavailable. Pick the file again to send it.`;
+  if (code === "HTTP_400" || code === "HTTP_413")
+    return `${filename} was refused. For large files, check the computer is up to date.`;
   if (code === "UPLOAD_TIMEOUT")
     return `${filename} was not sent. The upload timed out. Try again.`;
   if (code === "HTTP_415" && /\.hei[cf]$/i.test(filename))
@@ -14,6 +42,7 @@ export function mountComposerAttachments(
   form: HTMLFormElement,
   app: HTMLElement,
   addFiles: (files: File[]) => void,
+  pick?: (media: boolean) => Promise<File[]>,
 ) {
   const get = <T extends HTMLElement>(id: string) => form.querySelector<T>(id)!;
   const menu = get("#attachment-menu");
@@ -57,7 +86,11 @@ export function mountComposerAttachments(
     get(buttonId).addEventListener("click", () => {
       menu.hidePopover();
       pendingPicker = input;
-      input.click();
+      if (!pick) return input.click();
+      void pick(inputId === "#chat-photos").then((files) => {
+        if (pendingPicker === input) addFiles(files);
+        pendingPicker = undefined;
+      });
     });
     input.addEventListener("change", () => {
       const files = Array.from(input.files ?? []);

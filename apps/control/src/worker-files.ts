@@ -140,7 +140,7 @@ function decode(bytes: Uint8Array) {
   }
 }
 
-function assertSize(bytes: number, limit: number) {
+export function assertSize(bytes: number, limit: number) {
   if (bytes > limit) throw new Refused(`It is too large to read: ${bytes} bytes, over ${limit}.`);
 }
 

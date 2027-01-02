@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { renameSync } from "node:fs";
-import { lstat, open, mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { lstat, open, mkdir, readFile, readdir, rm, statfs, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import type { OperatorUploads } from "@overseer/operator-contract";
 import {
@@ -17,7 +17,7 @@ import { DisplayImages } from "./display-images.ts";
 import { isHeic } from "./heic.ts";
 import { photoCopy } from "./image-fit.ts";
 import type { AttachmentRecord, Ledger } from "./ledger.ts";
-import { uploadReference } from "./worker-files.ts";
+import { assertSize, MAX_FILE_BYTES, uploadReference } from "./worker-files.ts";
 
 const READY_TTL_MS = 60 * 60 * 1_000;
 const GENERATED_ID = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
@@ -64,6 +64,7 @@ const standIn = async (heic: Uint8Array) => {
 };
 
 export class UnsupportedAttachmentError extends Error {}
+export class AttachmentSpaceError extends Error {}
 
 export class AttachmentStore {
   readonly root: string;
@@ -105,11 +106,18 @@ export class AttachmentStore {
     epoch: number;
     body: ReadableStream<Uint8Array> | null;
     filename: string;
+    contentLength?: number;
+    expectedHash?: string;
     assertLive?: () => void;
     onProgress?: () => void;
   }): Promise<AttachmentMetadata> {
     await this.ready();
     if (!input.body) throw new Error("Attachment body is required");
+    if (input.contentLength) {
+      const disk = await statfs(this.root);
+      if (input.contentLength > disk.bavail * disk.bsize)
+        throw new AttachmentSpaceError("Not enough disk space for this attachment");
+    }
     const id = randomUUID();
     const temporaryPath = join(this.root, `${TEMPORARY_PREFIX}${id}`);
     const temporaryHeic = join(this.root, `${TEMPORARY_PREFIX}${randomUUID()}`);
@@ -128,7 +136,8 @@ export class AttachmentStore {
         if (next.done) break;
         const bytes = next.value;
         sizeBytes += bytes.byteLength;
-        if (sizeBytes > MAX_ATTACHMENT_BYTES) throw new Error("Attachment exceeds 10 MiB");
+        if (sizeBytes > MAX_ATTACHMENT_BYTES)
+          throw new Error("Attachment size cannot be represented exactly");
         const copied = Math.min(prefix.byteLength - prefixLength, bytes.byteLength);
         if (copied > 0) {
           prefix.set(bytes.subarray(0, copied), prefixLength);
@@ -141,15 +150,20 @@ export class AttachmentStore {
             validText = false;
           }
         hash.update(bytes);
-        await handle.write(bytes);
+        await handle.writeFile(bytes);
         input.onProgress?.();
       }
+      if (input.contentLength !== undefined && sizeBytes !== input.contentLength)
+        throw new Error("Attachment transfer was incomplete");
       if (validText)
         try {
           if (decoder.decode().includes("\0")) validText = false;
         } catch {
           validText = false;
         }
+      const digest = hash.digest("hex");
+      if (input.expectedHash && input.expectedHash !== digest)
+        throw new Error("Attachment integrity check failed");
       const start = prefix.subarray(0, prefixLength);
       // No app can show a HEIC photo and no model reads one, so a JPEG stands in for it. It is no
       // larger, because the owner's app counted the photo itself. The photo is kept beside it.
@@ -175,7 +189,7 @@ export class AttachmentStore {
           : safeFilename(input.filename),
         mime,
         sizeBytes,
-        sha256: jpeg ? sha256(jpeg) : hash.digest("hex"),
+        sha256: jpeg ? sha256(jpeg) : digest,
         sessionId: input.sessionId,
         ownerId: input.ownerId,
         connectionEpoch: input.epoch,
@@ -209,7 +223,13 @@ export class AttachmentStore {
           await this.removeKept(id);
           this.ledger.removeReadyAttachment(id, input.sessionId, input.ownerId, input.epoch);
         });
+      if ((error as NodeJS.ErrnoException).code === "ENOSPC")
+        throw new AttachmentSpaceError("Not enough disk space for this attachment", {
+          cause: error,
+        });
       throw error;
+    } finally {
+      reader.releaseLock();
     }
   }
 
@@ -242,12 +262,15 @@ export class AttachmentStore {
     await this.deleteRemovedFiles();
   }
 
-  async resolve(commandId: string): Promise<Array<AttachmentMetadata & { dataBase64: string }>> {
-    const records = this.ledger.taskAttachmentRecords(commandId);
+  async resolve(
+    records: readonly AttachmentRecord[],
+  ): Promise<Array<AttachmentMetadata & { dataBase64: string }>> {
     if (!records.length) return [];
     await this.ready();
     const resolved = [] as Array<AttachmentMetadata & { dataBase64: string }>;
     for (const record of records) {
+      // Recordings stay on disk. They are named separately to the operator.
+      if (record.mime.startsWith("video/") || record.mime.startsWith("audio/")) continue;
       const bytes = await this.bytes(record);
       resolved.push({
         id: record.id,
@@ -261,14 +284,21 @@ export class AttachmentStore {
     return resolved;
   }
 
+  /** A submitted file can be watched in place, without a second copy of the original. */
+  async submittedPath(sessionId: string, id: string) {
+    const record = this.ledger.attachmentRecord(id);
+    if (record?.sessionId !== sessionId || !record.boundCommandId) return;
+    await this.ready();
+    return { path: join(this.root, record.id), ...record };
+  }
+
   /**
    * A file the owner sent with a message of this session. A HEIC photo comes as the JPEG that apps
    * and models can show, or as the owner's own file if the caller wants it `asSent`.
    */
   async submitted(sessionId: string, id: string, asSent = false) {
-    const record = this.ledger.attachmentRecord(id);
-    if (record?.sessionId !== sessionId || !record.boundCommandId) return undefined;
-    await this.ready();
+    const record = await this.submittedPath(sessionId, id);
+    if (!record) return;
     const { filename, mime } = record;
     if (asSent)
       for (const name of await this.kept(id)) {
@@ -277,6 +307,8 @@ export class AttachmentStore {
           throw new Error(`Attachment integrity check failed for ${id}`);
         return { ...original(filename), bytes };
       }
+    // Only the worker bridge needs a buffer. Check its existing limit before allocating one.
+    assertSize(record.sizeBytes, MAX_FILE_BYTES);
     return { filename, mime, bytes: await this.bytes(record) };
   }
 
@@ -290,10 +322,18 @@ export class AttachmentStore {
   ): Promise<string[]> {
     const copies: string[] = [];
     for (const { id } of message.attachments) {
-      const file = await this.submitted(message.sessionId, id, true);
+      const file = await this.submittedPath(message.sessionId, id);
       if (!file) throw new Error("A file of that message is gone");
-      const { filename, bytes } = file;
-      copies.push((await this.upload({ ...to, filename, body: new Response(bytes).body })).id);
+      const [heic] = file.mime === "image/jpeg" ? await this.kept(id) : [];
+      const source = Bun.file(heic ? join(this.root, heic) : file.path);
+      const copy = await this.upload({
+        ...to,
+        filename: heic ? original(file.filename).filename : file.filename,
+        body: source.stream(),
+        contentLength: source.size,
+        expectedHash: heic ? heic.split(".")[1] : file.sha256,
+      });
+      copies.push(copy.id);
     }
     return copies;
   }

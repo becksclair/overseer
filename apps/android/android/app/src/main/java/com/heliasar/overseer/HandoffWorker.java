@@ -62,9 +62,9 @@ public final class HandoffWorker extends Worker {
     private static final class Network {
         static final OkHttpClient HTTP = DaemonAddresses.client().followRedirects(false)
             .callTimeout(15, TimeUnit.SECONDS).build();
-        /** A video on a slow connection takes longer. The computer waits no longer than this either. */
-        static final OkHttpClient FILES = HTTP.newBuilder().callTimeout(2, TimeUnit.MINUTES)
-            .readTimeout(30, TimeUnit.SECONDS).writeTimeout(30, TimeUnit.SECONDS).build();
+        /** As on the computer, time out a stalled transfer, not a long one. */
+        static final OkHttpClient FILES = HTTP.newBuilder().callTimeout(0, TimeUnit.MILLISECONDS)
+            .readTimeout(2, TimeUnit.MINUTES).writeTimeout(2, TimeUnit.MINUTES).build();
     }
 
     public HandoffWorker(@NonNull Context context, @NonNull WorkerParameters params) {

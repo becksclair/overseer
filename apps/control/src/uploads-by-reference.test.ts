@@ -470,7 +470,9 @@ test("audio and video are passed on unread, and never opened", async () => {
   const [first, opened] = await turn;
   await uploads.coordinator.whenDone("task-send");
   expect(first?.text).toMatch(/song\.mp3.*audio\/mpeg.*clip\.mp4.*video\/mp4/u);
-  expect(opened?.text).toContain("You cannot hear audio or watch video");
+  expect(first?.text).toContain("watch_video");
+  expect(opened?.text).toContain("watch_video");
+  expect(opened?.text).not.toContain(clip.toString("base64"));
   expect(opened?.tools).toContain("spawn_agent");
   expect(uploads.received).toEqual([clip.toString("base64")]);
 });
