@@ -6,6 +6,7 @@ import { ASKED_IN_APP, type OperatorToolBinding } from "@overseer/operator-contr
 import { until } from "@overseer/test-support";
 import { connect, daemonParts, reset, useBrainDaemon } from "./brain-driver-daemon.ts";
 import { developmentCollective, task } from "./brain-driver-fixture.ts";
+import { readStatement } from "./hindsight-collective.ts";
 import { configureHindsight, startLedgerCapture } from "./hindsight-daemon.ts";
 import { HindsightReceipts } from "./hindsight-receipts.ts";
 import {
@@ -406,14 +407,12 @@ test.each([false, true])(
         const cursor = () => receipts.cursor({ sessionId: SESSION, threadGeneration: 1 });
         await until(() => cursor() >= last || errors.length > 0);
         expect(errors).toEqual([]);
-        const saved = bank.records
-          .map((record) => record.text)
-          .filter((content) => content.startsWith("OVERSEER SOURCES"));
-        expect(saved.map((content) => content.split("\n").slice(1).join("\n"))).toEqual([
+        const saved = bank.records.filter((record) => record.text.startsWith("OVERSEER SOURCES"));
+        expect(saved.map((r) => readStatement(r.text, r).text)).toEqual([
           "Looked at it.",
           `Echo: ${ADDITION}`,
         ]);
-        for (const content of saved) expect(content).toContain('{"kind":"calendar"}');
+        for (const record of saved) expect(record.text).toContain('{"kind":"calendar"}');
       } finally {
         await stop();
         await memory.close();
@@ -509,13 +508,14 @@ test.each([false, true])(
         await stop();
         expect(errors).toEqual([]);
 
-        const by = (role: string) =>
-          bank.records.flatMap(({ author, text }) => (author === role ? [text] : []));
-        expect(by("bex")).toEqual(isExcluded ? [] : [FIRST, ADDITION]);
+        const by = (role: string) => bank.records.filter((r) => r.author === role);
+        expect(by("bex").map((r) => readStatement(r.text, r).text)).toEqual(
+          isExcluded ? [] : [FIRST, ADDITION],
+        );
         // The daemon asked for this answer. It is still hers, with what it drew on.
         const answers = by("kate-dev");
         expect(answers).toHaveLength(isExcluded ? 0 : 1);
-        for (const answer of answers) expect(answer).toContain('{"kind":"calendar"}');
+        for (const answer of answers) expect(answer.text).toContain('{"kind":"calendar"}');
       } finally {
         if (index === 0)
           ledger.database.run("VACUUM INTO ?", [`${running.directory}/second.sqlite`]);

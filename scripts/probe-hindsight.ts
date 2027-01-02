@@ -5,7 +5,8 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { command, task } from "../apps/control/src/brain-driver-fixture.ts";
-import { CollectiveMemory, collectiveSettings } from "../apps/control/src/hindsight-collective.ts";
+import { testMemory } from "./seed-test-memory.ts";
+import { collectiveSettings } from "../apps/control/src/hindsight-collective.ts";
 import {
   fakeCodexCredentials,
   startCodexSseFixture,
@@ -80,7 +81,7 @@ async function probeDevelopmentMemory(
 ) {
   const settings = collectiveSettings(environment, "development");
   check(settings?.capture);
-  const memory = new CollectiveMemory(settings);
+  const memory = testMemory(settings);
   progress("identity");
   try {
     await memory.verifyAccess();

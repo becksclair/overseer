@@ -16,6 +16,7 @@ import { BrainSubagentCoordinator } from "./brain-subagents.ts";
 import { brainRunReceipt } from "@overseer/brain-operator";
 import type { OperatorToolBinding } from "@overseer/operator-contract";
 import { ApprovedCardStore } from "./approved-cards.ts";
+import { readStatement } from "./hindsight-collective.ts";
 import { configureHindsight, startLedgerCapture } from "./hindsight-daemon.ts";
 import { CALENDAR_STOPPED } from "./call-calendars.ts";
 import { shareHistory } from "./continued-thread.ts";
@@ -400,14 +401,15 @@ function memoryOf(at: Chat) {
     "development",
     bank.transport,
   )!;
+  const words = () => bank.records.map((r) => readStatement(r.text, r).text);
   return {
     async save(last: string) {
       const stop = startLedgerCapture(at.ledger, memory, () => void errors.push("not started"));
-      await until(() => bank.records.some(({ text }) => text === last));
+      await until(() => words().includes(last));
       await stop();
       await memory.close();
       expect(errors).toEqual([]);
-      return bank.records.flatMap(({ text }) => (text.startsWith("Use ") ? [] : [text]));
+      return words().filter((text) => !text.startsWith("Use "));
     },
   };
 }
