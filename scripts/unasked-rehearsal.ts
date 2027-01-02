@@ -28,6 +28,7 @@ async function bookingMail(): Promise<Rehearsal> {
       return JSON.stringify([
         [read("get_email"), "m-4471"],
         [read("get_email_attachments"), "m-4471"],
+        catalog.find_phone_files[0],
       ]);
     }
     if (!unspoken.includes("fastmail.new_mail")) return "<nothing-to-add/>";

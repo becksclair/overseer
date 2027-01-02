@@ -18,6 +18,7 @@ import { onLegChanged } from "./leg-changes.ts";
 import { untilAborted } from "./live-context-briefing.ts";
 import { brainReply } from "./brain-reply.ts";
 import {
+  dayReads,
   passage,
   voicePassage,
   readFinding,
@@ -57,6 +58,7 @@ type Turn = {
   judged?: boolean;
   tell?: (finding: Finding) => void;
   heard?: Set<string>;
+  reopened?: Set<string>;
   tracking?: Map<Search, number>;
   waiting?: { reads: Map<string, string>; ready: () => void };
 };
@@ -67,7 +69,7 @@ const WAIT_MS = 5_000;
 // minute to recover before another answer waits for it. Success resets this.
 const RETRY_IN_BACKGROUND_MS = 60_000;
 // A slow decision should not hold a greeting for the whole sweep.
-const DECISION_WAIT_MS = 1_200;
+const DECISION_WAIT_MS = 3_000;
 
 type Search = {
   words: string;
@@ -90,10 +92,19 @@ type Conversation = {
 
 function brief(
   state: Pick<Conversation, "searches">,
-  recipient?: Turn,
-  told?: readonly unknown[],
-  nonce?: string,
-  received?: Set<string>,
+  {
+    recipient,
+    told,
+    nonce,
+    received,
+    excerpts,
+  }: {
+    recipient?: Turn;
+    told?: readonly unknown[];
+    nonce?: string;
+    received?: Set<string>;
+    excerpts?: Map<string, Evidence>;
+  } = {},
 ): LateBackground | undefined {
   const known = new Set(
     (told ?? []).flatMap((item) =>
@@ -124,8 +135,9 @@ function brief(
       }
       const { id } = fact;
       received?.add(id);
-      if (known.has(id)) continue;
+      if (known.has(id) || (known.has("part:" + id) && !recipient?.reopened?.has(id))) continue;
       delivered = false;
+      if (eventId && eventId === recipient?.eventId) fact.seenByEvent = true;
       if (findings.has(id)) continue;
       findings.add(id);
       sources.push(fact.sources);
@@ -138,21 +150,29 @@ function brief(
           "Some reads are still under way. New results arrive automatically as you work.",
           ...search.pending,
         );
-      // Give short records their full length before sharing the remaining
-      // space among long ones. A passage never counts as the full record.
+      // The day's plans and lists must survive even a very large mailbox.
+      // An excerpt is delivered once. Only the planner can ask for its full record.
+      const shared: Evidence[] = [];
+      for (const fact of facts) {
+        if ((fact.name && dayReads.has(fact.name)) || recipient?.reopened?.has(fact.id)) {
+          text.push(fact.text);
+          reported.push(fact.id);
+        } else shared.push(fact);
+      }
       let room = 16000;
-      const ordered = facts.toSorted((a, b) => a.text.length - b.text.length);
+      const ordered = shared.toSorted((a, b) => a.text.length - b.text.length);
       for (const [index, fact] of ordered.entries()) {
         const share = Math.floor(room / (ordered.length - index));
         const { id, label, body } = fact;
-        if (label && body && body.length > share && !known.has("part:" + id)) {
-          text.push(passage(label, body, search.words, share));
+        if (label && body && body.length > share) {
+          const ref = excerpts ? "more:" + (excerpts.size + 1) : "";
+          if (excerpts) excerpts.set(ref, fact);
+          text.push((ref ? ref + " " : "") + passage(label, body, search.words, share));
           reported.push("part:" + id);
           room -= share;
         } else {
           text.push(fact.text);
           reported.push(id);
-          if (eventId && eventId === recipient?.eventId) fact.seenByEvent = true;
           room -= Math.min(share, fact.text.length);
         }
       }
@@ -229,7 +249,12 @@ export class Explorers {
         if (!search.done && (!turn.eventId || turn.eventId === search.eventId))
           tracking.set(search, search.results.length);
         else tracking.delete(search);
-      const result = brief(state, turn, turn.eventId ? undefined : told, nonce, received);
+      const result = brief(state, {
+        recipient: turn,
+        told: turn.eventId ? undefined : told,
+        nonce,
+        received,
+      });
       if (result)
         note("explorers.context", {
           session: sessionId,
@@ -248,7 +273,7 @@ export class Explorers {
         if (results.length) searches.push({ ...search, results });
       }
       if (!searches.length) return;
-      const added = brief({ searches }, turn, undefined, nonce, received);
+      const added = brief({ searches }, { recipient: turn, nonce, received });
       if (added)
         note("explorers.update", {
           session: sessionId,
@@ -330,7 +355,8 @@ export class Explorers {
     const { sessionId, words } = turn;
     const signal = AbortSignal.any([state.stop.signal, AbortSignal.timeout(UNATTENDED_TIME_MS)]);
     const tools = this.#tools(turn, signal);
-    const earlier = brief(state);
+    const excerpts = new Map<string, Evidence>();
+    const earlier = brief(state, { excerpts });
     const { lines, sources } = readConversation(this.ledger.database, sessionId);
     const active: Search = {
       words,
@@ -443,8 +469,7 @@ export class Explorers {
         readyIfRetrying();
         await Promise.all(opened);
       };
-      // App events always get what can be read immediately, including the
-      // lists and calendars, even when the planner is offline or still busy.
+      // Events get lists and calendars even if the planner is offline.
       const startedReads = turn.eventId ? defaults().map(look) : [];
       const started = Date.now();
       try {
@@ -457,7 +482,12 @@ export class Explorers {
           now: active.started,
         });
         if (!reply || !current()) return;
-        const reads = plan(reply);
+        const reads = plan(reply, (ref) => {
+          const fact = excerpts.get(ref);
+          if (!fact) return;
+          (turn.reopened ??= new Set()).add(fact.id);
+          add({ ...fact, seenByEvent: false });
+        });
         note("explorers.planned", {
           session: sessionId,
           ms: Date.now() - started,

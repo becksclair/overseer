@@ -26,7 +26,37 @@ const tool = (name: string, description: string, ...ids: string[]) => ({
     required: ids,
   },
 });
+// These reads work with no arguments on the connector. Keep their default
+// list sizes so the lab catches an accidental sweep of the entire inbox.
+const limits = {
+  list_emails: 20,
+  get_recent_emails: 10,
+  get_inbox_updates: 100,
+  advanced_search: 50,
+  list_contacts: 50,
+};
 const MAIL_TOOLS = [
+  tool("list_mailboxes", "List mailboxes."),
+  tool("get_mailbox_stats", "Get mailbox counts."),
+  tool("get_account_summary", "Get account statistics."),
+  tool("list_identities", "List sending identities."),
+  tool("check_function_availability", "List available tools."),
+  ...Object.entries(limits).map(([name, limit]) => ({
+    name,
+    description: name.replaceAll("_", " "),
+    inputSchema: {
+      type: "object",
+      properties: {
+        limit: { type: "number", default: limit },
+        ...(name === "advanced_search" && {
+          query: { type: "string" },
+          from: { type: "string" },
+          subject: { type: "string" },
+          hasAttachment: { type: "boolean" },
+        }),
+      },
+    },
+  })),
   tool("search_emails", "Search emails by text.", "query"),
   tool("get_email", "Get email as markdown.", "emailId"),
   tool("get_thread", "Get thread as markdown.", "threadId"),
@@ -72,6 +102,15 @@ export function syntheticMail(
     return received;
   };
   inbox.forEach(add);
+  // A full first page even in a scene with only one new message.
+  for (let i = 0; i < limits.get_inbox_updates; i++)
+    add({
+      id: "bulletin-" + i,
+      from: "Port Linden Library <bulletin@linden.example>",
+      subject: "Port Linden branch bulletin, edition " + i,
+      daysAgo: 30 + i,
+      body: "Reading room hours remain unchanged during repairs to the roof. Please use the side entrance on Willow Street. The local history collection is in storage until the renovations finish. Our reading group meets upstairs every Thursday afternoon. All readers are welcome.",
+    });
   /** The download links that were given out and not used yet, with the file behind each. */
   const links = new Map<string, string>();
 
@@ -100,17 +139,43 @@ export function syntheticMail(
     ].join("\n");
 
   function answer(name: string, args: Record<string, unknown>) {
-    if (name === "search_emails") {
+    const mailboxes = [
+      { id: "inbox", name: "Inbox", totalEmails: mail.length, unreadEmails: mail.length },
+    ];
+    if (name === "list_mailboxes" || name === "get_mailbox_stats") return { mailboxes };
+    if (name === "get_account_summary")
+      return { totalEmails: mail.length, totalMailboxes: mailboxes.length };
+    if (name === "check_function_availability") return { tools: MAIL_TOOLS.map((t) => t.name) };
+    if (name === "list_identities")
+      return { identities: [{ id: "owner", name: "Ren", email: "ren@linden.example" }] };
+    if (name === "list_contacts")
+      return {
+        contacts: Array.from({ length: Number(args.limit ?? limits.list_contacts) }, (_, i) => ({
+          id: "c-" + i,
+          name: "Port Linden Branch " + i,
+          company: "Linden Libraries",
+          emails: [{ type: "work", value: "branch" + i + "@linden.example" }],
+          phones: [{ type: "work", value: "+120255501" + i.toString().padStart(2, "0") }],
+        })),
+      };
+    if (name === "search_emails" || Object.hasOwn(limits, name)) {
+      const limit = Number(args.limit ?? limits[name as keyof typeof limits] ?? 20);
       const words =
-        String(args.query)
+        String(args.query ?? "")
           .toLowerCase()
           .match(/[\p{L}\d-]{3,}/gu) ?? [];
       const emails = mail
         .filter((one) => {
           const text = `${one.from} ${one.subject} ${one.body}`.toLowerCase();
-          return words.some((word) => text.includes(word));
+          return (
+            (!words.length || words.some((word) => text.includes(word))) &&
+            (!args.from || one.from.includes(String(args.from))) &&
+            (!args.subject || one.subject.includes(String(args.subject))) &&
+            (args.hasAttachment === undefined || args.hasAttachment === !!one.attachments.length)
+          );
         })
         .toSorted((a, b) => b.at.localeCompare(a.at))
+        .slice(0, limit)
         .map((one) => ({
           id: one.id,
           subject: one.subject,
@@ -119,6 +184,14 @@ export function syntheticMail(
           preview: previewOf(one),
           hasAttachment: one.attachments.length > 0,
         }));
+      if (name === "get_inbox_updates")
+        return {
+          newQueryState: String(mail.length),
+          added: emails,
+          removed: [],
+          total: mail.length,
+          isFullQuery: true,
+        };
       return { emails };
     }
     if (name === "get_thread") {
@@ -174,6 +247,10 @@ export function syntheticMail(
     hasEvents && NEW_MAIL,
   );
   return Object.assign(connector, {
+    // The in-process runtime tests use the same mailbox as the HTTP lab.
+    add,
+    answer,
+    tools: MAIL_TOOLS,
     /** A new mail comes in, for which the connector sends one event. */
     receive(one: Mail) {
       const received = add(one);
