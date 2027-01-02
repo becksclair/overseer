@@ -122,6 +122,7 @@ import { renderPhoneChoice } from "@overseer/ui/phone-choice";
 import { renderAndroidPhoneLineSettings } from "./phone-line-settings.ts";
 import { askThisPhone, followPhoneChoice, type NextTap } from "./phones-for-calls.ts";
 import { mountWatchSettings, type WatchUpdatePlugin } from "./watch-settings.ts";
+import { describePhoneCommands, type PhoneCommandsStatus } from "./phone-commands.ts";
 import { PhoneLineController } from "./phone-line-controller.ts";
 import { AndroidVoiceLifecycle, voiceRefusal } from "./voice-lifecycle.ts";
 import {
@@ -278,6 +279,7 @@ type NativeBridge = {
     offer?: boolean;
     settings?: boolean;
   }): Promise<{ photos: PhonePhotosAccess; files: PhoneAccess }>;
+  phoneCommands(options: { settings?: boolean }): Promise<PhoneCommandsStatus>;
   callMotion(options: {
     enabled?: boolean;
     offer?: boolean;
@@ -3687,6 +3689,17 @@ filesPermission.addEventListener("click", () => {
   void configureFiles({ settings: true }).catch(showError);
 });
 
+const phoneCommands = $<HTMLButtonElement>("#phone-commands");
+async function configureCommands(options: Parameters<typeof Native.phoneCommands>[0] = {}) {
+  if (isIPad) return;
+  const { title, help } = describePhoneCommands(await Native.phoneCommands(options));
+  phoneCommands.textContent = title;
+  $("#phone-commands-help").textContent = help;
+}
+phoneCommands.addEventListener("click", () => {
+  void configureCommands({ settings: true }).catch(showError);
+});
+
 const callMotionEnabled = $<HTMLInputElement>("#call-motion-enabled");
 const motionPermission = $<HTMLButtonElement>("#motion-permission");
 function renderCallMotion(value: CallMotionPreferences) {
@@ -3981,6 +3994,7 @@ async function displayApp(status: EnrollmentStatus | { pending: true }, paired =
     void configureCalendar().catch(showError);
     void configureMessages().catch(showError);
     void configureFiles().catch(showError);
+    void configureCommands().catch(showError);
   }
   if (isIPad) {
     appReady = true;
@@ -4605,6 +4619,7 @@ void Native.addListener("foregroundReady", (event) => {
     void configureCalendar().catch(showError);
     void configureMessages().catch(showError);
     void configureFiles().catch(showError);
+    void configureCommands().catch(showError);
   }
   if (enrolled || !isIPad) void Native.callLocation({}).then(renderCallLocation).catch(showError);
   if (!isIPad) void Native.callMotion?.({}).then(renderCallMotion).catch(showError);

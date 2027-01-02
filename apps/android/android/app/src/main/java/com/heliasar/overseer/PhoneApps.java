@@ -25,14 +25,15 @@ import org.json.JSONArray;
 import org.json.JSONException;
 
 /**
- * Opens other apps for the owner, whichever part of Overseer was asked: the app, or a call from the
- * assistant button. What it offered and the music that waits for the end of a call stay when a call
- * passes from one to the other. Runs on the main looper.
+ * Opens other apps for the owner and runs commands in Termux, whichever part of Overseer was asked:
+ * the app, or a call from the assistant button. What it offered and the music that waits for the end
+ * of a call stay when a call passes from one to the other. Runs on the main looper.
  */
 final class PhoneApps {
     private static final String CHANNEL = "phone-actions";
     private static final Set<String> KINDS =
-        Set.of("open_link", "walk_to", "find_intents", "run_intent", "cancel_after_call_playback");
+        Set.of("open_link", "walk_to", "find_intents", "run_intent", "cancel_after_call_playback",
+            PhoneCommands.KIND);
     /** Android tells of a refusal while the start is still under way. This leaves it ample time. */
     private static final long REFUSED_WITHIN_MS = 1_000;
     /** The SDK does not name this class. */
@@ -129,6 +130,7 @@ final class PhoneApps {
                     if (action.intentRequest().android() == null) runIntent(sessionId, voiceCallId, action, finish);
                     else runRequest(sessionId, voiceCallId, action, current, finish);
                 }
+                case PhoneCommands.KIND -> PhoneCommands.run(app, action.command(), finish);
                 default -> open(action, finish);
             }
         } catch (ActivityNotFoundException | SecurityException error) {
