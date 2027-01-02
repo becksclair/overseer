@@ -143,6 +143,7 @@ const SITES: { what: string; pattern: RegExp; within?: RegExp; sites: Site[] }[]
     sites: [
       site("phone-errand-store", 3, ["store", "kept"], "the method, and the health of a device"),
       site("job-items", 5, "kept", "unread, as the callers ask"),
+      site("memory-checks", 1, "kept", "the verdict is saved unread and announced as a job result"),
       site(
         "job-alerts",
         7,

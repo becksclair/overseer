@@ -181,6 +181,7 @@ export const SILENT_OWNER_RULES: ReadonlyMap<string, SilentOwnerRule> = new Map<
   [phonesForCallsToolName, "free"],
 
   [markCorrectionToolName, "refused"],
+  ["check_memory_and_skills", "refused"],
   [watchT3ThreadTool.name, "refused"],
   [stopWatchingT3ThreadTool.name, "refused"],
   ...requestTools.map(({ name }) => [name, "refused"] as const),

@@ -358,6 +358,7 @@ const HARMLESS_AGAIN: ReadonlySet<string> = new Set([
   "stop_watching_t3_thread",
   "unsubscribe_connector_event",
   "walk_to_place",
+  "check_memory_and_skills",
   "watch_t3_thread",
 ]);
 

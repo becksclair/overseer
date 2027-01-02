@@ -6,6 +6,8 @@ import { join } from "node:path";
 import { until } from "@overseer/test-support";
 import { png } from "./png-fixture.ts";
 import {
+  browserGuidance,
+  installedBrowser,
   loadNodeReplSkillGuidance,
   NODE_REPL_ADD_MODULE_DIR_TOOL_NAME,
   NODE_REPL_JS_TOOL_NAME,
@@ -65,6 +67,16 @@ describe("node-repl-worker guidance", () => {
     expect(loaded).toContain("nodeRepl.write");
     expect(loaded).toContain("nodeRepl.emitImage");
     expect(loaded).toContain("nodeRepl.loaders");
+  });
+
+  test("she is told which browser is there to drive, and at once if there is none", () => {
+    const folder = mkdtempSync(join(tmpdir(), "overseer-browser-"));
+    tempDirs.push(folder);
+    const browser = join(folder, "google-chrome-stable");
+    writeFileSync(browser, "#!/bin/sh\n", { mode: 0o755 });
+    expect(installedBrowser(false, `/nonexistent:${folder}`)).toBe(browser);
+    expect(browserGuidance(browser)).toContain(`executablePath: "${browser}"`);
+    expect(browserGuidance(undefined)).toContain("No browser");
   });
 
   test("the program is found where the installation of its tools is set", () => {
