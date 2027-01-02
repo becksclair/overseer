@@ -1,10 +1,11 @@
 import type { Objective } from "@overseer/protocol";
+import { withoutLogins } from "./access-keys.ts";
 
 /** A cut-off look has no model summary yet. Keep the whole reply on file, and offer it on demand. */
 export function lookupEvidence(tool: string, args: unknown, result: unknown) {
   return {
     id: `lookup_${crypto.randomUUID()}`,
-    text: `Lookup from ${tool} ${JSON.stringify(args)}\n${JSON.stringify(result)}`,
+    text: withoutLogins(`Lookup from ${tool} ${JSON.stringify(args)}\n${JSON.stringify(result)}`),
     sources: [] as [],
   };
 }

@@ -3,12 +3,13 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { z } from "zod";
+import { withoutLogins } from "./access-keys.ts";
 import { ClosedPlaces, Refused } from "./closed-places.ts";
 import { connectedReadFailure, connectedToolKind } from "./connected-reads.ts";
 import { note } from "./diagnostic-note.ts";
 import { isPhoneFile, type PhoneFiles } from "./phone-files.ts";
 import type { PortableMcpPool } from "./portable-mcp-pool.ts";
-import { validatePublicWebUrl } from "./public-web-verify.ts";
+import { isAtHome, validateWebUrl } from "./public-web-verify.ts";
 import { pluginSources } from "./source-labels.ts";
 import { probeVideo, videoCommand, type createVideoReader } from "./video-reader.ts";
 import { expandFilePath } from "./worker-files.ts";
@@ -44,6 +45,8 @@ type Options = {
   upload: (id: string) => Promise<{ path: string; sha256: string } | undefined>;
   read: ReturnType<typeof createVideoReader>;
   current: () => boolean;
+  /** A call with somebody else, which opens only public addresses. */
+  isWithOthers?: boolean;
 };
 
 async function fromFile(file: string, path: string, options: Options, signal: AbortSignal) {
@@ -92,7 +95,7 @@ async function fromApp(
   return result;
 }
 
-const download = [
+const downloadWith = (isHome: boolean) => [
   "yt-dlp",
   "--ignore-config",
   "--no-cache-dir",
@@ -100,15 +103,25 @@ const download = [
   "--no-warnings",
   "-S",
   "res:720",
+  // What is at home signs its own certificate.
+  ...(isHome ? ["--no-check-certificates"] : []),
 ];
 type About = { source: string; seconds?: number; title?: string; description?: string };
 const endOf = (seconds: number, request: Request) => Math.min(seconds, request.to ?? seconds);
 const longer = (seconds: number, request: Request) =>
   !request.watchLonger && endOf(seconds, request) - (request.from ?? 0) > 16 * 60;
 
-async function linkedVideo(directory: string, request: Request, about: About, signal: AbortSignal) {
-  const checked = await validatePublicWebUrl(about.source, { purpose: "video" });
+async function linkedVideo(
+  directory: string,
+  url: string,
+  request: Request,
+  about: About,
+  isWithOthers: boolean | undefined,
+  signal: AbortSignal,
+) {
+  const checked = await validateWebUrl(url, { purpose: "video", isWithOthers });
   if (!checked.ok) throw new Refused(checked.reason);
+  const download = downloadWith(isAtHome(checked.resolvedIps));
   const info = await videoCommand(directory, signal, [
     ...download,
     "--flat-playlist",
@@ -156,7 +169,9 @@ export function watchVideo(options: Options): OperatorToolBinding {
         return { kind: "denied", reason: "Give one video source." };
       const { url, file, plugin, server, tool, from = 0, to } = request;
       const signal = call.signal ?? new AbortController().signal;
-      const about: About = { source: url ?? file ?? `${plugin}/${server}/${tool}` };
+      const about: About = {
+        source: (url && withoutLogins(url)) ?? file ?? `${plugin}/${server}/${tool}`,
+      };
       const outside = (data: object) => ({
         kind: "untrusted",
         source: "video",
@@ -175,7 +190,14 @@ export function watchVideo(options: Options): OperatorToolBinding {
         let path = join(directory, "original");
         let sha256: string | undefined;
         if (url) {
-          const downloaded = await linkedVideo(directory, request, about, signal);
+          const downloaded = await linkedVideo(
+            directory,
+            url,
+            request,
+            about,
+            options.isWithOthers,
+            signal,
+          );
           if (!downloaded) return tooLong();
           path = downloaded;
         } else if (file?.startsWith("overseer-file:")) {
@@ -228,7 +250,9 @@ export function watchVideo(options: Options): OperatorToolBinding {
         return outside({
           watched: false,
           reason:
-            error instanceof Refused ? error.message : "Could not open or process this video.",
+            error instanceof Refused
+              ? withoutLogins(error.message)
+              : "Could not open or process this video.",
           ...(url && {
             next: "Use public_web_fetch for any title and description. Say plainly that you could not watch it.",
           }),

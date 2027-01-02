@@ -7,7 +7,7 @@ import { previewLookups } from "./objective-evidence.ts";
 import { another, type ObjectiveBookings } from "./objective-bookings.ts";
 import type { ObjectivePurchases } from "./objective-purchase-store.ts";
 import { askToBuyTool, objectiveOrder } from "./purchase.ts";
-import { validatePublicWebUrl } from "./public-web-verify.ts";
+import { validateWebUrl } from "./public-web-verify.ts";
 import { mapText } from "./diagnostic-tools.ts";
 import {
   findLogin,
@@ -202,7 +202,7 @@ export function objectiveBrowser(
   browse: Browse,
   purchases: ObjectivePurchases,
   objective: Pick<Objective, "id" | "limits" | "revision">,
-  validate: typeof validatePublicWebUrl = validatePublicWebUrl,
+  validate: typeof validateWebUrl = validateWebUrl,
   onSeen?: (current: Objective) => void,
   bookings?: ObjectiveBookings,
   savedLogins?: () => SavedLogins | undefined,

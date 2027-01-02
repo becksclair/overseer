@@ -19,7 +19,7 @@ import {
   WebAddresses,
   isBlockedHostname,
   isBlockedIpAddress,
-  validatePublicWebUrl,
+  validateWebUrl,
   type NodeResponseStreamLike,
   type PublicWebDnsLookup,
 } from "./public-web-verify.ts";
@@ -183,15 +183,15 @@ test("a signed video keeps the exact address that came in, including a long sign
     const addresses = new WebAddresses();
     addresses.read({ link: url });
     expect(addresses.isRead(url)).toBe(true);
-    expect(await validatePublicWebUrl(url, { dnsLookup, purpose: "video" })).toMatchObject({
+    expect(await validateWebUrl(url, { dnsLookup, purpose: "video" })).toMatchObject({
       ok: true,
       url: { href: url },
     });
-    expect((await validatePublicWebUrl(url, { dnsLookup, isWithOthers: true })).ok).toBe(false);
+    expect((await validateWebUrl(url, { dnsLookup, isWithOthers: true })).ok).toBe(false);
   }
 });
 
-test("validatePublicWebUrl blocks non-HTTPS schemes, credentials, non-standard ports, and malformed URLs", async () => {
+test("on a call with others validateWebUrl blocks non-HTTPS schemes, credentials, non-standard ports, and malformed URLs", async () => {
   const dnsLookup = publicDns();
   const cases: Array<{ url: string; pattern: RegExp }> = [
     { url: "http://example.com/", pattern: /Disallowed URL scheme "http:"/ },
@@ -204,23 +204,21 @@ test("validatePublicWebUrl blocks non-HTTPS schemes, credentials, non-standard p
     { url: "", pattern: /Invalid URL/ },
   ];
   for (const { url, pattern } of cases) {
-    const result = await validatePublicWebUrl(url, { dnsLookup });
+    const result = await validateWebUrl(url, { dnsLookup, isWithOthers: true });
     expect(result.ok).toBe(false);
     if (!result.ok) expect(result.reason).toMatch(pattern);
   }
 
-  const testHttp = await validatePublicWebUrl("http://example.com/", {
+  const valid = await validateWebUrl("https://example.com/page", {
     dnsLookup,
-    allowHttpForTests: true,
+    isWithOthers: true,
   });
-  expect(testHttp.ok).toBe(true);
-
-  const valid = await validatePublicWebUrl("https://example.com/page", { dnsLookup });
   expect(valid).toMatchObject({ ok: true, resolvedIps: [PUBLIC_IP] });
   if (valid.ok) expect(valid.url.toString()).toBe("https://example.com/page");
 
   let dnsCalls = 0;
-  const literal = await validatePublicWebUrl("https://93.184.216.34/", {
+  const literal = await validateWebUrl("https://93.184.216.34/", {
+    isWithOthers: true,
     dnsLookup: async () => {
       dnsCalls += 1;
       return [{ address: PUBLIC_IP }];
@@ -230,7 +228,7 @@ test("validatePublicWebUrl blocks non-HTTPS schemes, credentials, non-standard p
   expect(dnsCalls).toBe(0);
 });
 
-test("validatePublicWebUrl blocks DNS rebinding and any private answer in a mixed record set", async () => {
+test("on a call with others validateWebUrl blocks DNS rebinding and any private answer in a mixed record set", async () => {
   const answerSets = [
     ["127.0.0.1"],
     ["169.254.169.254"],
@@ -241,7 +239,8 @@ test("validatePublicWebUrl blocks DNS rebinding and any private answer in a mixe
     [PUBLIC_IP, "192.168.1.1"],
   ];
   for (const answers of answerSets) {
-    const result = await validatePublicWebUrl("https://rebind.example/", {
+    const result = await validateWebUrl("https://rebind.example/", {
+      isWithOthers: true,
       dnsLookup: publicDns({
         "rebind.example": answers.map((address) => ({
           address,
@@ -253,7 +252,7 @@ test("validatePublicWebUrl blocks DNS rebinding and any private answer in a mixe
     if (!result.ok) expect(result.reason).toContain("private or non-public");
   }
 
-  const lookupFailed = await validatePublicWebUrl("https://nxdomain.example/", {
+  const lookupFailed = await validateWebUrl("https://nxdomain.example/", {
     dnsLookup: async () => {
       throw new Error("ENOTFOUND");
     },
@@ -261,7 +260,7 @@ test("validatePublicWebUrl blocks DNS rebinding and any private answer in a mixe
   expect(lookupFailed).toMatchObject({ ok: false });
   if (!lookupFailed.ok) expect(lookupFailed.reason).toContain("DNS lookup failed");
 
-  const empty = await validatePublicWebUrl("https://empty.example/", {
+  const empty = await validateWebUrl("https://empty.example/", {
     dnsLookup: async () => [],
   });
   expect(empty).toMatchObject({ ok: false });
@@ -1216,7 +1215,7 @@ test("checkExfiltrationRisk blocks malformed-percent smuggling, nested encodings
 
   const legitimate = "https://example.com/blog/opening-hours-for-madrid-downtown-2026";
   expect(await checkExfiltrationRisk(legitimate, { mode: "url" })).toEqual({ safe: true });
-  expect(await validatePublicWebUrl(legitimate, { dnsLookup: publicDns() })).toMatchObject({
+  expect(await validateWebUrl(legitimate, { dnsLookup: publicDns() })).toMatchObject({
     ok: true,
   });
 });
