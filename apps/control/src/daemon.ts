@@ -149,6 +149,7 @@ import { configuredPlaceSearch } from "./phone-places.ts";
 import { isWithheldFromMemory } from "./private-memory.ts";
 import { SpatialTraceRing } from "./analysis-spatial-trace.ts";
 import { SessionFlightRecorder } from "./analysis-flight-recorder.ts";
+import { defaultBrowser } from "./default-browser.ts";
 import { createSkyDesktop } from "./sky-desktop.ts";
 import { openFinderFiles } from "./finder-files.ts";
 import { createDesktopPreview } from "./desktop-preview.ts";
@@ -619,6 +620,7 @@ async function startDaemon(
     process.platform === "darwin" || process.platform === "linux"
       ? (desktopInstance ?? crypto.randomUUID())
       : undefined;
+  const browser = localDesktop ? defaultBrowser() : undefined;
   const diagnostics = openDiagnostics({
     ledgerPath,
     environment: process.env,
@@ -1760,7 +1762,7 @@ async function startDaemon(
     desktop: localDesktop
       ? {
           installed: () => skyCuaClient().isInstalled && computerUse(),
-          open: () => createSkyDesktop(process.env),
+          open: () => createSkyDesktop(process.env, undefined, browser?.()),
           files: (run) => openFinderFiles(process.env, run),
           written: process.platform === "darwin" ? () => watchWrittenFiles() : undefined,
           preview: createDesktopPreview(),
