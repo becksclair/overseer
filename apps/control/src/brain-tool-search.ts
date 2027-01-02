@@ -13,7 +13,7 @@ import type { OperatorToolBinding } from "@overseer/operator-contract";
 import { PURCHASE_CARD_TOOL } from "@overseer/protocol";
 import { z } from "zod";
 import { readOpenMattersToolName } from "./open-matters.ts";
-import { findPhoneFilesTool, openPhoneFileTool } from "./phone-files.ts";
+import { findPhoneFilesTool, openPhoneFileTool, saveToPhone } from "./phone-files.ts";
 import { removeAppointment, saveAppointment } from "./phone-appointments.ts";
 import { decidePhoneErrandToolName } from "./outbound-errand.ts";
 import { endPhoneCallToolName, sendDtmfToolName } from "./phone-call-tools.ts";
@@ -97,6 +97,7 @@ export const DEFAULT_CORE_BRAIN_TOOLS: ReadonlySet<string> = new Set([
   "read_errand_lists",
   saveAppointment.name,
   removeAppointment.name,
+  saveToPhone.name,
   // It comes with a call, as the one above does.
   callCalendarTool.name,
 ]);

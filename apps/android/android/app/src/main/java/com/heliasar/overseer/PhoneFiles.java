@@ -23,7 +23,16 @@ final class PhoneFiles {
 
     /** Pictures and videos go to the gallery, everything else to Downloads. */
     static Uri save(Context context, String filename, String mime, InputStream bytes) throws IOException {
-        return save(context, filename, mime, bytes, isPicture(mime) || isVideo(mime) ? Place.GALLERY : Place.DOWNLOADS);
+        return save(context, filename, mime, bytes, usual(mime));
+    }
+
+    static Place usual(String mime) { return isPicture(mime) || isVideo(mime) ? Place.GALLERY : Place.DOWNLOADS; }
+
+    /** Where a file of this type goes. Null if the gallery does not take it. */
+    static String folder(String mime, Place place) {
+        if (place == Place.DOWNLOADS) return Environment.DIRECTORY_DOWNLOADS;
+        if (isPicture(mime)) return Environment.DIRECTORY_PICTURES + "/" + ALBUM;
+        return isVideo(mime) ? Environment.DIRECTORY_MOVIES + "/" + ALBUM : null;
     }
 
     /**
@@ -31,20 +40,11 @@ final class PhoneFiles {
      * A name that is taken gets a number or the time, so a file that was saved before stays as it is. The caller closes `bytes`.
      */
     static Uri save(Context context, String filename, String mime, InputStream bytes, Place place) throws IOException {
-        Uri collection;
-        String folder;
-        if (place == Place.DOWNLOADS) {
-            collection = MediaStore.Downloads.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY);
-            folder = Environment.DIRECTORY_DOWNLOADS;
-        } else if (isPicture(mime)) {
-            collection = MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY);
-            folder = Environment.DIRECTORY_PICTURES + "/" + ALBUM;
-        } else if (isVideo(mime)) {
-            collection = MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY);
-            folder = Environment.DIRECTORY_MOVIES + "/" + ALBUM;
-        } else {
-            throw new IOException("The gallery takes only pictures and videos");
-        }
+        String folder = folder(mime, place);
+        if (folder == null) throw new IOException("The gallery takes only pictures and videos");
+        Uri collection = place == Place.DOWNLOADS ? MediaStore.Downloads.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+            : isPicture(mime) ? MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+            : MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY);
 
         ContentValues entry = new ContentValues();
         // The media store adds the extension of the type when the name has none that fits.

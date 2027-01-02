@@ -1333,6 +1333,7 @@ test("work of a call has her look before she advises, also in a thread from befo
   const ledger = new Ledger(join(dir, "ledger.sqlite"));
   const credentials = await fixtureCredentials();
   const look = "rests on what you have looked up";
+  const putInPlace = "yours to keep right";
   const { transcripts } = ledger.brainTranscripts;
   const model = { instanceId: "openai-codex", model: "gpt-6.1-terra", options: [] };
   const sent = () => fixture.requests.at(-1)!.instructions.join("\n");
@@ -1367,7 +1368,7 @@ test("work of a call has her look before she advises, also in a thread from befo
     );
     await runOnce(await manager.bind(target, ASKED_IN_APP), "after");
     expect(sent()).toStartWith("You are Kate, on a call from before the update.");
-    expect(sent().split(look)).toHaveLength(2);
+    for (const part of [look, putInPlace]) expect(sent().split(part)).toHaveLength(2);
     // It is never recorded, so a later wording replaces it there as well.
     expect(JSON.stringify(transcripts.load(target.threadId))).not.toContain(look);
 

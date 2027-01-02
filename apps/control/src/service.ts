@@ -560,7 +560,12 @@ import {
 } from "./silent-owner-cards.ts";
 import { ContextPointerStore, withoutCredentials } from "./context-pointers.ts";
 import { readConversation, type RequestWords, talkThrough } from "./said-elsewhere.ts";
-import { type SavedReminder, saveReminder, saveReminderTool } from "./voice-reminders.ts";
+import {
+  askedReminderTool,
+  type SavedReminder,
+  saveReminder,
+  saveReminderTool,
+} from "./voice-reminders.ts";
 import type { PersonalReferenceReadBinding } from "./personal-reference-tool.ts";
 import type { NowFollowupWriteBinding } from "./now-followup-tool.ts";
 import type { PersonalLookupSubagentBinding } from "./personal-lookup-subagent.ts";
@@ -10457,7 +10462,11 @@ export function createControlService(options: ControlServiceOptions = {}) {
         ? options.ownerWeb?.(allowVoicePlugins ? sessionId : undefined, webAddresses)
         : undefined;
       // The owner decided that this needs no card, on their own call or in what they type (ADR 0003).
-      const saveTool = ownerRequest ? saveReminderTool : undefined;
+      const saveTool = ownerRequest
+        ? isPrivate
+          ? saveReminderTool
+          : askedReminderTool
+        : undefined;
       // Wherever something could be bought on the owner's computer, she can ask before the last click.
       const buyTool =
         approve &&

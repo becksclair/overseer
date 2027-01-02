@@ -23,7 +23,7 @@ const listWatchRules = {
 const listReminders = {
   name: "list_reminders",
   description:
-    "List a bounded view of scheduled, paused, and unread reminders for the current owner.",
+    "List a bounded view of scheduled, paused, and unread reminders for the current owner. Those that you saved say madeByYou.",
   risk: "read-only",
   inputSchema: z.strictObject({}),
 } as const;

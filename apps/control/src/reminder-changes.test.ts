@@ -209,6 +209,20 @@ test("all she can change is on the list she reads, with what a change needs", ()
   expect(reminders.entries.find(({ title }) => title === "Fixture 0")!.dueAt).toBe(six);
 });
 
+test("the list tells her which reminders she saved and which the owner made", () => {
+  const { ledger, clock, vet, change } = open();
+  vet();
+  const hers = { title: "Leave for the museum", timezone, runAt: Date.parse(seven) };
+  clock.saveOnce({ ...hers, requestId: "request:command:call" });
+  const listed = (wanted: string) =>
+    ledger.reminders.foregroundList().reminders.entries.find(({ title }) => title === wanted)!;
+  expect(listed("Call the vet")).not.toHaveProperty("madeByYou");
+  expect(listed(hers.title)).toMatchObject({ madeByYou: true });
+  // It stays hers once it was moved.
+  change({ ...read(listed(hers.title)), dueAt: "2030-01-03T20:00:00+01:00" });
+  expect(listed(hers.title)).toMatchObject({ revision: 2, madeByYou: true });
+});
+
 const names = reminderChangeTools.map(({ name }) => name);
 
 test.each(["desktop", "android"] as const)(

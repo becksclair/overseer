@@ -210,7 +210,8 @@ final class CallCalendar {
         String[] columns = {Instances.TITLE, Instances.BEGIN, Instances.END, Instances.ALL_DAY,
             Instances.STATUS, Instances.SELF_ATTENDEE_STATUS, Instances.IS_PRIMARY,
             Instances.AVAILABILITY, Instances.EVENT_ID,
-            Instances.CALENDAR_DISPLAY_NAME, Instances.EVENT_LOCATION, Instances.DESCRIPTION, Instances.RRULE};
+            Instances.CALENDAR_DISPLAY_NAME, Instances.EVENT_LOCATION, Instances.DESCRIPTION, Instances.RRULE,
+            Instances.CUSTOM_APP_PACKAGE};
         JSONArray events = new JSONArray();
         try (Cursor rows = query(app, uri.build(), columns, Instances.VISIBLE + " = 1", ORDER)) {
             while (rows.moveToNext()) {
@@ -222,6 +223,8 @@ final class CallCalendar {
                     event.put("event", PhoneAppointments.ref(rows.getLong(8), rows.getLong(1)))
                         .put("calendar", rows.getString(9));
                     PhoneAppointments.details(event, rows.getString(10), rows.getString(11), rows.getString(12));
+                    // The owner's assistant added it. A day that left its series keeps this.
+                    if (app.getPackageName().equals(rows.getString(13))) event.put("madeByYou", true);
                 }
                 events.put(event);
             }

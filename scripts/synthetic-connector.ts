@@ -20,12 +20,15 @@ export function syntheticConnector(
   answer: (tool: string, args: Record<string, unknown>) => unknown,
   /** What the owner lets it do without a card. */
   permissionTier: PluginPermissionTier = "allow_low_risk",
+  /** What it gives out at an address of its own, such as a download link. */
+  download: (path: string) => Response | undefined = () => undefined,
 ) {
   const server = Bun.serve({
     hostname: "127.0.0.1",
     port: 0,
     async fetch(request) {
-      if (request.method !== "POST") return new Response(null, { status: 405 });
+      if (request.method !== "POST")
+        return download(new URL(request.url).pathname) ?? new Response(null, { status: 405 });
       const { id, method, params } = (await request.json()) as {
         id?: number;
         method: string;
@@ -61,6 +64,7 @@ export function syntheticConnector(
     name,
     permissionTier,
     port: server.port!,
+    url: server.url.href,
     stop: () => server.stop(true),
     async setup(home: string) {
       const dir = join(home, ".overseer", "plugins", name);

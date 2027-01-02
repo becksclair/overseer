@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, onTestFinished, spyOn, test } from "bun:test";
 import type { OperatorToolBinding } from "@overseer/operator-contract";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import * as disk from "node:fs/promises";
@@ -265,6 +265,82 @@ describe("handing files to a plugin worker", () => {
     expect(withHandedFiles(`data:image/png;base64,${mark}`, files).sent).toBe(
       "data:image/png;base64,////AQ==",
     );
+  });
+
+  test("takes the file behind a download link, which may work only once", async () => {
+    const left = new Set(["/download/1", "/plans/Seat%20plan.pdf"]);
+    const app = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch(request) {
+        const { pathname } = new URL(request.url);
+        if (!left.delete(pathname)) return new Response("Gone", { status: 404 });
+        const named = `attachment; filename="Entradas _.pdf"; filename*=UTF-8''Entradas%20%C3%B1.pdf`;
+        return new Response("%PDF-ticket", {
+          headers: {
+            "content-type": "application/pdf",
+            ...(pathname === "/download/1" && { "content-disposition": named }),
+          },
+        });
+      },
+    });
+    onTestFinished(() => app.stop(true));
+    const links = ["download/1", "plans/Seat%20plan.pdf"].map((path) => app.url.href + path);
+    const handed = await handFiles(links, ENVIRONMENT);
+    if ("refused" in handed) throw new Error(handed.refused);
+    expect(handed.files).toEqual(
+      ["Entradas ñ.pdf", "Seat plan.pdf"].map((name) =>
+        expect.objectContaining({
+          name,
+          mime: "application/pdf",
+          base64: Buffer.from("%PDF-ticket").toString("base64"),
+        }),
+      ),
+    );
+    expect(await handFiles([links[0]!], ENVIRONMENT)).toEqual({
+      refused: expect.stringContaining("get a new one"),
+    });
+  });
+
+  test("a page, an error or a part behind a link is never taken for the file", async () => {
+    const page = "<!-- v2 -->\n<!DOCTYPE html><title>Sign in</title>";
+    const html = { "content-type": "text/html; charset=utf-8" };
+    const asPdf = {
+      "content-type": "application/pdf",
+      "content-disposition": 'attachment; filename="Ticket.pdf"',
+    };
+    const answers: Record<string, () => Response> = {
+      "/ticket.pdf": () => Response.redirect("/login"),
+      "/login": () => new Response(page, { headers: html }),
+      "/download/1": () => new Response(page, { headers: html }),
+      "/download/2": () => new Response(page, { headers: asPdf }),
+      "/download/3": () => new Response('{"error":"expired"}', { headers: asPdf }),
+      "/download/4": () => new Response("%PDF-tick", { headers: asPdf, status: 206 }),
+      // What is meant to be a page is the file, and so is one that the server calls by a wrong type.
+      "/plan.html": () => new Response(page, { headers: html }),
+      "/seat.pdf": () => new Response("%PDF-seat", { headers: html }),
+      "/wallet": () => new Response("PK pass", { headers: { "content-type": "application/zip" } }),
+    };
+    const app = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch: ({ url }) => answers[new URL(url).pathname]!(),
+    });
+    onTestFinished(() => app.stop(true));
+    const take = (path: string) => handFiles([new URL(path, app.url).href], ENVIRONMENT);
+    for (const [path, refused] of [
+      ["/ticket.pdf", "gave a web page and not the file"],
+      ["/download/1", "gave a web page and not the file"],
+      ["/download/2", "gave a web page and not the file"],
+      ["/download/3", "gave something else and not the file"],
+      ["/download/4", "only a part of the file"],
+    ] as const)
+      expect(await take(path)).toEqual({ refused: expect.stringContaining(refused) });
+    expect(await take("/ticket.pdf")).toEqual({
+      refused: expect.stringMatching(/Get a new one.*tell the owner that the app needs a sign-in/u),
+    });
+    for (const path of ["/plan.html", "/seat.pdf", "/wallet"])
+      expect(await take(path)).toMatchObject({ files: [{ name: path.slice(1) }] });
   });
 
   test("holds no more for one worker than one file may be", async () => {
