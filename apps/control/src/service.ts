@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { PictureStudio, pictureTools, type PictureReport } from "./picture-studio.ts";
 import { newestOwnerSession } from "./owner-sessions.ts";
 import { cardRefusals } from "./card-reasons.ts";
@@ -260,6 +261,7 @@ import {
 } from "./owner-asked.ts";
 import { isKeptOutTask } from "./said-reads.ts";
 import { isTaskKeptOut, isWithheldFromMemory, mayUsePrivateMemory } from "./private-memory.ts";
+import { MemoryChecks, memoryCheckTool, checkRequest } from "./memory-checks.ts";
 import { ProblemReports, ReportRequestError, type LaunchReport } from "./problem-reports.ts";
 import {
   AttachmentSpaceError,
@@ -3855,6 +3857,18 @@ export function createControlService(options: ControlServiceOptions = {}) {
     }
   };
 
+  const memoryChecks =
+    options.launchProblemReport &&
+    options.pointerInspector &&
+    new MemoryChecks({
+      ledger,
+      launch: options.launchProblemReport,
+      inspector: options.pointerInspector,
+      workspace: options.procedureDiscovery?.workspace,
+      publish,
+      alert: (sessionId, key) => cardAlerts.result(sessionId, key),
+      onError: options.onError,
+    });
   const pictures =
     options.pictureSettings &&
     new PictureStudio({
@@ -6164,6 +6178,20 @@ export function createControlService(options: ControlServiceOptions = {}) {
         const result = store.change(change, "owner");
         if (!result.conflict) standingChanged();
         return privateJson(result);
+      }
+      if (url.pathname === "/v1/settings/memory-check") {
+        if (!memoryChecks) return errorResponse("unavailable", "Memory checks need T3 Code", 503);
+        if (request.method === "GET") return privateJson(memoryChecks.status());
+        if (request.method !== "POST")
+          return errorResponse("method_not_allowed", "Use GET or POST", 405);
+        const input = checkRequest.safeParse(await request.json().catch(() => null));
+        if (!input.success) return errorResponse("invalid_request", "Invalid memory check", 400);
+        bunServer.timeout(request, 0);
+        try {
+          return privateJson(await memoryChecks.start(input.data.requestId, input.data.focus));
+        } catch (error) {
+          return errorResponse("unavailable", safeMessage(error), 502);
+        }
       }
       if (url.pathname === "/v1/settings/own-writing") {
         if (request.method === "GET") return privateJson(ledger.ownWriting());
@@ -10056,6 +10084,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           name === useComputerTool.name ||
           name === saveReminderTool.name ||
           reminderChangeTools.some((tool) => tool.name === name) ||
+          name === memoryCheckTool.name ||
           t3WatchTools.some((tool) => tool.name === name) ||
           personal?.tools.some((tool) => tool.name === name) ||
           name === fastmailReadToolName ||
@@ -10582,6 +10611,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
       const answeredDrafts = new RequestRecord<string>(progress);
       // Nor does a change.
       const changeTools = isOwnerAlone || unlocked ? reminderChangeTools : [];
+      const checks = (isOwnerAlone || unlocked) && memoryChecks;
       const threadWatches =
         (isOwnerAlone || unlocked) && options.t3Watcher
           ? bindT3WatchTools(options.t3Watcher, jobContinues, workOfTask(expected))
@@ -10637,6 +10667,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           ...(saveTool ? [saveTool] : []),
           ...changeTools,
           ...(callReminders?.tools ?? []),
+          ...(checks ? [memoryCheckTool] : []),
           ...(threadWatches?.tools ?? []),
           ...(requestChanges?.tools ?? []),
           ...(onlyThere("Work that the owner typed asks in the chat itself.", askOwner)?.tools ??
@@ -10738,6 +10769,15 @@ export function createControlService(options: ControlServiceOptions = {}) {
             return actions.invoke(name, args, call);
           if (standingTools.some((tool) => tool.name === name))
             return standing.invoke(name, args, call, words);
+          if (checks && name === memoryCheckTool.name) {
+            if (!jobContinues()) return denied;
+            const input = memoryCheckTool.inputSchema.safeParse(args);
+            if (!input.success) return { kind: "denied", reason: "Invalid memory check" };
+            const id = createHash("sha256")
+              .update(JSON.stringify([dispatchId, call.toolCallId]))
+              .digest("hex");
+            return checks.start(id, input.data.focus);
+          }
           const reader = [ownerWeb, threadWatches].find((group) =>
             group?.tools.some((tool) => tool.name === name),
           );
@@ -11858,6 +11898,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
     async close() {
       if (closed) return;
       closed = true;
+      memoryChecks?.close();
       pictures?.close();
       liveVideoTelemetry.clear();
       const lastReadings = readings?.close();

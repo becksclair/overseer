@@ -1,9 +1,11 @@
+import { MemoryCheckSetting, checkTexts, type MemoryCheckApi } from "./chat/memory-check.tsx";
 import { effortLabel } from "@overseer/protocol";
 import { settingsScopeFeed, type SettingsScope } from "./voice-defaults.ts";
 import {
   ArrowLeft,
   AudioLines,
   Blocks,
+  Brain,
   BookOpenText,
   Camera,
   ChartNoAxesColumn,
@@ -115,6 +117,7 @@ export function SessionSummary({ active, session, next }: SettingsScope & { acti
 
 const icons: Record<string, LucideIcon> = {
   voice: AudioLines,
+  memory: Brain,
   standing: BookOpenText,
   workers: Users,
   pictures: Images,
@@ -220,7 +223,11 @@ const SETTINGS_BUTTON = '.halo-header [data-halo-page="settings"]';
 /** Both shells supply real navigation buttons for their capabilities. The compact
  * menu invokes the same buttons so that panel-specific loading and permission
  * checks run exactly once, including after a resize. */
-export function mountSettingsWorkspace(panel: HTMLElement, isCalling: () => boolean) {
+export function mountSettingsWorkspace(
+  panel: HTMLElement,
+  isCalling: () => boolean,
+  checks: MemoryCheckApi,
+) {
   const host = document.documentElement;
   const rail = document.getElementById("settings-rail")!;
   const compact = document.getElementById("settings-switcher")!;
@@ -228,6 +235,9 @@ export function mountSettingsWorkspace(panel: HTMLElement, isCalling: () => bool
   const scope = document.getElementById("settings-scope")!;
   const title = document.getElementById("settings-section-title")!;
   const root = createRoot(compact);
+  createRoot(panel.querySelector('[data-settings-page="memory"]')!).render(
+    <MemoryCheckSetting api={checks} />,
+  );
   const sections = Array.from(
     rail.querySelectorAll<HTMLButtonElement>("button[data-section]"),
     (button) => {
@@ -300,6 +310,11 @@ export function mountSettingsWorkspace(panel: HTMLElement, isCalling: () => bool
       return;
     }
     const active = isCalling();
+    const memory = sections.find((item) => item.id === "memory")!;
+    memory.title = checkTexts[checks.language() ?? "en"].title;
+    memory.button.firstChild!.textContent = memory.title;
+    if (selected === memory) title.textContent = memory.title;
+    scope.hidden = selected === memory;
     if (previous !== selected) {
       if (!previous) {
         returnTo =
