@@ -899,7 +899,11 @@ export type ControlServiceOptions = {
   fetchLocalWeather?: typeof fetchLocalWeather;
   findPlaces?: Parameters<typeof createDeviceActions>[0]["search"];
   resolveArea?: typeof resolveArea;
-  ownerConnections?: (current: () => boolean, sessionId: string) => OperatorToolBinding[];
+  ownerConnections?: (
+    current: () => boolean,
+    sessionId: string,
+    isWithOthers: boolean,
+  ) => OperatorToolBinding[];
   fastmailRead?: FastmailReadBinding;
   googleCalendarRead?: GoogleCalendarReadBinding;
   googleDriveRead?: GoogleDriveReadBinding;
