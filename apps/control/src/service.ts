@@ -3640,9 +3640,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
   /** Where a command for this asker runs, and the way there. */
   const commandsFor = ({ sessionId, onLine, signal, isActive }: ScreenAsker) => ({
     choose(wanted: { name?: string } | { id: string }) {
-      // The line of the assistant is on a phone where the owner is not. A device that never said what
-      // it is counts as a phone, because a command on the wrong one can do harm.
-      const isOnPhone = !onLine && !["ipad", "watch"].includes(sessionKinds.get(sessionId) ?? "");
+      // The line of the assistant is on a phone where the owner is not. A watch stands for its phone,
+      // and a device that never said what it is counts as one: a command on the wrong phone can do harm.
+      const isOnPhone = !onLine && sessionKinds.get(sessionId) !== "ipad";
       const askedFrom = isOnPhone ? ledger.sessionDeviceId(sessionId) : undefined;
       return options.phoneFiles!.forCommands(wanted, sessionId, askedFrom);
     },

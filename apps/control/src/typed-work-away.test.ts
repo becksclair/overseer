@@ -219,7 +219,7 @@ async function covered(
    * They ask from a device that cannot run commands, and have a phone that can. Its app is from
    * before, or it has not told the daemon anything about itself yet.
    */
-  from?: { kind: "phone" | "ipad"; isNew: boolean },
+  from?: { kind: "phone" | "watch" | "ipad"; isNew: boolean },
 ) {
   const other = from && OTHER_PHONE;
   let files!: PhoneFiles;
@@ -322,6 +322,7 @@ test("a script runs on the phone while the app is away, and its job is looked at
 test.each([
   { kind: "phone", isNew: false, runs: false },
   { kind: "phone", isNew: true, runs: false },
+  { kind: "watch", isNew: false, runs: false },
   { kind: "ipad", isNew: true, runs: true },
 ] as const)("a script runs on another phone only if they ask from none: %p", async (from) => {
   const asked: PhoneQuery[] = [];
