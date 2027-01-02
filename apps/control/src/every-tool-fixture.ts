@@ -211,7 +211,7 @@ export async function everyTool(onCleanup: (cleanup: () => unknown) => void) {
         save: noted("appointment", { saved: true }),
         remove: noted("appointment", { removed: true }),
       } as never,
-      lookAtPhoneScreen: noted("screen"),
+      lookAtPhoneScreen: () => noted("screen"),
       ownerWeb: () => recorded(createPublicWebVerifyBinding({ ownerResearch: true }).tools),
       phoneCallBinding: (sessionId) =>
         recorded(

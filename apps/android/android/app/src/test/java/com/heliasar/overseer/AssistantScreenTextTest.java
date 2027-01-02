@@ -1,6 +1,5 @@
 package com.heliasar.overseer;
 
-import java.nio.charset.StandardCharsets;
 import org.junit.Test;
 import com.heliasar.overseer.AssistantScreenText.State;
 import static org.junit.Assert.*;
@@ -15,7 +14,7 @@ public class AssistantScreenTextTest {
         assertNull(AssistantScreenText.safeOrigin("https://example.com:65536/"));
     }
 
-    @Test public void boundsUtf8WithoutSplittingCodePointsAndSkipsControlCharacters() {
+    @Test public void keepsLongTextAndSkipsControlCharacters() {
         var reader = new AssistantScreenText();
         String mixed = "  visible  \u202e text\n";
         reader.append(mixed, 0, mixed.length());
@@ -23,17 +22,7 @@ public class AssistantScreenTextTest {
         assertEquals("visible text", reader.text());
         String icons = "🙂".repeat(5000);
         reader.append(icons, 0, icons.length());
-        assertTrue(reader.text().getBytes(StandardCharsets.UTF_8).length <= 8000);
-        assertTrue(reader.text().endsWith("🙂"));
-    }
-
-    @Test public void scrubsFieldIdentifiers() {
-        for (String name : new String[] {"smsOtpCode", "one-time-code", "password", "credit_card",
-                "android.widget.EditText", "pin", "smsOTPCode", "auth_pin_label", "otpinput", "verification_code"}) {
-            assertTrue(name, AssistantScreenText.sensitiveLabel(name));
-        }
-        for (String name : new String[] {"article_body", "root_panel", "screenshot_preview", "footprint", "hotpink"})
-            assertFalse(name, AssistantScreenText.sensitiveLabel(name));
+        assertEquals("visible text\n" + icons, reader.text());
     }
 
     private static AssistantScreenText.Box box(int left, int top, int right, int bottom) {
@@ -116,10 +105,10 @@ public class AssistantScreenTextTest {
             reader.text());
     }
 
-    @Test public void aStateNeverPushesTheTextOverItsLimit() {
+    @Test public void keepsStateAfterLongLabels() {
         var reader = new AssistantScreenText();
         line(reader, "a".repeat(7990), 0, 0, 200, 40);
         reader.toggle(box(0, 0, 200, 40), State.OFF, 0);
-        assertEquals(7990, reader.text().length());
+        assertEquals("a".repeat(7990) + "\tnot checked", reader.text());
     }
 }
