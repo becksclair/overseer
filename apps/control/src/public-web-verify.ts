@@ -1439,56 +1439,6 @@ function* textsIn(value: unknown): Generator<string> {
     for (const one of Object.values(value)) yield* textsIn(one);
 }
 
-/** What somebody finishes themselves in the app that opens. Nothing goes out before that. */
-const ONLY_PREPARES: ReadonlySet<string> = new Set([
-  "SEND",
-  "SENDTO",
-  "INSERT",
-  "EDIT",
-  "INSERT_OR_EDIT",
-]);
-/**
- * The web addresses that an app may open for this request, each as it can be meant. An address can be
- * a parameter of another scheme or a text to search for. A bare host is left out, because the name of
- * an Android package looks the same.
- */
-export function addressesOpenedBy(request: {
-  action?: unknown;
-  data?: unknown;
-  extras?: unknown;
-}): string[][] {
-  const { action, data, extras } = request;
-  if (
-    ONLY_PREPARES.has(
-      String(action)
-        .trim()
-        .replace(/^android\.intent\.action\./u, ""),
-    )
-  )
-    return [];
-  const url = typeof data === "string" ? URL.parse(data.trim()) : null;
-  if (url && /^https?:$/u.test(url.protocol)) return [[url.href], ...addressesOpenedBy({ extras })];
-  const texts = new Set<string>();
-  const add = (text: string) => {
-    texts.add(text);
-    let decoded = decodeValidPercentEscapes(text);
-    for (let pass = 0; decoded.decodedAny && pass < 3; pass++) {
-      texts.add(decoded.decoded);
-      decoded = decodeValidPercentEscapes(decoded.decoded);
-    }
-  };
-  for (const text of textsIn([data, extras])) {
-    add(text);
-    for (const value of URL.parse(text)?.searchParams.values() ?? []) add(value);
-  }
-  return [...texts].flatMap((text) => {
-    const hasScheme = /https?:\/\//iu.test(text);
-    return wordsWithAddresses(text).filter(
-      (word) => hasScheme || word.some((address) => address !== `${new URL(address).origin}/`),
-    );
-  });
-}
-
 /** Text without the differences that an address can have between a query and a result. */
 const foldAddress = (text: string) =>
   decodeValidPercentEscapes(text)
@@ -1534,9 +1484,6 @@ function hostNamesOf(address: string): string[] {
       .filter((name) => !TWO_PART_PUBLIC_SUFFIXES.has(name));
   });
 }
-/** Whether the owner's words name the page of this address. */
-export const isTypedIn = (ownerWords: string, address: string) =>
-  addressesIn(ownerWords).map(pageOf).includes(pageOf(address));
 /** The words alone, because a page writes its own sections with hyphens or without. */
 const lettersOf = (text: string) => foldAddress(text).replace(/[^\p{L}\p{N}]+/gu, "");
 /**
@@ -1567,12 +1514,12 @@ export class WebAddresses {
   /** What a search found, and the addresses on pages that were reached from there. */
   readonly #offered = new Set<string>();
   /**
-   * Those that she may add to: the same pages, whatever a query adds to them, and those that the owner
-   * typed. Not one whose host her own search named, or what she reached from there, because she can have
+   * Those that she may add to: the same pages, whatever a query adds to them. Not one whose host
+   * her own search named, or what she reached from there, because she can have
    * the name from what she read.
    */
   readonly #pages = new Set<string>();
-  /** Every page that was opened, the addresses on it, and those that the owner typed. */
+  /** Every page that was opened, and the addresses on it. */
   readonly #linked = new Set<string>();
   /** Those that came with something behind the `#`. */
   readonly #sections = new Set<string>();
@@ -1628,17 +1575,9 @@ export class WebAddresses {
     }
   }
 
-  /** The owner typed this. */
-  typed(words: string) {
-    for (const address of addressesIn(words)) {
-      this.#give(address);
-      this.#pages.add(barePageOf(address));
-    }
-  }
-
   /** She gave this to a tool. What somebody gave her before is not hers. */
   wrote(input: unknown) {
-    const isKnown = (address: string) => this.isRead(address) || this.isGivenLink(address, "");
+    const isKnown = (address: string) => this.isRead(address) || this.isGivenLink(address);
     for (const text of textsIn(input))
       for (const word of wordsWithAddresses(text))
         if (!word.some(isKnown))
@@ -1664,16 +1603,14 @@ export class WebAddresses {
   }
 
   /**
-   * Whether it only adds to the end of a page that a search led to or that the owner named. A slash that
-   * is written as `%2F` or `%5C` can lead a server back up from there, to another page, and so can `..;`.
+   * Whether it only adds to the end of a page that a search led to. A slash that is written as `%2F`
+   * or `%5C` can lead a server back up from there, to another page, and so can `..;`.
    */
-  addsToPage(url: string, ownerWords: string) {
-    const typed = new Set(addressesIn(ownerWords).map(barePageOf));
+  addsToPage(url: string) {
     const whole = barePageOf(url);
     return pagesDownTo(url).some(
       (page) =>
-        (this.#pages.has(page) || typed.has(page)) &&
-        !/%(?:2f|5c)|\/(?:\.|%2e){2};/iu.test(whole.slice(page.length)),
+        this.#pages.has(page) && !/%(?:2f|5c)|\/(?:\.|%2e){2};/iu.test(whole.slice(page.length)),
     );
   }
 
@@ -1682,27 +1619,16 @@ export class WebAddresses {
     return this.#read.has(URL.parse(url)?.href ?? "");
   }
 
-  /**
-   * Whether somebody gave the address of this page, other than by what she read of the owner's.
-   * `ownerWords` is what they just said.
-   */
-  isGiven(url: string, ownerWords: string) {
+  /** Whether the public web gave the address of this page, and not only what she read of the owner's. */
+  isGiven(url: string) {
     const address = pageAddress(url);
-    return (
-      address !== undefined &&
-      (this.#offered.has(address) || this.#linked.has(address) || isTypedIn(ownerWords, address))
-    );
+    return address !== undefined && (this.#offered.has(address) || this.#linked.has(address));
   }
 
   /** The same for a link, which takes along what stands behind the `#`. */
-  isGivenLink(url: string, ownerWords: string) {
+  isGivenLink(url: string) {
     const hash = hashOf(url);
-    return (
-      this.isGiven(url, ownerWords) &&
-      (!hash ||
-        this.#sections.has(pageOf(url) + hash) ||
-        [hash, decodeValidPercentEscapes(hash).decoded].some((part) => ownerWords.includes(part)))
-    );
+    return this.isGiven(url) && (!hash || this.#sections.has(pageOf(url) + hash));
   }
 }
 
@@ -2226,8 +2152,10 @@ export function createPublicWebVerifyBinding(
       {
         name: PUBLIC_WEB_FETCH_TOOL_NAME,
         description: owner
-          ? "Read a public HTTPS page or text PDF. For a menu request, follow the official menu link through any overview to the actual dish and price list. Use url with nextOffset as offset for more. Reuse a page you already read. Match the branch, item and price, preserving units and conditions. Omit rankings. Never guess ingredients or prices from an image or missing text. If unavailable, explain briefly and ask for a link or photo. Once this request has read something private of the owner's, such as mail, messages, notes, the calendar, files or memories, an address that you put together or add to is not opened. Use one from a search, an opened page, what you read or the owner's words, exactly as it stands there. After only their calendar, notes, reminders or memories you may add to the end of a page that a search led to or that they named, such as the date and time on a booking page. Searching for the address itself does not help." +
-            (isWithOthers ? " Never send private data." : "") +
+          ? "Read a public HTTPS page or text PDF. For a menu request, follow the official menu link through any overview to the actual dish and price list. Use url with nextOffset as offset for more. Reuse a page you already read. Match the branch, item and price, preserving units and conditions. Omit rankings. Never guess ingredients or prices from an image or missing text. If unavailable, explain briefly and ask for a link or photo." +
+            (isWithOthers
+              ? " Once this request has read something private of the owner's, such as mail, messages, notes, the calendar, files or memories, an address that you put together or add to is not opened. Use one from a search, an opened page, what you read or the owner's words, exactly as it stands there. After only their calendar, notes, reminders or memories you may add to the end of a page that a search led to or that they named, such as the date and time on a booking page. Searching for the address itself does not help. Never send private data."
+              : "") +
             voiceAnswer
           : "Fetch a public HTTPS webpage with zero cookies or authentication and return bounded plain text to verify public facts mid-call. Private networks, local hosts, and personal data in URLs are blocked.",
         inputSchema: fetchSchema,

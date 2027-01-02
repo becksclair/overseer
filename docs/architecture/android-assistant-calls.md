@@ -36,7 +36,7 @@ On an unlocked phone it opens at once, also over another app. Android normally f
 
 She asks for something in Android's own terms: an action, a link of any scheme or a file, extras, and an app if it matters which one (`AndroidRequest`). Android says which apps take it, so nothing in Overseer lists any. If one does, or the owner has a usual one, it opens. If several do, Android asks the owner. If the named app does not, she hears which others would. `find_android_intents` reads from an app's manifest what it accepts, with its own link schemes and file types.
 
-Only exported activities of other apps are used. Overseer may place calls itself, so anything that needs `CALL_PHONE` is refused here: such a call would run where nobody sees it. The dialler opens with a number. A web address inside a request, also as a parameter of another scheme, follows the same rule as `open_link` (`addressesOpenedBy`), except where the owner still has to finish what opens, as when they share something.
+Only exported activities of other apps are used. Overseer may place calls itself, so anything that needs `CALL_PHONE` is refused here: such a call would run where nobody sees it. The dialler opens with a number.
 
 A file opens through the media store, and only the app that opens may read it. Its reference tells the phone whether the row still holds the same file. A file that is not on the phone yet is saved there first, as `save_to_phone` does. `VIEW` with Google Drive shows a local PDF in Drive's viewer and uploads nothing. `SEND` is what offers to upload it.
 

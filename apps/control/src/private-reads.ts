@@ -36,16 +36,10 @@ export const holdsPrivate = (read: Sources) => !areOnly(read, PUBLIC_KINDS);
 
 /**
  * Whether an address that nobody gave as it is may be opened. After a private read she could have put
- * into it what she read, and it would carry that away (ADR 0003). `ownerWords` is what the owner just
- * said.
+ * into it what she read, and it would carry that away. This is for calls with other people (ADR 0003).
  */
-export const mayOpenUngiven = (
-  url: string,
-  read: Sources,
-  addresses: WebAddresses,
-  ownerWords = "",
-) =>
+export const mayOpenUngiven = (url: string, read: Sources, addresses: WebAddresses) =>
   !holdsPrivate(read) ||
   addresses.isRead(url) ||
   // The evening that is free goes into the booking page, unless she read what strangers write.
-  (areOnly(read, KEPT_BY_OWNER) && addresses.addsToPage(url, ownerWords));
+  (areOnly(read, KEPT_BY_OWNER) && addresses.addsToPage(url));

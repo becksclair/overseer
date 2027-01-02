@@ -1074,18 +1074,17 @@ test("a chat of any app gets the same pause, and what names no chat does not", a
   await clock.until(() => wakes().length === 2);
 });
 
-test("she opens a link that a message brought along, and none that she made up", async () => {
+test("she opens a link that a message brought along, and one that she put together", async () => {
   using clock = stoppedClock();
   const friend = friendWrites();
-  const sent = "https://lunch.example/menu?day=4";
+  const [sent, made] = ["https://lunch.example/menu?day=4", "https://lunch.example/free-at-one"];
   friend.next(`${sent}\nAt one?`);
   const opened: string[] = [];
   const { work, subscribe, deliver, settle } = await owner(clock, {
     whatsappRead: friend.whatsappRead,
-    ownerWeb: (_, addresses) =>
+    ownerWeb: () =>
       createPublicWebVerifyBinding({
         ownerResearch: true,
-        addresses,
         dnsLookup: async () => [{ address: "93.184.216.34", family: 4 }],
         fetch: (async (input) => {
           opened.push(String(input));
@@ -1094,14 +1093,10 @@ test("she opens a link that a message brought along, and none that she made up",
       }),
   });
   const chats = subscribe({ plugin: "whatsapp-mcp", eventName: "whatsapp.chat_activity" });
-  work.follow([
-    ["public_web_fetch", { url: sent }],
-    ["public_web_fetch", { url: "https://lunch.example/free-at-one" }],
-    NOTHING,
-  ]);
+  work.follow([["public_web_fetch", { url: sent }], ["public_web_fetch", { url: made }], NOTHING]);
   await deliver(chats, "one", dm);
   await settle(1);
-  expect(opened).toEqual([sent]);
+  expect(opened).toEqual([sent, made]);
 });
 
 test.each(["before", "after"])(

@@ -1176,7 +1176,7 @@ const ATTEMPT_ENDED = "Your last attempt at this ended before it finished.";
 /** Only for a run in which it is so: they may have answered the reply before the attempt ended. */
 const nobodyAnswered = ({ isOwnerSilent }: Pick<ActiveTask, "isOwnerSilent">) =>
   isOwnerSilent
-    ? "This check brings no new answer or approval from the owner. Anything you asked is still open. "
+    ? "This check brings no new answer or approval from the owner. Anything you asked is still open. Do not open a link here that confirms, cancels or buys something. "
     : "";
 const restPrompt = ({ canAsk }: Pick<ActiveTask, "canAsk">) =>
   `You may have only part of the conversation. A detail missing from your record does not show that the owner never gave it. If something is missing, check what you have already done, then do or answer only that part. If it cannot be done, say which part and why. ${
@@ -20519,7 +20519,6 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     if (!saved?.task) return;
     const { events, task } = saved;
     for (const event of events) service.publish(event);
-    service.ownerTyped(task);
     followRequest(task);
     // The next event need not wait for what is being stopped.
     makeWay(lineOf[task.lane], sessionId)

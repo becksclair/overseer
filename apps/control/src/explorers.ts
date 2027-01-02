@@ -29,7 +29,6 @@ import {
 import { places } from "./objective-lookups.ts";
 import { type ObjectiveBrain, UNATTENDED_TIME_MS } from "./objective-runner.ts";
 import { openMatters } from "./open-matters.ts";
-import { WebAddresses } from "./public-web-verify.ts";
 import { conversationOf, readConversation } from "./said-elsewhere.ts";
 
 export type ExplorerRoute = Pick<ObjectiveBrain, "brain" | "model" | "web" | "search"> & {
@@ -532,7 +531,7 @@ export class Explorers {
         objectives: true,
         resolvers: createSqliteContextPointerResolvers({ database, subagents, routineTranscripts }),
       }),
-      web(new WebAddresses(), Number.POSITIVE_INFINITY),
+      web(Number.POSITIVE_INFINITY),
       search && places(search),
     ]);
   }

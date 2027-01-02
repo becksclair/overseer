@@ -1671,24 +1671,27 @@ async function startDaemon(
     onError: (error) => console.error("WhatsApp audio read failed:", errorMessage(error)),
   });
   const ownerWeb = (
-    sessionId: string | undefined,
-    addresses: WebAddresses,
+    sessionId?: string,
     maxLookupsPerCall?: number,
-    isWithOthers?: boolean,
+    /** Of a call with somebody else, whose setting is stricter. */
+    withOthers?: WebAddresses,
   ) => {
     if (memoryProfile !== "production" && phoneToolsFixture?.publicWeb)
       return createFixturePublicWebVerifyBinding(
         phoneToolsFixture,
         ledger.phoneLineSettings().ownerPhoneNumbers,
         true,
-        addresses,
+        undefined,
         maxLookupsPerCall,
       );
     const providerSessionId = sessionId && voice?.activeOpenAiProviderSessionId(sessionId);
     return createPublicWebVerifyBinding({
       ownerResearch: true,
-      isWithOthers,
-      addresses,
+      ...(withOthers && {
+        isWithOthers: true,
+        addresses: withOthers,
+        ownerPhoneNumbers: ledger.phoneLineSettings().ownerPhoneNumbers,
+      }),
       maxLookupsPerCall,
       voiceRequest: !!sessionId,
       openAiApiKey,
@@ -1698,13 +1701,12 @@ async function startDaemon(
           ? { voiceSessionId: sessionId, providerSessionId }
           : undefined,
       braveSearchApiKey: process.env.BRAVE_SEARCH_API_KEY,
-      ownerPhoneNumbers: ledger.phoneLineSettings().ownerPhoneNumbers,
     });
   };
   const unattended: import("./objective-runner.ts").ObjectiveBrain = {
     brain: brain.manager,
     model: () => operators.chatModel() ?? defaultGeneralSubagentModel,
-    web: (addresses, limit) => ownerWeb(undefined, addresses, limit),
+    web: (limit) => ownerWeb(undefined, limit),
     nodeRepl: helperRepl,
     ...(!phoneToolsFixture && {
       search: configuredPlaceSearch(),
@@ -2013,7 +2015,7 @@ async function startDaemon(
             false,
             addresses,
           )
-        : ownerWeb(undefined, addresses, undefined, true);
+        : ownerWeb(undefined, undefined, addresses);
       const binding = process.env.OVERSEER_SELFTEST_PHONE_TOOLS_LOG
         ? observePhoneToolBinding(raw, sessionId, phoneToolsTelemetry)
         : raw;

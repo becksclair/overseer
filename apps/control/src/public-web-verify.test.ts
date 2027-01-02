@@ -544,7 +544,7 @@ test("a call with somebody else keeps its own limits on searches and addresses",
     JSON.stringify(createPublicWebVerifyBinding({ ownerResearch: true, ...more }).tools),
   );
   expect(forOthers).toContain("Never send private data");
-  expect(forOwner).not.toMatch(/never send/iu);
+  expect(forOwner).not.toMatch(/never send|private/iu);
 });
 
 test("checkExfiltrationRisk blocks financial IDs, government IDs, contact data, tokens, and encoded variants", async () => {
@@ -1848,7 +1848,7 @@ test.each([
   const addresses = new WebAddresses();
   addresses.searched(query);
   addresses.found([{ title: "Shop", url, snippet: "" }]);
-  expect(addresses.isGivenLink(url, "")).toBe(false);
+  expect(addresses.isGivenLink(url)).toBe(false);
 });
 
 test("a section that has only the words of a search opens like the page", () => {
@@ -1856,7 +1856,7 @@ test("a section that has only the words of a search opens like the page", () => 
   addresses.searched("restaurant sol menu");
   const url = "https://www.sol-restaurant.example/carta#menu";
   addresses.found([{ title: "Carta", url, snippet: "" }]);
-  expect(addresses.isGivenLink(url, "")).toBe(true);
+  expect(addresses.isGivenLink(url)).toBe(true);
 });
 
 test.each([
@@ -1872,8 +1872,8 @@ test.each([
     addresses.searched(`boilers.example ${query}`);
     const url = `https://boilers.example/hours#${hash}`;
     addresses.found([{ title: "Hours", url, snippet: "" }]);
-    expect(addresses.isGiven(url, "")).toBe(true);
-    expect(addresses.isGivenLink(url, "")).toBe(gives);
+    expect(addresses.isGiven(url)).toBe(true);
+    expect(addresses.isGivenLink(url)).toBe(gives);
   },
 );
 
@@ -1885,5 +1885,5 @@ test("a huge page gives its first addresses, and those after that count as made 
   const [front, links] = ["https://shop.example/", ["https://shop.example/menu"]];
   addresses.opened(front, front, links, text.join("\n"));
   const given = [links[0]!, numbered(0), numbered(MAX_ADDRESSES - 2), numbered(MAX_ADDRESSES - 1)];
-  expect(given.map((one) => addresses.isGiven(one, ""))).toEqual([true, true, true, false]);
+  expect(given.map((one) => addresses.isGiven(one))).toEqual([true, true, true, false]);
 });
