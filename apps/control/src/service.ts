@@ -304,11 +304,7 @@ import {
 } from "./brain-subagents.ts";
 import { brainThreadId } from "./brain-transcript-store.ts";
 import { onlyThere } from "./only-there.ts";
-import {
-  DEFAULT_CORE_BRAIN_TOOLS,
-  type DeferredToolRegistry,
-  TOOL_SEARCH_TOOL_NAME,
-} from "./brain-tool-search.ts";
+import { type DeferredToolRegistry, TOOL_SEARCH_TOOL_NAME } from "./brain-tool-search.ts";
 import { nodeReplToolNames } from "./node-repl-worker.ts";
 import { SessionTools } from "./session-tools.ts";
 import { type NodeRepls, ScriptSessions } from "./script-sessions.ts";
@@ -9036,8 +9032,6 @@ export function createControlService(options: ControlServiceOptions = {}) {
         objectives?: ObjectiveTool;
         fromOwnerLine?: boolean;
         skipDeferredWrap?: boolean;
-        /** Tools that this request has without a search, beside those that are always in sight. */
-        inSight?: readonly string[];
         /**
          * Told every tool the request got, also those that wait behind the tool search, and how to
          * ask later which of its rights are left. That does not depend on whether a run is under way.
@@ -10946,9 +10940,6 @@ export function createControlService(options: ControlServiceOptions = {}) {
           ? options.deferredTools.wrap(finalBinding, {
               sessionId,
               threadGeneration: expected.threadGeneration,
-              ...(bindOptions?.inSight && {
-                coreTools: new Set([...DEFAULT_CORE_BRAIN_TOOLS, ...bindOptions.inSight]),
-              }),
               authorize: async (call) => {
                 if (readPhoneContext && isSandboxedPhoneContext(readPhoneContext())) return false;
                 if (call.signal?.aborted || !maySearch()) return false;

@@ -64,7 +64,7 @@ The conversation below has what you told them about it before, and they know tha
 
 `
     : ""
-}With any message, what is easy for them to miss that you can connect across their day, given their plans, their lists and what you know of them? Look up what you need for that. You can read and look things up. Use connected apps for information you don't have. Before you suggest a stop, check that it is open on the date and at the time they would arrive. If its hours are missing, uncertain or may differ, leave the stop out. If it is genuinely useful, tell them that too. What you raised before is worth saying again only if it has changed, and then tell them what changed.
+}With any message, what is easy for them to miss that you can connect across their day, given their plans, their lists and what you know of them? Before you suggest a stop, check that it is open on the date and at the time they would arrive. If its hours are missing, uncertain or may differ, leave the stop out. If it is genuinely useful, tell them that too. What you raised before is worth saying again only if it has changed, and then tell them what changed.
 
 If you did something, or there is something for the owner to know, end with one short message to them. They may not have seen any of these events. ${
     mayWriteUnasked

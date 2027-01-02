@@ -18,7 +18,7 @@ import { enrollPhone, onCleanup, outcomes, useBrainDaemon } from "./brain-driver
 import { withAlerts } from "./alert-text.ts";
 import { command } from "./brain-driver-fixture.ts";
 import { allCardWaits } from "./card-waits.ts";
-import { DeferredToolRegistry } from "./brain-tool-search.ts";
+import { DeferredToolRegistry, OWNER_LOOKUPS } from "./brain-tool-search.ts";
 import { count, MAC, working } from "./chat-lane-fixture.ts";
 import { BURST, dm, friendWrites, now, owner } from "./event-wakes-fixture.ts";
 import { CHAT_BURST, wakePrompt } from "./event-wakes.ts";
@@ -969,7 +969,7 @@ test("what people write comes with the owner's lists and calendar as they are th
   expect(other.tools).toContain("read_errand_lists");
 });
 
-test("what people write has her look with all that a message brought before, and typed words do not change", async () => {
+test("what people write has her look with all that a message brought before, and so do typed words", async () => {
   using clock = stoppedClock();
   const every = await everyTool(onCleanup);
   const { work, typed, subscribe, deliver, settle } = await owner(clock, {
@@ -981,20 +981,6 @@ test("what people write has her look with all that a message brought before, and
       deferredTools: new DeferredToolRegistry(),
     }),
   });
-  const lookups = [
-    "list_connected_reads",
-    "read_connected_app",
-    "find_vault_notes",
-    "obsidian_read_note",
-    "find_files",
-    "read_file",
-    "read_phone_location",
-    "calendar_list_upcoming",
-    "obsidian_find_notes",
-    "fastmail_search_subjects",
-    "read_phone_texts",
-    "get_call_weather",
-  ];
   const whatsapp = subscribe({ plugin: "whatsapp-mcp", eventName: "whatsapp.chat_activity" });
   for (const [turn, chat] of [dm, { ...dm, chat_id: "rowers", chat_kind: "group" }].entries()) {
     work.follow([NOTHING]);
@@ -1003,7 +989,7 @@ test("what people write has her look with all that a message brought before, and
     const { text, tools } = work.requests.at(-1)!;
     expect(tools).toEqual(
       expect.arrayContaining([
-        ...lookups,
+        ...OWNER_LOOKUPS,
         "public_web_search",
         "public_web_fetch",
         "find_nearby_place",
@@ -1014,7 +1000,6 @@ test("what people write has her look with all that a message brought before, and
       ]),
     );
     for (const part of [
-      "You can read and look things up. Use connected apps for information you don't have.",
       "Opening hours come from Google Maps.",
       "Local date and time when this context was prepared:",
       "The latest of the conversation with the owner",
@@ -1026,7 +1011,7 @@ test("what people write has her look with all that a message brought before, and
   }
 
   await clock.through(typed("Hello", "Hi."));
-  for (const name of lookups) expect(work.requests.at(-1)!.tools).not.toContain(name);
+  expect(work.requests.at(-1)!.tools).toEqual(expect.arrayContaining([...OWNER_LOOKUPS]));
 });
 
 test("a chat that cannot be read still wakes her, as does a message that failed", async () => {
