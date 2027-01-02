@@ -16,8 +16,7 @@ import { PUBLIC_WEB_TOOL_NAMES, WebAddresses } from "./public-web-verify.ts";
 import { isCoordinates } from "./phone-places.ts";
 import { voicePlaces, resolveArea, voicePlaceChoices } from "./voice-places.ts";
 import { showInConversation, type ShowFilesResult } from "./show-files.ts";
-import { Refused } from "./closed-places.ts";
-import { runOnPhone, runOnPhoneTool, type PhoneCommand } from "./phone-commands.ts";
+import { runOnPhoneTool, type PhoneCommand } from "./phone-commands.ts";
 import { lookAtPhoneScreen, type PhoneScreenAnswer } from "./phone-screen.ts";
 import {
   assistantSceneRequest,
@@ -161,6 +160,7 @@ import {
   saveAppointment,
   type PhoneAppointments,
 } from "./phone-appointments.ts";
+import { phoneThings, reminderThings } from "./owners-things.ts";
 import { markedIfGiven } from "./voice-note.ts";
 import { calendarDays, phoneReadNames, phoneUpdate, type PhoneReadings } from "./phone-readings.ts";
 import { contactsUpdate, phoneContactsTool, type PhoneContacts } from "./phone-contacts.ts";
@@ -9068,6 +9068,26 @@ export function createControlService(options: ControlServiceOptions = {}) {
       heldByAsker(expected) && hasOwnersBrain(expected.sessionId, true),
     checkingNow: () => objectiveWakes?.checkingNow() ?? [],
     checkingObjective: (id: string) => objectiveWakes?.isChecking(id) ?? false,
+    /**
+     * What she keeps right of the owner's in work that runs by itself, such as a check of a goal.
+     * Nobody asks from a phone there, so it is the one that they were on last.
+     */
+    ownersThings(
+      { sessionId, isCurrent }: { sessionId: string; isCurrent: () => boolean },
+      saveFiles?: (input: SaveToPhone, signal?: AbortSignal) => Promise<unknown>,
+    ) {
+      const asker = { sessionId, onLine: true, reachesPhone: true, isActive: isCurrent };
+      return combineOperatorToolBindings([
+        phoneThings(isCurrent, {
+          saveFiles,
+          commands: options.phoneFiles?.runsCommands()
+            ? (signal) => commandsFor({ ...asker, ...(signal && { signal }) })
+            : undefined,
+          appointments: options.phoneAppointments,
+        }),
+        reminderThings(isCurrent, reminders, `request:goal:${crypto.randomUUID()}`),
+      ]);
+    },
     bindOperatorTools(
       bound: DaemonToolScope,
       trigger: DaemonToolTrigger,
@@ -9948,7 +9968,16 @@ export function createControlService(options: ControlServiceOptions = {}) {
           ? options.saveToPhone
           : undefined;
       const runsOnPhone = ownerRequest && isPrivate && options.phoneFiles?.runsCommands() === true;
-      const appointments = ownerRequest && isPrivate ? options.phoneAppointments : undefined;
+      const ownersPhone = phoneThings(jobContinues, {
+        saveFiles:
+          savesToPhone &&
+          ((input, signal) =>
+            savesToPhone({ sessionId, taskId: expected.taskId, onLine: unlocked }, input, signal)),
+        commands: runsOnPhone
+          ? (signal) => commandsFor({ ...askerFor(signal), isActive: jobContinues })
+          : undefined,
+        appointments: ownerRequest && isPrivate ? options.phoneAppointments : undefined,
+      });
       const lookAtScreen = ownerRequest && isPrivate ? options.lookAtPhoneScreen : undefined;
       const sceneHost = ownerVisuals
         ? options.voiceScenes?.(sessionId, expected.connectionEpoch, "android")
@@ -10430,9 +10459,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           ...(ownerWeb?.tools ?? []),
           ...(placesTool ? [placesTool] : []),
           ...(showFiles ? [showInConversation] : []),
-          ...(savesToPhone ? [saveToPhone] : []),
-          ...(runsOnPhone ? [runOnPhoneTool] : []),
-          ...(appointments ? [appointments.saveTool(), removeAppointment] : []),
+          ...ownersPhone.tools,
           ...(lookAtScreen ? [lookAtPhoneScreen] : []),
           ...(memory?.tools ?? []),
           ...ownerTools.flatMap((group) => group?.tools ?? []),
@@ -10527,41 +10554,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
             const asked = { sessionId, taskId, onLine: unlocked };
             return showFiles(asked, input.data.files, call.signal);
           }
-          if (savesToPhone && name === saveToPhone.name) {
-            const input = saveToPhone.inputSchema.safeParse(args);
-            if (!input.success) return { kind: "denied", reason: z.prettifyError(input.error) };
-            if (!jobContinues()) return denied;
-            const { taskId } = expected;
-            return savesToPhone({ sessionId, taskId, onLine: unlocked }, input.data, call.signal);
-          }
-          if (runsOnPhone && name === runOnPhoneTool.name) {
-            const input = runOnPhoneTool.inputSchema.safeParse(args);
-            if (!input.success) return { kind: "denied", reason: z.prettifyError(input.error) };
-            if (!jobContinues()) return denied;
-            const asker = { ...askerFor(call.signal), isActive: jobContinues };
-            try {
-              const data = await runOnPhone(input.data, commandsFor(asker));
-              if (call.signal?.aborted || !jobContinues()) return denied;
-              return { kind: "untrusted", source: "phone_command", data };
-            } catch (error) {
-              if (error instanceof Refused) return { kind: "denied", reason: error.message };
-              throw error;
-            }
-          }
-          if (appointments && name === saveAppointment.name) {
-            const input = saveAppointment.inputSchema.safeParse(args);
-            if (!input.success) return { kind: "denied", reason: z.prettifyError(input.error) };
-            if (!jobContinues()) return denied;
-            const result = await appointments.save(input.data, call.signal);
-            return result;
-          }
-          if (appointments && name === removeAppointment.name) {
-            const input = removeAppointment.inputSchema.safeParse(args);
-            if (!input.success) return { kind: "denied", reason: z.prettifyError(input.error) };
-            if (!jobContinues()) return denied;
-            const result = await appointments.remove(input.data, call.signal);
-            return result;
-          }
+          if (ownersPhone.tools.some((tool) => tool.name === name))
+            return ownersPhone.invoke(name, args, call);
           if (lookAtScreen && name === lookAtPhoneScreen.name) {
             const input = lookAtPhoneScreen.inputSchema.safeParse(args);
             if (!input.success) return { kind: "denied", reason: z.prettifyError(input.error) };

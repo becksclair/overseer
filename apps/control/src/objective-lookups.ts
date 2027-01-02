@@ -22,6 +22,7 @@ import {
   placeSource,
 } from "./phone-places.ts";
 import { PUBLIC_WEB_TOOL_NAMES } from "./public-web-verify.ts";
+import { OWNERS_THINGS } from "./owners-things.ts";
 import { nodeReplToolNames, type NodeReplSessions } from "./node-repl-worker.ts";
 
 export const OBJECTIVE_LOOKUPS = 24;
@@ -78,6 +79,7 @@ const reserved = new Set<string>([
   ...OBJECTIVE_MESSAGE_TOOLS,
   paCalendarCreateEventToolName,
   removeAppointment,
+  ...OWNERS_THINGS,
   "find_nearby_place",
   ...nodeReplToolNames,
   "open_evidence",
@@ -153,6 +155,11 @@ export function objectiveLookups(options: {
   timeZone?: () => string | undefined;
   calendar?: (id: string, current: () => boolean) => OperatorToolBinding | undefined;
   reads?: (id: string, signal: AbortSignal) => OperatorToolBinding;
+  /** What she keeps right of the owner's, as in their chat: calendar, reminders and phone. */
+  ownersThings?: (
+    goal: Pick<Objective, "origin">,
+    signal: AbortSignal,
+  ) => OperatorToolBinding | undefined;
 }) {
   return (
     objective: Pick<Objective, "id" | "limits" | "revision" | "origin"> | Pick<Objective, "id">,
@@ -203,6 +210,12 @@ export function objectiveLookups(options: {
       if (calendar && options.grants)
         offers.push(goalCalendar(id, calendar, current, options.timeZone?.(), options.grants));
     }
+    const things = "limits" in objective && options.ownersThings?.(objective, signal);
+    if (things)
+      offers.push({
+        binding: things,
+        effectOf: (name) => (OWNERS_THINGS.has(name) ? "owners-own" : undefined),
+      });
     if (options.reads) {
       const binding = options.reads(id, signal);
       offers.push({

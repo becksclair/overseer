@@ -8643,6 +8643,18 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           timeZone: () => options.ownerClock?.timeZone,
           calendar: goalCalendarBinding,
           reads: unattendedReads,
+          ownersThings({ origin }, signal) {
+            const sessionId = ownerSession(origin?.sessionId);
+            if (!sessionId) return;
+            const current = { sessionId, isCurrent: () => !signal.aborted };
+            return service.ownersThings(
+              current,
+              options.phoneFiles && options.phoneFiles.isThere()
+                ? (input, aborted) =>
+                    saveOnPhone({ ...current, uploads: sessionId }, input, aborted)
+                : undefined,
+            );
+          },
         }),
         rules: unattendedRules,
         postsInChat: () => ledger.ownWriting().enabled,
@@ -16213,12 +16225,25 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   /** Saves files to the owner's phone, for the task they asked it in. */
   async function saveToPhone(
     asked: { sessionId: string; taskId: string; onLine: boolean },
+    input: SaveToPhone,
+    signal?: AbortSignal,
+  ) {
+    const uploads = asked.onLine ? ownerSession() : asked.sessionId;
+    const isCurrent = () => !!runningTask(asked.sessionId, asked.taskId);
+    return saveOnPhone({ sessionId: asked.sessionId, uploads, isCurrent }, input, signal);
+  }
+
+  async function saveOnPhone(
+    {
+      sessionId,
+      uploads,
+      isCurrent,
+    }: { sessionId: string; uploads: string | undefined; isCurrent: () => boolean },
     { files: names, ...where }: SaveToPhone,
     signal?: AbortSignal,
   ) {
     const { phoneFiles } = options;
-    const uploads = asked.onLine ? ownerSession() : asked.sessionId;
-    if (!phoneFiles || !runningTask(asked.sessionId, asked.taskId))
+    if (!phoneFiles || !isCurrent())
       return { kind: "denied", reason: "Nothing was saved. This request has ended." };
     const handed = await handFiles(
       names,
@@ -16233,10 +16258,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       const bytes = Buffer.from(base64, "base64");
       return { name, mime: mediaMime(bytes, name) ?? mime, bytes };
     });
-    if (signal?.aborted || !runningTask(asked.sessionId, asked.taskId))
+    if (signal?.aborted || !isCurrent())
       return { kind: "denied", reason: "Nothing was saved. This request has ended." };
     try {
-      return await phoneFiles.save(files, where, asked.sessionId, signal);
+      return await phoneFiles.save(files, where, sessionId, signal);
     } catch (error) {
       // No phone was chosen, so none was contacted.
       if (!(error instanceof Refused)) throw error;
