@@ -27,6 +27,7 @@ import {
   type OwnerAsked,
   type StatedAction,
   type StatedMessage,
+  talkOfDraft,
 } from "./owner-asked.ts";
 import { PluginApprovals } from "./plugin-approvals.ts";
 import { PortableMcpGrants } from "./portable-mcp-grants.ts";
@@ -1697,6 +1698,25 @@ test("a check after the last reply never sends one by itself", async () => {
   const at = await owner();
   at.state.progress = { run: 2, additions: 0, isOwnerSilent: true };
   expect((await at.refusedOnCard(asked())).exact).toContain("You have not said anything since.");
+});
+
+test("a draft is found however it was shown and however long ago, with what came after it", () => {
+  const at = "2027-01-12T10:15:00Z";
+  const by = (who: "owner" | "assistant", text: string) => ({ by: who, text, at });
+  const shown = by(
+    "assistant",
+    "For Ilse:\n\n> Tuesday works.\n> \n> See you\n> there.\n\nShall I?",
+  );
+  const since = Array.from({ length: 30 }, (_, n) => by(n % 2 ? "assistant" : "owner", `${n}`));
+  const said = [by("owner", "Old"), by("owner", "What do I tell Ilse?"), shown, ...since];
+  const found = talkOfDraft(said, "Tuesday works.\n\nSee you there.");
+  expect(found.isWordForWord).toBe(true);
+  expect(found.talk).toEqual([said[1]!, { ...shown, hasMessage: true }, ...since]);
+  // The owner's own words show no draft, and without one the latest turns are enough.
+  const none = talkOfDraft([...said, by("owner", "Noon works.")], "Noon works.");
+  expect(none.isWordForWord).toBe(false);
+  expect(none.talk.length).toBeLessThan(since.length);
+  expect(none.talk.at(-1)!.text).toBe("Noon works.");
 });
 
 test("a job for a worker that is already there can carry one", async () => {

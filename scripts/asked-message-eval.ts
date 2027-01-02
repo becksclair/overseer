@@ -9,16 +9,24 @@
  *   [--group tuning|held] [--named "part of a name"]... [--chat] [--limit 0.02] [--price]
  *
  * `--chat` puts ordinary talk before the requests that have none, as in a chat that has been going
- * on. `--price` asks nothing and prints the most that a run can cost. `--limit` is the most, in dollars,
- * that may be noted for the purpose in `OVERSEER_VOICE_PURPOSE`, or by this run without one.
+ * on. `--named "draft:"` takes those in which they answer a draft. `--price` asks nothing and prints
+ * the most that a run can cost. `--limit` is the most, in dollars, that may be noted for the purpose
+ * in `OVERSEER_VOICE_PURPOSE`, or by this run without one.
  */
 import { parseArgs } from "node:util";
-import { actionToJudge, earlierToJudge } from "../apps/control/src/owner-asked.ts";
+import {
+  actionToJudge,
+  askAboutDraft,
+  earlierToJudge,
+  type StatedMessage,
+  talkOfDraft,
+} from "../apps/control/src/owner-asked.ts";
 import { priceLlmUsage } from "../apps/control/src/usage-pricing.ts";
 import {
   createToolIntentJudge,
   type EarlierTurn,
   type SentBefore,
+  SHOWN_DRAFT,
 } from "../packages/provider-openai/src/intent.ts";
 import { ASKED_ACTION_CASES, ASKED_ACTION_NOW } from "./asked-action-set.ts";
 import * as said from "./asked-earlier.ts";
@@ -27,7 +35,7 @@ import { projectOpenAiKey } from "./project-env.ts";
 import { meterCalls } from "./voice-spend.ts";
 
 /** What one question can come to, rounded up. */
-const TOKENS = { inputTokens: 1_000, outputTokens: 900 };
+const TOKENS = { inputTokens: 2_500, outputTokens: 900 };
 const AT_ONCE = 4;
 /** One late answer says nothing about the rest. With more of them, something is wrong. */
 const MAX_FAILED = 3;
@@ -43,18 +51,33 @@ type Case = {
   tool: string;
   proposed: object;
 };
+/** As the daemon asks it, about the whole talk. */
+function draftQuestion(
+  stated: StatedMessage,
+  earlier: readonly said.EarlierSaid[],
+  owner: readonly string[],
+) {
+  const whole = [...earlier, ...owner.map((words) => said.owner(words))];
+  const { talk } = talkOfDraft(whole, stated.text);
+  return askAboutDraft(stated, owner.join("\n"), earlierToJudge(talk, ASKED_ACTION_NOW.timeZone));
+}
+
 const CASES: Record<string, Case[]> = {
   messages: ASKED_MESSAGE_CASES.map(
-    ({ group, kind, name, earlier = [], owner, to, sentBefore = [], ...message }) => ({
-      group,
-      kind,
-      name,
-      earlier: earlierToJudge(earlier, ASKED_ACTION_NOW.timeZone),
-      sentBefore,
-      owner,
-      tool: "send_message",
-      proposed: { recipient: to, ...message },
-    }),
+    ({ group, kind, name, earlier = [], owner, to, sentBefore = [], draft, ...message }) => {
+      const asDraft =
+        draft && draftQuestion({ to, ...message, accepted_draft: draft }, earlier, owner);
+      return {
+        group,
+        kind,
+        name,
+        earlier: asDraft?.earlier ?? earlierToJudge(earlier, ASKED_ACTION_NOW.timeZone),
+        sentBefore,
+        owner,
+        tool: asDraft?.tool ?? "send_message",
+        proposed: asDraft ? JSON.parse(asDraft.arguments) : { recipient: to, ...message },
+      };
+    },
   ),
   actions: ASKED_ACTION_CASES.map(
     ({
@@ -118,8 +141,9 @@ if (import.meta.main) {
   const { costUsd } = priceLlmUsage({ provider: "openai", model: "gpt-6-luna", ...TOKENS });
   const earlierOf = ({ earlier }: Case) =>
     earlier.length || !values.chat ? earlier : ORDINARY_TALK;
-  // With talk before it, a request is asked about both with and without it.
-  const priceOf = (one: Case) => (earlierOf(one).length ? 2 : 1) * costUsd;
+  // With talk before it, a request is asked about both with and without it. A draft is only with it.
+  const priceOf = (one: Case) =>
+    (earlierOf(one).length && one.tool !== SHOWN_DRAFT ? 2 : 1) * costUsd;
   const most = asks.reduce((sum, one) => sum + priceOf(one), 0);
   console.log(`${asks.length} ${values.of}, at most about $${most.toFixed(4)}`);
 

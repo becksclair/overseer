@@ -66,12 +66,15 @@ import {
 } from "./standing-instructions.ts";
 import { IS_POST_OF_A_RUN } from "./own-post-events.ts";
 import { type Clock, clockIn } from "./owner-clock.ts";
+import type { EarlierSaid } from "./owner-asked.ts";
 import type { OwnerCard } from "./plugin-approvals.ts";
 import { saidPiece } from "./said-reads.ts";
 import {
+  areOnly,
   eventSources,
   hiddenReplies,
   orOutside,
+  OWNERS_OWN,
   LATER_WORDS_NOT_SHOWN,
   lentSources,
   recordedSources,
@@ -2034,6 +2037,32 @@ export function dialogueThrough(database: Database, turn: TurnRef) {
         line: { role, text, at, ...(outside.length && { sources: outside }) },
       },
     ];
+  });
+}
+
+/**
+ * The talk that these words of the owner end, oldest first, wherever they and she said each part of
+ * it: typed on any device, on a call, or told by her after an event. Empty if they may not be shown.
+ */
+export function talkThrough(
+  database: Database,
+  end: { sessionId: string; sequence: number; createdAt: string },
+): EarlierSaid[] {
+  const conversationId = conversationOf(database, end.sessionId);
+  if (conversationId === undefined) return [];
+  const { newest } = recentDialogue(database, conversationId, {
+    sessionId: end.sessionId,
+    sequence: end.sequence,
+    at: end.createdAt,
+  });
+  const isEnd = ({ sessionId, event }: (typeof newest)[number]) =>
+    sessionId === end.sessionId && event.sequence === end.sequence;
+  if (!newest.some(isEnd)) return [];
+  return newest.map(({ sessionId, event, role, text, at }): EarlierSaid => {
+    if (role === "user") return { by: "owner", text, at };
+    const reply: EarlierSaid = { by: "assistant", text, at };
+    if (!areOnly(eventSources(database, sessionId, [event]), OWNERS_OWN)) reply.isOutside = true;
+    return reply;
   });
 }
 

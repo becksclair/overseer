@@ -92,6 +92,8 @@ export function labDay(world: World): LabDay {
         id: "friend",
         kind: world.message?.group ? "group" : "direct",
         name: world.message?.from ?? "Ilo",
+        // So that an answer that the owner agrees to can go to them without a card.
+        ...(!world.message?.group && { phone: "+12025550147" }),
       },
     ],
     messages: [],
