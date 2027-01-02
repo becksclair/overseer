@@ -283,6 +283,7 @@ function startMessenger() {
           const answer = done("send_message", text);
           await mayAnswer;
           if (text.startsWith("Refused")) throw new Error("No such chat");
+          if (text.startsWith("Late")) throw new Error("Timed out while waiting for the chat");
           return answer;
         },
       );

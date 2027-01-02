@@ -281,7 +281,7 @@ describe("with full access, after a message whose answer got lost", () => {
     const at = await lost();
     const told = await at.use("send_message", message);
     expect(told).toContain("Dentist at six.");
-    expect(told).toContain("First look in the app");
+    expect(told).toContain("first look in the app");
     expect(sends(at)).toHaveLength(1);
 
     // She has seen that it is not there.
@@ -302,6 +302,28 @@ describe("with full access, after a message whose answer got lost", () => {
     expect(at.cards()).toBe(1);
     expect(at.reason()).toContain("This message may already have been sent to this person.");
     expect(sends(at)).toHaveLength(1);
+  });
+
+  test("an error of the plugin is read once more before the message goes again", async () => {
+    const at = await request("full_access");
+    // It arrived, and then the plugin gave up waiting.
+    const late = { text: "Late dentist at six", proof: "v1" };
+    expect(await at.use("send_message", late)).toBeUndefined();
+    at.sentBack();
+    const told = await at.use("send_message", late);
+    expect(told).toContain("Timed out while waiting");
+    expect(told).toContain("first look in the app");
+    expect(sends(at)).toHaveLength(1);
+
+    // One that says that nothing went out needs no look, and no card, to be put right.
+    const refused = await request("full_access");
+    await refused.use("send_message", { text: "Refused at six", proof: "v1" });
+    refused.sentBack();
+    const corrected = { text: "Dentist at six", proof: "v1" };
+    expect(await refused.use("send_message", corrected)).toContain("No such chat");
+    expect(await refused.use("send_message", corrected)).toBeUndefined();
+    expect(refused.cards()).toBe(0);
+    expect(sends(refused)).toHaveLength(2);
   });
 
   test("anything else goes on as before", async () => {

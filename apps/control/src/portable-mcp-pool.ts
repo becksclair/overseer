@@ -579,6 +579,8 @@ export type PortableMcpCallAuthorization = ((invocation: {
   onQueued?: (card: CardToAnswer) => void;
   /** Settles when the call is over, and never rejects. */
   outcome?: Promise<AllowedCallOutcome>;
+  /** What the plugin said, once the outcome is that it answered with an error. */
+  errorSaid?: () => string | undefined;
   /** The same for a call whose result the operator reads itself, so it hears of it only if cut off. */
   ownOutcome?: Promise<OwnCallOutcome>;
   signal?: AbortSignal;
@@ -1709,6 +1711,7 @@ export class PortableMcpPool {
 
     const ended = Promise.withResolvers<AllowedCallOutcome>();
     let cameTo: AllowedCallOutcome = "not_run";
+    let errorSaid: string | undefined;
     using _ = { [Symbol.dispose]: () => ended.resolve(cameTo) };
 
     const epoch = this.#currentEpoch(id);
@@ -1898,6 +1901,7 @@ export class PortableMcpPool {
               isAsked = true;
             },
             outcome: ended.promise,
+            errorSaid: () => errorSaid,
             ...(options.signal && { signal: options.signal }),
           });
           // A withdrawn card ends the send, but the connector still holds the draft. Cancel
@@ -2164,6 +2168,7 @@ export class PortableMcpPool {
       cameTo = result.isError ? "refused" : "done";
       await awaitWithAbort(noteAnswer(result), signal).catch(() => undefined);
       const said = extractToolText(result as { content?: unknown[]; structuredContent?: unknown });
+      if (result.isError) errorSaid = withoutHandedBytes(said, files);
       // The review tool's own answer says that the owner is looking at the message.
       const unseen =
         result.isError || canSendMessage(rawTool["_meta"])
@@ -2241,6 +2246,7 @@ export class PortableMcpPool {
       }
       if (answer === "error") {
         cameTo = "refused";
+        errorSaid = reason;
         throw new PortableMcpError(
           `Plugin MCP call "${toolName}" was answered with an error: ${reason}.${onError && ` ${onError}`}`,
         );

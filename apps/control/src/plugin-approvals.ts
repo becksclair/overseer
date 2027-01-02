@@ -400,10 +400,13 @@ const BECAME: Record<Acted["state"] | PhoneActionOpen, string> = {
 /** What is said before a message while nobody knows whether one of an earlier run arrived. */
 const mayHaveArrived = (earlier: readonly Acted[]) =>
   `Nobody knows yet whether an earlier message of this request arrived: ${earlier
-    .map(({ tool, sends, state }) => `"${tool}" with ${JSON.stringify(sends)}. ${BECAME[state]}`)
+    .map(({ tool, sends, state, errorSaid }) => {
+      const error = errorSaid?.();
+      return `"${tool}" with ${JSON.stringify(sends)}. ${BECAME[state]}${error ? ` It said: ${JSON.stringify(error)}.` : ""}`;
+    })
     .join(
       " ",
-    )} First look in the app whether it is there. If it arrived, do not send it again, in these or other words. If it is clear that it did not, or if yours is another message, make this call again after you have looked. If that stays open, ask the owner.`;
+    )} If an error itself shows that nothing was sent, put right what was wrong and make this call again. Otherwise first look in the app whether it is there. If it arrived, do not send it again, in these or other words. If it is clear that it did not, or if yours is another message, make this call again after you have looked. If that stays open, ask the owner.`;
 
 /** After the run was cut off, nobody reports what the plugin answered. */
 const ANSWERED = "The plugin answered it without an error.";
@@ -750,6 +753,8 @@ type Acted = {
   isRead: boolean;
   /** What it said if it sends a message, without the digest. */
   sends?: Record<string, unknown>;
+  /** What the plugin said of it, if it answered with an error. */
+  errorSaid?: (() => string | undefined) | undefined;
   /** How much the request had done when somebody was told that nobody knows whether it arrived. */
   toldAt?: number;
   /** The address that it opened, if it did no more than that. */
@@ -2505,7 +2510,8 @@ export class PluginApprovals {
      * The messages of earlier runs of which nobody knows whether they arrived, if this call sends one
      * with the same plugin. That can be the same message with another punctuation, which only who
      * sends it can tell. So it is told first, and sends once it has looked. Without a look the owner
-     * decides.
+     * decides. Whether an error leaves that open, such as a timeout, only its words tell. Who is told
+     * of one judges that, and needs no card to correct what the plugin refused.
      */
     const openSends = ({ plugin, server, sends }: LimitedCall) => {
       const open = !sends
@@ -2513,7 +2519,10 @@ export class PluginApprovals {
         : acted
             .earlier()
             .flatMap(({ what }) =>
-              what.sends && what.plugin === plugin && what.server === server && isUnclear(what)
+              what.sends &&
+              what.plugin === plugin &&
+              what.server === server &&
+              (isUnclear(what) || what.state === "refused")
                 ? [what]
                 : [],
             );
@@ -2522,7 +2531,7 @@ export class PluginApprovals {
       const hasLooked = callsSoFar()
         .slice(since)
         .some((what) => what.isRead && what.plugin === plugin && what.state === "done");
-      return { open, untold, isUnseen: open.length > 0 && !untold.length && !hasLooked };
+      return { open, untold, isUnseen: open.some(isUnclear) && !untold.length && !hasLooked };
     };
     const isOfOrder =
       options.repeats !== undefined && this.#openStore.get(options.repeats)?.shown.isPurchase;
@@ -2656,6 +2665,7 @@ export class PluginApprovals {
       onCard,
       onQueued,
       outcome: callOutcome,
+      errorSaid,
       ownOutcome,
       signal: callSignal,
     }) => {
@@ -2786,7 +2796,7 @@ export class PluginApprovals {
           ...(action && !isRead && { asked: action.of.map(actionKey) }),
           ...(spent && { spends: spent.purchase }),
           isRead: isRead || isScroll,
-          ...(sends && { sends }),
+          ...(sends && { sends, errorSaid }),
           ...(opens && { opens }),
           args: toolArgs,
           state,
