@@ -218,6 +218,12 @@ function extraReads(
   ]);
 }
 
+const partialSearch = z.object({
+  kind: z.literal("untrusted"),
+  source: z.enum(["local-files", "obsidian"]),
+  data: z.object({ complete: z.literal(false) }),
+});
+
 /** One read surface for the owner's private conversation, objectives, wakes and calls with
  * somebody else. The caller supplies the lifetime of that work. No connection is needed to read the
  * daemon's sources. */
@@ -270,7 +276,15 @@ export function ownerReads(options: Options, ledger: Ledger, run: Run): Operator
       const over = { kind: "denied", reason: "This read has ended." };
       if (signal?.aborted || !isCurrent()) return over;
       const result = await binding.invoke(name, args, { ...call, signal });
-      return signal?.aborted || !isCurrent() ? over : result;
+      if (!isCurrent()) return over;
+      // The explorer's scan can time out while its conversation is still
+      // current. Keep the matches that the walker collected before it stopped.
+      if (
+        signal?.aborted &&
+        !("signal" in run && run.forOwner && partialSearch.safeParse(result).success)
+      )
+        return over;
+      return result;
     },
   };
 }

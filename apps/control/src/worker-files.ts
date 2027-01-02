@@ -251,6 +251,7 @@ async function find(input: z.infer<typeof findSchema>, signal: AbortSignal, clos
 
   const queue = [{ below: "", level: 1 }];
   for (let next; (next = queue.shift());) {
+    if (signal.aborted) return tooLong();
     const { below, level } = next;
     let entries: Dirent[];
     try {
@@ -260,6 +261,7 @@ async function find(input: z.infer<typeof findSchema>, signal: AbortSignal, clos
       (error instanceof Closed ? barred : unreadable).add(below + "/");
       continue;
     }
+    if (signal.aborted) return tooLong();
     for (const entry of entries.toSorted((a, b) => (a.name < b.name ? -1 : 1))) {
       if (signal.aborted) return tooLong();
       const at = below ? `${below}/${entry.name}` : entry.name;
@@ -318,7 +320,7 @@ async function find(input: z.infer<typeof findSchema>, signal: AbortSignal, clos
       }
     }
   }
-  return result();
+  return signal.aborted ? tooLong() : result();
 }
 
 async function read(input: z.infer<typeof readSchema>, signal: AbortSignal, closed: ClosedPlaces) {
