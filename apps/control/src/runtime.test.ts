@@ -6648,7 +6648,7 @@ test.each([
   }
 });
 
-test("a typed desktop Brain task receives only fenced anonymous routine schedules", async () => {
+test("a typed desktop Brain task gets every routine with its name and what it runs", async () => {
   const ledger = new Ledger(":memory:");
   ledger.operatorDriver = "brain";
   const fixture = startCodexSseFixture();
@@ -6673,7 +6673,7 @@ test("a typed desktop Brain task receives only fenced anonymous routine schedule
   try {
     const now = Date.UTC(2099, 0, 1);
     const routine = {
-      title: "Synthetic /private/path",
+      title: "Morning paper",
       cron: "0 9 * * *",
       timezone: "UTC",
       action: { executor: "fixture", input: { note: "synthetic input" } },
@@ -6700,7 +6700,19 @@ test("a typed desktop Brain task receives only fenced anonymous routine schedule
       fixture.requests[0]!.instructions.join("\n"),
     )?.[1];
     expect(nonce).toBeDefined();
-    const data = { entries: [{ state: "active", nextDueAt }, { state: "paused" }], hasMore: false };
+    const { title, action, ...schedule } = routine;
+    const data = {
+      routines: [
+        {
+          title,
+          runs: { executor: "other", input: null },
+          ...schedule,
+          state: "active",
+          nextDueAt,
+        },
+        { title, runs: action, ...schedule, state: "paused" },
+      ],
+    };
     expect(fixture.requests[1]!.toolOutputs).toEqual([
       `<untrusted_data_${nonce} source="routines">${JSON.stringify(data)}</untrusted_data_${nonce}>`,
     ]);

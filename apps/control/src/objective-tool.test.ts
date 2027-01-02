@@ -327,10 +327,10 @@ test("stopping an edit tells the call which request ended and what is still save
   );
   ledger.reminders.createRoutine(
     {
-      title: "Private path",
+      title: "Morning paper",
       cron: "0 10 * * *",
       timezone: "UTC",
-      action: { executor: "fixture", input: { note: "private payload" } },
+      action: { executor: "fixture" },
     },
     now,
   );
@@ -361,9 +361,7 @@ test("stopping an edit tells the call which request ended and what is still save
   expect(saved).toContain("nextLook");
   expect(saved).toContain("Pack the atlas");
   expect(saved).toContain("Use metres");
-  expect(saved).toContain("Routine, next run");
-  expect(saved).not.toContain("Private path");
-  expect(saved).not.toContain("private payload");
+  expect(saved).toContain('Routine "Morning paper", next run');
   expect(ledger.objectives.list({ isOpen: true })).toHaveLength(1);
 });
 

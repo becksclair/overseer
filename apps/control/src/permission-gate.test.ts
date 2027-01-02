@@ -857,8 +857,7 @@ test("P17 no tool can create, edit or resume a routine, even by passing its ID a
   expect(tools.names.filter((name) => name.includes("routine"))).toEqual(["list_routines"]);
   const listed = await invoke(tools, "list_routines", {});
   expect(listed).toMatchObject({ kind: "untrusted", source: "routines" });
-  expect(JSON.stringify(listed)).not.toContain(MARKER);
-  expect(JSON.stringify(listed)).not.toContain(routineId);
+  expect(JSON.stringify(listed)).toContain(`Private ${MARKER}`);
 
   const state = gate.effects();
   for (const [name, args] of [
