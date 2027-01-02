@@ -9036,20 +9036,24 @@ export function createControlService(options: ControlServiceOptions = {}) {
         };
   };
 
-  /**
-   * The chat that gets a message to the owner now: the one that asked if an app is connected to it,
-   * else any other that has one, so that it reaches them at once. The one that asked keeps it if
-   * they are nowhere.
-   */
+  const isLineChat = (sessionId: string) => {
+    const device = ledger.sessionDeviceId(sessionId);
+    return device !== null && !isOwnerPhone(device);
+  };
+
+  /** A phone keeping the line open is a fallback when no other owner chat is connected. */
   const ownerChatTarget = ({ sessionId: asked }: OwnerChat): OwnerChatTarget | undefined => {
     const own = asked ? readOwnerChat(asked) : undefined;
-    if (own?.liveClients) return own;
+    if (own?.liveClients && !isLineChat(own.sessionId)) return own;
+    let fallback = own;
     for (const { sessionId, sessionChannel } of clients.values()) {
-      const other =
-        sessionId && sessionChannel !== "phone_call" ? readOwnerChat(sessionId) : undefined;
-      if (other?.liveClients) return other;
+      if (!sessionId || sessionChannel === "phone_call") continue;
+      const other = readOwnerChat(sessionId);
+      if (!other?.liveClients) continue;
+      if (!isLineChat(sessionId)) return other;
+      fallback = other;
     }
-    return own;
+    return fallback;
   };
 
   /**

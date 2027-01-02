@@ -1445,9 +1445,18 @@ describe("Wave 1 phone end-to-end integration", () => {
         );
         expect(result).toMatchObject({
           kind: "untrusted",
-          data: { matchStatus: "matched_expected" },
+          data: {
+            matchStatus: "matched_expected",
+            provenance: "external_claim_untrusted",
+            findings: [
+              {
+                source: "email",
+                orderRefSuffix: "991244",
+                notStatedByCaller: ["coarseWindow", "windowDate", "orderRefSuffix"],
+              },
+            ],
+          },
         });
-        expect(JSON.stringify(result)).not.toContain("991244");
         fixture.realtime.closeCall(sessionId);
         expect(
           await tools.invoke(

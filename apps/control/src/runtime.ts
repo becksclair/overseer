@@ -13772,8 +13772,15 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                   ? [personaAccent(today, voice)].filter(Boolean)
                   : [];
               };
+              const callLocale = personaLanguage(callPersona);
+              const deviceFacts = () =>
+                localDeviceContext(
+                  service.conversationDeviceContext(sessionId, undefined, callDevice),
+                  surroundings,
+                  callLocale,
+                );
               const ownerInstructions = () => {
-                const locale = personaLanguage(callPersona);
+                const locale = callLocale;
                 const contracts = personaContracts(locale);
                 const accent = accentOf(
                   callPersona,
@@ -13796,7 +13803,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                     ...accent,
                     ...startBriefing(),
                   ].join("\n\n");
-                const base = `${ledger.privateLivePrompt(persona)}${rules}\n\n${contracts.openAiLiveCallRules}${desktopAccess?.mode(effectiveToolContext) ? `\n\n${contracts.openAiLiveDesktopRules}` : ""}\n\n${contracts.spokenFarewellRule}\n\n${localDeviceContext(service.conversationDeviceContext(sessionId, undefined, callDevice), surroundings, locale)}${ambientGuidance(persona.id)}${visitGuidance(persona.id, contracts)}${afterCallGuidance(persona.id, contracts)}`;
+                const base = `${ledger.privateLivePrompt(persona)}${rules}\n\n${contracts.openAiLiveCallRules}${desktopAccess?.mode(effectiveToolContext) ? `\n\n${contracts.openAiLiveDesktopRules}` : ""}\n\n${contracts.spokenFarewellRule}\n\n${deviceFacts()}${ambientGuidance(persona.id)}${visitGuidance(persona.id, contracts)}${afterCallGuidance(persona.id, contracts)}`;
                 return [base, ...accent, ...startBriefing()].join("\n\n");
               };
               const startBriefing = () =>
@@ -13890,7 +13897,13 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                 recordOffer();
                 return {
                   effectiveLiveInstructions: ownerInstructions(),
-                  briefing: startBriefing().join("\n\n"),
+                  // A fork receives only this update, without the device facts in the full prompt.
+                  briefing: [
+                    ...(forkFrom
+                      ? [controlPrompts(callLocale).resumedLocalFacts, deviceFacts()]
+                      : []),
+                    ...startBriefing(),
+                  ].join("\n\n"),
                   ...startContext(),
                 };
               };

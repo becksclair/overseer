@@ -25,6 +25,7 @@ import {
   callerMessageTurnId,
   lastRequest,
   legSources,
+  numberForReport,
   quoted,
   toldSources,
 } from "./caller-messages.ts";
@@ -536,11 +537,12 @@ export class IncomingCallReports {
       ),
       ...due.map(({ venueName, goal }) => text.errand(venueName, goal)),
     ];
+    const from = numberForReport(this.#database, number);
     this.#save({
       call,
       locale,
-      title: CALL_NAMES[locale].from(number),
-      lead: text.lead(number, at),
+      title: CALL_NAMES[locale].from(from),
+      lead: text.lead(from, at),
       outcome: isUnspoken
         ? text.unspoken(voiceReason(trouble, locale))
         : isLocked

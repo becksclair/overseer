@@ -13,6 +13,7 @@ import type {
   AppointmentReading,
   EarlierEntryMatch,
 } from "./booking-reader.ts";
+import { PhoneContacts } from "./phone-contacts.ts";
 import { connect, enrollPhone, onCleanup, useBrainDaemon } from "./brain-driver-daemon.ts";
 import { isInCallersReport } from "./caller-messages.ts";
 import {
@@ -209,6 +210,24 @@ test("the owner gets what a caller wanted, with the conversation below it, and h
   expect(later!.text.split("<<<caller")).toHaveLength(2);
   await line.restart();
   expect(line.told()).toHaveLength(1);
+});
+
+test("a report names the contact saved for the caller's number", async () => {
+  const line = await phoneLine(readsAs(REPORT));
+  new PhoneContacts(line.ledger.database).accept("phone", {
+    state: "on",
+    revision: 1,
+    version: "one",
+    readAt: new Date().toISOString(),
+    contacts: [{ name: "Bottega dei Limoni", numbers: ["+39 055 0000001"] }],
+  });
+  const call = await line.ring();
+  await call.say(...SAID);
+  await call.hangUp();
+  await isReported(line);
+  const from = `${NUMBER} (Bottega dei Limoni)`;
+  expect(line.items()[0]?.title).toBe(`Call from ${from}`);
+  expect(line.told()[0]).toContain(from);
 });
 
 test("the owner reads the code that a caller gave, with the rest of the line", async () => {

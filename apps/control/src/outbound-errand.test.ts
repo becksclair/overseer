@@ -4001,68 +4001,77 @@ describe("Wave 4A security and correctness regressions", () => {
     expect(dialed.brief.phoneNumber).toBe(KEBAB_NUMBER);
   });
 
-  test("a service number Bex supplies dials directly, an owner number never does", async () => {
-    const control = new FakePhoneLineControl();
-    const orchestrator = createOrchestrator({
-      getPhoneLineSettings: () => makeSettings({ ownerPhoneNumbers: [OWNER_NUMBER] }),
-      phoneLineControl: control,
-      researchSources: {},
-    });
-    const ring = (phoneNumber: string) =>
-      orchestrator.executeOutboundErrand("owner-origin", {
-        goal: "Check my booking",
-        venueName: "The hotel",
-        phoneNumber,
-        phoneNumberSource: "owner",
+  test.each(["owner", undefined] as const)(
+    "a service number Bex supplies dials directly with source %s, an owner number never does",
+    async (phoneNumberSource) => {
+      const control = new FakePhoneLineControl();
+      const orchestrator = createOrchestrator({
+        getPhoneLineSettings: () => makeSettings({ ownerPhoneNumbers: [OWNER_NUMBER] }),
+        phoneLineControl: control,
+        researchSources: {},
       });
-    expect(await ring(OWNER_NUMBER)).toMatchObject({
-      status: "unavailable",
-      reason: expect.stringContaining("owner phone number"),
-    });
-    expect(extractVenuePhoneNumber("Service +34 806 123 456", [OWNER_NUMBER])).toBe("+34806123456");
-    expect(extractVenuePhoneNumber("Service 0845 123 4567", [], "en")).toBe("+448451234567");
-    expect(await ring("+448451234567")).toMatchObject({ status: "dialing" });
-    expect(control.placeCalls).toHaveLength(1);
-  });
+      const ring = (phoneNumber: string) =>
+        orchestrator.executeOutboundErrand("owner-origin", {
+          goal: "Check my booking",
+          venueName: "The hotel",
+          phoneNumber,
+          phoneNumberSource,
+        });
+      expect(await ring(OWNER_NUMBER)).toMatchObject({
+        status: "unavailable",
+        reason: expect.stringContaining("owner phone number"),
+      });
+      expect(extractVenuePhoneNumber("Service +34 806 123 456", [OWNER_NUMBER])).toBe(
+        "+34806123456",
+      );
+      expect(extractVenuePhoneNumber("Service 0845 123 4567", [], "en")).toBe("+448451234567");
+      expect(await ring("+448451234567")).toMatchObject({ status: "dialing" });
+      expect(control.placeCalls).toHaveLength(1);
+    },
+  );
 
-  test("a service number found in a message costs one question with the charges", async () => {
-    const control = new FakePhoneLineControl();
-    const questions: string[] = [];
-    const orchestrator = createOrchestrator({
-      getPhoneLineSettings: () => makeSettings(),
-      phoneLineControl: control,
-      deliverOwnerChat: async ({ text }) => {
-        questions.push(text);
-        return makeChatDelivery({ sessionId: "owner-origin" });
-      },
-      researchSources: {
-        whatsapp: async () => [
-          { source: "whatsapp", phoneNumber: "+448451234567", snippet: "The hotel" },
-        ],
-      },
-    });
-    const result = await orchestrator.executeOutboundErrand("owner-origin", {
-      goal: "Check my booking",
-      venueName: "The hotel",
-    });
-    expect(result).toMatchObject({
-      status: "needs_owner_confirmation",
-      reason: "service_number",
-      escalation: { question: expect.stringContaining("7p") },
-    });
-    expect(questions).toEqual([expect.stringContaining("7p")]);
-    expect(control.placeCalls).toHaveLength(0);
-    expect(
-      await orchestrator.executeOutboundErrand("owner-origin", {
+  test.each(["lookup", "research"] as const)(
+    "a service number from %s costs one question with the charges",
+    async (source) => {
+      const control = new FakePhoneLineControl();
+      const questions: string[] = [];
+      const orchestrator = createOrchestrator({
+        getPhoneLineSettings: () => makeSettings(),
+        phoneLineControl: control,
+        deliverOwnerChat: async ({ text }) => {
+          questions.push(text);
+          return makeChatDelivery({ sessionId: "owner-origin" });
+        },
+        researchSources: {
+          whatsapp: async () => [
+            { source: "whatsapp", phoneNumber: "+448451234567", snippet: "The hotel" },
+          ],
+        },
+      });
+      const result = await orchestrator.executeOutboundErrand("owner-origin", {
         goal: "Check my booking",
         venueName: "The hotel",
-        phoneNumber: "+448451234567",
-        phoneNumberSource: "owner",
-      }),
-    ).toMatchObject({ status: "dialing" });
-    expect(questions).toHaveLength(1);
-    expect(control.placeCalls).toEqual(["+448451234567"]);
-  });
+        ...(source === "lookup" && { phoneNumber: "+448451234567", phoneNumberSource: source }),
+      });
+      expect(result).toMatchObject({
+        status: "needs_owner_confirmation",
+        reason: "service_number",
+        escalation: { question: expect.stringContaining("7p") },
+      });
+      expect(questions).toEqual([expect.stringContaining("7p")]);
+      expect(control.placeCalls).toHaveLength(0);
+      expect(
+        await orchestrator.executeOutboundErrand("owner-origin", {
+          goal: "Check my booking",
+          venueName: "The hotel",
+          phoneNumber: "+448451234567",
+          phoneNumberSource: "owner",
+        }),
+      ).toMatchObject({ status: "dialing" });
+      expect(questions).toHaveLength(1);
+      expect(control.placeCalls).toEqual(["+448451234567"]);
+    },
+  );
 
   test("wraps untrusted research in untrusted_errand_research with angle brackets escaped", async () => {
     const control = new FakePhoneLineControl();

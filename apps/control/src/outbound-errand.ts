@@ -319,7 +319,7 @@ export const placeOutboundPhoneErrandArgsSchema = z.strictObject({
     .enum(["owner", "lookup"])
     .optional()
     .describe(
-      "For service numbers that cost extra, use owner only when the owner supplied this number or agreed to it after hearing the cost. Use lookup for numbers you found, including in their mail or contacts.",
+      "For service numbers that cost extra, use owner only when the owner supplied this number or agreed to it after hearing the cost. Always set lookup for numbers you found, including in their mail or contacts. An explicit number without a source is treated as supplied by the owner.",
     ),
   serviceCharge: z
     .string()
@@ -7042,7 +7042,7 @@ export class OutboundErrandOrchestrator {
 
     const asksAboutRate =
       isPremiumRatePhoneNumber(resolvedPhoneNumber) &&
-      !(explicitPhoneNumber && rawInput.phoneNumberSource === "owner");
+      (!explicitPhoneNumber || rawInput.phoneNumberSource === "lookup");
     const publishedCharge =
       rawInput.serviceCharge &&
       collapseWhitespace(await scrubStrict(rawInput.serviceCharge, scrubOpts));

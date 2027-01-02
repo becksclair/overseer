@@ -681,8 +681,7 @@ describe("errand results in the owner's chats", () => {
       payload: { displayed: true },
     });
     expect(ledger.sessionChatMessages("mac-chat").messages).toEqual([]);
-    // Anything else, such as a question before a call, still goes to the chat it came from.
-    expect(await deliver("before")).toMatchObject({ delivered: true, sessionId: "line-chat" });
+    expect(await deliver("before")).toMatchObject({ delivered: true, sessionId: "mac-chat" });
   });
 });
 
@@ -798,12 +797,12 @@ describe("a question from a call in progress", () => {
     expect(heard).toEqual([expect.stringContaining("Yes, proceed")]);
   });
 
-  test("uses the original chat even when another device is connected", async () => {
+  test("prefers the open computer chat to the line phone even if the line connected first", async () => {
     const { ledger, errands, openChat } = await onTheLine({ companion: false });
     await openChat("admin", "mac-chat");
     expect(await ask(errands)).toMatchObject({ delivered: true });
-    expect(texts(ledger, "line-chat")).toEqual([expect.stringContaining(PRIVATE)]);
-    expect(texts(ledger, "mac-chat")).toEqual([]);
+    expect(texts(ledger, "line-chat")).toEqual([]);
+    expect(texts(ledger, "mac-chat")).toEqual([expect.stringContaining(PRIVATE)]);
   });
 
   test("reaches the line phone even without a companion", async () => {
