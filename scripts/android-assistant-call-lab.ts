@@ -99,7 +99,8 @@ test("assistant call lab", async () => {
     providerSessionId: () => calls.at(-1)?.id,
   });
   const photoFraming = new PhotoFramingNotes({
-    note: (sessionId, text, mayCue) => gateway.noteFraming(sessionId, text, mayCue),
+    note: (sessionId, text) => gateway.noteFraming(sessionId, text),
+    cue: (sessionId, text) => gateway.cueFraming(sessionId, text),
     locale: () => "en",
   });
   let tools: OperatorDispatchContext["tools"];

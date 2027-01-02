@@ -12222,21 +12222,16 @@ export class OpenAiLiveGateway {
     return this.append(call, "thinking", undefined, clip(text, 600, ""), SHOWN, true);
   }
 
-  /**
-   * Tell the voice model how people stand for a photo that is being set up. It stays silent unless
-   * `mayCue` is set and there is a pause in which nobody was speaking: then she can direct them.
-   */
-  noteFraming(voiceSessionId: string, text: string, mayCue: boolean): "cued" | "noted" | false {
-    const call = this.calls.get(voiceSessionId);
-    if (
-      !call ||
-      call.closed ||
-      call.camera !== "on" ||
-      call.standby ||
-      call.analysis ||
-      call.privateExit
-    )
-      return false;
+  /** Tell the voice model, silently, how people stand for a photo that is being set up. */
+  noteFraming(voiceSessionId: string, text: string): boolean {
+    const call = this.framingCall(voiceSessionId);
+    return !!call && this.append(call, "thinking", undefined, text, SHOWN, true);
+  }
+
+  /** Let the voice model direct them, in a pause in which nobody was speaking. Else nothing is sent. */
+  cueFraming(voiceSessionId: string, text: string): boolean {
+    const call = this.framingCall(voiceSessionId);
+    if (!call) return false;
     const quietSince = Math.max(
       call.lastWordsAt ?? call.lastTranscriptAt,
       call.outputPlayoutUntil ?? 0,
@@ -12246,9 +12241,19 @@ export class OpenAiLiveGateway {
       !call.quiet.away &&
       !this.isLeaving(call) &&
       Date.now() - quietSince >= FRAMING_PAUSE_MS;
-    const kind = mayCue && isPause ? "commentary" : "thinking";
-    if (!this.append(call, kind, undefined, text, SHOWN, true)) return false;
-    return kind === "commentary" ? "cued" : "noted";
+    return isPause && this.append(call, "commentary", undefined, text, SHOWN, true);
+  }
+
+  private framingCall(voiceSessionId: string) {
+    const call = this.calls.get(voiceSessionId);
+    return call &&
+      !call.closed &&
+      call.camera === "on" &&
+      !call.standby &&
+      !call.analysis &&
+      !call.privateExit
+      ? call
+      : undefined;
   }
 
   /**

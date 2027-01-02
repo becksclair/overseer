@@ -117,8 +117,13 @@ type Cast = {
 };
 
 const DIRECTION = "Take half a step to your left.";
-/** When a note on how they stand first reached her voice, as something to speak on. */
-let cuedAt: number | undefined;
+const asksForGuidance = isSpanish
+  ? "guiar a quienes están delante de la cámara"
+  : "guide the people in front of the camera";
+/** Words that tell nobody where to go. */
+const CHAT = "You two look lovely.";
+/** When her voice got the floor while somebody was cut off, and what it was then told. */
+const turns: { at: number; told: string }[] = [];
 async function scripts(): Promise<Cast> {
   const modelStandIn = await startModelStandIn(root);
   modelStandIn.script(() => {
@@ -147,13 +152,14 @@ async function scripts(): Promise<Cast> {
         isAsked = true;
         return { say: "", hand_over: true };
       }
-      const isCued = history.some(
-        ({ role, content }) =>
-          role === "developer" && content.startsWith("Say this") && content.includes('"cutOff"'),
-      );
-      if (cuedAt || !isCued) return { say: "", hand_over: false };
-      cuedAt = Date.now();
-      return { say: DIRECTION, hand_over: false };
+      const told = history.flatMap(({ role, content }) => (role === "developer" ? [content] : []));
+      const knowsTheWay = told.some((content) => content.includes('"wayIn":"to their own left"'));
+      const cues = told.filter((content) => content.includes(asksForGuidance));
+      // At first she only chats, so that nobody moves before her second turn.
+      if (!knowsTheWay || turns.length === 2 || cues.length <= turns.length)
+        return { say: "", hand_over: false };
+      turns.push({ at: Date.now(), told: cues.at(-1)! });
+      return { say: turns.length === 1 ? CHAT : DIRECTION, hand_over: false };
     },
     hear: async (words) =>
       words.includes(DIRECTION) ? { owner: { leftCm: 25, closerCm: 0 }, friend: stays } : undefined,
@@ -271,9 +277,12 @@ const when = (what: string) => happened.find((event) => event.what.startsWith(wh
 /** What the scripts ran into, each with whether it went as it should. */
 function rehearsed({ tools, inChat }: Awaited<ReturnType<typeof play>>) {
   const [movedAt, takenAt] = [when("the owner moves"), when("taken")];
+  const [first, second] = turns;
+  for (const { told } of turns) console.log(`  Her turn: ${told}`);
   const checks = {
-    "how they stand reached her voice to speak on": cuedAt !== undefined,
-    "they moved on her words": !!cuedAt && !!movedAt && movedAt > cuedAt,
+    "she knew the way in and got the floor": first !== undefined,
+    "nobody had moved, and she got it again": !!second && second.told !== first!.told,
+    "they moved on her words": !!second && !!movedAt && movedAt > second.at,
     "the photo was taken once both were in it": !!movedAt && !!takenAt && takenAt > movedAt,
     "the finished picture arrived in the chat": inChat.join() === scene.finished(),
     "she used her tools in order": tools.join() === "use_phone_camera,take_photo,finish_photo",

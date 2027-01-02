@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { inOwnTerms } from "./camera-framing.ts";
 import { NotNow, Refused } from "./closed-places.ts";
 import type { PhoneResult } from "./device-tools.ts";
 import type { PhoneFileRow } from "./phone-file-row.ts";
@@ -25,7 +26,7 @@ export const usePhoneCameraTool = {
   name: "use_phone_camera",
   description:
     "Turn the camera on, switch or zoom it, or turn it off, on the phone that the owner is calling from. The voice on the call then sees its live view. " +
-    "forPhoto gets it ready for a photo: until the next one is taken, the phone measures the faces, the tilt and the light, and the voice hears of every change, so that it can direct people who cannot see the screen. The answer has what it measures now. " +
+    "forPhoto gets it ready for a photo: until the next one is taken, the phone measures the faces, the tilt and the light, and the voice hears of every change, so that it can direct people who cannot see the screen. The answer has what it measures now. ownSide and wayIn in it are in that person’s own terms, as they look at the camera. " +
     "take_photo turns the camera on by itself.",
   inputSchema: z.strictObject({
     camera: z.enum(["rear", "front", "off"]).optional().describe(camera.description!),
@@ -238,9 +239,9 @@ export async function usePhoneCamera(
     );
     if (answer.status === "awaiting_tap") return { on: false, why: AWAITING_TAP };
     if (answer.status !== "camera") throw new NotNow("The phone could not.");
-    const { status: _, ...state } = answer;
+    const { status: _, framing, ...state } = answer;
     isComing = state.on && forPhoto === true;
-    return state;
+    return { ...state, ...(framing && { framing: inOwnTerms(framing) }) };
   } finally {
     if (!isComing) over?.();
   }
@@ -299,7 +300,7 @@ export async function takePhoto(
         return {
           taken: [],
           why: "Not as many people as asked were whole in the picture in time.",
-          now: answer.framing,
+          now: inOwnTerms(answer.framing),
         };
       case "stopped":
         return { taken: [], why: "It was stopped before the picture." };

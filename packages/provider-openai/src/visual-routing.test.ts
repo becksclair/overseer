@@ -4759,26 +4759,30 @@ describe("OpenAiLiveGateway with the camera on", () => {
     try {
       let now = Date.now();
       clock.mockImplementation(() => now);
-      const note = (mayCue: boolean) =>
-        gateway.noteFraming("sess-vis", "One face, cut off.", mayCue);
-      expect(note(true)).toBe(false);
+      const note = () => gateway.noteFraming("sess-vis", "One face, cut off.");
+      const cue = () => gateway.cueFraming("sess-vis", "Guide them.");
+      expect([note(), cue()]).toEqual([false, false]);
       gateway.noteCamera("sess-vis", { kind: "on" });
 
       now += 1_000;
-      expect(note(true)).toBe("noted");
+      const before = silentNotes(socket).length;
+      expect([note(), cue()]).toEqual([true, false]);
       now += 5_000;
-      expect(note(false)).toBe("noted");
       expect(told(socket)).toEqual([]);
-      expect(note(true)).toBe("cued");
-      expect(told(socket)).toEqual(["One face, cut off."]);
+      expect([note(), cue()]).toEqual([true, true]);
+      expect(told(socket)).toEqual(["Guide them."]);
+      expect(silentNotes(socket).slice(before)).toEqual([
+        expect.stringContaining("One face, cut off."),
+        expect.stringContaining("One face, cut off."),
+      ]);
 
       socket.emit({ type: "session.input_transcript.delta", delta: "Is this", start_ms: 0 });
       now += 5_000;
-      expect(note(true)).toBe("noted");
+      expect([note(), cue()]).toEqual([true, false]);
       expect(told(socket)).toHaveLength(1);
 
       gateway.noteCamera("sess-vis", { kind: "off" });
-      expect(note(true)).toBe(false);
+      expect([note(), cue()]).toEqual([false, false]);
     } finally {
       clock.mockRestore();
       gateway.closeAll();

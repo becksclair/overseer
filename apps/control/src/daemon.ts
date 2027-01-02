@@ -1854,7 +1854,8 @@ async function startDaemon(
     ),
     phoneFiles,
     photoFraming: new PhotoFramingNotes({
-      note: (sessionId, text, mayCue) => openAiRealtime.noteFraming(sessionId, text, mayCue),
+      note: (sessionId, text) => openAiRealtime.noteFraming(sessionId, text),
+      cue: (sessionId, text) => openAiRealtime.cueFraming(sessionId, text),
       locale: sessionLocale,
     }),
     ownerConnections: (current, sessionId) => [

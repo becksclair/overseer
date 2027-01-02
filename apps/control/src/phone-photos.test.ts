@@ -165,15 +165,17 @@ test("small pictures are kept only for the phone and the request that wait for t
 
 /** The daemon's service with a phone in a call, whose app takes photos. */
 async function onCall(answer: (action: PhotoAction, send: Upload) => Promise<object> | object) {
-  const notes: { text: string; mayCue: boolean }[] = [];
+  const notes: { text: string; isCue: boolean }[] = [];
+  const told = (isCue: boolean) => (_session: string, text: string) => {
+    notes.push({ text, isCue });
+    return true;
+  };
   const shown: { name: string; bytes: Uint8Array }[] = [];
   const control = toolService(
     {
       photoFraming: new PhotoFramingNotes({
-        note: (_session, text, mayCue) => {
-          notes.push({ text, mayCue });
-          return mayCue ? "cued" : "noted";
-        },
+        note: told(false),
+        cue: told(true),
         locale: () => "en",
       }),
       showPicture: async (_task, { name, bytes }) => {
@@ -312,17 +314,18 @@ test("the voice hears how they stand from the request to the picture, and not af
   call.tell("camera.countdown", { seconds: 3 });
   const upload = uploadOf(call.asked[0]!);
   call.tell("camera.taken", { upload, shots: 5 });
-  await until(() => call.notes.length === 3);
-  const [first, countdown, taken] = call.notes;
-  expect(first!.text).toContain(JSON.stringify(framing));
-  expect(first!.mayCue).toBe(true);
-  expect(countdown!.mayCue).toBe(false);
-  expect(taken!.mayCue).toBe(true);
+  await until(() => call.notes.length === 4);
+  // The measurements are for her to know, and the turn after them for her to speak.
+  expect(call.notes.map(({ isCue }) => isCue)).toEqual([false, true, false, true]);
+  expect(call.notes[0]!.text).toContain('"wayIn":"to their own right"');
   // People come closer to look at the result.
   call.tell("camera.framing", framing);
   answer.resolve({ status: "not_ready", framing });
-  expect((await taking).data).toMatchObject({ taken: [], now: framing });
-  expect(call.notes).toHaveLength(3);
+  expect((await taking).data).toMatchObject({
+    taken: [],
+    now: { ...framing, faces: [{ ...framing.faces[0], wayIn: "to their own right" }] },
+  });
+  expect(call.notes).toHaveLength(4);
 });
 
 test("a phone that refuses says why", async () => {
@@ -358,7 +361,7 @@ test("without a picture to come she hears no more, until another request", async
   result = { status: "camera", on: true };
   await call.use("use_phone_camera", { forPhoto: true });
   call.tell("camera.framing", framing);
-  await until(() => call.notes.length === 1);
+  await until(() => call.notes.length === 2);
 });
 
 test("the pictures of one request do not end the directions for the next", async () => {
@@ -375,6 +378,6 @@ test("the pictures of one request do not end the directions for the next", async
   burst.resolve(photos());
   expect((await first).data.taken).toHaveLength(2);
   call.tell("camera.framing", framing);
-  await until(() => call.notes.length === 2);
-  expect(call.notes.map(({ mayCue }) => mayCue)).toEqual([false, true]);
+  await until(() => call.notes.length === 3);
+  expect(call.notes.map(({ isCue }) => isCue)).toEqual([false, false, true]);
 });
