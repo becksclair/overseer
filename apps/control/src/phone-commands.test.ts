@@ -41,11 +41,19 @@ function phone(answer: (command: PhoneCommand) => PhoneResult | Promise<PhoneRes
   };
 }
 
+type TermuxFaults = {
+  times?: number;
+  /** This file of a job has no room left for anything. */
+  full?: "script" | "keeper" | "pid" | "code.new";
+  /** What arrives of a script. */
+  hears?: (script: string) => string;
+};
+
 /** What Termux leaves of an answer. It keeps the end. */
 const TERMUX_LIMIT = 100 * 1024;
 
 /** A Termux on this computer, with its own home. It takes each command `times` times. */
-function termux({ times = 1 } = {}) {
+function termux({ times = 1, full, hears = (script: string) => script }: TermuxFaults = {}) {
   const home = mkdtempSync(join(tmpdir(), "termux-"));
   const bin = join(home, "bin");
   mkdirSync(bin);
@@ -53,9 +61,12 @@ function termux({ times = 1 } = {}) {
     writeFileSync(join(bin, name), `#!/bin/sh\necho ${name} >>"$HOME/locks"\n`, { mode: 0o755 });
   const keepers: Bun.Subprocess[] = [];
   const env = { ...process.env, HOME: home, PREFIX: home, PATH: `${bin}:${process.env.PATH}` };
+  const noRoom = full
+    ? `mkdir() { command mkdir "$@" && { [ "$1" = -p ] || ln -s /dev/full "$1/${full}"; }; }\n`
+    : "";
   // Android's apps ignore a broken pipe, and so does all that they start.
   const bash = (script: string, stdin?: string) =>
-    Bun.spawn(["bash", "-c", `trap '' PIPE\n${script}`], {
+    Bun.spawn(["bash", "-c", `trap '' PIPE\n${noRoom}${script}`], {
       env,
       stdin: stdin === undefined ? "ignore" : Buffer.from(stdin),
       stdout: "pipe",
@@ -71,7 +82,7 @@ function termux({ times = 1 } = {}) {
   };
   const on = phone(async ({ start, look }) => {
     if (start)
-      for (let time = 0; time < times; time++) keepers.push(bash(start.script, start.stdin));
+      for (let time = 0; time < times; time++) keepers.push(bash(start.script, hears(start.stdin)));
     return { status: "ran", stdout: await answer(look), termuxApi: true };
   });
   cleanups.push(async () => {
@@ -169,9 +180,39 @@ describe.skipIf(process.platform !== "linux")("in a real shell", () => {
     expect(readFileSync(join(home, "ran"), "utf8")).toBe("ran\n");
   });
 
-  test("a job that is not there any more is said to be gone", async () => {
+  test("a job that is not there is said never to have started", async () => {
     const told = await termux().use({ job: `phone-job:${ID}/00000000` });
-    expect(told).toMatchObject({ status: "unavailable", message: expect.stringContaining("any") });
+    expect(told).toEqual({
+      status: "unavailable",
+      phone: "Blue phone",
+      message: expect.stringContaining("never started"),
+    });
+  });
+
+  test.each([
+    { full: "script" as const },
+    { full: "keeper" as const },
+    { full: "pid" as const },
+    { hears: (script: string) => script.slice(0, script.length / 2) },
+  ])("a script that could not be written whole never runs: %p", async (fault) => {
+    const { use, home, keepers } = termux(fault);
+    const told = await use({ script: 'echo ran >>"$HOME/ran"; echo second part' });
+    expect(told).toMatchObject({
+      status: "unavailable",
+      message: expect.stringContaining("storage may be full"),
+    });
+    await Promise.all(keepers.map(({ exited }) => exited));
+    expect(existsSync(join(home, "ran"))).toBe(false);
+  });
+
+  test("a script that failed while the storage was full is not taken for one that worked", async () => {
+    const told = await termux({ full: "code.new" }).use({ script: "echo begun; exit 1" });
+    expect(told).toMatchObject({
+      status: "stopped",
+      stdout: "begun\n",
+      note: expect.stringContaining("not known"),
+    });
+    expect(told).not.toHaveProperty("exitCode");
   });
 });
 
@@ -215,6 +256,12 @@ test("it takes either a script or a job", async () => {
   await use({ job });
   expect(sent[0]).toMatchObject({ seconds: 0 });
   expect(sent[0]).not.toHaveProperty("start");
+});
+
+test.each(["", " ", " 1x", " -1", " 1 0", " 1000"])("an exit code of %p is unknown", (code) => {
+  const shown = jobOutput(`finished${code}\n9 1\n0 0\n\n0 0\n\n`);
+  expect(shown).toMatchObject({ status: "stopped" });
+  expect(shown).not.toHaveProperty("exitCode");
 });
 
 test("bytes that are no text still show", () => {

@@ -138,7 +138,7 @@ Pick scenes with `--scene`, repeat them with `--runs`, and read a finished folde
 
 ## Commands on the phone
 
-`bun scripts/android-commands-acceptance.ts emulator-5580 <debug.apk> <termux.apk> <termux-api.apk>` begins on an emulator without Termux and does what the owner has to do, step by step, with the APKs from F-Droid. Then it runs scripts through the daemon's own tool, with the app in front, and with the phone locked and asleep: a long one, one that prints more than 500 KB, one that is stopped and one that Android ends. It clears the debug app and replaces Termux. Start the emulator with `-gpu swangle`. The instrumented test that stands in for the push is the same as for files.
+`bun scripts/android-commands-acceptance.ts emulator-5580 <debug.apk> <termux.apk> <termux-api.apk>` begins on an emulator without Termux and does what the owner has to do, step by step, with the APKs from F-Droid. Then it runs scripts through the daemon's own tool, with the app in front, and with the phone locked and asleep: a long one, one that prints more than 500 KB, one that is stopped, one whose answer comes after Android ended the app, one that the phone gives up on and one that Android ends. It clears the debug app and replaces Termux. Start the emulator with `-gpu swangle`. The instrumented test that stands in for the push is the same as for files.
 
 ## Looks at the screen
 

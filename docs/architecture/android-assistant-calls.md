@@ -57,6 +57,10 @@ The call goes on, and its window becomes small so that it does not cover what wa
 
 **Jobs.** A script is a job in `~/.overseer/jobs/<id>` from the start, with its text, output and exit code. `startScript` stays with it as a task of Termux, which keeps Termux's service in front, and holds Termux's wake lock if it takes longer than a few seconds. A second script waits for the end, for a minute at most, and prints what there is. If the job is not done by then, it goes on, and the answer names it. She looks at it again with that name, also days later. Making the folder is what claims a job, so a command that arrives twice runs once. Nothing deletes these folders.
 
+**Which phone.** The one that the owner asks from, as `forCommands` decides. If its app cannot do this yet, nothing runs, and she hears which other phone can. From the computer, the watch or an iPad it is the phone that was online last. A job stays with its phone.
+
+**What is not known is said.** Once the phone has taken a command, no answer means that the script may be running. So she gets the job's name and looks at it first. That look finds the script, or says that it never started. On a full phone, a script that was not saved whole does not start, and a job whose exit code was not saved has none. Each start of Termux has an ID of its own, so a late answer never reaches another command after the app was restarted.
+
 Termux cuts what it hands back at 100 KB, and without a word. So an answer holds up to 32 KB of each stream. It says which bytes those are, how to get the others, and in which file all of it is. Base64 keeps the bytes as they are, because Termux changes line ends.
 
 An app that can do this says so with its access to photos and files (`?commands=1`). The tool is there once a paired phone has said it. An older computer takes no notice.

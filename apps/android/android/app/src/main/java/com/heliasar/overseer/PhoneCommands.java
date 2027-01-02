@@ -12,6 +12,7 @@ import android.os.Looper;
 import com.getcapacitor.JSObject;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.UUID;
 import java.util.function.Consumer;
 import org.json.JSONException;
 import org.json.JSONObject;
@@ -51,12 +52,17 @@ final class PhoneCommands {
     private static final String STATE = "state";
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
     private static final Map<String, Consumer<Bundle>> WAITING = new HashMap<>();
-    private static int asked;
 
     private PhoneCommands() {}
 
     /** Termux sends its answer here. */
     public static final class Answer extends BroadcastReceiver {
+        /**
+         * What tells one answer from another. Termux can still answer after Android ended this app and
+         * started it again, so it has to be new across processes too.
+         */
+        static String name(String app) { return app + ".termux." + UUID.randomUUID(); }
+
         @Override public void onReceive(Context context, Intent intent) {
             Consumer<Bundle> waiting = WAITING.remove(intent.getAction());
             if (waiting != null) waiting.accept(intent.getBundleExtra("result"));
@@ -134,7 +140,7 @@ final class PhoneCommands {
             done.accept(needs(setup));
             return;
         }
-        String id = app.getPackageName() + ".termux." + ++asked;
+        String id = Answer.name(app.getPackageName());
         Runnable silent = () -> {
             if (WAITING.remove(id) != null) done.accept(failed("Termux did not answer.").put("uncertain", true));
         };
@@ -145,7 +151,7 @@ final class PhoneCommands {
             if (!hasApi(app)) answer.put("termuxApi", false);
             done.accept(answer);
         });
-        PendingIntent reply = PendingIntent.getBroadcast(app, asked, new Intent(app, Answer.class).setAction(id),
+        PendingIntent reply = PendingIntent.getBroadcast(app, 0, new Intent(app, Answer.class).setAction(id),
             PendingIntent.FLAG_ONE_SHOT | PendingIntent.FLAG_MUTABLE);
         try {
             if (command.script() != null) start(app, command.script(), command.stdin(), null);

@@ -448,12 +448,33 @@ export class PhoneFiles {
     );
   }
 
-  /** Where to run a command: on this phone, or on the one the owner is on. */
-  forCommands(wanted: { name?: string } | { id: string }, sessionId?: string) {
-    if (!("id" in wanted)) return this.#choose(wanted.name, sessionId, canRunCommands, NO_COMMANDS);
-    const phone = this.#phones().find(({ id }) => id === wanted.id);
-    if (!phone) throw new Refused("The phone of this job is not paired any more.");
-    return phone;
+  /**
+   * Where to run a command: on this phone, or on the one that the owner asks from, even if it cannot.
+   * A command for it can do harm on another one. If they ask from something else, it is the one they
+   * were on last that can.
+   */
+  forCommands(
+    wanted: { name?: string } | { id: string },
+    sessionId?: string,
+    askedFrom?: string | null,
+  ) {
+    const phones = this.#phones();
+    if ("id" in wanted) {
+      const phone = phones.find(({ id }) => id === wanted.id);
+      if (!phone) throw new Refused("The phone of this job is not paired any more.");
+      return phone;
+    }
+    // An iPad or a watch shares no files, and no push wakes it.
+    const asking = phones.find(
+      ({ id, files, token }) => id === askedFrom && (files !== null || token !== null),
+    );
+    if (wanted.name || !asking)
+      return this.#choose(wanted.name, sessionId, canRunCommands, NO_COMMANDS);
+    if (canRunCommands(asking)) return asking;
+    const others = phones.filter(canRunCommands).map(({ name }) => `"${name}"`);
+    throw new Refused(
+      `Nothing was run. The owner asks from "${asking.name}". ${NO_COMMANDS}${others.length ? ` ${others.join(", ")} can already, if they mean that one.` : ""}`,
+    );
   }
 
   #describe(asked?: Phone) {
@@ -670,6 +691,9 @@ export class PhoneFiles {
           ...(error.isTaken && { uncertain: true }),
           deviceId,
         };
+      // It took the command, so it may run, whatever went wrong then.
+      if (error instanceof Refused && action.kind === "run_command")
+        return { status: "unavailable", message: error.message, uncertain: true, deviceId };
       // An app that does not know this says that it could not do it.
       if (error instanceof Refused) return;
       throw error;

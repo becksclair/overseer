@@ -2,8 +2,8 @@
  * Runs commands on an emulator through the tool of the daemon's own service, the app and Termux. It
  * begins without Termux and goes through each step that the owner has to do, so it sees what the
  * assistant hears at each of them. Then it runs scripts with the app open, closed, and locked and
- * asleep: one that takes long, one that prints far more than one answer holds, and one that is
- * stopped. No time decides whether it passes.
+ * asleep: one that takes long, one that prints far more than one answer holds, one that is stopped,
+ * and some whose app or Termux ends, or gives up, in the middle. No time decides whether it passes.
  *
  *   bun scripts/android-commands-acceptance.ts emulator-5580 <debug.apk> <termux.apk> <termux-api.apk>
  *
@@ -58,6 +58,14 @@ const phoneFiles = new PhoneFiles(
   },
   () => AbortSignal.timeout(60_000),
 );
+/** What the phone took up. */
+const asked = new Set<string>();
+const { accept } = phoneFiles;
+phoneFiles.accept = (...given) => {
+  const open = accept.apply(phoneFiles, given);
+  for (const { id } of open ?? []) asked.add(id);
+  return open;
+};
 const committed = Promise.withResolvers<DaemonToolScope>();
 const running: DaemonToolScope[] = [];
 let wasHere = false;
@@ -130,10 +138,13 @@ const isOffered = () => tools().tools.some(({ name }) => name === runOnPhoneTool
 
 type Data = Record<string, any>;
 const seen: Record<string, object> = {};
-async function run(what: string, args: object): Promise<Data> {
+async function run(what: string, args: object, signal?: AbortSignal): Promise<Data> {
   const start = performance.now();
   const before = wakes;
-  const result = (await tools().invoke(runOnPhoneTool.name, args, { toolCallId: what })) as Data;
+  const result = (await tools().invoke(runOnPhoneTool.name, args, {
+    toolCallId: what,
+    ...(signal && { signal }),
+  })) as Data;
   const { status, exitCode } = result.data ?? {};
   const ms = Math.round(performance.now() - start);
   seen[what] = { status, exitCode, ms, by: wakes > before ? "wake" : "open app" };
@@ -274,6 +285,29 @@ try {
   await run("stop it", { script: group });
   const stopped = await finish("was it stopped?", endless);
   check("It is stopped", stopped.exitCode === 143, stopped);
+
+  // The app ends while it waits for an answer, and that answer comes to the next one.
+  const before = new AbortController();
+  const old = run("the app ends", { script: "sleep 8.25; echo old", wait: 30 }, before.signal);
+  await until(async () => (await phone.shell("ps -ef")).includes("sleep 8.25"));
+  await phone.kill();
+  before.abort();
+  await old.catch(() => undefined);
+  const next = await run("the next one", { script: "sleep 12; echo new", wait: 40 });
+  check("It has its own answer", next.stdout === "new\n", next);
+
+  // The phone gives up on a script that it has started.
+  const lost = run("the phone gives up", { script: "sleep 4.75; echo done", wait: 30 });
+  await until(async () => (await phone.shell("ps -ef")).includes("sleep 4.75"));
+  for (const id of asked) phoneFiles.fail(ledger.androidDevices()[0]!.deviceId, { id });
+  const unknown = await lost;
+  check("It may be running", unknown.status === "unknown" && unknown.job, unknown);
+  const ran = await finish("a look at it", unknown);
+  check("It was", ran.exitCode === 0 && ran.stdout === "done\n", ran);
+  const never = await run("a job that never was", {
+    job: unknown.job.replace(/[0-9a-f]{8}$/u, "00000000"),
+  });
+  check("It is said so", String(never.message).includes("never started"), never);
 
   const torn = await run("one that Android ends", { script: "echo begun; sleep 1000", wait: 1 });
   await phone.shell("am force-stop com.termux");

@@ -3633,9 +3633,14 @@ export function createControlService(options: ControlServiceOptions = {}) {
     },
   });
   /** Where a command for this asker runs, and the way there. */
-  const commandsFor = ({ sessionId, signal, isActive }: ScreenAsker) => ({
+  const commandsFor = ({ sessionId, onLine, signal, isActive }: ScreenAsker) => ({
+    // The line of the assistant is on a phone where the owner is not.
     choose: (wanted: { name?: string } | { id: string }) =>
-      options.phoneFiles!.forCommands(wanted, sessionId),
+      options.phoneFiles!.forCommands(
+        wanted,
+        sessionId,
+        onLine ? undefined : ledger.sessionDeviceId(sessionId),
+      ),
     async send(device: string, command: PhoneCommand): Promise<PhoneResult> {
       const open = connectedPhone(true, (data) => phoneAppOf(data).deviceId === device);
       const told = open && (await sendAction(open, command));

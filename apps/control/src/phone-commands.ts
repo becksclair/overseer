@@ -65,24 +65,28 @@ export const runOnPhoneTool = {
 const folderOf = (id: string) => `.overseer/jobs/${id}`;
 /** After this long, a job keeps the phone awake until it ends. */
 const NAP_SECONDS = 15;
+/** A script that has not begun by then never will. Termux may have to start first. */
+const START_SECONDS = 8;
 
 /**
  * Keeps the script as long as it runs, so that Android sees Termux at work. Reads it from its own
- * input. A second one with this ID does nothing.
+ * input. A second one with this ID does nothing. On a full phone each write can fail: then the script
+ * does not start, or its end stays unknown.
  */
-const startScript = (id: string) => `exec >/dev/null 2>&1
+const startScript = (id: string, bytes: number) => `exec >/dev/null 2>&1
 jobs="$HOME/.overseer/jobs"; d="$jobs/${id}"
 mkdir -p "$jobs"; mkdir "$d" || exit 0
-echo $$ >"$d/keeper"; cat >"$d/script"
+echo $$ >"$d/keeper" && cat >"$d/script" || exit 0
+[ "$(stat -c %s "$d/script")" -ge ${bytes} ] || exit 0
 cd "$HOME"; set -m
 # Termux sets this only in its own terminal. Without it, #!/usr/bin/env finds nothing.
 exec="$PREFIX/lib/libtermux-exec.so"; [ -e "$exec" ] && export LD_PRELOAD="$exec"
-bash "$d/script" </dev/null >"$d/out" 2>"$d/err" & job=$!
-echo $job >"$d/pid"
+# The script begins once its number is saved, which is how it is found.
+bash -c 'echo $$ >"$0/pid" && exec bash "$0/script"' "$d" </dev/null >"$d/out" 2>"$d/err" & job=$!
 sleep ${NAP_SECONDS} & nap=$!
 wait -n -p first $job $nap; code=$?
-if [ "$first" = $nap ]; then : >"$d/awake"; termux-wake-lock; wait $job; code=$?; else kill $nap; fi
-echo $code >"$d/code.new"; mv "$d/code.new" "$d/code"
+if [ "$first" = $nap ]; then : >"$d/awake" && termux-wake-lock; wait $job; code=$?; else kill $nap; fi
+echo $code >"$d/code.new" && mv "$d/code.new" "$d/code"
 [ -e "$d/awake" ] || exit 0
 rm "$d/awake"
 for other in "$jobs"/*/awake; do kill -0 "$(cat "\${other%awake}keeper")" && exit 0; done
@@ -101,8 +105,8 @@ const lookScript = (
 ) => `exec 2>/dev/null # Termux gives only half as much of stdout if there is any.
 d="$HOME/${folderOf(id)}"
 alive() { kill -0 "$(cat "$d/keeper")"; }
-until [ -e "$d/pid" ] || [ $SECONDS -ge ${isNew ? 8 : 0} ]; do sleep 0.1; done
-[ -e "$d/pid" ] || { echo none; exit; }
+until [ -s "$d/pid" ] || [ $SECONDS -ge ${START_SECONDS} ]; do sleep 0.1; done
+[ -s "$d/pid" ] || { echo none; exit; }
 until [ -e "$d/code" ] || ! alive || [ $SECONDS -ge ${wait} ]; do sleep 0.2; done
 if [ -e "$d/code" ]; then echo "finished $(cat "$d/code")"; end=$(stat -c %Y "$d/code")
 elif alive; then echo running; end=$(date +%s)
@@ -140,14 +144,16 @@ function shownPart(about: string, encoded: string) {
 /** What `lookScript` printed. */
 export function jobOutput(printed: string) {
   const [state = "", about = "", ...parts] = printed.split("\n");
-  const [status, code] = state.split(" ");
+  const [ended] = state.split(" ", 1);
+  const exitCode = /^finished (\d{1,3})$/u.exec(state)?.[1];
+  const status = ended === "finished" && exitCode === undefined ? "stopped" : ended;
   if (status === "none") return { status } as const;
   if (status !== "finished" && status !== "running" && status !== "stopped") return;
   if (parts.length < 4) return;
   const [pid, seconds] = about.split(" ").map(Number) as [number, number];
   return {
     status,
-    ...(code !== undefined && { exitCode: Number(code) }),
+    ...(exitCode !== undefined && { exitCode: Number(exitCode) }),
     pid,
     seconds,
     stdout: shownPart(parts[0]!, parts[1]!),
@@ -159,13 +165,13 @@ const NOTES = {
   running: (pid: number) =>
     `It is still running and goes on by itself. Pass the job to look again. \`kill -- -${pid}\` in another script stops it.`,
   stopped:
-    "It ended without an exit code: Android or the owner closed Termux, or the phone restarted. This is what it had written until then.",
-  none: "The phone has nothing of this job any more.",
+    "It ended, but it is not known how, so it may not have done all of its work. Android or the owner closed Termux, the phone restarted, or its storage is full. This is what it had written until then.",
+  none: "This job is not on the phone. It never started, unless somebody deleted its folder in ~/.overseer/jobs.",
   notStarted: "Termux took the script but did not start it. The phone's storage may be full.",
   noApi:
     "Termux:API is not installed on this phone. Only the termux-* commands for its hardware need it, and it has to come from where Termux came from.",
   unconfirmed:
-    "The phone did not say what became of it, so it may be running. Pass the job to find out before you start it again.",
+    "It is not known whether it started, and it may be running. Pass the job to look first, before you run it again.",
 };
 
 /** `phones` chooses a phone and says why it cannot, and `send` has it run something. */
@@ -187,7 +193,9 @@ export async function runOnPhone(
   const told = { phone: phone.name, job: `phone-job:${phone.id}/${jobId}` };
   const answer = await phones.send(phone.id, {
     kind: "run_command",
-    ...(isNew && { start: { script: startScript(jobId), stdin: script } }),
+    ...(isNew && {
+      start: { script: startScript(jobId, Buffer.byteLength(script)), stdin: script },
+    }),
     look: lookScript(jobId, {
       isNew,
       wait,
