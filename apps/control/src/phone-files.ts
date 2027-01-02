@@ -236,6 +236,7 @@ export const saveToPhone = {
   description:
     "Save pictures or files to the owner's phone, in its gallery or its Downloads, such as a ticket that came by mail. " +
     "The answer says for each file whether the phone has confirmed it. Only then is it saved. It never replaces a file, and wasThere means that the phone had the same file there already and added none. " +
+    "For edited photos save only on request. With a job ID use picture_settings and save_to_gallery for all or selected numbers. Otherwise pass up to ten full file references per group. " +
     "The phone can be locked and the app closed, but it has to be on and online.",
   inputSchema: z.strictObject({
     files: z

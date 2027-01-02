@@ -44,7 +44,6 @@ import {
 import { NO_PHONE_SCREEN, PHONE_SCREEN_SHARED, type PhoneScreenAnswer } from "./phone-screen.ts";
 import { Refused } from "./closed-places.ts";
 import type { SaveToPhone } from "./phone-files.ts";
-import { pictureFile } from "./picture-files.ts";
 import { handFiles, handOverFailure, readOriginal } from "./worker-files.ts";
 import { chooseLeg } from "./conversation-leg.ts";
 import { ConversationReader } from "./conversation-reader.ts";
@@ -12368,9 +12367,12 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   try {
     service = createControlService({
       ...options,
-      onPicturesCompleted({ job, sessionId, results, prompt, retryOf }) {
+      onPicturesCompleted({ job, sessionId, results, prompt, retryOf, saveToGallery }) {
         const id = "pictures:" + job;
-        const data = { job, results, prompt, ...(retryOf && { retryOf }) };
+        const data = { job, results, prompt, ...(retryOf && { retryOf }), saveToGallery };
+        const finish = saveToGallery
+          ? "Report which gallery saves the phone confirmed and any failures."
+          : "These copies are in chat only. For edits, let the owner know they can save all or selected numbers. Save only on request.";
         eventWakes.offer({
           id,
           sessionId,
@@ -12382,7 +12384,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             ? "Picture job finished (retry of job " + retryOf + ")"
             : "Picture job finished",
           description:
-            "The pictures are in chat. Inspect with picture_settings using job and open, check failures and finish the owner's request.",
+            "The pictures are in chat. Check failures and finish the owner's request. " + finish,
           data,
         });
         // Event turns wait until the owner hangs up. Give the live conversation the outcome now.
@@ -12398,7 +12400,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             key: id,
             sources: from("files"),
             content:
-              "Picture job finished in chat. Results and any failures: " + JSON.stringify(data),
+              "Tell the owner the pictures are ready in chat. " +
+              finish +
+              " Results: " +
+              JSON.stringify(data),
           });
         }
       },
@@ -16309,7 +16314,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             if (!uploads) return;
             const gallery =
               where.to !== "downloads"
-                ? await pictureFile(service.attachments.root, uploads, id, true)
+                ? await service.attachments.picture(uploads, id, true)
                 : undefined;
             return (
               gallery ?? service.attachments.submitted(uploads, id, true, Number.MAX_SAFE_INTEGER)
