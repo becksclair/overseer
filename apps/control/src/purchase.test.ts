@@ -1633,7 +1633,11 @@ describe("a yes of the owner in their own words", () => {
     expect(countCards(desk)).toBe(1);
   });
 
-  test("said on a call approves it too, and she is given the whole order to tell them", async () => {
+  test.each([
+    ["on a call", [undefined]],
+    // Until it is clear that they did not mean the screen, nobody may read it.
+    ["on a call where it could be about the screen", [true, false]],
+  ])("said %s approves it too, and she is given the whole order to tell them", async (_, looks) => {
     const told: string[] = [];
     class Voice extends FakePhoneRealtime {
       noteWatch({ brief }: { brief: string }) {
@@ -1650,14 +1654,16 @@ describe("a yes of the owner in their own words", () => {
     await desk.card();
     await until(() => told.some((brief) => brief.includes("2 × Blue notebook, A5")));
     expect(told.join("\n")).toContain("so does a clear yes from them");
-    work.runtime.recordVoiceTurn({
-      voiceSessionId: "mac",
-      providerSessionId: "rtc_mac",
-      role: "user",
-      text: YES,
-      startMs: 1,
-      sources: [],
-    });
+    for (const visual of looks)
+      work.runtime.recordVoiceTurn({
+        voiceSessionId: "mac",
+        providerSessionId: "rtc_mac",
+        role: "user",
+        text: YES,
+        startMs: 1,
+        ...(visual !== undefined && { visual }),
+        sources: [],
+      });
     await until(() => told.some((brief) => brief.startsWith("The owner said yes to")));
     await until(() => work.requests.some(({ text }) => text.includes("for one click")));
   });
@@ -1695,6 +1701,33 @@ describe("a yes of the owner in their own words", () => {
     desk.approve(await desk.card(), "deny");
     await until(() => work.state("buy") === "completed");
     expect(work.requests.some(({ text }) => text.includes("for one click"))).toBe(false);
+  });
+
+  test("does not count against a later no, also after a restart", async () => {
+    let isDown = true;
+    const { mac, desk, judged, work } = await talking(async (request) =>
+      isDown ? undefined : counted(request).includes(YES),
+    );
+    await desk.say("find", "Find me two blue notebooks", [], [{ says: TOLD }]);
+    work.follow([buys, { says: "Not bought." }]);
+    desk.socket.send(task("mac", desk.socket.epoch, "buy", YES));
+    desk.approve(await desk.card(), "deny");
+    await until(() => work.state("buy") === "completed");
+
+    await work.restart();
+    isDown = false;
+    const now = await mac();
+    work.follow([buys, { says: "Not bought." }]);
+    now.socket.send(task("mac", now.socket.epoch, "more", "How are my notebooks doing?"));
+    now.approve(await now.card(), "deny");
+    expect(counted(judged.at(-1)!)).toEqual(["How are my notebooks doing?"]);
+    expect(judged.at(-1)!.dialogue).toContainEqual(
+      expect.objectContaining({
+        role: "card",
+        text: "The owner declined an order: EUR 23.40 at Paper & Twine",
+      }),
+    );
+    await until(() => work.state("more") === "completed");
   });
 
   test("is good for one purchase, also after a restart", async () => {

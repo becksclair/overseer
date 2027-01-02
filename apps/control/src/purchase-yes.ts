@@ -4,9 +4,11 @@
  * order is the model's judgment. What ties it to that order, and keeps it from counting twice, is
  * in `plugin-approvals.ts`. The card stays as the other way.
  */
-import type { PurchaseJudge } from "@overseer/provider-openai";
+import type { Database } from "bun:sqlite";
+import { HIDDEN_QUESTION, type PurchaseJudge } from "@overseer/provider-openai";
 import type { Ledger } from "./ledger.ts";
 import { conversationOf, talkUpToNow } from "./said-elsewhere.ts";
+import { turnsAfterHidden, voiceStarts } from "./spoken-order.ts";
 
 export type OrderToJudge = {
   sessionId: string;
@@ -20,6 +22,60 @@ export type OrderToJudge = {
 
 /** With the time of each, which a judge can use as well. */
 type Line = Parameters<PurchaseJudge>[0]["dialogue"][number] & { at: string };
+type Said = {
+  id: string;
+  sequence: number;
+  role: "user" | "assistant";
+  text: string;
+  at: string;
+  isOutside?: boolean;
+};
+
+/**
+ * These words as the judge reads them: each at the time when it was begun, as what was spoken can be
+ * recorded late, and with all that is on record of how it was said.
+ */
+function asLines(
+  database: Database,
+  sessionId: string,
+  turns: readonly Said[],
+  since: number,
+): Line[] {
+  const beganAt = voiceStarts(database, sessionId);
+  const latestFirst = turns
+    .map((turn) => ({ turn, sequence: turn.sequence, began: beganAt(turn.id, turn.at) }))
+    .toSorted((one, other) => other.began - one.began || other.sequence - one.sequence);
+  const afterHidden = turnsAfterHidden(database, sessionId, latestFirst);
+  const talkedOver = new Set(
+    database
+      .query<{ sequence: number }, [string, string]>(`
+          SELECT e.sequence FROM json_each(?2) turn
+          JOIN session_events e ON e.session_id = ?1 AND e.sequence = turn.value
+          WHERE e.envelope_json ->> '$.payload.spokenOver'
+        `)
+      .all(sessionId, JSON.stringify(turns.map(({ sequence }) => sequence)))
+      .map(({ sequence }) => sequence),
+  );
+  return latestFirst.toReversed().flatMap((said): Line[] => {
+    const {
+      turn: { role, text, isOutside },
+      sequence,
+      began,
+    } = said;
+    const at = new Date(began).toISOString();
+    const line: Line = {
+      role,
+      text,
+      at,
+      ...(role === "user" && began > since && { inRequest: true }),
+      ...(talkedOver.has(sequence) && { spokenOver: true }),
+      ...(isOutside && { isOutside: true }),
+    };
+    return afterHidden.has(said)
+      ? [{ role: "assistant", text: HIDDEN_QUESTION, at }, line]
+      : [line];
+  });
+}
 
 /**
  * All that was said in the owner's conversation and on the line that they unlocked last, in order.
@@ -40,18 +96,18 @@ function read(
   const isPhoneLast = last && (!talk || last.at > talk.last.at);
   if (isPhoneLast && !call.some(({ id }) => id === last.id)) return;
   const words = isPhoneLast ? last : talk?.last;
-  if (!words || Date.parse(words.at) <= since) return;
-  const marked = (role: "user" | "assistant", text: string, at: string): Line => ({
-    role,
-    text,
-    at,
-    ...(role === "user" && Date.parse(at) > since && { inRequest: true as const }),
-  });
+  if (!words) return;
+  const said = talk?.said ?? [];
   const lines: Line[] = [
-    ...(talk?.said ?? []).map(({ by, text, at }) =>
-      marked(by === "owner" ? "user" : "assistant", text, at),
+    ...[...new Set(said.map((turn) => turn.sessionId))].flatMap((id) =>
+      asLines(
+        database,
+        id,
+        said.filter((turn) => turn.sessionId === id),
+        since,
+      ),
     ),
-    ...call.map(({ role, text, at }) => marked(role, text, at)),
+    ...(last ? asLines(database, last.sessionId, call, since) : []),
     ...onCards.map(({ at, text }) => ({
       role: "card" as const,
       text,
@@ -60,12 +116,7 @@ function read(
   ].toSorted((one, other) => Date.parse(one.at) - Date.parse(other.at));
   const turn = lines.findLast(({ inRequest }) => inRequest);
   if (turn?.role !== "user") return;
-  return {
-    key: JSON.stringify(words),
-    at: words.at,
-    turn: turn.text,
-    dialogue: lines,
-  };
+  return { key: JSON.stringify(words), at: turn.at, turn: turn.text, dialogue: lines };
 }
 
 /** Says whether their yes still stands for as long as nothing else was said, if they gave one. */

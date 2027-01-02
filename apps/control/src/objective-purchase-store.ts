@@ -20,6 +20,7 @@ import {
 import type { ObjectiveStore } from "./objective-store.ts";
 import { fingerprint as digest } from "./portable-mcp-target.ts";
 import { checkPurchase } from "./purchase.ts";
+import { inSpokenOrder, voiceStarts } from "./spoken-order.ts";
 
 function withPurchase(
   objective: Objective,
@@ -155,17 +156,35 @@ export class ObjectivePurchases {
       .get();
   }
 
+  /** What was said on the unlocked part of a call, in that order, and when each of it began. */
   phoneDialogue(sessionId: string, call: string) {
-    return this.db
+    const newestFirst = this.db
       .query<
-        { id: string; role: "user" | "assistant"; text: string; at: string },
+        {
+          eventId: string;
+          sequence: number;
+          createdAt: string;
+          role: "user" | "assistant";
+          text: string;
+        },
         [string, string]
       >(
-        `SELECT e.event_id AS id, iif(e.event_type='UserTurnFinal','user','assistant') AS role,
-        e.envelope_json ->> '$.payload.text' AS text,e.created_at AS at
-        ${fromLine} AND t.call_id=?2 ORDER BY e.sequence`,
+        `SELECT e.event_id AS eventId,e.sequence,e.created_at AS createdAt,
+        iif(e.event_type='UserTurnFinal','user','assistant') AS role,
+        e.envelope_json ->> '$.payload.text' AS text
+        ${fromLine} AND t.call_id=?2 ORDER BY e.sequence DESC`,
       )
       .all(sessionId, call);
+    const beganAt = voiceStarts(this.db, sessionId);
+    return [...inSpokenOrder(this.db, sessionId, newestFirst)]
+      .toReversed()
+      .map(({ eventId: id, sequence, createdAt, role, text }) => ({
+        id,
+        sequence,
+        role,
+        text,
+        at: new Date(beganAt(id, createdAt)).toISOString(),
+      }));
   }
 
   allow(

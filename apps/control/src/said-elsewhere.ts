@@ -2070,29 +2070,34 @@ export function talkThrough(
  */
 export function talkOnLine(
   { database, conversation, objectives: { purchases } }: Ledger,
-  end: { sessionId: string; createdAt: string },
+  end: { sessionId: string; sequence: number; createdAt: string },
 ): EarlierSaid[] {
   const last = purchases.lastOnPhone();
   if (last?.sessionId !== end.sessionId) return [];
-  const isBefore = ({ at }: { at: string }) => at <= end.createdAt;
-  const onLine = purchases.phoneDialogue(last.sessionId, last.call).filter(isBefore);
-  if (!onLine.some(({ role, at }) => role === "user" && at === end.createdAt)) return [];
-  const elsewhere = conversation.id ? talkUpToNow(database, conversation.id)?.said : undefined;
-  const line = onLine.map(({ id, role, text, at }): EarlierSaid => {
-    if (role === "user") return { by: "owner", text, at };
-    const reply: EarlierSaid = { by: "assistant", text, at };
-    const sources = eventSources(database, last.sessionId, [{ eventId: id }]);
-    if (!areOnly(sources, OWNERS_OWN)) reply.isOutside = true;
-    return reply;
-  });
-  return [...(elsewhere ?? []).filter(isBefore), ...line].toSorted((one, other) =>
+  const onLine = purchases.phoneDialogue(last.sessionId, last.call);
+  const isEnd = ({ sequence }: { sequence: number }) => sequence === end.sequence;
+  if (!onLine.some(isEnd)) return [];
+  const elsewhere =
+    conversation.id && talkUpToNow(database, conversation.id)
+      ? asSaid(database, recentDialogue(database, conversation.id).newest)
+      : [];
+  const line = onLine
+    .slice(0, onLine.findIndex(isEnd) + 1)
+    .map(({ id, role, text, at }): EarlierSaid => {
+      if (role === "user") return { by: "owner", text, at };
+      const reply: EarlierSaid = { by: "assistant", text, at };
+      const sources = eventSources(database, last.sessionId, [{ eventId: id }]);
+      if (!areOnly(sources, OWNERS_OWN)) reply.isOutside = true;
+      return reply;
+    });
+  return [...elsewhere.filter(({ at }) => at <= end.createdAt), ...line].toSorted((one, other) =>
     one.at < other.at ? -1 : one.at > other.at ? 1 : 0,
   );
 }
 
 /**
- * The talk in the owner's conversation up to now, oldest first, and which words of theirs are the
- * last. Nothing if those may not be shown, as they can have taken back what stands before them.
+ * The talk in the owner's conversation up to now, as it was recorded, and which words of theirs are
+ * the last. Nothing if those may not be shown, as they can have taken back what stands before them.
  */
 export function talkUpToNow(database: Database, conversationId: string) {
   const last = database
@@ -2109,7 +2114,17 @@ export function talkUpToNow(database: Database, conversationId: string) {
   if (!last) return;
   const { newest, shown } = recentDialogue(database, conversationId);
   if (!shown.has(`${last.sessionId}:${last.sequence}`)) return;
-  return { last, said: asSaid(database, newest) };
+  const said = newest.map(({ sessionId, event, role, text, at }) => ({
+    sessionId,
+    id: event.eventId,
+    sequence: event.sequence,
+    role,
+    text,
+    at,
+    isOutside:
+      role === "assistant" && !areOnly(eventSources(database, sessionId, [event]), OWNERS_OWN),
+  }));
+  return { last, said };
 }
 
 function asSaid(

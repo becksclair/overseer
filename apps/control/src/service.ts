@@ -11488,6 +11488,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
     },
     cardsSeen: (sessionId: string, throughSequence: number) =>
       cardAlerts.seen(sessionId, throughSequence),
+    /** Words of theirs that waited for a check, as of whether they were about a screen, can be read now. */
+    ownerWordsSettled: () => pluginApprovals.ownerSpoke(),
     /** The result of a job, which nobody is known to have seen, was saved just now. */
     resultSaved: (sessionId: string, dedupeKey: string) => cardAlerts.result(sessionId, dedupeKey),
     /** Follows the alerts that an earlier run of the daemon left. */
