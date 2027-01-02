@@ -16,6 +16,10 @@ After a daemon restart the job recovers saved files. An interrupted provider req
 
 ## Retouching photos
 
+For today's photos, find the camera originals by capture time in the owner's time zone and look at the folders. Edits appear in chat without changing the gallery. If the owner asks to save as part of the edit, set `save_to_gallery: true` on `edit_pictures`. The phone gets each successful copy as it finishes.
+
+For a later save, use `picture_settings` with `recent: true` to find the job, then pass `job` and `save_to_gallery: [1, 3]` or `save_to_gallery: "all"`. Numbers follow input order. The daemon sends groups of ten and records the phone's receipt for each item. Check for failures and unconfirmed saves. To lighten a single result first, pass its file reference to a new edit.
+
 Exposure, white balance, noise reduction, straightening and cropping work locally. An unmasked model edit redraws the whole frame, using the photo's shape by default. It can change a face or lose detail. The receipt gives the actual dimensions and flags any reduction from the original or the requested size.
 
 For a regional edit provide a rectangle, a mask image the size of the upright corrected picture, or `mask: {"faces":"all"}`. Use `mask: {"faces":[1,3]}` for the first and third faces from the left. Each selected face costs a separate render. The model sees the region with surrounding context in the crop's shape, at the provider's largest size unless overridden. GPT Image 2.6 gets the intact crop and a separate [markup overlay](https://developers.openai.com/api/docs/guides/image-generation#guide-an-edit-with-markup) outlining the target. Nano Banana gets the crop and a black and white mask. Both are asked for opaque regional edits. A transparent patch fails that item before saving, and the batch continues. The compositor estimates a colour offset around the mask and feathers inward on a full-resolution copy. Outside the mask the adjusted pixels are untouched until JPEG encoding. A redraw can still misalign edges.

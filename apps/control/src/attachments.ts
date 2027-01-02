@@ -1,4 +1,5 @@
-import { pictureFile } from "./picture-files.ts";
+import { readableConversation } from "./main-conversation.ts";
+import { pictureAsset, pictureFile, picturePath } from "./picture-files.ts";
 import { createHash, randomUUID } from "node:crypto";
 import { linkSync, renameSync } from "node:fs";
 import { lstat, open, mkdir, readFile, readdir, rm, statfs, writeFile } from "node:fs/promises";
@@ -472,12 +473,39 @@ export class AttachmentStore {
     return { path: join(this.root, record.id), ...record };
   }
 
+  sharesPictures(viewer: string, from: string) {
+    if (viewer === from) return true;
+    const { conversation, database } = this.ledger;
+    const id = readableConversation(database, viewer);
+    return (
+      !!id &&
+      id === readableConversation(database, from) &&
+      conversation.isWithheld(from) === false &&
+      conversation.isWithheld(viewer) === false
+    );
+  }
+
+  async picture(sessionId: string, id: string, gallery = false) {
+    const path = picturePath(this.root, sessionId, id);
+    if (!path) return;
+    // A follow-up may come from another part of the same conversation, e.g. a call.
+    if (!(await Bun.file((await pictureAsset(path)).path).exists())) {
+      const job = id.slice("picture-".length, id.lastIndexOf("-"));
+      const prior = Bun.file(join(this.root, "picture-jobs", job + ".json"));
+      if (!(await prior.exists())) return;
+      const { sessionId: from } = await prior.json();
+      if (!this.sharesPictures(sessionId, from)) return;
+      sessionId = from;
+    }
+    return pictureFile(this.root, sessionId, id, gallery);
+  }
+
   /**
    * A file the owner sent with a message of this session. A HEIC photo comes as the JPEG that apps
    * and models can show, or as the owner's own file if the caller wants it `asSent`.
    */
   async submitted(sessionId: string, id: string, asSent = false, limit = MAX_FILE_BYTES) {
-    const picture = await pictureFile(this.root, sessionId, id);
+    const picture = await this.picture(sessionId, id);
     if (picture) return picture;
     const record = await this.submittedPath(sessionId, id);
     if (!record) return;
