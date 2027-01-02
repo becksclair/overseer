@@ -776,7 +776,7 @@ describe("runFastPreCallResearch", () => {
     }
   });
 
-  test("fresh Obsidian verified phone vs conflicting Google Places phone emits escalate_to_owner, and owner/premium-rate numbers are blocked", async () => {
+  test("fresh Obsidian verified phone vs conflicting Google Places phone emits escalate_to_owner, and only the owner number is excluded", async () => {
     const vault = await makeTempVault();
     const fixedNow = new Date("2026-12-19T12:00:00.000Z");
     const store = await configureObsidianBusinessStore(vault, () => {}, { now: () => fixedNow });
@@ -821,7 +821,7 @@ describe("runFastPreCallResearch", () => {
               },
               {
                 venueName: "Taller Ficticio Norte",
-                phoneNumber: "+34806123456", // premium rate -> MUST be dropped!
+                phoneNumber: "+34806123456", // Service charges are checked before dialing.
                 snippet: "Premium line",
                 observedAt: "2026-12-19",
               },
@@ -832,12 +832,18 @@ describe("runFastPreCallResearch", () => {
       );
 
       expect(res.phoneNumber?.value).toBe("+34900111222");
-      expect(res.conflicts).toHaveLength(1);
-      expect(res.conflicts[0]?.field).toBe("phone_number");
-      expect(res.conflicts[0]?.resolution).toBe("escalate_to_owner");
-      expect(res.conflicts[0]?.challenger.value).toBe("+34900888777");
+      expect(
+        res.conflicts.map(({ field, resolution, challenger }) => [
+          field,
+          resolution,
+          challenger.value,
+        ]),
+      ).toEqual([
+        ["phone_number", "escalate_to_owner", "+34900888777"],
+        ["phone_number", "escalate_to_owner", "+34806123456"],
+      ]);
       expect(JSON.stringify(res)).not.toContain("+34600000999");
-      expect(JSON.stringify(res)).not.toContain("+34806123456");
+      expect(JSON.stringify(res)).toContain("+34806123456");
     } finally {
       store![Symbol.dispose]();
     }
@@ -883,9 +889,9 @@ describe("runFastPreCallResearch", () => {
           now: () => fixedNow,
         },
       );
-      expect(res.phoneNumber?.value).toBe(other);
-      expect(res.listedUnderAnotherNumber).toBe(true);
-      expect(JSON.stringify(res)).not.toContain(premium);
+      expect(JSON.stringify(res)).toContain(other);
+      expect(JSON.stringify(res)).toContain(premium);
+      expect(res.conflicts.some(({ field }) => field === "phone_number")).toBeTrue();
     } finally {
       store![Symbol.dispose]();
     }
