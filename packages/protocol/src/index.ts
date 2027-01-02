@@ -1,4 +1,5 @@
 import { z } from "zod";
+export * from "./learned-skills.ts";
 export * from "./standing-instructions.ts";
 export * from "./own-writing.ts";
 export * from "./pictures.ts";

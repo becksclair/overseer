@@ -23,7 +23,7 @@ import {
   writeSkill,
 } from "./skill.ts";
 
-const ARCHIVE_DIRECTORY = ".overseer-skill-archive";
+export const ARCHIVE_DIRECTORY = ".overseer-skill-archive";
 
 export type ArchivedSkillSummary = {
   name: string;

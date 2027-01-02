@@ -1513,3 +1513,64 @@
 .memory-check time {
   margin-right: 0.4em;
 }
+
+.learned-skills {
+  display: grid;
+  gap: 10px;
+  margin-top: 34px;
+}
+.learned-skills :is(h3, h4, p) {
+  margin: 0;
+}
+.learned-skills h3 {
+  color: var(--halo-ink);
+  font-size: var(--settings-type);
+}
+.learned-skills h4 {
+  margin-top: 18px;
+  color: var(--halo-muted);
+  font-size: 15px;
+}
+.learned-skills details {
+  border-top: 1px solid var(--halo-line);
+}
+.learned-skills summary {
+  padding-block: 12px;
+  min-height: 44px;
+  box-sizing: border-box;
+  cursor: pointer;
+  color: var(--halo-ink);
+  overflow-wrap: anywhere;
+}
+.learned-skills summary small {
+  display: block;
+  margin-top: 2px;
+  color: var(--halo-muted);
+}
+.learned-skills :is(details > :not(summary), form) {
+  margin-bottom: 14px;
+}
+.learned-skills :is(form, label) {
+  display: grid;
+  gap: 8px;
+}
+.learned-skills textarea {
+  width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+  padding: 12px;
+  resize: vertical;
+  color: var(--halo-ink);
+  background: transparent;
+  border: 1px solid var(--halo-line);
+  border-radius: 10px;
+  font: inherit;
+}
+.learned-skills__actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+.learned-skills [role="alert"] {
+  color: var(--halo-red);
+}

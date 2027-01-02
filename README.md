@@ -115,7 +115,7 @@ what she did and what went wrong on the way. She also saves one unasked when she
 her workers, had to work out a way that will be needed again, and corrects it when you
 correct her. The chat then shows one line, such as “Learned: train times in Italy”. The
 procedure lands under `.agents/skills/<name>/SKILL.md` with `metadata.author: kate-learning`.
-To replace one she first gets its text, and the last 20 versions are kept. She cannot change a
+To replace one she first gets its text, and every earlier version is kept. She cannot change a
 procedure that a person wrote or one that is bundled, and saves her own beside it.
 
 Each conversation is told the names and descriptions of all procedures, including bundled ones,
@@ -131,6 +131,12 @@ because a password was opened in it, saves nothing.
 Tell her to forget how she does something and she puts the procedure away with
 `change_procedure`. She no longer finds it, and it comes back when you ask. One that you
 put away or switched off stays that way until then, also if she learns the same thing again.
+
+Settings → Memory and skills lists what she has learned, on every device. You can read each
+procedure, correct it, set it aside and bring it back. The list also says how often she or a
+worker opened one for a request, and when last. The daemon keeps these counts in
+`.overseer-learning/uses.json` in the workspace. If a procedure changed while you were correcting
+it, your text stays in the form and the newer one is not replaced.
 
 Once a day she also looks back at her own work, if [you have switched that on](#the-daily-review).
 
@@ -150,7 +156,8 @@ In this review she reads what she did since the last one: the requests that ende
 steps of her workers and what they noted as worth keeping, and the phone calls she made for you,
 with what came of them. From that she saves a new procedure, corrects one, makes one out of two
 or puts one away, as she judges best. She changes only procedures that she wrote herself, and you
-can have every earlier version back. The chat then shows one line, such as “Learned: train times
+can have every earlier version back. She sees how often each one was opened, and sets aside what
+turned out to be of no use. The chat then shows one line, such as “Learned: train times
 in Italy · Set aside: old timetable”. If nothing changed, it shows none.
 
 Requests that you keep out of memory are not read, nor what was there before a Reset. What came from a mail, a page or another

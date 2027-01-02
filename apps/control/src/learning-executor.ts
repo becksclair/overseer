@@ -6,6 +6,7 @@ import type {
   OperatorEvent,
   OperatorModelSelection,
 } from "@overseer/operator-contract";
+import { learnedSkills } from "./learning/learned-skills.ts";
 import { recentWork } from "./learning/recent-work.ts";
 import {
   reviewedUntil,
@@ -14,6 +15,7 @@ import {
   type LearnedChanges,
   type ReviewPaths,
 } from "./learning/review.ts";
+import { skillUses } from "./learning/skill-uses.ts";
 import {
   RoutineNotStartedError,
   type RoutineClaim,
@@ -105,6 +107,8 @@ export function learningExecutor(options: LearningExecutorOptions): RoutineExecu
     if (!recent.tasks.length && !recent.calls.length)
       return { settled: nothingNew(run, runId, ref, isRunning) };
 
+    const skills = (await learnedSkills(paths.workspace).list()).filter((each) => !each.isSetAside);
+    const { since } = await skillUses(paths.workspace).read();
     const selection =
       claim.tandem === undefined
         ? model
@@ -143,7 +147,7 @@ export function learningExecutor(options: LearningExecutorOptions): RoutineExecu
           result = await operator.dispatch(
             {
               kind: "prompt",
-              text: reviewPrompt(recent),
+              text: reviewPrompt(recent, skills, since),
               commandId: runId,
               ingestionPolicy: "exclude",
             },

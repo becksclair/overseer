@@ -2157,6 +2157,14 @@ public class SecureCredentialPlugin extends Plugin {
             executeRequest(Clients.REPORT, device, path, "POST", call.getData(), null));
     }
 
+    @PluginMethod public void getLearnedSkills(PluginCall call) {
+        runHttp(call, "/v1/settings/learned-skills", "GET", null);
+    }
+
+    @PluginMethod public void changeLearnedSkill(PluginCall call) {
+        runHttp(call, "/v1/settings/learned-skills", "PUT", call.getData());
+    }
+
     @PluginMethod public void getOwnWriting(PluginCall call) {
         runHttp(call, "/v1/settings/own-writing", "GET", null);
     }

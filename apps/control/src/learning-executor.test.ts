@@ -9,6 +9,7 @@ import { PROCEDURE_TOOL_NAMES } from "./learning/discovery.ts";
 import { type LearnedChanges, readRecentWorkToolName } from "./learning/review.ts";
 import { procedureWriting } from "./learning/save-procedure.ts";
 import { parseSkillFrontmatter, readSkill } from "./learning/skill.ts";
+import { skillUses } from "./learning/skill-uses.ts";
 import {
   LEARNING_NOW,
   learningParts,
@@ -689,7 +690,13 @@ describe("a review", () => {
     for (const skill of [playback, other])
       await writing.invoke("save_procedure", skill, { toolCallId: skill.name, sources: [] });
 
+    await skillUses(at.h.paths.workspace).add(other.name);
+
     expect(await at.run()).toBe("completed");
+    // She sees what she has, and how much use it was.
+    const asked = JSON.stringify(at.requests[0]);
+    expect(asked).toContain("how often you opened each since");
+    expect(asked).toMatch(/play-again.+?uses\W+1,/);
     expect(await at.skill(playback.name)).toContain("3. Listen.");
     expect(await at.skill(other.name)).toBeNull();
     expect(at.told).toEqual([
