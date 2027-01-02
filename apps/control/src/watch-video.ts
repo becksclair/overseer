@@ -3,6 +3,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { z } from "zod";
+import { withoutLogins } from "./access-keys.ts";
 import { ClosedPlaces, Refused } from "./closed-places.ts";
 import { connectedReadFailure, connectedToolKind } from "./connected-reads.ts";
 import { note } from "./diagnostic-note.ts";
@@ -112,12 +113,13 @@ const longer = (seconds: number, request: Request) =>
 
 async function linkedVideo(
   directory: string,
+  url: string,
   request: Request,
   about: About,
   isWithOthers: boolean | undefined,
   signal: AbortSignal,
 ) {
-  const checked = await validateWebUrl(about.source, { purpose: "video", isWithOthers });
+  const checked = await validateWebUrl(url, { purpose: "video", isWithOthers });
   if (!checked.ok) throw new Refused(checked.reason);
   const download = downloadWith(isAtHome(checked.resolvedIps));
   const info = await videoCommand(directory, signal, [
@@ -167,7 +169,9 @@ export function watchVideo(options: Options): OperatorToolBinding {
         return { kind: "denied", reason: "Give one video source." };
       const { url, file, plugin, server, tool, from = 0, to } = request;
       const signal = call.signal ?? new AbortController().signal;
-      const about: About = { source: url ?? file ?? `${plugin}/${server}/${tool}` };
+      const about: About = {
+        source: (url && withoutLogins(url)) ?? file ?? `${plugin}/${server}/${tool}`,
+      };
       const outside = (data: object) => ({
         kind: "untrusted",
         source: "video",
@@ -188,6 +192,7 @@ export function watchVideo(options: Options): OperatorToolBinding {
         if (url) {
           const downloaded = await linkedVideo(
             directory,
+            url,
             request,
             about,
             options.isWithOthers,
@@ -245,7 +250,9 @@ export function watchVideo(options: Options): OperatorToolBinding {
         return outside({
           watched: false,
           reason:
-            error instanceof Refused ? error.message : "Could not open or process this video.",
+            error instanceof Refused
+              ? withoutLogins(error.message)
+              : "Could not open or process this video.",
           ...(url && {
             next: "Use public_web_fetch for any title and description. Say plainly that you could not watch it.",
           }),
