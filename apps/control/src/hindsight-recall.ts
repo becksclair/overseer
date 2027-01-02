@@ -1,8 +1,11 @@
 import { joinSources, type SourceLabel } from "@overseer/protocol";
+import { withLater } from "./hindsight-later.ts";
 import { CollectiveMemory } from "./hindsight-collective.ts";
 import type { HindsightMemory } from "./hindsight-memory.ts";
 
 export type Claim = {
+  entry?: number;
+  later?: number[];
   text: string;
   context?: string;
   domain?: string;
@@ -43,6 +46,7 @@ type Snapshot = {
   results: Claim[];
   firstEnd?: number;
   repeated?: Set<Claim>;
+  following?: Map<Claim, Claim[]>;
   truncated?: boolean;
   omitted?: number;
   privateOnly?: boolean;
@@ -172,7 +176,8 @@ export class RecallPages {
         else fresh.push(claim);
         ranked.add(key);
       }
-      snapshot = { ...snapshot, results: [...fresh, ...rest], firstEnd: fresh.length };
+      const distinct = withLater(fresh, snapshot.following);
+      snapshot = { ...snapshot, results: [...distinct, ...rest], firstEnd: distinct.length };
     }
 
     const { results: claims, truncated = false, omitted = 0 } = snapshot;
@@ -191,7 +196,7 @@ export class RecallPages {
         const size = bytes(claim) + (results.length ? 1 : 0);
         if (size <= remaining) {
           results.push(claim);
-          this.#seen.add(JSON.stringify(claim));
+          this.#seen.add(JSON.stringify({ ...claim, entry: undefined, later: undefined }));
           remaining -= size;
           index++;
           continue;
@@ -202,7 +207,7 @@ export class RecallPages {
       results.push(piece.item);
       if (piece.item.more) offset = piece.next;
       else {
-        this.#seen.add(JSON.stringify(claim));
+        this.#seen.add(JSON.stringify({ ...claim, entry: undefined, later: undefined }));
         index++;
         offset = 0;
       }

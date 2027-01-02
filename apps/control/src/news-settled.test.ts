@@ -212,9 +212,9 @@ const SITES: { what: string; pattern: RegExp; within?: RegExp; sites: Site[] }[]
       ),
       site(
         "runtime",
-        2,
+        3,
         ["over", "kept"],
-        "opening hours that `OwnPosts` posted or that are in the inbox instead; another `settle`, of " +
+        "late explorer facts leave the queue when considered or superseded, and opening hours that `OwnPosts` posted or that are in the inbox instead; another `settle`, of " +
           "how much effort a task takes",
       ),
       site("live-context-briefing", 1, "kept", "another `settle`, of a source that loads"),

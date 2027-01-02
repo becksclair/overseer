@@ -1,4 +1,6 @@
 import type { Database } from "bun:sqlite";
+import type { includeExchange } from "./hindsight-exchange.ts";
+import { withLater } from "./hindsight-later.ts";
 import { createHash } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { areNamed, joinSources, type SourceLabel } from "@overseer/protocol";
@@ -268,7 +270,7 @@ export class CollectiveMemory {
   includeExchange?: (
     anchors: { claim: Claim; documents: string[] }[],
     commandId?: string,
-  ) => Set<Claim>;
+  ) => ReturnType<typeof includeExchange>;
   readonly destination: string;
   readonly documentId = (id: string) => "collective-" + digest(JSON.stringify(["overseer", id]));
 
@@ -570,7 +572,7 @@ export class CollectiveMemory {
       return claim;
     };
     for (const entry of shown) settle(entry);
-    const repeated = this.includeExchange?.(
+    const links = this.includeExchange?.(
       Array.from(documents, ([claim, ids]) => ({ claim, documents: [...ids] })),
       commandId,
     );
@@ -578,19 +580,22 @@ export class CollectiveMemory {
       source: "hindsight" as const,
       trust: "untrusted" as const,
       results: shown.map(({ claim }) => claim),
-      repeated,
+      ...links,
       /**
        * The same for a call, with each summary of a single result replaced by that result. A long
        * one can be cut there before it comes to what the summary says, so then both stay.
        */
-      distinct: [
-        ...new Set(
-          shown.map(({ claim, found: { source_fact_ids: from } }) => {
-            const only = from.length === 1 ? byId.get(from[0]!)?.claim : undefined;
-            return only && only.text.length <= WHOLE_MEMORY_CHARS ? only : claim;
-          }),
-        ),
-      ],
+      distinct: withLater(
+        [
+          ...new Set(
+            shown.map(({ claim, found: { source_fact_ids: from } }) => {
+              const only = from.length === 1 ? byId.get(from[0]!)?.claim : undefined;
+              return only && only.text.length <= WHOLE_MEMORY_CHARS ? only : claim;
+            }),
+          ),
+        ],
+        links?.following,
+      ),
       truncated: reduced || (result.truncated ?? result.items.length >= recallLimit),
       omitted: (result.omitted ?? []).reduce(
         (total, entry) => total + entry.count,

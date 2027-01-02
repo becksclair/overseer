@@ -193,12 +193,13 @@ export async function sweepCatalog(
       }),
     );
   }
+  const handle = conversationHandle();
   function lookup(name: string, input: Args | string = {}, filter?: Filter): SweepRead | undefined {
     const entry = entries.get(name);
     if (!entry) return;
     const { app, required, started, defaults } = entry;
     if (typeof input === "string" && name === "peek_context")
-      input = { pointerId: conversationHandle(), focus: input };
+      input = { pointerId: handle, focus: input };
     if (typeof input === "string" && required.length !== 1) return;
     const args = typeof input === "string" ? { [required[0]!]: input } : input;
     // The compact plan can give just a computer search term. The underlying
@@ -354,12 +355,18 @@ export function passage(label: string, body: string, focus: string, room: number
     const data = JSON.parse(body);
     if (Array.isArray(data?.results)) {
       let from = body.indexOf('"results":[') + '"results":['.length;
-      const results = data.results.filter((item: unknown) => {
+      const selected = new Set<number>();
+      const inside = data.results.filter((item: unknown) => {
         const to = from + JSON.stringify(item).length;
         const overlaps = from < range.to && to > range.from;
         from = to + 1;
         return overlaps;
       });
+      for (const row of inside)
+        if (Array.isArray(row.later)) for (const id of row.later) selected.add(id);
+      const results = data.results.filter(
+        (row: { entry?: number }) => inside.includes(row) || (row.entry && selected.has(row.entry)),
+      );
       if (results.length)
         return (
           label + " excerpt, repeat the read for the rest: " + JSON.stringify({ ...data, results })

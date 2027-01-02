@@ -1,4 +1,3 @@
-import { joinSources } from "@overseer/protocol";
 import type { Ledger } from "./ledger.ts";
 import { goesOnStill } from "./operator-lanes.ts";
 import { isMemorable, isWithheldFromMemory, mayUsePrivateMemory } from "./private-memory.ts";
@@ -14,7 +13,7 @@ type Saved = { sessionId: string; threadGeneration: number; document: string; re
 type Row = { sequence: number; role: string; at: string; current: number };
 
 /** A ranked result may be the answer just before the owner changed something.
- * Carry the rest of that exchange and the following exchange together. The
+ * Carry the rest of that exchange and the next three owner exchanges together. The
  * reader decides whether they change the claim. Only link actual saved turns. */
 export function includeExchange(
   ledger: Ledger,
@@ -25,7 +24,12 @@ export function includeExchange(
   const { database, brainTranscripts } = ledger;
   const wanted = new Set(anchors.flatMap((a) => a.documents));
   const repeated = new Set<Claim>();
-  if (!wanted.size) return repeated;
+  const following = new Map<Claim, Claim[]>();
+  if (!wanted.size) return { repeated, following };
+  const known = new Map<string, Claim>();
+  for (const { claim, documents } of anchors)
+    if (claim.sourceRole && claim.eventTime && !claim.partial && documents.length === 1)
+      known.set(documents[0]!, claim);
   const destination = receipts.captureDestination();
   const saved = database
     .query<Saved, [string, string | null]>(`
@@ -74,11 +78,10 @@ export function includeExchange(
     const anchor = entries[index]!;
     if (anchor.current && anchor.role === "user") current.add(document);
     const later: Claim[] = [];
-    let nextOwner = false;
+    let exchanges = 0;
     for (let i = index + 1; i < entries.length; i++) {
       const row = entries[i]!;
-      if (row.current || (row.role === "user" && nextOwner)) break;
-      if (row.role === "user") nextOwner = true;
+      if (row.current || (row.role === "user" && ++exchanges > 3)) break;
       const turn = brainTranscripts.readPage(
         { voiceSessionId: sessionId, threadGeneration },
         row.sequence - 1,
@@ -92,33 +95,25 @@ export function includeExchange(
         receipt.contentDigest !== hindsightDigest(turn.text)
       )
         break;
-      later.push({
+      const savedTurn = known.get(receipt.documentId) ?? {
         sourceRole: turn.role,
         eventTime: row.at,
         text: turn.text,
         sources: turn.sources,
-      });
+      };
+      known.set(receipt.documentId, savedTurn);
+      later.push(savedTurn);
     }
     if (later.length) linked.set(document, later);
   }
   for (const { claim, documents } of anchors) {
     if (documents.length && documents.every((d) => current.has(d))) repeated.add(claim);
     const turns = documents.flatMap((d) => linked.get(d) ?? []);
-    const later = [...new Map(turns.map((t) => [JSON.stringify(t), t])).values()].toSorted((a, b) =>
-      a.eventTime!.localeCompare(b.eventTime!),
-    );
-    if (!later.length) continue;
-    claim.context = [
-      claim.context,
-      "Later in the conversation (check for changes):",
-      ...later.map(({ sourceRole, eventTime, text }) =>
-        JSON.stringify({ sourceRole, eventTime, text }),
-      ),
-    ]
-      .filter(Boolean)
-      .join("\n");
-    const sources = joinSources([claim.sources ?? [], ...later.map((t) => t.sources ?? [])]);
-    if (Array.isArray(sources) && sources.length) claim.sources = sources;
+    if (turns.length)
+      following.set(
+        claim,
+        [...new Set(turns)].toSorted((a, b) => a.eventTime!.localeCompare(b.eventTime!)),
+      );
   }
-  return repeated;
+  return { repeated, following };
 }

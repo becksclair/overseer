@@ -6,6 +6,7 @@ import { expect, test } from "bun:test";
 import { FIREWORKS_PROVIDER } from "@overseer/brain-operator";
 import { FIREWORKS_GLM_MODEL } from "@overseer/operator-contract";
 import { until } from "@overseer/test-support";
+import { currentThread } from "./operator-lanes.ts";
 import { limitCall } from "./call-limits.ts";
 import { outcomes, useBrainDaemon } from "./brain-driver-daemon.ts";
 import type { HindsightIntegration } from "./hindsight-capture.ts";
@@ -329,11 +330,38 @@ for (const isOn of [true, false])
       [],
       [{ says: "Thursday it is." }],
     );
+    await owner.say("also", "What about the kiln?", [], [{ says: "It is ready." }]);
+    for (const [role, text] of [
+      ["user", "Now they have confirmed Friday instead."],
+      ["assistant", "The class is on Friday."],
+    ] as const) {
+      work.ledger.brainTranscripts.transcripts.commit(
+        currentThread(work.ledger.database, { sessionId: MAC, lane: isOn ? "chat" : "work" })!,
+        {
+          kind: "message",
+          payload: JSON.stringify({ message: { role, content: text } }),
+          capture: { role, text, sources: role === "assistant" ? [{ kind: "web" }] : [] },
+        },
+      );
+    }
     const stop = startLedgerCapture(work.ledger, hindsight, fail);
     try {
-      await until(() => service.items.length === 4);
-      const onlyOld = service.items[1]!;
-      const justAsked = service.items[2]!;
+      await until(() => service.items.length === 8);
+      const all = hindsight.bind({
+        scope: { sessionId: MAC, threadGeneration: 1 },
+        trigger: "user",
+        claimRetain: () => false,
+        isCurrent: () => true,
+      });
+      const full = await all.invoke("memory_recall", { query: "pottery" });
+      if (full.kind !== "recall") throw Error("missing recall");
+      expect(JSON.stringify(full.value).split("moved it to Thursday").length).toBe(2);
+      const onlyOld = service.items.find((item) =>
+        item.text.endsWith("Your pottery class is on Monday."),
+      )!;
+      const justAsked = service.items.find((item) =>
+        item.text.endsWith("The studio moved it to Thursday."),
+      )!;
       const current = hindsight.bind({
         scope: { sessionId: MAC, threadGeneration: 1 },
         trigger: "user",
@@ -348,11 +376,23 @@ for (const isOn of [true, false])
       expect(first.value.results[0]!.context).toBeUndefined();
       expect(first.value.page?.continuation).toBeString();
       service.items.shift();
+      const call = await hindsight.recallBackground("pottery");
+      expect(call.find((r) => r.text === "The class is on Friday.")?.sources).toEqual([
+        { kind: "web" },
+      ]);
+      expect(call.filter((r) => r.sourceRole === "user").flatMap((r) => r.sources ?? [])).toEqual(
+        [],
+      );
+      expect(call[0]?.sources).toBeUndefined();
+      expect(call.find((r) => r.text.includes("confirmed Friday"))).toMatchObject({
+        sourceRole: "user",
+        eventTime: expect.any(String),
+      });
       const seen = await owner.say(
         "ask",
         "What day is pottery?",
         [],
-        [["memory_recall", { query: "pottery" }], { says: "Thursday." }],
+        [["memory_recall", { query: "pottery" }], { says: "Friday." }],
       );
       expect(seen.at(-1)?.isChat).toBe(isOn);
       const last = JSON.parse(seen.at(-1)!.text).findLast(
@@ -362,6 +402,7 @@ for (const isOn of [true, false])
       expect(result).toContain("on Monday");
       expect(result).toContain("moved it to Thursday");
       expect(result).toContain("Thursday it is");
+      expect(result).toContain("The class is on Friday.");
       expect(result).toContain("eventTime");
       expect(result).toContain("sourceRole");
       expect(result).not.toContain("What day is pottery?");
