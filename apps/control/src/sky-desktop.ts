@@ -358,6 +358,16 @@ const reasons: Record<string, string> = {
       ? "The desktop session has not granted the desktop service the permission this needs."
       : "macOS has not granted the desktop service the permission this needs.",
   MacosAppLaunchDisabled: "The owner has not enabled opening apps in the desktop service.",
+  ApplicationNotFound: "No installed app has this ID.",
+  ApplicationUnsupported:
+    "This app has no window of its own to open, for example a terminal program.",
+  ApplicationAmbiguous:
+    "Nothing was started, because more than one app could be meant. An open window may already be the right one, so look at the open windows.",
+  ApplicationLaunchFailed: "The system could not start this app.",
+  ApplicationLaunchUncertain:
+    "The system did not confirm the start in time. The app may still open, so look at the open windows before opening it again.",
+  ApplicationWindowMissing:
+    "The app was started, but no window of its own has appeared yet. Look at the open windows before opening it again.",
   DesktopBusy: "Another desktop request is running.",
   InvalidRequest: "The desktop service does not accept this input.",
   AccessibilityCoverageLimited:
@@ -437,30 +447,37 @@ export function createSkyDesktop(
   ownHome = env.HOME ?? homedir(),
   { browser, logins }: { browser?: string | undefined; logins?: SavedLogins | undefined } = {},
 ): SkyDesktop | undefined {
+  const native = installedService(env, ownHome);
+  // Only a Mac has one menu bar outside the windows.
+  return native && skyDesktop(native, { menus: process.platform === "darwin", browser, logins });
+}
+
+/** Opens an installed app outside a desktop task, or finds it running. False means nothing was started. */
+export async function openInstalledApp(id: string, env = process.env) {
+  // The service limits how long a launch takes.
+  const opened = await installedService(env)?.launch(id, {
+    signal: new AbortController().signal,
+    isCurrent: () => true,
+  });
+  // An app that was slow to confirm or to show its window may still be on its way.
+  return opened?.kind === "confirmed" || opened?.kind === "unknown";
+}
+
+function installedService(env: NodeJS.ProcessEnv, ownHome = env.HOME ?? homedir()) {
   const { path: client, home, isInstalled } = skyCuaClient(env, ownHome);
   if (!isInstalled) return;
   const socket = resolveSkyCuaSocketPath(env, home);
-  return skyDesktop(
-    skyNative(socket, async (signal) => {
-      // The installed client starts the signed service. No permission prompt and no setup.
-      const { stdout } = await promisify(execFile)(client, ["health"], {
-        env: skyCuaClientEnv(home, env),
-        cwd: "/",
-        signal,
-        timeout: 25_000,
-        maxBuffer: 256 * 1024,
-      });
-      z.object({ ok: z.literal(true), service_socket: z.literal(socket) }).parse(
-        JSON.parse(stdout),
-      );
-    }),
-    {
-      // Only a Mac has one menu bar outside the windows.
-      menus: process.platform === "darwin",
-      browser,
-      logins,
-    },
-  );
+  return skyNative(socket, async (signal) => {
+    // The installed client starts the signed service. No permission prompt and no setup.
+    const { stdout } = await promisify(execFile)(client, ["health"], {
+      env: skyCuaClientEnv(home, env),
+      cwd: "/",
+      signal,
+      timeout: 25_000,
+      maxBuffer: 256 * 1024,
+    });
+    z.object({ ok: z.literal(true), service_socket: z.literal(socket) }).parse(JSON.parse(stdout));
+  });
 }
 
 export function skyDesktop(
@@ -1253,13 +1270,15 @@ export function skyDesktop(
     const completed = outcome.kind === "confirmed";
     const pid = target?.pid ?? (completed ? outcome.pid : undefined);
     const windows = await list(live).catch(() => []);
-    const owned = windows.filter((window) =>
-      launch
-        ? window.pid === pid && window.appId.toLowerCase() === call.args.bundle_id.toLowerCase()
-        : sameWindow(window, target!),
+    const sameProcess = windows.filter((window) =>
+      launch ? window.pid === pid : sameWindow(window, target!),
     );
-    const window =
-      owned.find(({ focused }) => focused) ?? (owned.length === 1 ? owned[0] : undefined);
+    // A browser's process also owns the windows of its web apps.
+    const named = launch
+      ? sameProcess.filter(({ appId }) => entryName(appId) === entryName(call.args.bundle_id))
+      : sameProcess;
+    const owned = named.length ? named : sameProcess;
+    const window = owned.length === 1 ? owned[0] : named.find(({ focused }) => focused);
     const seen = window && (await see(window, live).catch(() => undefined));
     if (!isLive(live)) {
       seen?.png.fill(0);
@@ -1275,10 +1294,13 @@ export function skyDesktop(
       ...(proven && {
         proof: {
           kind: launch ? ("app_window" as const) : ("window_focused" as const),
-          observed: clip((window ?? owned[0]!).title),
+          observed: window ? clip(window.title) : `The app has ${owned.length} windows open.`,
         },
       }),
-      ...("code" in outcome && { code: outcome.code }),
+      ...("code" in outcome && {
+        code: outcome.code,
+        ...(launch && reasons[outcome.code] && { note: reasons[outcome.code] }),
+      }),
       ...(seen && { observation: view(seen.observed, seen.png) }),
       ...(launch && !window && attached(owned)),
     };
@@ -2859,7 +2881,10 @@ function describe({ pid, windowId, appId, app, title, focused, hidden, display }
 }
 
 const webBrowser = (id: string) =>
-  `For websites use ${id}, the default browser of this computer, even if another one is in front or looks alike. If it has several profiles, use the owner's personal one. Use another browser or profile only when the owner means that one.`;
+  `For websites use ${id}, the default browser of this computer, even if another one is in front or looks alike. If it isn't open, open it with desktop_launch_app. If it has several profiles, use the owner's personal one. Use another browser or profile only when the owner means that one.`;
+
+/** A window may report the name of its desktop entry with or without `.desktop`. */
+const entryName = (id: string) => id.toLowerCase().replace(/\.desktop$/u, "");
 
 /** Windows that accompany another result, with a count of those that do not fit. */
 function attached(windows: SkyWindow[]) {
