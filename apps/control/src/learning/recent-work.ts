@@ -16,7 +16,7 @@ const PAGE_CHARS = 40_000;
 
 export type FinishedWork = {
   id: string;
-  /** When it ended. */
+  /** When it ended, or a worker of it that took longer. */
   at: string;
   seconds: number;
   /** What was asked for, as it began. */
@@ -56,6 +56,12 @@ const named = (sources: Sources, kind: "phone" | "outside"): Sources =>
 const cut = (text: string, most: number) =>
   text.length > most ? `${text.slice(0, most)}… (${text.length} characters)` : text;
 
+/** What the owner cleared with a Reset or deletes is over, and nothing is learned from it either. */
+const IS_GONE = (sessionId: string, createdAt: string) => `(
+  EXISTS (SELECT 1 FROM deletion_operation_sessions x WHERE x.session_id = ${sessionId})
+  OR EXISTS (SELECT 1 FROM conversation_legs leg
+    WHERE leg.session_id = ${sessionId} AND leg.cleared_at >= ${createdAt}))`;
+
 /** Requests that the owner keeps out of what stays are not learned from either. */
 const TASKS = `
   SELECT d.command_id AS id, d.session_id AS sessionId, d.task_id AS taskId, d.instruction AS asked,
@@ -64,7 +70,10 @@ const TASKS = `
   JOIN command_receipts c ON c.command_id = d.command_id
   WHERE d.state IN ('completed', 'failed') AND c.content_erased_at IS NULL
     AND c.envelope_json ->> '$.ingestionPolicy' = 'eligible'
-    AND NOT EXISTS (SELECT 1 FROM deletion_operation_sessions x WHERE x.session_id = d.session_id)`;
+    AND NOT ${IS_GONE("d.session_id", "d.created_at")}`;
+const CALLS = `
+  FROM phone_errand_attempts a JOIN phone_errands e USING (errand_id)
+  WHERE NOT ${IS_GONE("e.originating_session_id", "e.created_at")}`;
 
 type Content = { type: string; text?: string; name?: string; arguments?: unknown }[] | string;
 type Message = { role: string; content: Content; toolName?: string; isError?: boolean };
@@ -135,6 +144,13 @@ export function recentWork(database: Database) {
     ORDER BY seq
   `);
 
+  /** Scripts of a worker that broke off. Their result is an answer like any other. */
+  const brokenScripts = database.query<{ count: number }, [string, string, string | null]>(`
+    SELECT count(*) AS count FROM brain_subagent_events
+    WHERE agent_id = ?1 AND event_type = 'codemode_run' AND created_at >= ?2
+      AND (?3 IS NULL OR created_at <= ?3) AND detail_json ->> '$.ok' = 0
+  `);
+
   function workOf({ id, sessionId, taskId }: Task) {
     const runs = workersOf(sessionId, taskId);
     const entries = [
@@ -146,7 +162,7 @@ export function recentWork(database: Database) {
     return { runs, entries };
   }
 
-  function summaryOf(task: Task): FinishedWork {
+  function summaryOf(task: Task, until: string): FinishedWork {
     const { runs, entries } = workOf(task);
     const results = entries.filter(({ message }) => message.role === "toolResult");
     const opened = entries.flatMap(({ message: { content } }) =>
@@ -158,14 +174,21 @@ export function recentWork(database: Database) {
               : [],
           ),
     );
+    const ends = runs.flatMap(({ finishedAt }) =>
+      finishedAt && finishedAt <= until ? finishedAt : [],
+    );
     return {
       id: task.id,
-      at: task.at,
+      at: [task.at, ...ends].toSorted().at(-1)!,
       seconds: Math.round((Date.parse(task.at) - Date.parse(task.startedAt)) / 1000),
       asked: cut(task.asked, 300),
       ended: task.state,
       steps: results.length,
-      failedSteps: results.filter(({ message }) => message.isError).length,
+      failedSteps: runs.reduce(
+        (sum, { agentId, startedAt, finishedAt }) =>
+          sum + brokenScripts.get(agentId, startedAt, finishedAt)!.count,
+        results.filter(({ message }) => message.isError).length,
+      ),
       workers: runs.length,
       opened: [...new Set(opened)],
       worthKeeping: runs.flatMap(({ agentId, startedAt, finishedAt }) =>
@@ -177,23 +200,28 @@ export function recentWork(database: Database) {
   const isOpen = (task: Task) => sourcesOf(task) !== "kept-out";
 
   return {
-    /** What ended after `since`, and no later than `until`. */
+    /** What ended after `since`, and no later than `until`, or had a worker that did. */
     list(since: string, until: string): { tasks: FinishedWork[]; calls: PhoneCall[] } {
+      const hadWorker = tableExists(database, "brain_worker_runs")
+        ? `EXISTS (SELECT 1 FROM brain_worker_runs r
+            WHERE r.voice_session_id = d.session_id AND r.task_id = d.task_id
+              AND r.finished_at > ?1 AND r.finished_at <= ?2)`
+        : "FALSE";
       return {
         tasks: database
           .query<Task, [string, string]>(
-            `${TASKS} AND d.completed_at > ? AND d.completed_at <= ? ORDER BY d.completed_at`,
+            `${TASKS} AND d.completed_at <= ?2 AND (d.completed_at > ?1 OR ${hadWorker})
+              ORDER BY d.completed_at`,
           )
           .all(since, until)
           .filter(isOpen)
-          .map(summaryOf),
+          .map((task) => summaryOf(task, until)),
         calls: database
           .query<PhoneCall, [string, string]>(`
             SELECT a.attempt_id AS id, a.ended_at AS at, e.goal AS about,
               coalesce(a.outcome_classification, 'unknown') AS ended,
               coalesce(a.scrubbed_summary, '') AS summary
-            FROM phone_errand_attempts a JOIN phone_errands e USING (errand_id)
-            WHERE a.ended_at > ? AND a.ended_at <= ? ORDER BY a.ended_at
+            ${CALLS} AND a.ended_at > ? AND a.ended_at <= ? ORDER BY a.ended_at
           `)
           .all(since, until),
       };
@@ -237,7 +265,7 @@ export function recentWork(database: Database) {
     const made = database
       .query<{ about: string; sessionId: string | null }, [string]>(`
         SELECT e.goal AS about, a.phone_session_id AS sessionId
-        FROM phone_errand_attempts a JOIN phone_errands e USING (errand_id) WHERE a.attempt_id = ?
+        ${CALLS} AND a.attempt_id = ?
       `)
       .get(id);
     if (!made) return;

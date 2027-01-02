@@ -33,6 +33,7 @@ import { claimedLearningModel } from "./subagents-config.ts";
 export { LEARNING_EXECUTOR } from "./learning-routine.ts";
 
 const NOT_ADMITTED = "The learning run was not admitted";
+const BROKE_OFF = "The learning run stopped before it finished";
 
 export type LearningExecutorOptions = {
   /** Opens a fresh brain thread for one run, recorded in the routine transcript. */
@@ -59,7 +60,9 @@ const TERMINAL = new Set(["completed", "failed", "cancelled"]);
 
 /**
  * The nightly review: she looks back at what she did since the last one, and keeps what will help
- * her next time. Recovery reads the receipt and never resumes, re-prompts or reissues a write.
+ * her next time. Recovery reads the receipt and never resumes, re-prompts or reissues a write. What
+ * a review saved stays, and after one that broke off the next looks at the same work again. So none
+ * is ever left open for the owner to decide on, which would pause the routine.
  */
 export function learningExecutor(options: LearningExecutorOptions): RoutineExecutor {
   const { brain, model, paths, database, transcripts, owner, signal } = options;
@@ -81,10 +84,15 @@ export function learningExecutor(options: LearningExecutorOptions): RoutineExecu
     };
     try {
       const { settled } = await review(claim, run, ref);
-      return { ref, settled: settled.finally(done) };
+      return {
+        ref,
+        settled: settled
+          .catch((error: unknown) => ({ status: "failed" as const, error: describe(error) }))
+          .finally(done),
+      };
     } catch (error) {
       done();
-      throw error;
+      throw new RoutineNotStartedError(describe(error));
     }
   }
 
@@ -97,16 +105,11 @@ export function learningExecutor(options: LearningExecutorOptions): RoutineExecu
     if (!recent.tasks.length && !recent.calls.length)
       return { settled: nothingNew(run, runId, ref, isRunning) };
 
-    let operator: OperatorContract;
-    try {
-      const selection =
-        claim.tandem === undefined
-          ? model
-          : claimedLearningModel(claim.tandem, await brain.catalog());
-      operator = await brain.createRoutine(runId, selection);
-    } catch (error) {
-      throw new RoutineNotStartedError(describe(error));
-    }
+    const selection =
+      claim.tandem === undefined
+        ? model
+        : claimedLearningModel(claim.tandem, await brain.catalog());
+    const operator = await brain.createRoutine(runId, selection);
     const controller = new AbortController();
     const tools = reviewTools({
       workspace: paths.workspace,
@@ -147,19 +150,19 @@ export function learningExecutor(options: LearningExecutorOptions): RoutineExecu
             { tools: tools.binding },
           );
         } catch (error) {
-          return { status: "indeterminate", reason: describe(error) };
+          return { status: "failed", error: describe(error) };
         }
-        if (result.kind === "rejected") return { status: "failed", error: result.reason };
-        if (result.kind === "indeterminate")
-          return { status: "indeterminate", reason: result.reason };
+        if (result.kind !== "accepted") return { status: "failed", error: result.reason };
         for await (const event of events) {
           if (!TERMINAL.has(event.kind)) continue;
-          const outcome = outcomeOf(event);
-          // After a failure the next review looks at the same work again.
-          if (outcome.status === "completed") await position.write(until);
-          return outcome;
+          if (event.kind === "completed") {
+            // At the turn limit the next review goes on with what she did not get to.
+            const reached = event.atTurnLimit ? tools.openedUntil(recent) : until;
+            if (reached) await position.write(reached);
+          }
+          return outcomeOf(event);
         }
-        throw new Error("The learning run ended without an outcome");
+        return { status: "failed", error: BROKE_OFF };
       } finally {
         await finish();
       }
@@ -203,11 +206,7 @@ export function learningExecutor(options: LearningExecutorOptions): RoutineExecu
         status: "failed" as const,
         error: "The learning run stopped before it was admitted",
       };
-    // It may have written a skill before it stopped; the user decides once it has been checked.
-    return {
-      status: "interrupted" as const,
-      reason: "The learning run stopped before it finished; a skill write may be incomplete",
-    };
+    return { status: "failed" as const, error: BROKE_OFF };
   }
 
   function receiptOf(runId: string) {

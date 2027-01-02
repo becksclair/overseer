@@ -199,6 +199,8 @@ export type OperatorEvent =
       threadId: string;
       messageID?: string;
       lastPromptId?: string;
+      /** It had to wrap up at its turn limit, so some of its work can be left. */
+      atTurnLimit?: true;
     }
   | {
       kind: "failed";

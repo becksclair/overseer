@@ -1,4 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
+import { until } from "@overseer/test-support";
 import { seedWork } from "../learning-executor-fixture.ts";
 import { Ledger } from "../ledger.ts";
 import { recordSources } from "../source-labels.ts";
@@ -54,7 +55,7 @@ function worked(agentId: string, taskId: string, worthKeeping: string, ...messag
       kind: "message",
       payload: JSON.stringify({ message }),
     });
-  results.file(run, { outcome: "answered", decision: "At nine.", worthKeeping }, []);
+  return () => results.file(run, { outcome: "answered", decision: "At nine.", worthKeeping }, []);
 }
 
 test("a finished request is there with the steps of its workers, and only with its own", () => {
@@ -72,7 +73,7 @@ test("a finished request is there with the steps of its workers, and only with i
     "The planner takes station codes.",
     calls("public_web_fetch", { url: "https://old.example" }),
     answers("public_web_fetch", "404", true),
-  );
+  )();
   seedWork(ledger, "music", "Play something");
   did("music", says("Here you go."));
 
@@ -103,6 +104,35 @@ test("a finished request is there with the steps of its workers, and only with i
     [5, "worker “Look the train up”", "public_web_fetch failed: 404"],
   ]);
   expect(work.read("nothing")).toBeUndefined();
+});
+
+test("a worker that ends after its request brings it up again, with the scripts that failed", async () => {
+  const work = open();
+  seedWork(ledger, "trains");
+  const file = worked("looker", "task-trains", "The planner takes station codes.");
+  const { subagents } = ledger;
+  for (const ok of [false, true]) subagents.appendEvent("looker", SESSION, "codemode_run", { ok });
+  const [before] = work.list(LONG_AGO, AFTER).tasks;
+  expect(before).toMatchObject({ failedSteps: 1, worthKeeping: [] });
+
+  const since = new Date().toISOString();
+  await until(() => new Date().toISOString() > since);
+  file();
+  const [after] = work.list(since, AFTER).tasks;
+  expect(after).toMatchObject({ id: "trains", worthKeeping: ["The planner takes station codes."] });
+  expect(after!.at > since).toBe(true);
+  expect(work.list(after!.at, AFTER).tasks).toEqual([]);
+});
+
+test("nothing from before a Reset is there", async () => {
+  const work = open();
+  seedWork(ledger, "before");
+  const cleared = new Date().toISOString();
+  ledger.conversation.clear(SESSION, 0, cleared);
+  await until(() => new Date().toISOString() > cleared);
+  seedWork(ledger, "after");
+  expect(work.list(LONG_AGO, AFTER).tasks.map(({ id }) => id)).toEqual(["after"]);
+  expect(work.read("before")).toBeUndefined();
 });
 
 test("long work comes in parts, and every step can be read whole", () => {

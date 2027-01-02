@@ -2,7 +2,7 @@ import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
-import { brainRunReceipt } from "@overseer/brain-operator";
+import { brainRunReceipt, DEFAULT_SUBAGENT_MAX_TURNS } from "@overseer/brain-operator";
 import { fixtureCredentials, startCodexSseFixture } from "@overseer/brain-operator/testing";
 import type { OperatorToolBinding } from "@overseer/operator-contract";
 import { PROCEDURE_TOOL_NAMES } from "./learning/discovery.ts";
@@ -16,6 +16,8 @@ import {
   scheduleLearning,
   seedWork,
   type LearningPaths,
+  type ReviewStep,
+  type ReviewTurn,
   goneOwner,
   tandem as reviewTandem,
 } from "./learning-executor-fixture.ts";
@@ -449,7 +451,7 @@ describe("scheduled learning runs", () => {
   });
 
   test.each(["rejected", "indeterminate", "throw"] as const)(
-    "a %s dispatch preserves refusal or uncertain-start attention without redispatch",
+    "a %s dispatch fails the run without a notice, a pause or a second attempt",
     async (kind) => {
       const h = await harness();
       const owner = currentOwner();
@@ -467,19 +469,15 @@ describe("scheduled learning runs", () => {
       const runner = h.ledger.reminders.routineRunner({ learning: executor }, { owner });
       cleanups.push(() => runner.stop());
       runner.drain();
-      const state = kind === "rejected" ? "failed" : "indeterminate";
-      const notices = kind === "rejected" ? 0 : 1;
-      await until(() => h.execution().state === state);
+      await until(() => h.execution().state === "failed");
       expect(h.execution().ref).toBe(routineThreadId(h.runId));
       const peer = daemon(h, "recover");
-      expect(await peer.next()).toMatchObject({ state, notices });
+      expect(await peer.next()).toMatchObject({ state: "failed", notices: 0 });
       expect(await peer.child.exited).toBe(0);
-      // Only the owner knows it has finished. No admission receipt means no request was sent.
       await runner.reconcile();
       runner.drain();
-      expect(h.execution().state).toBe("failed");
-      expect(h.ledger.reminders.unacknowledged()).toHaveLength(notices);
-      expect(h.pausedBy()).toBe(notices ? h.runId : null);
+      expect(h.ledger.reminders.unacknowledged()).toEqual([]);
+      expect(h.pausedBy()).toBeNull();
       expect(attempts).toBe(1);
       expect(h.fixture.requests).toHaveLength(0);
     },
@@ -579,8 +577,8 @@ describe("scheduled learning runs", () => {
       status: "completed",
     });
     expect(await recovering(() => unfinished).reconcile(claim, null, gone)).toEqual({
-      status: "interrupted",
-      reason: "The learning run stopped before it finished; a skill write may be incomplete",
+      status: "failed",
+      error: "The learning run stopped before it finished",
     });
     expect(await recovering(unreadable).reconcile(claim, null, gone)).toEqual({
       status: "unknown",
@@ -612,10 +610,11 @@ const calls = (name: string, args: object) => ({ calls: [{ name, args }] });
 const ended = { text: "I kept how playback is resumed." };
 
 /** The daemon's review with a stand-in for the model that takes these turns, one run each time. */
-async function reviews(...turns: Parameters<typeof reviewProvider>[0] & object[]) {
+async function reviews(...turns: ReviewTurn[] | [ReviewStep]) {
   const h = await harness();
   recordSources(h.ledger.database, "voice-1", "task-c1", [{ kind: "mail" }]);
-  const provider = reviewProvider(turns);
+  const [first] = turns;
+  const provider = reviewProvider(typeof first === "function" ? first : (turns as ReviewTurn[]));
   cleanups.push(() => provider.stop());
   const told: LearnedChanges[] = [];
   const paths = { ...h.paths, baseUrl: provider.baseUrl };
@@ -656,7 +655,9 @@ describe("a review", () => {
     const content = await at.skill(playback.name);
     expect(content).toContain(steps);
     expect(parseSkillFrontmatter(content!)?.from).toEqual(["mail"]);
-    expect(at.told).toEqual([{ learned: [playback.title], corrected: [], setAside: [] }]);
+    expect(at.told).toEqual([
+      { learned: [playback.title], corrected: [], setAside: [], broughtBack: [] },
+    ]);
 
     expect(await at.again()).toBe("completed");
     expect(at.requests).toHaveLength(3);
@@ -692,18 +693,70 @@ describe("a review", () => {
     expect(await at.skill(playback.name)).toContain("3. Listen.");
     expect(await at.skill(other.name)).toBeNull();
     expect(at.told).toEqual([
-      { learned: [], corrected: [playback.title], setAside: [other.title] },
+      { learned: [], corrected: [playback.title], setAside: [other.title], broughtBack: [] },
     ]);
     const back = { name: other.name, action: "bring_back" };
     await writing.invoke("change_procedure", back, { toolCallId: "back", sources: [] });
     expect(await at.skill(other.name)).toContain(steps);
   });
 
+  test("that uses up its turns leaves the rest to the next one", async () => {
+    let asked = 0;
+    const at = await reviews((input) => {
+      asked++;
+      const isAsked = JSON.stringify(input.at(-1)).includes("Tools are disabled");
+      return isAsked || asked > DEFAULT_SUBAGENT_MAX_TURNS ? ended : reads;
+    });
+    seedWork(at.h.ledger, "c2", "Find the other speaker");
+    expect(await at.run()).toBe("completed");
+    expect(asked).toBe(DEFAULT_SUBAGENT_MAX_TURNS);
+
+    await at.again();
+    const next = JSON.stringify(at.requests[DEFAULT_SUBAGENT_MAX_TURNS]);
+    expect(next).toContain("Find the other speaker");
+    expect(next).not.toContain(WORK);
+  });
+
+  test("leaves a skill alone that was corrected meanwhile, and tells of one it brings back", async () => {
+    const other = { ...playback, name: "play-again", title: "playing again" };
+    let step = 0;
+    const at = await reviews(async () => {
+      step++;
+      if (step === 1) return calls("read_procedure", { name: playback.name });
+      if (step === 2) {
+        await save({ ...playback, procedure: "Ask which speaker." });
+        return calls("change_procedure", { name: playback.name, action: "forget" });
+      }
+      return step === 3
+        ? calls("change_procedure", { name: other.name, action: "bring_back" })
+        : ended;
+    });
+    const writing = procedureWriting(at.h.paths.workspace).bind({
+      isCurrent: () => true,
+      isWithheld: () => false,
+      known: new Map(),
+    });
+    const save = (skill: object) =>
+      writing.invoke("save_procedure", skill, { toolCallId: "save", sources: [] });
+    await save(playback);
+    await save(other);
+    const forget = { name: other.name, action: "forget" };
+    await writing.invoke("change_procedure", forget, { toolCallId: "forget", sources: [] });
+
+    expect(await at.run()).toBe("completed");
+    expect(await at.skill(playback.name)).toContain("Ask which speaker.");
+    expect(at.told).toEqual([
+      { learned: [], corrected: [], setAside: [], broughtBack: [other.title] },
+    ]);
+  });
+
   test("that breaks off tells what it wrote, and the next one looks at the same work", async () => {
     // The stand-in answers the third request with an error.
     const at = await reviews(reads, calls("save_procedure", playback));
     expect(await at.run()).toBe("failed");
-    expect(at.told).toEqual([{ learned: [playback.title], corrected: [], setAside: [] }]);
+    expect(at.told).toEqual([
+      { learned: [playback.title], corrected: [], setAside: [], broughtBack: [] },
+    ]);
     expect(existsSync(position(at.h.paths))).toBe(false);
   });
 });
@@ -783,7 +836,7 @@ describe("scheduled learning runs across processes", () => {
     expect(h.fixture.requests[1]!.toolOutputs[0]).toContain(WORK);
   });
 
-  test("a run killed between a skill write and its receipt pauses, and nothing is sent again", async () => {
+  test("a run killed between a skill write and its receipt ends, and the routine goes on", async () => {
     const h = await harness();
     const write = `call:save_procedure ${JSON.stringify({
       name: "retry-playback",
@@ -813,62 +866,16 @@ describe("scheduled learning runs across processes", () => {
     await runner.reconcile();
     await runner.reconcile();
     expect(h.execution()).toMatchObject({
-      state: "indeterminate",
-      error: "The learning run stopped before it finished; a skill write may be incomplete",
-    });
-    expect(h.pausedBy()).toBe(h.runId);
-    expect(h.ledger.reminders.unacknowledged()).toHaveLength(1);
-    expect(
-      h.ledger.database
-        .query("SELECT interrupted_at IS NOT NULL AS marked FROM routine_executions")
-        .get(),
-    ).toEqual({ marked: 1 });
-    // Nothing was prompted or written again, and the next review looks at the same work.
-    expect(h.fixture.requests).toHaveLength(sent);
-    expect(await readSkill(h.paths.workspace, "retry-playback")).toEqual(saved);
-    expect(existsSync(position(h.paths))).toBe(false);
-
-    // The user can resume the routine only by acknowledging this exact run; it is closed, not rerun.
-    await runner.stop();
-    const service = createControlService({ ledger: h.ledger, authenticate: () => true });
-    cleanups.push(() => service.close());
-    const call = (route: string, body?: object) =>
-      fetch(`http://127.0.0.1:${service.server.port}${route}`, {
-        ...(body && { method: "POST", body: JSON.stringify(body) }),
-        headers: { "content-type": "application/json" },
-      });
-    const [paused] = (
-      (await (await call("/v1/routines/paused")).json()) as {
-        routines: Array<{ id: string; revision: number; pausedBy: Record<string, unknown> }>;
-      }
-    ).routines;
-    expect(paused!.pausedBy).toMatchObject({
-      runId: h.runId,
-      state: "indeterminate",
-      error: "The learning run stopped before it finished; a skill write may be incomplete",
-      interruptedAt: expect.any(String),
-    });
-    const enable = `/v1/routines/${paused!.id}/enable`;
-    const { revision } = paused!;
-    expect((await call(enable, { revision })).status).toBe(409);
-    const wrongRun = await call(enable, { revision, acknowledgeRun: crypto.randomUUID() });
-    expect(wrongRun.status).toBe(409);
-    expect(await wrongRun.json()).toMatchObject({
-      error: { message: "The routine was not paused by that run" },
-    });
-    expect((await call(enable, { revision: revision + 1, acknowledgeRun: h.runId })).status).toBe(
-      409,
-    );
-    expect(h.execution().state).toBe("indeterminate");
-    const enabled = await call(enable, { revision, acknowledgeRun: h.runId });
-    expect(enabled.status).toBe(200);
-    const { routine } = (await enabled.json()) as { routine: { nextDueAt: string } };
-    expect(Date.parse(routine.nextDueAt)).toBeGreaterThan(Date.now());
-    expect(h.execution()).toMatchObject({
       state: "failed",
-      error: "The learning run stopped before it finished; a skill write may be incomplete",
+      error: "The learning run stopped before it finished",
     });
+    // The owner hears nothing of it, and the next review looks at the same work.
     expect(h.pausedBy()).toBeNull();
+    expect(h.ledger.reminders.unacknowledged()).toEqual([]);
+    expect(
+      h.ledger.database.query("SELECT paused_at, next_due_at > 0 AS isDue FROM routines").get(),
+    ).toEqual({ paused_at: null, isDue: 1 });
+    expect(existsSync(position(h.paths))).toBe(false);
     expect(h.fixture.requests).toHaveLength(sent);
     expect(await readSkill(h.paths.workspace, "retry-playback")).toEqual(saved);
   });

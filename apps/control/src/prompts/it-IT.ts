@@ -138,7 +138,12 @@ export const IT_CONTROL_PROMPTS: ControlPrompts = {
   learned: (title, isCorrection) => `${isCorrection ? "Corretto" : "Imparato"}: ${title}`,
   reviewed: (changes) =>
     changesInLine(
-      { learned: "Imparato", corrected: "Corretto", setAside: "Messo da parte" },
+      {
+        learned: "Imparato",
+        corrected: "Corretto",
+        setAside: "Messo da parte",
+        broughtBack: "Ripreso",
+      },
       changes,
     ),
   wristDelivery:

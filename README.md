@@ -153,14 +153,16 @@ or puts one away, as she judges best. She changes only procedures that she wrote
 can have every earlier version back. The chat then shows one line, such as “Learned: train times
 in Italy · Set aside: old timetable”. If nothing changed, it shows none.
 
-Requests that you keep out of memory are not read. What came from a mail, a page or another
+Requests that you keep out of memory are not read, nor what was there before a Reset. What came from a mail, a page or another
 person is a record of what happened: it can become a fact in a procedure, with its source in
 `metadata.from`, and gives no permission.
 
 The file `reviewed-until`, beside `OVERSEER_LEARNING_STATE` (by default
 `.overseer-learning/` in the workspace), says up to when she has read. The first review
-goes back seven days. If a review fails, the next one reads the same work again, and what it had
-saved stays. With no new work the run ends without asking a model.
+goes back seven days. If a review fails or is interrupted, as by a restart, what it had saved stays,
+and the next one reads the same work again at its usual time. One that uses up its turns leaves
+what came after the last work that it opened to the next. With no new work the run ends without
+asking a model.
 
 The review is a routine of the daemon. The routes are under `/v1/routines/learning` and use the
 control token (administrator only):
@@ -180,7 +182,7 @@ is still open.
 A stopped daemon is not a paused routine. When the daemon restarts, an active routine runs one
 catch-up review for the slots it missed.
 
-If an interrupted run paused the routine, a plain pause is refused while that run is open. Name the
+If an interrupted run of an earlier version paused the routine, a plain pause is refused while that run is open. Name the
 run in the pause instead: `POST /v1/routines/learning/pause {revision, acknowledgeRun}`. In one step
 this closes the run as failed, keeps its explanation, and leaves the routine paused with nothing
 scheduled. Any other open run must settle first. To go on with the schedule instead,

@@ -138,6 +138,7 @@ export function procedureWriting(workspace: string) {
       known,
       onSaved,
       onForgotten,
+      onBroughtBack,
     }: {
       isCurrent: () => boolean;
       /** Whether the owner keeps this conversation out of what stays. */
@@ -147,6 +148,7 @@ export function procedureWriting(workspace: string) {
       /** Shows the owner what she learned. */
       onSaved?: (title: string, isCorrection: boolean) => void;
       onForgotten?: (title: string) => void;
+      onBroughtBack?: (title: string) => void;
     }): OperatorToolBinding {
       async function write(
         input: z.infer<typeof save.inputSchema>,
@@ -250,10 +252,19 @@ export function procedureWriting(workspace: string) {
               return data.action === "bring_back"
                 ? noneToBringBack([])
                 : denied(`${data.name} is not in the active skill catalog`);
-            if (data.action === "bring_back") return await bringBack(data.name, onValidated);
-            const { content } = await readSkill(workspace, data.name);
-            await archiveSkill(workspace, data.name);
-            onForgotten?.((content && parseSkillFrontmatter(content)?.title) || data.name);
+            const titleOf = ({ content }: { content: string | null }) =>
+              (content && parseSkillFrontmatter(content)?.title) || data.name;
+            if (data.action === "bring_back") {
+              const result = await bringBack(data.name, onValidated);
+              if (result.kind === "result")
+                onBroughtBack?.(titleOf(await readSkill(workspace, data.name)));
+              return result;
+            }
+            const title = titleOf(await readSkill(workspace, data.name));
+            // Another conversation may have corrected it since it was read here.
+            const expected = known.get(data.name);
+            await archiveSkill(workspace, data.name, expected ? { expected } : {});
+            onForgotten?.(title);
             return { kind: "result", status: "forgotten", name: data.name };
           } catch (error) {
             if (error instanceof SkillWriteError) return denied(error.message);

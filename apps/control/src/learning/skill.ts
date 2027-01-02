@@ -16,7 +16,6 @@ export const BUNDLED_SKILL_NAMES: ReadonlySet<string> = new Set(["kate-learn", "
 export const MAX_SKILL_BYTES = 64 * 1024;
 /** Untrusted discovery read cap; callers opt in via `readSkill(..., { maxBytes })` without rejecting larger existing skills. */
 export const DISCOVERY_SKILL_MAX_BYTES = 16 * 1024;
-export const MAX_SKILL_REVISIONS = 20;
 
 const NAME = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 const MAX_NAME_LENGTH = 64;
@@ -515,18 +514,13 @@ export async function recordSkillRevision(
     await rm(temporary, { force: true });
   }
 
-  const total = existing.length + 1;
-  if (total > MAX_SKILL_REVISIONS) {
-    for (const stale of existing.slice(0, total - MAX_SKILL_REVISIONS))
-      await rm(stale.path, { force: true });
-  }
   return { revision: nextRevision, sha256: digest };
 }
 
 /**
  * Replace a learned skill only if it still has the digest the caller read, or create one only if
  * it is still absent. The write lock makes the check and the replacement one step for every
- * writer that uses this function, and records bounded revision history for rollback.
+ * writer that uses this function, and keeps every version for rollback.
  */
 export async function writeSkill(
   workspace: string,
@@ -575,6 +569,7 @@ export async function writeSkill(
         name,
       ]);
       if (revisions.kind === "protected") throw new SkillWriteError(revisions.message, "protected");
+      if (current !== null) await recordSkillRevision(workspace, name, current);
       await writeSyncedTempFile(temporary, content);
       // Nothing awaits from here until the file is in place.
       onValidated?.();
@@ -607,7 +602,6 @@ export async function writeSkill(
       const written = await readFile(target, "utf8");
       if (written !== content)
         throw new SkillWriteError(`${name} changed while it was written`, "conflict");
-      if (current !== null) await recordSkillRevision(workspace, name, current);
       await recordSkillRevision(workspace, name, written);
       return { name, sha256: sha256(written) };
     } finally {

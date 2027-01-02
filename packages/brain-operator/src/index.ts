@@ -1714,6 +1714,8 @@ class BrainOperator implements OperatorContract {
   #turns = 0;
   #turnLimitReached = false;
   #turnLimitWarned = false;
+  /** It answers without tools, because its turns are used up. */
+  #isWrappingUp = false;
   #internalThrowInMessageEnd = false;
   #sawFirstTextDelta = false;
   #closed = false;
@@ -1925,6 +1927,7 @@ class BrainOperator implements OperatorContract {
           const remaining = maxTurns - this.#turns;
           const timestamp = Math.max(Date.now(), this.#lastCompactedMs);
           if (remaining <= 1) {
+            this.#isWrappingUp = true;
             this.#agent.state.tools = [];
             this.#deps.tap?.note("brain.turn_limit_wrap_up", { turns: this.#turns, maxTurns });
             return {
@@ -2881,6 +2884,7 @@ class BrainOperator implements OperatorContract {
     this.#turns = 0;
     this.#turnLimitReached = false;
     this.#turnLimitWarned = false;
+    this.#isWrappingUp = false;
     this.#internalThrowInMessageEnd = false;
     this.#pendingCompactedMessages = undefined;
     this.#agent.state.tools = tools?.definitions ?? [];
@@ -3166,6 +3170,7 @@ class BrainOperator implements OperatorContract {
         this.#turns = 0;
         this.#turnLimitReached = false;
         this.#turnLimitWarned = false;
+        this.#isWrappingUp = false;
         this.#internalThrowInMessageEnd = false;
         this.#sawFirstTextDelta = false;
         return;
@@ -3435,7 +3440,12 @@ class BrainOperator implements OperatorContract {
             message: BRAIN_FAILURES.noReply,
           };
         } else {
-          this.#terminal = { kind: "completed", ...this.#ids(), ...(messageID && { messageID }) };
+          this.#terminal = {
+            kind: "completed",
+            ...this.#ids(),
+            ...(messageID && { messageID }),
+            ...(this.#isWrappingUp && { atTurnLimit: true }),
+          };
         }
         return;
       }

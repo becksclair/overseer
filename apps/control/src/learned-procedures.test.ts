@@ -112,6 +112,7 @@ test("what a review of her work changed stands in the chat as one line", async (
     learned: ["train times", "the court"],
     corrected: ["invoices"],
     setAside: ["old trains"],
+    broughtBack: ["the pool"],
   });
   expect(work.ledger.replay("chat", 0).events.slice(before)).toMatchObject([
     {
@@ -119,7 +120,9 @@ test("what a review of her work changed stands in the chat as one line", async (
       source: "system",
       ingestionPolicy: "exclude",
       payload: {
-        text: "Learned: train times, the court · Corrected: invoices · Set aside: old trains",
+        text:
+          "Learned: train times, the court · Corrected: invoices · Set aside: old trains · " +
+          "Brought back: the pool",
       },
     },
   ]);

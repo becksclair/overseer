@@ -89,16 +89,18 @@ export function scheduleLearning(ledger: Ledger, tandems?: RoutineTandems): stri
     .get()!.run_id;
 }
 
-type ReviewTurn = {
+export type ReviewTurn = {
   calls?: { name: string; args?: object }[];
   text?: string;
   usage?: object;
 };
 
+export type ReviewStep = (
+  input: Record<string, unknown>[],
+) => ReviewTurn | undefined | Promise<ReviewTurn>;
+
 /** Script a Codex conversation or choose each step from Pi's actual tool results. */
-export function reviewProvider(
-  turns: ReviewTurn[] | ((input: Record<string, unknown>[]) => ReviewTurn | undefined),
-) {
+export function reviewProvider(turns: ReviewTurn[] | ReviewStep) {
   const requests: { model: string; max_output_tokens?: number }[] = [];
   const server = Bun.serve({
     hostname: "127.0.0.1",
@@ -109,7 +111,7 @@ export function reviewProvider(
         request.headers.get("content-encoding") === "zstd" ? Bun.zstdDecompressSync(body) : body;
       const bodyJson = JSON.parse(new TextDecoder().decode(bytes));
       const id = requests.push(bodyJson);
-      const turn = typeof turns === "function" ? turns(bodyJson.input ?? []) : turns[id - 1];
+      const turn = typeof turns === "function" ? await turns(bodyJson.input ?? []) : turns[id - 1];
       if (!turn) return new Response("Unexpected continuation", { status: 400 });
       const events: object[] = [{ type: "response.created", response: { id: `resp_${id}` } }];
       const items: object[] = (turn.calls ?? []).map(({ name, args }, i) => ({
