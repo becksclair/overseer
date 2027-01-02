@@ -16,7 +16,10 @@ const zoom = z
   .number()
   .positive()
   .optional()
-  .describe("1 is the normal view. Below 1 is wider, if this camera can. Left out, it stays.");
+  .describe(
+    "1 is the normal view, which is a wide lens. Below 1 is wider, if this camera can. At 2 or 3 and more, a phone with a longer lens can use that. Left out, it stays. " +
+      "How natural a face looks depends on how far it is from the phone: close to it, the nose and whatever else is nearest come out too wide. So for a portrait or two people, the flattering picture is taken from about two metres with 2x or 3x to fill it. In a small room, with a bigger group or with the phone in the hand, make the best of the space there is.",
+  );
 
 export const usePhoneCameraTool = {
   name: "use_phone_camera",
