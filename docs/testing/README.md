@@ -136,6 +136,10 @@ Pick scenes with `--scene`, repeat them with `--runs`, and read a finished folde
 
 `bun scripts/android-files-acceptance.ts emulator-5580 <debug.apk> [<folder>]` finds, opens and saves the same files on an emulator, with the app open, closed and in Doze, with Android allowing all, some or none of it, and offline. It compares each file that was there with a hash of it, and the switches in the app stay as they are at first, because what Android allows is enough. It also cuts a file short, ends the app before it answers, changes a file behind its reference and asks for one that is too large. With a folder, it keeps the pictures as she got them. It clears the debug app and the shared files of the emulator. An instrumented test stands in for the push, because a debug app has no Firebase.
 
+## Commands on the phone
+
+`bun scripts/android-commands-acceptance.ts emulator-5580 <debug.apk> <termux.apk> <termux-api.apk>` begins on an emulator without Termux and does what the owner has to do, step by step, with the APKs from F-Droid. Then it runs scripts through the daemon's own tool, with the app in front, and with the phone locked and asleep: a long one, one that prints more than 500 KB, one that is stopped and one that Android ends. It clears the debug app and replaces Termux. Start the emulator with `-gpu swangle`. The instrumented test that stands in for the push is the same as for files.
+
 ## Looks at the screen
 
 `bun scripts/screen-look-eval.ts` asks the real classifier about invented turns, half of them requests to look, and counts looks that nobody asked for and requests it missed. On a Mac it also counts requests to do something that were missed or only looked at. It places no call. Run it after any change to the choices or context of the turn classifier. Word a change on `--group tuning` alone, and count on `--group held` once it is final.

@@ -8,6 +8,7 @@ import { errandNotes } from "./live-context-briefing.ts";
 import { obsidianFindNotesToolName } from "./obsidian-read.ts";
 import { phoneContactsTool } from "./phone-contacts.ts";
 import { removeAppointment, saveAppointment } from "./phone-appointments.ts";
+import { runOnPhoneTool } from "./phone-commands.ts";
 import { findPhoneFilesTool, openPhoneFileTool, saveToPhone } from "./phone-files.ts";
 import { phoneTextsTool, WHAT_TEXTS_ARE } from "./phone-texts.ts";
 import { TWO_ACCOUNTS } from "./whatsapp-accounts.ts";
@@ -129,6 +130,7 @@ const NO_PLACES: ReadonlySet<string> = new Set([
   removeAppointment.name,
   "remove_watch_rule",
   "run_android_intent",
+  runOnPhoneTool.name,
   "save_procedure",
   saveAppointment.name,
   saveToPhone.name,

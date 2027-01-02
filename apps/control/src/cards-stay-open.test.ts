@@ -60,6 +60,7 @@ const sharing = (handOver: PhoneFiles["handOver"]) =>
   ({
     handOver,
     isThere: () => false,
+    runsCommands: () => false,
     bind: () => ({ tools: [], invoke: async () => ({ kind: "denied", reason: "None." }) }),
   }) as unknown as PhoneFiles;
 

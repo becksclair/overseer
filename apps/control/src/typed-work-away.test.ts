@@ -213,7 +213,7 @@ describe("typed work while the owner is away", () => {
 async function covered(instruction: string, answer: (query: PhoneQuery) => object) {
   let files!: PhoneFiles;
   const share = (device: string) =>
-    files.accept(device, { revision: Date.now(), photos: "on", files: "on" }) ?? [];
+    files.accept(device, { revision: Date.now(), photos: "on", files: "on" }, true) ?? [];
   const away = await phoneWork("trip", (ledger) => {
     files = new PhoneFiles(ledger.database, undefined, async (device) => {
       for (const query of share(device))
@@ -272,6 +272,33 @@ test("an app opens for the owner while another one covers Overseer", async () =>
   ]);
   for (const part of ["opened", "awaiting_tap", "SET_TIMER"]) expect(told).toContain(part);
   expect(told).not.toContain("paired_phone");
+});
+
+test("a script runs on the phone while the app is away, and its job is looked at later", async () => {
+  const asked: PhoneQuery[] = [];
+  const out = Buffer.from("IMG_1.jpg\n").toString("base64");
+  const { uses } = await covered("Which photos are there twice?", (query) => {
+    asked.push(query);
+    const state = asked.length === 1 ? "running" : "finished 0";
+    return {
+      kind: "acted",
+      result: { status: "ran", stdout: `${state}\n71 9\n10 0\n${out}\n0 0\n\n` },
+    };
+  });
+  const job = `phone-job:${PHONE}/0a1b2c3d`;
+  const told = await uses([
+    ["run_on_phone", { script: "find /sdcard/DCIM", wait: 5 }],
+    ["run_on_phone", { job }],
+  ]);
+  expect(asked).toMatchObject([
+    {
+      kind: "act",
+      action: { kind: "run_command", start: { stdin: "find /sdcard/DCIM" }, seconds: 5 },
+    },
+    { kind: "act", action: { kind: "run_command", look: expect.stringContaining("0a1b2c3d") } },
+  ]);
+  for (const part of ["running", "kill -- -71", "exitCode", "IMG_1.jpg", job])
+    expect(told).toContain(part);
 });
 
 test("a file of this computer is put on the phone and opens there, in one step", async () => {

@@ -42,6 +42,25 @@ A file opens through the media store, and only the app that opens may read it. I
 
 The call goes on, and its window becomes small so that it does not cover what was opened. If the other app plays sound, it takes the audio focus for good. The call then asks for the focus again and lets others play more quietly beside it (`CallAudioDevices`). Android turns the other app down by about 14 dB and brings it back when the call ends. A phone call still interrupts both.
 
+## Commands on the phone
+
+`run_on_phone` runs a bash script in [Termux](https://termux.dev) on the owner's phone and returns its stdout, stderr and exit code. It goes the same way as an app that opens: over the live connection of the page or a call, or else through the wake that files use. So it works with the phone locked too. `PhoneCommands` hands the script to Termux's `RunCommandService` as a foreground service, because Android lets an app in the background start no other kind in a Termux that has not been used for a while.
+
+**What a phone needs**
+
+1. Termux from F-Droid or GitHub. The one from Google Play has no such service in its source. It is untested.
+2. `allow-external-apps = true` in `~/.termux/termux.properties`. It counts at once.
+3. The Android permission to run commands in Termux, which Overseer asks for.
+4. Termux:API from the same source, only for the `termux-*` commands that use the phone's hardware. They also need `pkg install termux-api`, and Android asks for what each of them uses.
+
+**Commands in Termux** in the app's settings shows which of these is left and leads to it. She hears the same from the tool. Termux shows a notice of its own each time it refuses for want of the second, so the settings keep its last answer and ask it again only after the owner went there. Scripts reach `/sdcard` once Termux may use the phone's files (`termux-setup-storage`). For jobs of many minutes, set Termux's battery use to Unrestricted, or Android may end them.
+
+**Jobs.** A script is a job in `~/.overseer/jobs/<id>` from the start, with its text, output and exit code. `startScript` stays with it as a task of Termux, which keeps Termux's service in front, and holds Termux's wake lock if it takes longer than a few seconds. A second script waits for the end, for a minute at most, and prints what there is. If the job is not done by then, it goes on, and the answer names it. She looks at it again with that name, also days later. Making the folder is what claims a job, so a command that arrives twice runs once. Nothing deletes these folders.
+
+Termux cuts what it hands back at 100 KB, and without a word. So an answer holds up to 32 KB of each stream. It says which bytes those are, how to get the others, and in which file all of it is. Base64 keeps the bytes as they are, because Termux changes line ends.
+
+An app that can do this says so with its access to photos and files (`?commands=1`). The tool is there once a paired phone has said it. An older computer takes no notice.
+
 ## One call, two owners
 
 `AssistantVoice` runs the call while the app is away, and the app's plugins run it once the page is in front. The call itself does not change hands: its foreground service, audio route, media connection, session and start time are objects that pass from one owner to the other. The new owner opens its own control connection with the same `voiceCallId`, which the daemon takes as a resume with a higher `connectionEpoch`. The media does not depend on that connection, so the audio goes on while it changes.
