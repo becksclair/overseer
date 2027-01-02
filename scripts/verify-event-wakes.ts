@@ -19,8 +19,8 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
-import { MESSAGE_LOOKUPS } from "../apps/control/src/brain-tool-search.ts";
 import { CHAT_BURST } from "../apps/control/src/event-wakes.ts";
+import { OWNER_LOOKUPS } from "../apps/control/src/brain-tool-search.ts";
 import { signStandardWebhook } from "../apps/control/src/standard-webhooks.ts";
 import {
   fakeCodexCredentials,
@@ -238,6 +238,8 @@ cleanup.defer(codex.stop);
 const woken: string[] = [];
 /** No phone, team calendar or mailbox is connected here. */
 const NOT_SET_UP = [
+  "find_phone_files",
+  "open_phone_file",
   "read_phone_location",
   "calendar_list_upcoming",
   "fastmail_search_subjects",
@@ -450,7 +452,7 @@ async function withStandIns() {
   check(
     "every lookup for it that is set up here is in sight",
     Bun.deepEquals(
-      MESSAGE_LOOKUPS.filter((name) => !inSight.includes(name)),
+      OWNER_LOOKUPS.filter((name) => !inSight.includes(name)),
       NOT_SET_UP,
     ),
     inSight,

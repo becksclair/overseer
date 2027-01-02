@@ -104,7 +104,7 @@ test("names each source that answers, shows no contents and changes nothing", as
     ledger.database
       .query("INSERT INTO phone_contacts VALUES ('phone-1', 1, 'off', NULL, NULL, ?)")
       .run(JSON.stringify([{ name: PRIVATE }]));
-    ledger.database.exec("INSERT INTO phone_file_access VALUES ('phone-1', 1, 'on', 'on')");
+    ledger.database.exec("INSERT INTO phone_file_access VALUES ('phone-1', 1, 'on', 'on', NULL)");
     ledger.close();
     // An installation can name its vault for errands alone. Calls still read this note from it.
     const vault = join(home, "vault");

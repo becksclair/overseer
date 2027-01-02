@@ -151,6 +151,7 @@ const does: Answer = (kind) =>
       ],
     },
     cancel_after_call_playback: { status: "cancelled" },
+    run_command: { status: "ran", stdout: "finished 0\n1 0\n0 0\n\n0 0\n" },
   })[kind] ?? { status: "opened" };
 
 function answersActions({ socket }: Owner, sessionId: string, answer: Answer = does) {
@@ -374,6 +375,7 @@ const ARGUMENTS: Record<string, Arguments> = {
   open_phone_file: { file: "phone-file:00000000-0000-4000-8000-000000000000/1/AAAAAAAAAAAA" },
   watch_video: { file: "overseer-file:none" },
   save_to_phone: { files: ["overseer-file:none"] },
+  run_on_phone: { script: "date" },
   save_to_phone_calendar: { title: "Dentist", start: later, end: "2099-01-03T18:30:00+01:00" },
   remove_from_phone_calendar: { event: "0".repeat(32) },
   change_request: { request_id: "none" },
@@ -471,6 +473,7 @@ const NOTHING_TO_FIND: Record<string, string> = {
   change_request: "refused: Nothing was done. There is no such request",
   stop_request: "refused: Nothing was done. There is no such request",
   show_in_conversation: 'refused: "overseer-file:none" could not be handed over.',
+  save_to_phone: 'refused: Nothing was saved. "overseer-file:none" could not be handed over.',
 };
 
 test("every tool works on every surface of the owner, or says why where it is bound", async () => {

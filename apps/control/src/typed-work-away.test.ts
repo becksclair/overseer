@@ -209,11 +209,23 @@ describe("typed work while the owner is away", () => {
   );
 });
 
+const OTHER_PHONE = PHONE.replace(/f$/u, "e");
+
 /** A request that waits until another app covers Overseer. The phone still answers when it is woken. */
-async function covered(instruction: string, answer: (query: PhoneQuery) => object) {
+async function covered(
+  instruction: string,
+  answer: (query: PhoneQuery) => object,
+  /**
+   * They ask from a device that cannot run commands, and have a phone that can. Its app is from
+   * before, or it has not told the daemon anything about itself yet.
+   */
+  from?: { kind: "phone" | "watch" | "ipad"; isNew: boolean },
+) {
+  const other = from && OTHER_PHONE;
   let files!: PhoneFiles;
+  const access = { photos: "on", files: "on" } as const;
   const share = (device: string) =>
-    files.accept(device, { revision: Date.now(), photos: "on", files: "on" }) ?? [];
+    files.accept(device, { revision: Date.now(), ...access }, !other || device === other) ?? [];
   const away = await phoneWork("trip", (ledger) => {
     files = new PhoneFiles(ledger.database, undefined, async (device) => {
       for (const query of share(device))
@@ -221,10 +233,16 @@ async function covered(instruction: string, answer: (query: PhoneQuery) => objec
     });
     return files;
   });
-  new AndroidHandoffs(away.ledger.database).register(PHONE, PHONE);
-  share(PHONE);
-  const actions = { phoneActions: 1, intentActions: 1 };
-  const owner = await away.work.owner(away.sessionId, PHONE, actions);
+  if (other) enrollPhone(away.ledger, other, "b".repeat(43));
+  const known = from?.isNew ? [] : [PHONE];
+  for (const phone of other ? [...known, other] : known) {
+    new AndroidHandoffs(away.ledger.database).register(phone, phone);
+    share(phone);
+  }
+  const owner = await away.work.owner(away.sessionId, PHONE, {
+    ...(from?.kind !== "ipad" && { phoneActions: 1, intentActions: 1 }),
+    ...(from && { callDevice: { kind: from.kind, name: "Device" } }),
+  });
   const finish = away.keepBusy();
   owner.socket.send({
     ...task(away.sessionId, owner.socket.epoch, "first", "Plan the week"),
@@ -272,6 +290,68 @@ test("an app opens for the owner while another one covers Overseer", async () =>
   ]);
   for (const part of ["opened", "awaiting_tap", "SET_TIMER"]) expect(told).toContain(part);
   expect(told).not.toContain("paired_phone");
+});
+
+test("a script runs on the phone while the app is away, and its job is looked at later", async () => {
+  const asked: PhoneQuery[] = [];
+  const out = Buffer.from("IMG_1.jpg\n").toString("base64");
+  const { uses } = await covered("Which photos are there twice?", (query) => {
+    asked.push(query);
+    const state = asked.length === 1 ? "running" : "finished 0";
+    return {
+      kind: "acted",
+      result: { status: "ran", stdout: `${state}\n71 9\n10 0\n${out}\n0 0\n\n` },
+    };
+  });
+  const job = `phone-job:${PHONE}/0a1b2c3d`;
+  const told = await uses([
+    ["run_on_phone", { script: "find /sdcard/DCIM", wait: 5 }],
+    ["run_on_phone", { job }],
+  ]);
+  expect(asked).toMatchObject([
+    {
+      kind: "act",
+      action: { kind: "run_command", start: { stdin: "find /sdcard/DCIM" }, seconds: 5 },
+    },
+    { kind: "act", action: { kind: "run_command", look: expect.stringContaining("0a1b2c3d") } },
+  ]);
+  for (const part of ["running", "kill -- -71", "exitCode", "IMG_1.jpg", job])
+    expect(told).toContain(part);
+});
+
+test.each([
+  { kind: "phone", isNew: false, runs: false },
+  { kind: "phone", isNew: true, runs: false },
+  { kind: "watch", isNew: false, runs: false },
+  { kind: "ipad", isNew: true, runs: true },
+] as const)("a script runs on another phone only if they ask from none: %p", async (from) => {
+  const asked: PhoneQuery[] = [];
+  const { uses } = await covered(
+    "Delete the duplicates on my phone",
+    (query) => {
+      asked.push(query);
+      return {
+        kind: "acted",
+        result: { status: "ran", stdout: "finished 0\n1 0\n0 0\n\n0 0\n\n" },
+      };
+    },
+    from,
+  );
+  const told = await uses([["run_on_phone", { script: "rm /sdcard/DCIM/2.jpg" }]]);
+  expect(asked).toHaveLength(from.runs ? 1 : 0);
+  expect(told).toContain(from.runs ? `phone-job:${OTHER_PHONE}/` : "updated and opened");
+});
+
+test("a script whose phone gave up waiting is looked at before it runs again", async () => {
+  const asked: PhoneQuery[] = [];
+  const { uses } = await covered("Shrink my holiday video", (query) => {
+    asked.push(query);
+    return { kind: "failed", why: "failed" };
+  });
+  const told = await uses([["run_on_phone", { script: "ffmpeg -i trip.mp4 small.mp4" }]]);
+  expect(asked).toHaveLength(1);
+  for (const part of ["not known whether it started", `phone-job:${PHONE}/`])
+    expect(told).toContain(part);
 });
 
 test("a file of this computer is put on the phone and opens there, in one step", async () => {

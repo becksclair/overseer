@@ -2,6 +2,7 @@ package com.heliasar.overseer;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertThrows;
+import static org.junit.Assert.assertTrue;
 
 import java.util.List;
 import java.util.UUID;
@@ -97,5 +98,15 @@ public class PhoneActionTest {
             assertThrows(IllegalArgumentException.class, () -> parse(new JSONObject().put("kind", "walk_to")
                 .put("latitude", 0).put("longitude", lon).put("label", "Destination")));
         }
+    }
+
+    @Test
+    public void aCommandForTermuxKeepsItsTextAsItIs() throws Exception {
+        var run = new JSONObject().put("kind", "run_command").put("look", "echo\n").put("seconds", 20)
+            .put("start", new JSONObject().put("script", "exec >/dev/null\n").put("stdin", " date\n"));
+        assertEquals(new PhoneCommands.Command("exec >/dev/null\n", " date\n", "echo\n", 20), parse(run).command());
+        run.remove("start");
+        assertEquals(new PhoneCommands.Command(null, null, "echo\n", 20), parse(run).command());
+        assertTrue(PhoneApps.handles(parse(run)));
     }
 }

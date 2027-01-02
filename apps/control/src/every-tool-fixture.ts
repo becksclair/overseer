@@ -195,6 +195,13 @@ export async function everyTool(onCleanup: (cleanup: () => unknown) => void) {
       }),
       showFiles: noted("files"),
       saveToPhone: noted("save"),
+      phoneFiles: {
+        bind: () => recorded([]),
+        isThere: () => true,
+        runsCommands: () => true,
+        forCommands: () => ({ id: "00000000-0000-4000-8000-000000000000", name: "Phone" }),
+        act: noted("command", { status: "ran", stdout: "finished 0\n1 0\n0 0\n\n0 0\n" }),
+      } as never,
       phoneAppointments: {
         isThere: () => true,
         save: noted("appointment", { saved: true }),

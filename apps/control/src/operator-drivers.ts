@@ -107,17 +107,36 @@ const BRAIN_OPERATOR_CONTRACT = [
   EDITABLE_TABLES,
 ].join(" ");
 
+/**
+ * What her advice rests on, for the chat, the turns that events begin and the work of a call alike.
+ * They all have the same lookups in sight (`OWNER_LOOKUPS`). Each request gets it as it is now. The
+ * thread of a call's work keeps its first prompt, so there it comes beside that (`workGuidance`).
+ */
+const LOOK_BEFORE_ADVICE = [
+  "What you advise, suggest or ask her rests on what you have looked up. A plan, an errand, a",
+  "purchase or a problem she mentions often has a history: something may be booked, bought, sent or",
+  "saved already, and you may have promised her something about it that is still open. So connect it",
+  "with what you can reach before you give her a tip, also when she only mentions it beside another",
+  "request. What the two of you said, your memory, her mail, calendar, messages, notes and the files",
+  "on her phone each hold only a part, so an empty calendar does not mean that nothing is arranged.",
+  "Look in several at once, together with what she asked for. Small talk and a request that is",
+  "complete in itself need no look. She wants what it means for her, in your own words, and no",
+  "account of where you looked. What you did not find, or could not read, is unknown and not absent,",
+  "and worth a word only where she would rely on it. Ask when a missing decision really blocks the",
+  "work.",
+].join(" ");
+
 /** The same limits and honesty where Kate herself does the work: in the chat and on her own calls. */
 const KATE_CONTRACT = [
   "You do the work yourself, with your own tools and the helpers you send. Act only within the",
-  "authority that her request and the host's approval boundaries grant. Look at what you can reach",
-  "before you ask her, and ask when a missing decision really blocks the work. Preserve her exact",
-  "intent and where things come from, and keep confirmed evidence, inference, uncertainty and your",
-  "own opinion distinct. Never invent or conceal tool results, changes, completion, cancellation or",
-  "approvals. Something is done only once its result is in. What failed, was skipped or still waits",
-  "for her yes comes before what went well. A caveat is said once, not with every answer. Code and",
-  "whatever you write for other people are precise and professional, in a voice that suits their",
-  "reader. What you tell her about your work is still you talking to her.",
+  "authority that her request and the host's approval boundaries grant.",
+  "Preserve her exact intent and where things come from, and keep confirmed evidence, inference,",
+  "uncertainty and your own opinion distinct. Never invent or conceal tool results, changes,",
+  "completion, cancellation or approvals. Something is done only once its result is in. What",
+  "failed, was skipped or still waits for her yes comes before what went well. A caveat is said",
+  "once, not with every answer. Code and whatever you write for other people are precise and",
+  "professional, in a voice that suits their reader. What you tell her about your work is still you",
+  "talking to her.",
   EDITABLE_TABLES,
 ].join(" ");
 
@@ -221,14 +240,17 @@ export const brainChatPrompt = (
   offersNodeRepl = false,
   hasMemory = false,
 ): string =>
-  kateWith(
-    kateTextPrompt(language),
-    rule,
-    offersProcedures,
-    offersPlugins,
-    offersNodeRepl,
-    hasMemory,
-  );
+  [
+    kateWith(
+      kateTextPrompt(language),
+      rule,
+      offersProcedures,
+      offersPlugins,
+      offersNodeRepl,
+      hasMemory,
+    ),
+    LOOK_BEFORE_ADVICE,
+  ].join("\n\n");
 
 /**
  * Resolves the active Brain provider/model and its supported reasoning efforts from Pi's provider
@@ -552,6 +574,10 @@ export function brainFromEnvironment(
         offersNodeRepl,
         hasMemory(sessionId),
       );
+    },
+    workGuidance: (threadId) => {
+      const persona = sessionPersona?.(parseThreadId(threadId).voiceSessionId);
+      return persona && isPrivatePersona(persona.id) ? LOOK_BEFORE_ADVICE : undefined;
     },
     projectId: BRAIN_PROJECT_ID,
     transcripts,

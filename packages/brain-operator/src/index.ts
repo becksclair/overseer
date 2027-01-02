@@ -363,6 +363,11 @@ export type BrainOperatorOptions = {
    * its thread recorded. Read for each request and never recorded, so a change reaches every thread.
    */
   chatSystemPrompt?: (threadId: string) => string;
+  /**
+   * What holds for all other work for the owner in a session thread, beside the prompt that the
+   * thread recorded. Read for each request and never recorded, so it reaches a resumed thread too.
+   */
+  workGuidance?: (threadId: string) => string | undefined;
   /** The owner's local time, for each turn whose `deviceContext` does not already give it. */
   localClock?: () => string;
   /**
@@ -583,7 +588,7 @@ export class BrainOperatorManager implements OperatorManagerContract {
       model,
       this.#options.transcripts,
       this.#sessionPrompt(threadId, askedBy),
-      { gracefulTurnWrapUp: true, trustTier: askedBy.trustTier },
+      this.#sessionPolicy(askedBy),
     );
   }
 
@@ -705,8 +710,13 @@ export class BrainOperatorManager implements OperatorManagerContract {
       target.model,
       this.#options.transcripts,
       this.#sessionPrompt(target.threadId, askedBy),
-      { gracefulTurnWrapUp: true, trustTier: askedBy.trustTier },
+      this.#sessionPolicy(askedBy),
     );
+  }
+
+  #sessionPolicy({ trustTier }: AskedBy) {
+    const { workGuidance } = this.#options;
+    return { gracefulTurnWrapUp: true, trustTier, ...(workGuidance && { workGuidance }) };
   }
 
   /** A session thread's system prompt, read only if the thread has no recorded messages. */
@@ -738,6 +748,7 @@ export class BrainOperatorManager implements OperatorManagerContract {
       | "trustTier"
       | "gracefulTurnWrapUp"
       | "onFirstTextDelta"
+      | "workGuidance"
     > = {},
     admit?: () => boolean,
   ): Promise<BrainOperator> {
@@ -1623,6 +1634,7 @@ type OperatorDeps = {
   localClock?: BrainOperatorOptions["localClock"];
   describeSaves?: BrainOperatorOptions["describeSaves"];
   chatSystemPrompt?: BrainOperatorOptions["chatSystemPrompt"];
+  workGuidance?: BrainOperatorOptions["workGuidance"];
   pointerIndex?: ReturnType<NonNullable<BrainOperatorOptions["foregroundPointerIndex"]>>;
   /** Read only for a thread with no recorded messages, before anything is recorded. */
   systemPrompt: () => string;
@@ -4152,14 +4164,22 @@ class BrainOperator implements OperatorContract {
         ],
       };
     const chatPrompt = this.#isChat && this.#deps.chatSystemPrompt?.(this.target.threadId);
+    const guidance =
+      !this.#isChat &&
+      this.#trustTier === "owner" &&
+      this.#deps.workGuidance?.(this.target.threadId);
     const lead = context.messages[0];
-    if ((rules || chatPrompt) && lead?.role === "system")
+    if ((rules || chatPrompt || guidance) && lead?.role === "system")
       context = {
         ...context,
         messages: context.messages.with(0, {
           ...lead,
           ...(chatPrompt && { content: fencedPrompt(chatPrompt, this.#nonce) }),
-          ...(rules && { sections: { ...lead.sections, standing_instructions: rules } }),
+          sections: {
+            ...lead.sections,
+            ...(guidance && { work_guidance: guidance }),
+            ...(rules && { standing_instructions: rules }),
+          },
         }),
       };
     const tail = this.#transcript;

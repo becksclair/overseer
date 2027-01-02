@@ -91,6 +91,8 @@ final class PhoneMedia {
     private static final String SCREENSHOTS = "Screenshots";
     private static final int KEPT_ANSWERS = 32;
     private static final int ACT_SECONDS = 15;
+    /** This app can run commands. An older computer takes no notice. */
+    private static final String RUNS_COMMANDS = "?commands=1";
 
     /** With the request, the file that was saved for it. The app can end before the computer hears of it. */
     private static final String SAVED = "saved:";
@@ -169,7 +171,7 @@ final class PhoneMedia {
         boolean news = true;
         while (news && current.getAsBoolean()) {
             news = false;
-            JSONArray asked = computer.send("/files", "PUT", new JSONObject()
+            JSONArray asked = computer.send("/files" + RUNS_COMMANDS, "PUT", new JSONObject()
                 .put("revision", PhoneReading.revision(app)).put("photos", photos(app))
                 .put("files", files(app))).optJSONArray("asked");
             forgetSaves(app, asked);
@@ -231,11 +233,12 @@ final class PhoneMedia {
         PhoneAction action = PhoneAction.parse(ask.getString("id"), ask.getJSONObject("action"));
         if (!PhoneApps.handles(action)) throw new Failed("failed");
         String session = ask.getString("sessionId");
+        int seconds = ACT_SECONDS + (action.command() == null ? 0 : action.command().seconds());
         var done = new CompletableFuture<JSObject>();
         app.getMainExecutor().execute(() -> PhoneApps.of(app).run(
             session, AssistantVoice.runningCall(), action, () -> true, done::complete));
         try {
-            return new JSONObject().put("kind", "acted").put("result", done.get(ACT_SECONDS, TimeUnit.SECONDS));
+            return new JSONObject().put("kind", "acted").put("result", done.get(seconds, TimeUnit.SECONDS));
         } catch (TimeoutException silent) {
             throw new Failed("failed");
         }

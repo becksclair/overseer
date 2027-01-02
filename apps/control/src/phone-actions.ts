@@ -1,5 +1,6 @@
 import type { ServerWebSocket } from "bun";
 import { z } from "zod";
+import { PHONE_COMMAND_SETUP, type PhoneCommandSetup } from "./phone-commands.ts";
 import { isCoordinates } from "./phone-places.ts";
 import {
   isIntentCandidateId,
@@ -87,6 +88,9 @@ const accepted = z.strictObject({
 const isAccepted = (value: unknown): value is AcceptedIntent[] =>
   z.array(accepted).safeParse(value).success;
 
+const isSetup = (value: unknown): value is PhoneCommandSetup =>
+  typeof value === "string" && Object.hasOwn(PHONE_COMMAND_SETUP, value);
+
 /** What a phone answered, as far as it can be true for this kind of action. */
 export function phoneResult(value: unknown, kind: PhoneAction["kind"]): PhoneResult {
   if (value && typeof value === "object" && "status" in value) {
@@ -103,8 +107,18 @@ export function phoneResult(value: unknown, kind: PhoneAction["kind"]): PhoneRes
         status: result.status,
         ...(typeof result.message === "string" ? { message: result.message.slice(0, 320) } : {}),
         ...(isApps(result.apps) && { apps: result.apps }),
+        ...(kind === "run_command" && {
+          ...(isSetup(result.setup) && { setup: result.setup }),
+          ...(result.uncertain === true && { uncertain: true }),
+        }),
       };
     }
+    if (kind === "run_command" && result.status === "ran" && typeof result.stdout === "string")
+      return {
+        status: "ran",
+        stdout: result.stdout,
+        ...(typeof result.termuxApi === "boolean" && { termuxApi: result.termuxApi }),
+      };
     if (kind === "find_intents" && result.status === "intents") {
       if (!Array.isArray(result.candidates) || result.candidates.length > 32) return uncertain();
       const candidates: IntentCandidate[] = [];
@@ -215,7 +229,9 @@ export class PhoneActions {
           ? 40_000
           : action.kind === "capture_window_snapshot"
             ? 25_000
-            : 10_000,
+            : action.kind === "run_command"
+              ? (action.seconds + 20) * 1_000
+              : 10_000,
       );
       this.#pending.set(requestId, { socket, sessionId, epoch, kind: action.kind, finish });
       try {

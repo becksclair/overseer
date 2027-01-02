@@ -781,6 +781,8 @@ export async function openLab(options: {
   phoneLinePersonaId?: string;
   /** Hears of each push to a phone, which goes nowhere else. Without it none can be sent. */
   pushes?: { url: string; port: number } | undefined;
+  /** Stands in for every model, so that the run needs no key of this machine. */
+  modelStandIn?: { port: number } | undefined;
   /** Answers her own place search as Google Maps would. Without it OpenStreetMap does. */
   places?: { url: string; port: number } | undefined;
   /** Another file of `scripts` that her daemon loads before it starts. */
@@ -793,6 +795,7 @@ export async function openLab(options: {
     spend,
     pushes,
     places,
+    modelStandIn,
     refusesClaude,
     phoneLinePersonaId,
   } = options;
@@ -902,7 +905,9 @@ export async function openLab(options: {
         }),
       );
     const credentials = options.standalone ? {} : await loadSelftestBrainEnv({ walled: true });
-    const apiKey = projectOpenAiKey(options.standalone ? { daemon: "" } : {});
+    const apiKey = modelStandIn
+      ? "invented"
+      : projectOpenAiKey(options.standalone ? { daemon: "" } : {});
     if (!apiKey) throw new Error("OPENAI_API_KEY is needed");
     const environment = daemonEnvironment(process.env, credentials, apiKey);
     console.log(`  Her model: ${environment.OVERSEER_BRAIN_MODEL ?? "the daemon's default"}`);
@@ -944,6 +949,7 @@ export async function openLab(options: {
         ...(spend ? [spend.port] : []),
         ...(pushes ? [pushes.port] : []),
         ...(places ? [places.port] : []),
+        ...(modelStandIn ? [modelStandIn.port] : []),
       ],
       serves: [port],
       output: log.fd,
@@ -1593,8 +1599,13 @@ export async function openLab(options: {
       callsSince(since: number) {
         using ledger = labDatabase(database);
         return ledger
-          .query<{ name: string; input: string }, [string]>(`
-            SELECT part.value ->> '$.name' AS name, part.value ->> '$.arguments' AS input
+          .query<{ name: string; input: string; output: string | null }, [string]>(`
+            SELECT part.value ->> '$.name' AS name, part.value ->> '$.arguments' AS input,
+              (SELECT group_concat(given.value ->> '$.text', char(10))
+                FROM brain_transcript_entries AS result, json_each(result.payload, '$.message.content') AS given
+                WHERE result.voice_session_id = entry.voice_session_id
+                  AND result.thread_generation = entry.thread_generation AND result.kind = 'message'
+                  AND result.payload ->> '$.message.toolCallId' = part.value ->> '$.id') AS output
             FROM brain_transcript_entries AS entry, json_each(
               iif(json_type(entry.payload, '$.message.content') = 'array', entry.payload, '{}'),
               '$.message.content'

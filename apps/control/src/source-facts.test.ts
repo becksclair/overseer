@@ -418,9 +418,7 @@ describe("what a turn knows about the sources it has", () => {
 
     test("typed on the computer, it hears of its own tools too", async () => {
       const { facts, tools } = await asked("desktop", { plugins });
-      // They are bound but wait behind the search, so the offered list alone would mislead.
-      expect(tools).toContain("tool_search");
-      expect(tools).not.toContain(googleCalendarReadToolName);
+      expect(tools).toContain(googleCalendarReadToolName);
       expect(facts).toBe(reach(ALL_OWN, `${FILES}, notes`, ...chats));
     });
   });

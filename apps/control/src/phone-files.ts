@@ -133,6 +133,8 @@ type Phone = {
   /** Nothing if it never said so. Its app is from before, or it is no phone. */
   photos: PhonePhotosAccess | null;
   files: PhoneAccess | null;
+  /** Whether its app knows how to run commands. */
+  commands: number | null;
   token: string | null;
   isLine: boolean;
 };
@@ -266,6 +268,9 @@ const WHY_FILES: Record<Exclude<PhoneAccess, "on">, string> = {
 };
 const NOT_SHARED =
   "This device has not said that it can share or save files. Its Overseer app may be from before it could, and is up to date once it was updated and opened.";
+const canRunCommands = ({ commands }: Phone) => commands !== null;
+const NO_COMMANDS =
+  "Overseer on this phone is from before it could run commands. It can once it was updated and opened.";
 const NO_PLACES =
   "Android did not give the places of pictures, so where they were taken is unknown. The owner can allow it with photos and videos in Overseer's settings on this phone.";
 const NO_WAKE =
@@ -295,9 +300,14 @@ export function migratePhoneFiles(database: Database) {
       device_id TEXT PRIMARY KEY REFERENCES android_devices(device_id) ON DELETE CASCADE,
       revision INTEGER NOT NULL,
       photos TEXT NOT NULL CHECK (photos IN ('on', 'off', 'notAllowed', 'selected')),
-      files TEXT NOT NULL CHECK (files IN ('on', 'off', 'notAllowed'))
+      files TEXT NOT NULL CHECK (files IN ('on', 'off', 'notAllowed')),
+      commands INTEGER
     ) STRICT;
   `);
+  const hasCommands = database
+    .query("SELECT 1 FROM pragma_table_info('phone_file_access') WHERE name = 'commands'")
+    .get();
+  if (!hasCommands) database.run("ALTER TABLE phone_file_access ADD COLUMN commands INTEGER");
 }
 
 /** A phone that is no longer paired leaves nothing here. */
@@ -336,16 +346,20 @@ export class PhoneFiles {
   ) {}
 
   /** Returns what the phone is being asked for, or nothing if it is not paired. */
-  accept(device: string, { revision, photos, files }: z.infer<typeof filesUpdate>) {
+  accept(
+    device: string,
+    { revision, photos, files }: z.infer<typeof filesUpdate>,
+    runsCommands = false,
+  ) {
     this.database
       .query(`
-        INSERT INTO phone_file_access(device_id, revision, photos, files)
-        SELECT device_id, ?, ?, ? FROM android_devices WHERE device_id = ? AND status = 'active'
+        INSERT INTO phone_file_access(device_id, revision, photos, files, commands)
+        SELECT device_id, ?, ?, ?, ? FROM android_devices WHERE device_id = ? AND status = 'active'
         ON CONFLICT(device_id) DO UPDATE SET revision = excluded.revision,
-          photos = excluded.photos, files = excluded.files
+          photos = excluded.photos, files = excluded.files, commands = excluded.commands
         WHERE excluded.revision > phone_file_access.revision
       `)
-      .run(revision, photos, files, device);
+      .run(revision, photos, files, runsCommands ? 1 : null, device);
     if (!this.#phones().some(({ id }) => id === device)) return;
     const open = [...this.#asked.values()].filter((asked) => asked.device === device);
     for (const asked of open) asked.isTaken = true;
@@ -412,7 +426,7 @@ export class PhoneFiles {
     const seen = new Map<string, number>();
     return this.database
       .query<Omit<Phone, "isLine">, []>(`
-        SELECT d.device_id AS id, d.display_name AS name, a.photos, a.files, t.token
+        SELECT d.device_id AS id, d.display_name AS name, a.photos, a.files, a.commands, t.token
         FROM android_devices d LEFT JOIN phone_file_access a USING(device_id)
         LEFT JOIN android_handoff_tokens t USING(device_id)
         WHERE d.status = 'active' ORDER BY d.created_at, d.device_id
@@ -427,9 +441,14 @@ export class PhoneFiles {
   }
 
   /** The phone with this name, or the one the owner is on. */
-  #choose(wanted: string | undefined, sessionId?: string): Phone {
+  #choose(
+    wanted: string | undefined,
+    sessionId?: string,
+    isAble: (phone: Phone) => boolean = ({ files }) => files !== null,
+    whyNot = NOT_SHARED,
+  ): Phone {
     const phones = this.#phones();
-    const sharing = phones.filter(({ files }) => files !== null);
+    const sharing = phones.filter(isAble);
     const list = (some: Phone[]) => some.map(({ name }) => `"${name}"`).join(", ");
     const paired = `The paired devices are ${list(phones)}.`;
     if (wanted) {
@@ -439,7 +458,7 @@ export class PhoneFiles {
         throw new Refused(
           `${named.length ? "More than one phone has" : "No paired phone has"} that name. ${paired}`,
         );
-      if (named[0]!.files === null) throw new Refused(`${NOT_SHARED} ${paired}`);
+      if (!isAble(named[0]!)) throw new Refused(`${whyNot} ${paired}`);
       return named[0]!;
     }
     const byUse = this.ownersPhones(sessionId).flatMap(
@@ -449,8 +468,34 @@ export class PhoneFiles {
     if (chosen) return chosen;
     throw new Refused(
       sharing.length
-        ? `No phone that the owner uses can share or save files yet: ${NOT_SHARED} ${list(sharing)} can, but carries your own phone line. Name it to use that one.`
-        : `${NOT_SHARED} ${paired}`,
+        ? `No phone that the owner uses can do this yet: ${whyNot} ${list(sharing)} can, but carries your own phone line. Name it to use that one.`
+        : `${whyNot} ${paired}`,
+    );
+  }
+
+  /**
+   * Where to run a command: on this phone, or on the one that the owner asks from, even if it cannot.
+   * A command for it can do harm on another one. If they ask from no phone, it is the one they were
+   * on last that can.
+   */
+  forCommands(
+    wanted: { name?: string } | { id: string },
+    sessionId?: string,
+    askedFrom?: string | null,
+  ) {
+    const phones = this.#phones();
+    if ("id" in wanted) {
+      const phone = phones.find(({ id }) => id === wanted.id);
+      if (!phone) throw new Refused("The phone of this job is not paired any more.");
+      return phone;
+    }
+    const asking = phones.find(({ id }) => id === askedFrom);
+    if (wanted.name || !asking)
+      return this.#choose(wanted.name, sessionId, canRunCommands, NO_COMMANDS);
+    if (canRunCommands(asking)) return asking;
+    const others = phones.filter(canRunCommands).map(({ name }) => `"${name}"`);
+    throw new Refused(
+      `Nothing was run. The owner asks from "${asking.name}". ${NO_COMMANDS}${others.length ? ` ${others.join(", ")} can already, if they mean that one.` : ""}`,
     );
   }
 
@@ -694,6 +739,9 @@ export class PhoneFiles {
           ...(error.isTaken && { uncertain: true }),
           deviceId,
         };
+      // It took the command, so it may run, whatever went wrong then.
+      if (error instanceof Refused && action.kind === "run_command")
+        return { status: "unavailable", message: error.message, uncertain: true, deviceId };
       // An app that does not know this says that it could not do it.
       if (error instanceof Refused) return;
       throw error;
@@ -773,4 +821,7 @@ export class PhoneFiles {
 
   /** Whether a paired phone can share or save files at all. */
   isThere = () => this.#phones().some(({ files }) => files !== null);
+
+  /** Whether the app on a paired phone knows how to run commands. */
+  runsCommands = () => this.#phones().some(canRunCommands);
 }

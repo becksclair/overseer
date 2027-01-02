@@ -13,6 +13,7 @@ import type { OperatorToolBinding } from "@overseer/operator-contract";
 import { PURCHASE_CARD_TOOL } from "@overseer/protocol";
 import { z } from "zod";
 import { readOpenMattersToolName } from "./open-matters.ts";
+import { findPhoneFilesTool, openPhoneFileTool } from "./phone-files.ts";
 import { removeAppointment, saveAppointment } from "./phone-appointments.ts";
 import { decidePhoneErrandToolName } from "./outbound-errand.ts";
 import { endPhoneCallToolName, sendDtmfToolName } from "./phone-call-tools.ts";
@@ -23,13 +24,36 @@ import { askOwnerTool } from "./ask-owner.ts";
 import { requestTools } from "./request-tools.ts";
 import { saveReminderTool } from "./voice-reminders.ts";
 import { nodeReplToolNames } from "./node-repl-worker.ts";
+import { runOnPhoneTool } from "./phone-commands.ts";
 import { lookAtPhoneScreen } from "./phone-screen.ts";
 import { showInConversation } from "./show-files.ts";
 
 export const TOOL_SEARCH_TOOL_NAME = "tool_search";
 
+/**
+ * Where she finds what the owner has and plans. They are in sight because what to look for is hers
+ * to see, and a search finds only what she already has in mind.
+ */
+export const OWNER_LOOKUPS: readonly string[] = [
+  "list_connected_reads",
+  "read_connected_app",
+  "find_vault_notes",
+  "obsidian_find_notes",
+  "obsidian_read_note",
+  "find_files",
+  "read_file",
+  findPhoneFilesTool.name,
+  openPhoneFileTool.name,
+  "read_phone_location",
+  "calendar_list_upcoming",
+  "fastmail_search_subjects",
+  "read_phone_texts",
+  "get_call_weather",
+];
+
 /** Everyday and subagent tools stay always-on so normal turns need zero extra search calls. */
 export const DEFAULT_CORE_BRAIN_TOOLS: ReadonlySet<string> = new Set([
+  ...OWNER_LOOKUPS,
   ...standingTools.map((tool) => tool.name),
   saveReminderTool.name,
   "objectives",
@@ -48,8 +72,9 @@ export const DEFAULT_CORE_BRAIN_TOOLS: ReadonlySet<string> = new Set([
   showInConversation.name,
   // The phone holds a shared screen only for a short time.
   lookAtPhoneScreen.name,
-  // Nothing else says that she can use the computer.
+  // Nothing else says that she can use the computer, or run anything on the phone.
   useComputerTool.name,
+  runOnPhoneTool.name,
   ...requestTools.map((tool) => tool.name),
   askOwnerTool.name,
   ...PUBLIC_WEB_TOOL_NAMES,
@@ -75,26 +100,6 @@ export const DEFAULT_CORE_BRAIN_TOOLS: ReadonlySet<string> = new Set([
   // It comes with a call, as the one above does.
   callCalendarTool.name,
 ]);
-
-/**
- * Also in sight after an event, whichever app it is from. What to look for is hers to see then, and a
- * search finds only what she already has in mind.
- */
-export const MESSAGE_LOOKUPS: readonly string[] = [
-  "list_connected_reads",
-  "read_connected_app",
-  "find_vault_notes",
-  "obsidian_read_note",
-  "find_files",
-  "read_file",
-  // What is worth telling can hang on where they are, their day, their notes or their mail.
-  "read_phone_location",
-  "calendar_list_upcoming",
-  "obsidian_find_notes",
-  "fastmail_search_subjects",
-  "read_phone_texts",
-  "get_call_weather",
-];
 
 const CATEGORY_NAMESPACES: readonly CodeModeDiscoveryNamespace[] = [
   {
@@ -170,7 +175,6 @@ const toolSearchTool = (deferred: readonly ToolDefinition[]) => ({
 type WrapOptions = {
   sessionId: string;
   threadGeneration: number;
-  coreTools?: ReadonlySet<string>;
   /** Tool names whose descriptions/schemas originate from untrusted remote sources (e.g. portable MCP). */
   untrustedToolNames?: ReadonlySet<string>;
   /** Admission and liveness gate enforced before executing `tool_search` and mutating loaded state. */
@@ -259,11 +263,10 @@ export class DeferredToolRegistry {
     // Desktop and window grants carry their own tool policy; never alter their tool list.
     if (binding.desktop || binding.verifyObservation) return binding;
 
-    const coreTools = options.coreTools ?? DEFAULT_CORE_BRAIN_TOOLS;
     const alwaysOn: ToolDefinition[] = [];
     const deferred: ToolDefinition[] = [];
     for (const tool of binding.tools) {
-      if (coreTools.has(tool.name)) alwaysOn.push(tool);
+      if (DEFAULT_CORE_BRAIN_TOOLS.has(tool.name)) alwaysOn.push(tool);
       else deferred.push(tool);
     }
     if (deferred.length === 0) return binding;
@@ -357,7 +360,7 @@ export class DeferredToolRegistry {
           }
           return { kind: "result", ...found };
         }
-        if (coreTools.has(name) || (loaded.has(name) && deferredByName.has(name))) {
+        if (DEFAULT_CORE_BRAIN_TOOLS.has(name) || (loaded.has(name) && deferredByName.has(name))) {
           return binding.invoke(name, args, call);
         }
         if (deferredByName.has(name)) {

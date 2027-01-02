@@ -14,6 +14,7 @@ import {
   filesContent,
   filesUpdate,
   findPhoneFilesTool,
+  migratePhoneFiles,
   openPhoneFileTool,
   phoneFileReference,
   PhoneFiles,
@@ -917,4 +918,51 @@ test("a public persona has none of it", async () => {
   }
   expect(s.saves).toEqual([]);
   expect(s.pushes).toEqual([]);
+});
+
+test("only a phone whose app knows how to run commands is asked to", async () => {
+  const f = phones();
+  expect(f.reader.runsCommands()).toBe(false);
+  expect(() => f.reader.forCommands({})).toThrow("updated and opened");
+
+  f.reader.ownersPhones = () => [f.blue, f.red];
+  f.reader.accept(f.red, shares(), true);
+  expect(f.reader.runsCommands()).toBe(true);
+  // From a computer, an iPad or a watch it is the one that can, also if they used the older one last.
+  expect(f.reader.forCommands({})).toMatchObject({ id: f.red, name: "Red phone" });
+  // The phone that they ask from stays the one that is meant.
+  expect(() => f.reader.forCommands({}, "chat", f.blue)).toThrow(
+    /"Blue phone".*updated and opened/u,
+  );
+  expect(f.reader.forCommands({}, "chat", f.red)).toMatchObject({ id: f.red });
+  expect(f.reader.forCommands({ name: "Red phone" }, "chat", f.blue)).toMatchObject({ id: f.red });
+  expect(() => f.reader.forCommands({ name: "Blue phone" })).toThrow("updated and opened");
+  expect(() => f.reader.forCommands({ name: "Green phone" })).toThrow('"Blue phone", "Red phone"');
+
+  // A job stays on its phone, also when the owner went back to an older app there.
+  f.reader.accept(f.red, shares());
+  expect(f.reader.runsCommands()).toBe(false);
+  expect(f.reader.forCommands({ id: f.red })).toMatchObject({ id: f.red });
+  f.ledger.revokeAndroidDevice(f.red);
+  expect(() => f.reader.forCommands({ id: f.red })).toThrow("not paired any more");
+});
+
+test("phones that were paired before keep what they said, and cannot run commands yet", () => {
+  const f = phones();
+  f.ledger.database.exec("ALTER TABLE phone_file_access DROP COLUMN commands");
+  migratePhoneFiles(f.ledger.database);
+  migratePhoneFiles(f.ledger.database);
+  expect(f.reader.isThere()).toBe(true);
+  expect(f.reader.runsCommands()).toBe(false);
+});
+
+test("a phone that gives up on a command may still have started it", async () => {
+  const command = { kind: "run_command", look: "echo", seconds: 0 } as const;
+  for (const why of ["failed", "gone"] as const) {
+    const f = phones(({ id }) => ({ id, kind: "failed", why }));
+    expect(await f.reader.act(command, { sessionId: "chat", device: f.blue })).toMatchObject({
+      status: "unavailable",
+      uncertain: true,
+    });
+  }
 });
