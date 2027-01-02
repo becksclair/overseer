@@ -7,6 +7,7 @@ import {
   ContextPointerStore,
   scrubOwnerPointerText,
 } from "./context-pointers.ts";
+import { resumeAfterLookup } from "./after-lookup.ts";
 import { releaseCalls } from "./call-records.ts";
 import { REDACTED_PLACEHOLDER } from "./personal-data-scrubber.ts";
 import { endedSentence, type CallEpisodeSummary } from "./call-episodes.ts";
@@ -191,7 +192,7 @@ export function writeArchive(database: Database, sessionId: string): boolean {
 /**
  * Earlier versions kept a whole conversation out of memory and from the other devices once a password
  * had been looked up there, until a Reset. Since the owner's decision of 2 January 2027 only the
- * password stays out, so those go on. A conversation that is being deleted stays withheld, and so
+ * password stays out, so those go on, and what was passed over is caught up on. A conversation that is being deleted stays withheld, and so
  * does one whose archive still cannot be read. Belongs in a transaction.
  */
 export function releaseWithheldLegs(database: Database): void {
@@ -204,6 +205,7 @@ export function releaseWithheldLegs(database: Database): void {
     .all()) {
     database.query("UPDATE conversation_legs SET withheld = 0 WHERE session_id = ?").run(sessionId);
     releaseCalls(database, sessionId);
+    resumeAfterLookup(database, sessionId);
     writeArchive(database, sessionId);
   }
 }

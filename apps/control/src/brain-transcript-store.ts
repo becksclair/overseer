@@ -82,6 +82,10 @@ export function migrateBrainSchema(database: Database): void {
   `);
 }
 
+/** A reply as memory has it. What was left for the voice is no part of it, and the record keeps that. */
+export const saidInChat = (reply: string, sessionId: string): string =>
+  withoutMark(splitVoiceNote(reply, sessionId).text);
+
 /** Brain thread IDs are `${voiceSessionId}/${threadGeneration}`. */
 export function brainThreadId(voiceSessionId: string, threadGeneration: number): string {
   return `${voiceSessionId}/${threadGeneration}`;
@@ -248,13 +252,12 @@ export class BrainTranscriptStore {
   #commit(threadId: string, record: BrainTranscriptRecord): void {
     const { voiceSessionId, threadGeneration } = parseThreadId(threadId);
     const sources = record.capture?.sources ?? [];
-    // What was left for the voice is no part of what was said here. The record keeps it.
-    const reply =
-      record.capture?.role === "assistant" &&
-      splitVoiceNote(record.capture.text, voiceSessionId).text;
     const said = record.capture && {
       ...record.capture,
-      text: reply === false ? record.capture.text : withoutMark(reply),
+      text:
+        record.capture.role === "assistant"
+          ? saidInChat(record.capture.text, voiceSessionId)
+          : record.capture.text,
     };
     // Without its label, memory would take what someone else said for the assistant's own knowledge.
     const capture =

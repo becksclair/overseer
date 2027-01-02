@@ -5421,6 +5421,18 @@ export function sourcesBeforeLabels(records: readonly StoredRecord[]): (before: 
   };
 }
 
+/**
+ * What an answer drew on by the records of its thread before the given number, where earlier versions
+ * kept it out because of a password lookup. What was kept out for any other reason still is.
+ */
+export function sourcesBesideLookups(
+  records: readonly StoredRecord[],
+): (before: number) => Sources {
+  const drawnOn: Sources[] = [];
+  const last = restore(records, false, (sources) => drawnOn.push(sources), true).drawnOn.current;
+  return (before) => drawnOn[records.findIndex(({ sequence }) => sequence >= before)] ?? last;
+}
+
 /** Older daemons could queue an answer after a connector read or a prompt carrying background,
  * including one a recovery added to the context. Their transcript still records either. Stop at an
  * unreadable record rather than send a private answer. */
@@ -6512,7 +6524,10 @@ function restore(
    * an answer in it would draw on. A prompt that does not say what came with it adds nothing.
    */
   onRecord?: (sources: Sources) => void,
+  /** Those answers have labels, so what is on record as kept out is so for a reason of its own. */
+  hasLabels = false,
 ) {
+  const isBeforeLabels = onRecord !== undefined && !hasLabels;
   const allMessages: AgentMessage[] = [];
   const origins = new Map<AgentMessage, Origin>();
   /**
@@ -6555,10 +6570,10 @@ function restore(
    */
   let hadLookup = false;
   const asRecorded = (sources: Sources): Sources =>
-    hadLookup && sources === "kept-out" ? [{ kind: "outside" }] : sources;
+    hadLookup && !hasLabels && sources === "kept-out" ? [{ kind: "outside" }] : sources;
   const sourcesOf = (commandId: string): Sources =>
-    isHelper || onRecord || eligible.has(commandId)
-      ? asRecorded(promptSources.get(commandId) ?? (onRecord ? [] : "unknown"))
+    isHelper || isBeforeLabels || eligible.has(commandId)
+      ? asRecorded(promptSources.get(commandId) ?? (isBeforeLabels ? [] : "unknown"))
       : "kept-out";
   const outsideText = new OutsideText();
   /** The request that each prompt belongs to, by its command. */
@@ -6624,7 +6639,7 @@ function restore(
     if (!own) inFull.add(message, nonce);
     if (typeof commandId !== "string") {
       // A user turn with no receipt has no policy that lets memory keep it.
-      if (message.role === "user" && !onRecord && !isCarried) drawnOn.add("kept-out");
+      if (message.role === "user" && !isBeforeLabels && !isCarried) drawnOn.add("kept-out");
       return;
     }
     promptIds.set(message, [commandId]);

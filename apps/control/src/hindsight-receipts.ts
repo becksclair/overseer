@@ -1,7 +1,8 @@
 import type { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
-import { skipSpeech } from "./hindsight-live.ts";
+import { resumeSpeech, skipSpeech } from "./hindsight-live.ts";
 import { hindsightDocumentId } from "./hindsight-memory.ts";
+import { tableExists } from "./main-conversation.ts";
 
 export type HindsightScope = { sessionId: string; threadGeneration: number };
 type RetainOrigin = "tool" | "capture";
@@ -80,6 +81,43 @@ export function migrateHindsightReceipts(database: Database) {
     CREATE INDEX IF NOT EXISTS hindsight_retain_receipts_session
       ON hindsight_retain_receipts (session_id);
   `);
+}
+
+/**
+ * Saves after all what was passed over in the threads `from` a generation on since a time. Nothing is
+ * brought back if no turn of this session was ever saved: then capture can have been off.
+ */
+export function resumeCapture(
+  database: Database,
+  sessionId: string,
+  { from, at }: { from: number; at: string },
+): void {
+  if (!tableExists(database, "hindsight_retain_receipts")) return;
+  const wasOn = database
+    .query(`
+      SELECT 1 FROM hindsight_retain_receipts
+      JOIN hindsight_capture_policy USING (destination)
+      WHERE session_id = ? AND origin = 'capture' LIMIT 1
+    `)
+    .get(sessionId);
+  if (!wasOn) return;
+  const passed = database
+    .query<{ generation: number; sequence: number }, [string, number]>(`
+      DELETE FROM hindsight_capture_cursors WHERE session_id = ? AND thread_generation >= ?
+      RETURNING thread_generation AS generation, sequence
+    `)
+    .all(sessionId, from);
+  for (const { generation, sequence } of passed)
+    database
+      .query(`
+        INSERT INTO hindsight_capture_cursors
+        SELECT voice_session_id, thread_generation, min(max(sequence), ?)
+        FROM brain_transcript_entries
+        WHERE voice_session_id = ? AND thread_generation = ? AND committed_at < ?
+        GROUP BY voice_session_id, thread_generation
+      `)
+      .run(sequence, sessionId, generation, at);
+  resumeSpeech(database, sessionId, at);
 }
 
 export class HindsightReceipts {

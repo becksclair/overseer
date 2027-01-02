@@ -248,7 +248,7 @@ const readLabels = (database: Database, sessionId: string, source: string): stri
     .get(sessionId, source)?.labels ?? null;
 
 /** What was recorded for a task, spoken turn, helper or message itself. */
-const ownSources = (database: Database, sessionId: string, source: string): Sources =>
+export const ownSources = (database: Database, sessionId: string, source: string): Sources =>
   hasSourceLabels(database) ? parseSources(readLabels(database, sessionId, source)) : "unknown";
 
 /**
@@ -564,14 +564,22 @@ export function recordSources(
     known === null ? [] : parseSources(known),
     added === "unknown" ? "kept-out" : added === "unrecorded" ? "unknown" : added,
   ]);
-  const labels = JSON.stringify(sources);
-  if (labels === known) return;
+  if (JSON.stringify(sources) !== known) replaceSources(database, sessionId, source, sources);
+}
+
+/** Records what a source drew on in place of what was recorded, also for what was made from it. */
+export function replaceSources(
+  database: Database,
+  sessionId: string,
+  source: string,
+  sources: Sources,
+): void {
   database
     .query(`
       INSERT INTO source_labels VALUES (?, ?, ?)
       ON CONFLICT DO UPDATE SET labels = excluded.labels
     `)
-    .run(sessionId, source, labels);
+    .run(sessionId, source, JSON.stringify(sources));
 
   const helper = /^subagent:(.+)$/su.exec(source)?.[1];
   if (helper !== undefined) labelPointer(database, sessionId, "subagent", helper);
