@@ -159,6 +159,10 @@ const beforeInput = new Set([
   "ActionRequiresPhysicalInput",
   "ComputerUseInactive",
   "MacosAppLaunchDisabled",
+  "ApplicationNotFound",
+  "ApplicationUnsupported",
+  "ApplicationAmbiguous",
+  "ApplicationLaunchFailed",
   "DesktopBusy",
   "SKY_CUA_INVALID_REQUEST",
   "SKY_CUA_INVALID_CONTEXT",
@@ -1227,7 +1231,12 @@ export function skyNative(
       .union([
         z.object({ type: z.literal("app_shot_required") }),
         z.object({ type: z.enum(["execute_action", "activate_window"]), outcome: outcomeSchema }),
-        z.object({ type: z.literal("launch_application"), pid: z.int().positive(), diagnostics }),
+        z.object({
+          type: z.literal("launch_application"),
+          pid: z.int().positive(),
+          // The service leaves an empty list out.
+          diagnostics: diagnostics.default([]),
+        }),
       ])
       .safeParse(response).data;
     if (!done) return { kind: "unknown", code: "InvalidAnswer" };
@@ -1278,8 +1287,16 @@ export function skyNative(
         },
         live,
       ),
-    launch: (bundleId: string, live: Live) =>
-      detached({ type: "launch_installed_application", bundle_id: bundleId }, live),
+    async launch(bundleId: string, live: Live): Promise<SkyOutcome> {
+      // Opening an app can come first, before any look woke the service.
+      const stop = AbortSignal.any([live.signal, AbortSignal.timeout(READ_TIMEOUT_MS)]);
+      try {
+        await inspectSkyCuaService(socketPath, stop).catch(() => startService(live.signal));
+      } catch {
+        return { kind: "not_sent" };
+      }
+      return detached({ type: "launch_installed_application", bundle_id: bundleId }, live);
+    },
   };
 }
 
