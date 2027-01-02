@@ -46,10 +46,11 @@ async function onCall(onApp: boolean, verdict: "aligned" | "confirm" = "aligned"
       await at.ask(words, [...steps, { says: "Sent." }]);
       await until(() => at.finished() === 1, "the end of the request");
     },
-    /** Kate says this on the call. */
-    async tells(text: string) {
+    /** Kate says this on the call, right after these words of the owner. */
+    async tells(text: string, { startMs }: { startMs: number }) {
       const turn = { providerSessionId: at.providerSessionId, role: "assistant" as const };
-      const spoken = { ...turn, startMs: 90_000, voiceSessionId: at.sessionId, text, sources: [] };
+      const voiceSessionId = at.sessionId;
+      const spoken = { ...turn, startMs: startMs + 500, voiceSessionId, text, sources: [] };
       at.work.runtime.recordVoiceTurn(spoken);
       await settledTurn(at.ledger, at.sessionId, spoken);
     },
@@ -69,8 +70,8 @@ test.each(WHERE)("a message that they clearly ask for %s needs no card", async (
 test.each(WHERE)("so does a draft that she read to them %s", async (_, onApp) => {
   const at = await onCall(onApp);
   const words = `Text Nora: ${TEXT}`;
-  await at.say("What would you write to Nora?");
-  await at.tells(`I would write: ${TEXT}`);
+  const asked = await at.say("What would you write to Nora?");
+  await at.tells(`I would write: ${TEXT}`, asked);
   at.judged.length = 0;
   await at.gets("Send it", [states({ accepted_draft: {} })]);
   expect(at.work.notes).toEqual([`send_message ${TEXT}`]);
