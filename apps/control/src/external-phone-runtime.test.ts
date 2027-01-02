@@ -1239,9 +1239,7 @@ describe("external phone runtime integration", () => {
   describe("production phone_call fail-closed & auto PhoneTrustGate wiring", () => {
     for (const abandon of [true, false])
       test(
-        "failed takeover survives " +
-          (abandon ? "abandoned" : "completed") +
-          " media replacement",
+        "failed takeover survives " + (abandon ? "abandoned" : "completed") + " media replacement",
         async () => {
           const bridge = new PhoneLineControlBridge();
           const paused: boolean[] = [];

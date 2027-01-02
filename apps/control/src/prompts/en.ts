@@ -528,10 +528,7 @@ export const EN_CONTROL_PROMPTS: ControlPrompts = {
     "They dictated this message on their watch and want to get something done quickly. They’re reading on a small round screen. Give the task your usual care. In your own voice, lead with what matters and keep the written reply short unless they ask for detail. Say what failed, what’s uncertain or what you need to ask.",
   learned: (title, isCorrection) => `${isCorrection ? "Corrected" : "Learned"}: ${title}`,
   reviewed: (changes) =>
-    changesInLine(
-      { learned: "Learned", corrected: "Corrected", setAside: "Set aside" },
-      changes,
-    ),
+    changesInLine({ learned: "Learned", corrected: "Corrected", setAside: "Set aside" }, changes),
   wristDelivery:
     " The caller is speaking through their watch. Make the spoken answer useful by ear. Lead with the takeaway for practical requests and follow their lead on detail and conversation. When an image or other visual helps, put it in the shared chat and give the useful gist aloud. Say it is there once delivery is confirmed.",
   localClock: ({ formatted, zone, offset }) =>

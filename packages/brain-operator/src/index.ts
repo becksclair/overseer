@@ -602,10 +602,7 @@ export class BrainOperatorManager implements OperatorManagerContract {
    * A fresh thread for one scheduled routine run, recorded in the routine transcript. It is never
    * bound again: recovery reads its records with `brainRunReceipt` instead of resuming it.
    */
-  async createRoutine(
-    runId: string,
-    model: OperatorModelSelection,
-  ): Promise<OperatorContract> {
+  async createRoutine(runId: string, model: OperatorModelSelection): Promise<OperatorContract> {
     const threadId = `routine:${runId}`;
     if (!ROUTINE_THREAD.test(threadId))
       throw new OperatorBackendError(`Invalid routine run ${runId}`);
@@ -1642,7 +1639,6 @@ type OperatorDeps = {
   /** Warn as the turn limit nears and disable tools on the final turn so the run wraps up cleanly. */
   gracefulTurnWrapUp?: boolean;
   budget?: SingleRequestBudget;
-  /** A routine run's `createRoutine` completion check. */
   /** An ephemeral child's `EphemeralOptions.admit`, asked after the credential check. */
   admit?: () => boolean;
   transcripts: BrainTranscripts | undefined;
