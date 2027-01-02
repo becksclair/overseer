@@ -1,3 +1,4 @@
+import { LearnedSkillsSetting, type LearnedSkillsApi } from "./chat/learned-skills.tsx";
 import { MemoryCheckSetting, checkTexts, type MemoryCheckApi } from "./chat/memory-check.tsx";
 import { effortLabel } from "@overseer/protocol";
 import { settingsScopeFeed, type SettingsScope } from "./voice-defaults.ts";
@@ -226,7 +227,7 @@ const SETTINGS_BUTTON = '.halo-header [data-halo-page="settings"]';
 export function mountSettingsWorkspace(
   panel: HTMLElement,
   isCalling: () => boolean,
-  checks: MemoryCheckApi,
+  checks: MemoryCheckApi & LearnedSkillsApi,
 ) {
   const host = document.documentElement;
   const rail = document.getElementById("settings-rail")!;
@@ -236,7 +237,10 @@ export function mountSettingsWorkspace(
   const title = document.getElementById("settings-section-title")!;
   const root = createRoot(compact);
   createRoot(panel.querySelector('[data-settings-page="memory"]')!).render(
-    <MemoryCheckSetting api={checks} />,
+    <>
+      <MemoryCheckSetting api={checks} />
+      <LearnedSkillsSetting api={checks} />
+    </>,
   );
   const sections = Array.from(
     rail.querySelectorAll<HTMLButtonElement>("button[data-section]"),

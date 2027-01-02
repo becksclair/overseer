@@ -136,6 +136,34 @@ const responses = {
   }),
   getDefaultSettings: { revision: 1, settings: DEFAULT_VOICE_SETTINGS },
   getOwnWriting: { revision: 1, enabled: true },
+  memoryCheck: { state: "none" },
+  getLearnedSkills: {
+    countedSince: at,
+    skills: [
+      {
+        name: "italian-trains",
+        version: "one",
+        title: "Train times in Italy",
+        description: "Look up when a train in Italy leaves and from which platform.",
+        procedure:
+          "1. Get the code of each station from the planner.\n2. Ask for the day with `date=YYYY-MM-DD`.\n\n**Skip** the timetable page: it only loads with a browser.",
+        changedAt: at,
+        uses: 3,
+        lastUsedAt: at,
+        isSetAside: false,
+      },
+      {
+        name: "old-timetable",
+        version: "two",
+        title: "Old timetable",
+        description: "How the old timetable worked.",
+        procedure: "Open the page.",
+        changedAt: at,
+        uses: 0,
+        isSetAside: true,
+      },
+    ],
+  },
   getPhoneLineSettings: { revision: 1, hasOwnerPassphrase: false, ownerPhoneNumbers: [] },
   objectives: { enabled: false, objectives: [] },
   takeBack: {},
@@ -210,6 +238,31 @@ async function proveOwnWriting(target, { open, theme: setTheme, picture }) {
     await choice.scrollIntoViewIfNeeded();
     await picture(`own-writing-${appearance}`);
   }
+}
+
+/** What she taught herself can be read and edited, in both themes. */
+async function proveLearnedSkills(target, { open, theme: setTheme, picture }) {
+  await open();
+  const section = target.locator(".learned-skills");
+  const skill = section.locator("details").first();
+  await skill.locator("summary").click();
+  await skill.getByText("Get the code of each station").waitFor();
+  for (const appearance of ["light", "dark"]) {
+    await setTheme(appearance);
+    await section.scrollIntoViewIfNeeded();
+    await picture(`learned-skills-${appearance}`);
+  }
+  await skill.getByRole("button", { name: "Edit" }).click();
+  const title = skill.getByLabel("Title");
+  assert.equal(await title.inputValue(), "Train times in Italy");
+  for (const area of await skill.locator("textarea").all()) {
+    const box = await area.boundingBox();
+    const around = await section.boundingBox();
+    assert(box.x >= around.x && box.x + box.width <= around.x + around.width + 1);
+  }
+  await picture("learned-skills-edit");
+  await skill.getByRole("button", { name: "Cancel" }).click();
+  await skill.locator("summary").click();
 }
 
 /** Opens the app again on a conversation that has only this. */
@@ -593,6 +646,14 @@ try {
       theme: theme(page),
       picture: shot,
     });
+    await proveLearnedSkills(page, {
+      async open() {
+        await picker.tap();
+        await page.getByRole("menuitem", { name: "Memory and skills" }).tap();
+      },
+      theme: theme(page),
+      picture: shot,
+    });
     await page.evaluate(() => localStorage.clear());
     await page.emulateMedia({ reducedMotion: "no-preference" });
     const phone = { press: (item) => item.tap(), theme: theme(page), picture: shot };
@@ -629,6 +690,11 @@ try {
     await picture("settings");
     await proveOwnWriting(desktop, {
       open: () => press("Chat appearance"),
+      theme: theme(desktop),
+      picture,
+    });
+    await proveLearnedSkills(desktop, {
+      open: () => press("Memory and skills"),
       theme: theme(desktop),
       picture,
     });

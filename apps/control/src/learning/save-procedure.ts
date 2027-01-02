@@ -94,7 +94,8 @@ function originOf(sources: Sources | undefined, before: readonly string[] = []):
   return outside.size ? [...outside].toSorted() : ["owner"];
 }
 
-const isSwitchedOff = (content: string) => parseSkillFrontmatter(content)?.hidden === true;
+/** The owner, or a file of theirs, keeps it from her. */
+export const isSwitchedOff = (content: string) => parseSkillFrontmatter(content)?.hidden === true;
 
 type Fields = Record<string, unknown>;
 function switchedOn(content: string) {
@@ -103,8 +104,11 @@ function switchedOn(content: string) {
   return `---\n${Bun.YAML.stringify(fields, null, 2).trim()}\n---\n${content.slice(whole.length)}`;
 }
 
-type Written = Omit<z.infer<typeof save.inputSchema>, "name"> & { name: string; from: string[] };
-const written = ({ name, description, title, from, procedure }: Written) =>
+export type Written = Omit<z.infer<typeof save.inputSchema>, "name"> & {
+  name: string;
+  from: string[];
+};
+export const written = ({ name, description, title, from, procedure }: Written) =>
   `---\n${Bun.YAML.stringify({ name, description, metadata: { author: LEARNED_AUTHOR, title, from } }, null, 2).trim()}\n---\n\n${procedure}\n`;
 
 const noneToBringBack = (others: string[]) => ({
@@ -117,12 +121,14 @@ const noneToBringBack = (others: string[]) => ({
 export function procedureWriting(workspace: string) {
   const archived = async () => (await listArchivedSkills(workspace)).map((each) => each.name);
 
-  async function bringBack(name: string, onValidated: () => undefined) {
+  async function bringBack(name: string, onValidated?: () => undefined) {
     const aside = await archived();
     if (aside.includes(name)) await restoreSkill(workspace, name);
     const { content, sha256 } = await readSkill(workspace, name);
     if (content !== null && isSwitchedOff(content))
-      await writeSkill(workspace, name, switchedOn(content), sha256!, { onValidated });
+      await writeSkill(workspace, name, switchedOn(content), sha256!, {
+        ...(onValidated && { onValidated }),
+      });
     else if (!aside.includes(name)) {
       const off = (await listSkillContents(workspace)).filter(
         (each) => each.learned && isSwitchedOff(each.content),
@@ -133,6 +139,7 @@ export function procedureWriting(workspace: string) {
   }
 
   return {
+    bringBack,
     bind({
       isCurrent,
       isWithheld,

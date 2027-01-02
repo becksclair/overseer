@@ -1579,6 +1579,20 @@ function createWindow() {
         )
       : { available: false, reason: "Open the chat settings from the desktop window." },
   );
+  window.webContents.ipc.handle("settings-learned-skills-get", (event) =>
+    fromDesktopPage(event)
+      ? controlHttpRequest("/v1/settings/learned-skills")
+      : { available: false, reason: "Open the skills from the desktop window." },
+  );
+  window.webContents.ipc.handle("settings-learned-skills-put", (event, body) =>
+    fromDesktopPage(event)
+      ? controlHttpRequest("/v1/settings/learned-skills", {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+        })
+      : { available: false, reason: "Open the skills from the desktop window." },
+  );
   window.webContents.ipc.handle("settings-own-writing-get", (event) =>
     fromDesktopPage(event)
       ? controlHttpRequest("/v1/settings/own-writing")
