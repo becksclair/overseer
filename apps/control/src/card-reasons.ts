@@ -429,6 +429,12 @@ export const DOUBTS = {
     "El texto no es palabra por palabra lo que dijiste, así que léelo antes de que salga.",
     "Il testo non riporta alla lettera le tue parole. Leggilo prima dell’invio.",
   ),
+  notAgreed: reason(
+    "It is not clear that you agreed to exactly this.",
+    "It is not clear that this is just what you agreed to, so please read it before it goes out.",
+    "No está claro que sea justo lo que aceptaste, así que léelo antes de que salga.",
+    "Non è chiaro se sia proprio ciò che avevi approvato. Leggilo prima dell’invio.",
+  ),
   unclearWhich: reason(
     "It is not clear which of the things that you asked for this is.",
     "This fits more than one thing that you asked for, so please check that it is the right one.",

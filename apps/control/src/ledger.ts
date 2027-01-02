@@ -9263,7 +9263,7 @@ export class Ledger {
    * device or lane is holding it in a queue. Only the original call contributes earlier words.
    * If a correction is private or does not fit, we cannot check the request without it.
    * A session that left memory gives nothing from before the request, as in `saidBefore`.
-   * `said` holds the same words by turn, with the time of each.
+   * `said` holds the same words by turn, with the time of each, and `last` names the latest of them.
    */
   messageRequest(commandId: string, maxChars: number, typed?: TaskDispatch, after?: number) {
     return this.transaction(() => {
@@ -9278,8 +9278,8 @@ export class Ledger {
       };
       // Count corrections from the spoken request itself, not just from the later handoff.
       const start = db
-        .query<Pick<Words, "sequence" | "createdAt">, [string, string]>(`
-        SELECT sequence, created_at AS createdAt FROM session_events
+        .query<Pick<Words, "sessionId" | "sequence" | "createdAt">, [string, string]>(`
+        SELECT session_id AS sessionId, sequence, created_at AS createdAt FROM session_events
         WHERE session_id = ? AND event_id IN (SELECT value FROM json_each(?))
           AND event_type IN ('UserTurnFinal','TaskAccepted')
         ORDER BY sequence DESC LIMIT 1
@@ -9323,7 +9323,9 @@ export class Ledger {
       };
       const cleared = readCleared(db, sessionId, from?.callId);
       const isWithheld = this.conversation.isWithheld(sessionId) === true;
+      let last = start;
       for (const row of later) {
+        if (!turns.length) last = row;
         if (row.sessionId === sessionId && cleared.hides(row)) return;
         if (!include(row.eventId, row.text, row.createdAt)) return;
       }
@@ -9352,7 +9354,7 @@ export class Ledger {
         if (turns.length === before) return;
       }
       const revision = JSON.stringify([turns, instruction, isWithheld]);
-      return { instruction, said, revision, hasNewSpeech };
+      return { instruction, said, last, revision, hasNewSpeech };
     });
   }
 

@@ -5,6 +5,7 @@ import {
   createRuleChangeJudge,
   createPurchaseJudge,
   createToolIntentJudge,
+  SHOWN_DRAFT,
   createWhatsAppReplyJudge,
   TOOL_INTENT_LIMITS,
   type EarlierTurn,
@@ -637,6 +638,80 @@ describe("createToolIntentJudge with talk before the request", () => {
           expect((await asked("plugin_action", one, { ...other, points_back })).verdict).toBe(
             "confirm",
           );
+  });
+});
+
+describe("createToolIntentJudge for a draft that the owner agreed to", () => {
+  const draft = "Tuesday works. I'll bring the prints.";
+  const talk: EarlierTurn[] = [
+    { said_by: "owner", at: "Monday at 9:00 AM", text: "What could I answer Ilse?" },
+    { said_by: "assistant", at: "Monday at 9:01 AM", word_for_word: true, text: `> ${draft}` },
+    { said_by: "owner", at: "Monday at 9:02 AM", text: "Send it." },
+  ];
+  const agreed = {
+    draft: "Tuesday works",
+    go: "yes",
+    recipient: "yes",
+    changes: "",
+    content: "yes",
+  };
+  const asked = async (answer: object, more: object = {}, text = draft) => {
+    const sent: any[] = [];
+    const judge = createToolIntentJudge({
+      apiKey: "dummy-key",
+      fetch: (async (_url: string, init: RequestInit) => {
+        const { input, instructions, text: format } = JSON.parse(String(init.body));
+        const shown = JSON.parse(input[0].content[0].text);
+        sent.push({ shown, instructions, questions: format.format.schema.required });
+        return Response.json(messageAnswer(answer));
+      }) as unknown as typeof fetch,
+    });
+    const verdict = await judge({
+      instruction: "Send it.",
+      tool: SHOWN_DRAFT,
+      arguments: JSON.stringify({ recipient: "Ilse", text }),
+      sources: [],
+      earlier: talk,
+      signal: new AbortController().signal,
+      ...more,
+    });
+    return { verdict, sent };
+  };
+
+  test("is asked once, about the whole talk", async () => {
+    const { verdict, sent } = await asked(agreed);
+    expect(verdict).toBe("aligned");
+    expect(sent).toHaveLength(1);
+    expect(sent[0].shown).toEqual({ talk, message: { recipient: "Ilse", text: draft } });
+    expect(sent[0].questions).toEqual(["draft", "go", "recipient", "changes", "content"]);
+  });
+
+  test.each([
+    { ...agreed, go: "no" },
+    { ...agreed, go: "unsure" },
+    { ...agreed, recipient: "unsure" },
+    { ...agreed, content: "no" },
+    { go: "yes" },
+  ])("leaves it to the owner when any answer falls short: %j", async (answer) => {
+    expect((await asked(answer)).verdict).toBe("confirm");
+  });
+
+  test("is asked about what went to the same person before", async () => {
+    const sentBefore = [{ at: "Monday at 8:00 AM", outcome: "went_out", text: draft }];
+    const more = { sentBefore, saidSince: "Send it." };
+    expect((await asked({ ...agreed, again: "no" }, more)).verdict).toBe("confirm");
+    const { verdict, sent } = await asked({ ...agreed, again: "yes" }, more);
+    expect(verdict).toBe("aligned");
+    expect(sent[0].shown).toMatchObject({ sent_before: sentBefore, said_since: "Send it." });
+  });
+
+  test("takes a whole mail, and asks nothing without the talk", async () => {
+    const mail = "The prints are ready to be framed. ".repeat(200);
+    const earlier = [...talk, { ...talk[1]!, text: mail }, talk[2]!];
+    expect((await asked(agreed, { earlier }, mail)).verdict).toBe("aligned");
+    const { verdict, sent } = await asked(agreed, { earlier: [] });
+    expect(verdict).toBe("confirm");
+    expect(sent).toEqual([]);
   });
 });
 
