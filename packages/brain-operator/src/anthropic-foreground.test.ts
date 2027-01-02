@@ -213,6 +213,51 @@ test("a change of tools leaves what Claude has cached as it was", async () => {
   expect(last.match(/"type":"tool_removal"/gu)).toHaveLength(1);
 });
 
+test("watch guidance follows the current message through tools and leaves Claude's prefix alone", async () => {
+  const history: BrainTranscriptRecord[] = [];
+  const { fixture, manager } = await setup({
+    transcripts: {
+      load: () => history,
+      commit: (id, record) => {
+        if (id === "voice/1") history.push(record);
+      },
+    },
+  });
+  fixture.answer(() => "Done.");
+  await run(await manager.create("voice", 1, selection()), "Earlier conversation");
+  // Continue the same history twice, changing only how the question was sent.
+  const tools = lookupTool([]);
+  const ask = async (generation: number, replyGuidance?: () => string) => {
+    const operator = await manager.create("voice", generation, selection());
+    const events = (await operator.events())[Symbol.asyncIterator]();
+    const start = fixture.requests.length;
+    fixture.callToolOnce();
+    await operator.dispatch(
+      { kind: "prompt", text: "Look it up", commandId: "lookup" },
+      { tools, replyGuidance },
+    );
+    expect((await untilTerminal(events)).at(-1)?.kind).toBe("completed");
+    await operator.dispatch({ kind: "prompt", text: "And now?", commandId: "next" }, { tools });
+    expect((await untilTerminal(events)).at(-1)?.kind).toBe("completed");
+    return fixture.requests.slice(start);
+  };
+  const typed = await ask(2);
+  const watch = await ask(3, () => "Read on a watch.");
+  expect(typed[0]!.dialogue).toContain("user: Earlier conversation");
+  const prefix = typed[0]!.messages.length - 2; // Before the question and the effort marker.
+  for (const [step, request] of watch.entries()) {
+    expect(request.system).toEqual(typed[step]!.system);
+    expect(request.tools).toEqual(typed[step]!.tools);
+    expect(request.messages.slice(0, prefix)).toEqual(typed[step]!.messages.slice(0, prefix));
+  }
+  expect(watch[0]!.lastUserContent).toMatchObject([
+    { type: "text", text: "Look it up" },
+    { type: "text", text: "[Note from Overseer: Read on a watch.]" },
+  ]);
+  expect(watch[1]!.messages[prefix]).toEqual(watch[0]!.messages[prefix]);
+  expect(watch[2]!.messages).toEqual(typed[2]!.messages);
+});
+
 test("the beginning of the last answered request stays marked for the cache", async () => {
   const { fixture, manager } = await setup();
   const operator = await manager.create("voice", 1, selection());

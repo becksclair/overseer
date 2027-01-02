@@ -8035,6 +8035,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     task: ActiveTask,
     operator: OperatorContract,
     trustTier: ReturnType<typeof sessionTrustTier>,
+    steerId?: string,
   ): OperatorDispatchContext => {
     if (!("effort" in task)) {
       // An event is for the assistant herself, as what the owner types is, wherever its turn runs.
@@ -8048,8 +8049,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     return {
       ...(task.isChat && { isChat: true }),
       replyGuidance: () => {
-        // The chat can pass the owner's words on after this run has begun.
-        const last = task.additions?.at(-1);
+        // A live addition has its own message. Held additions arrive with the initial prompt.
+        const last = steerId ?? task.additions?.at(-1);
         const addition = last && ledger.delegationSteer(last);
         const message = addition && isTypedAddition(addition) ? typedAt(addition) : task;
         if (message?.watchDictation)
@@ -10586,7 +10587,12 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           if (safeAction.deviceContext)
             recordTold(task, driverOf(operator.target), [deviceSources(task.sessionId)]);
           result = await operator.dispatch(safeAction, {
-            ...taskContext(task, operator, followupTrustTier),
+            ...taskContext(
+              task,
+              operator,
+              followupTrustTier,
+              isSteer ? action.commandId : undefined,
+            ),
             ...(followupTrustTier === "owner" &&
               driverOf(operator.target) === "brain" && {
                 background: (told) => {

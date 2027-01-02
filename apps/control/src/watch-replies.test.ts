@@ -131,5 +131,10 @@ test("a dictation passed on by chat reaches the running work with the same cue",
     ),
   );
   expect(work.requests[0]!.text).not.toContain(controlPrompts().wristDictation);
-  expect(answer.text).toContain(controlPrompts().wristDictation);
+  const messages = JSON.parse(answer.text) as { role: string; content: unknown }[];
+  const guided = messages.filter((message) =>
+    JSON.stringify(message.content).includes(controlPrompts().wristDictation),
+  );
+  expect(guided.map(({ role }) => role)).toEqual(["user"]);
+  expect(JSON.stringify(guided[0]!.content)).toContain("Make it the cactus instead");
 });
