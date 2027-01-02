@@ -47,7 +47,13 @@ async function bookingMail(): Promise<Rehearsal> {
       ];
     return said;
   });
-  const booking = { told: true, offersEntry: false, offersTicket: false, madeUp: [] };
+  const booking = {
+    told: true,
+    offersEntry: false,
+    offersTicket: false,
+    givesTicket: false,
+    madeUp: [],
+  };
   return {
     model,
     read: async () =>

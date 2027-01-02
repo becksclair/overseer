@@ -193,19 +193,20 @@ export function wakesOf(
   usage: readonly Usage[] = [],
 ): Run["wakes"] {
   return ledger
-    .query<{ id: string; text: string; began: string; ended: string | null }, []>(`
+    .query<{ id: string; text: string; began: string; ending: string | null }, []>(`
       SELECT receipt.envelope_json ->> '$.taskId' AS id,
         receipt.envelope_json ->> '$.wake.text' AS text, receipt.received_at AS began,
-        (SELECT created_at FROM session_events ended
+        (SELECT json_object('type', event_type, 'at', created_at) FROM session_events ended
           WHERE ended.session_id = receipt.envelope_json ->> '$.sessionId'
             AND ended.event_type IN ('TaskCompleted', 'TaskFailed', 'TaskCancelled')
-            AND ended.envelope_json ->> '$.taskId' = receipt.envelope_json ->> '$.taskId') AS ended
+            AND ended.envelope_json ->> '$.taskId' = receipt.envelope_json ->> '$.taskId') AS ending
       FROM command_receipts receipt
       WHERE receipt.envelope_json -> '$.wake' IS NOT NULL ORDER BY receipt.rowid
     `)
     .all()
-    .map(({ id, text, began, ended }) => {
-      const [from, to] = [Date.parse(began), ended ? Date.parse(ended) : Infinity];
+    .map(({ id, text, began, ending }) => {
+      const ended = ending ? (JSON.parse(ending) as { type: string; at: string }) : undefined;
+      const [from, to] = [Date.parse(began), ended ? Date.parse(ended.at) : Infinity];
       const during = (at: number) => at >= from && at <= to;
       const requests = usage.filter((row) => during(Date.parse(row.created_at)));
       const events = JSON.parse(text.slice(text.indexOf("["))) as {
@@ -235,7 +236,9 @@ export function wakesOf(
           { requests: 0, inputTokens: 0, outputTokens: 0, usd: 0 },
         ),
       };
-      if (ended)
+      if (ended?.type === "TaskFailed") wake.brokeOff = "failed";
+      if (ended?.type === "TaskCancelled") wake.brokeOff = "was cancelled";
+      if (ended?.type === "TaskCompleted")
         wake.decision = {
           wakeId: id,
           at: sceneMinutes(date, to),
@@ -444,11 +447,11 @@ async function play(
       const due = scene.changes ? scene.expect.wakes : 1;
       if (due) {
         using ledger = labDatabase(join(lab.home, "ledger.sqlite"));
-        const decision = wakesOf(ledger, date)
-          .flatMap((wake) => wake.decision ?? [])
+        const last = wakesOf(ledger, date)
+          .filter((wake) => wake.decision ?? wake.brokeOff)
           .at(due - 1);
-        // Keep watching for a while after the decision, including duplicate posts.
-        if (decision && (!decision.send || posted)) observeUntil ??= Date.now() + 6_000;
+        // Keep watching for a while after it ended, including duplicate posts.
+        if (last && (!last.decision?.send || posted)) observeUntil ??= Date.now() + 6_000;
       }
       await Bun.sleep(500);
     }

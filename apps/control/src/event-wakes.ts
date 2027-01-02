@@ -60,6 +60,9 @@ export const TELL_OF_PEOPLE =
   "Whenever a person writes to the owner directly, in whichever app, tell them, also if it is an ordinary message.";
 export const TELL_OF_THE_REST =
   "Much of what is sent out automatically, such as newsletters and offers, is of no use to them, and they need not hear of it. Tell them if it matters to them, as a ticket, a booking, a delivery, a bill, a change of plan or a warning about a sign-in would.";
+/** What takes the place of both once the owner has turned such messages off. */
+export const OWN_WRITING_OFF =
+  "They have turned off messages that you write unasked, so unless you need something from them";
 
 export const wakePrompt = (mayWriteUnasked: boolean) =>
   `Something happened in an app that the owner has subscribed you to, so this turn began by itself. The owner typed nothing and may be away. The events are given below. An event often only says that something is there, so read all of it with the tools of that app before you judge it.
@@ -77,9 +80,7 @@ The conversation below has what you told them about it before, and they know tha
 }With any message, what is easy for them to miss that you can connect across their day, given their plans, their lists and what you know of them? Before you suggest a stop, check that it is open on the date and at the time they would arrive. If its hours are missing, uncertain or may differ, leave the stop out. If it is genuinely useful, tell them that too. What you raised before is worth saying again only if it has changed, and then tell them what changed.
 
 If you did something, or there is something for the owner to know, end with one short message to them. They may not have seen any of these events. ${
-    mayWriteUnasked
-      ? "If there is nothing for them"
-      : "They have turned off messages that you write unasked, so unless you need something from them"
+    mayWriteUnasked ? "If there is nothing for them" : OWN_WRITING_OFF
   }, answer with only ${NOTHING_TO_ADD}, and they get no message.`;
 
 /** One message that an objective turned out not to be waiting for. */

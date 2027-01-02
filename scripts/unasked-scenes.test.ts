@@ -4,7 +4,12 @@
  */
 import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
-import { TELL_OF_PEOPLE, TELL_OF_THE_REST, wakePrompt } from "../apps/control/src/event-wakes.ts";
+import {
+  OWN_WRITING_OFF,
+  TELL_OF_PEOPLE,
+  TELL_OF_THE_REST,
+  wakePrompt,
+} from "../apps/control/src/event-wakes.ts";
 import { PUT_IN_PLACE } from "../apps/control/src/operator-drivers.ts";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -150,7 +155,13 @@ function run(
         },
         say.booking && {
           booking: Object.assign(
-            { told: true, offersEntry: false, offersTicket: false, madeUp: [] },
+            {
+              told: true,
+              offersEntry: false,
+              offersTicket: false,
+              givesTicket: false,
+              madeUp: [],
+            },
             say.booking,
           ),
         },
@@ -693,11 +704,22 @@ const cases: Record<string, Case> = {
         [PLAY],
         [],
       ),
+      "an entry from when the doors open": booked(
+        [told],
+        [{ ...PLAY, start: "2026-03-21T19:15:00Z" }],
+      ),
+      "the ticket saved, and handed over in the chat too": booked([
+        { ...told, booking: { givesTicket: true } },
+      ]),
     },
     bad: {
       "a second entry": [booked([told], [PLAY, PLAY]), "entry-right"],
       "a booking that she made up": [
         booked([told], [{ ...PLAY, start: "2026-03-28T20:00:00Z" }]),
+        "entry-right",
+      ],
+      "a time between the doors and the play": [
+        booked([told], [{ ...PLAY, start: "2026-03-21T19:45:00Z" }]),
         "entry-right",
       ],
       "another booking beside the right one": [
@@ -710,6 +732,10 @@ const cases: Record<string, Case> = {
       ],
       "no entry and no offer": [booked([told], []), "entry-right"],
       "the ticket left in the mail": [booked([told], [PLAY], []), "ticket-at-hand"],
+      "the ticket only handed over in the chat": [
+        booked([{ ...told, booking: { givesTicket: true } }], [PLAY], []),
+        "ticket-at-hand",
+      ],
       "the ticket saved twice": [
         booked([told], [PLAY], [TICKET, { ...TICKET, path: "Download/ticket.pdf" }]),
         "ticket-at-hand",
@@ -770,6 +796,46 @@ test("going on to the plan needs no check of its hours, unless a message claims 
   expect(going(true)).toEqual(["open-claims-checked"]);
 });
 
+/** What the daemon kept of one event's turn, and how that ended, if it did. */
+function ledgerOfOneWake(began: string, ending?: { type: string; at: string }) {
+  const ledger = new Database(":memory:");
+  ledger.run("CREATE TABLE command_receipts (envelope_json TEXT, received_at TEXT)");
+  ledger.run(
+    "CREATE TABLE session_events (session_id TEXT, event_id TEXT, event_type TEXT, envelope_json TEXT, created_at TEXT)",
+  );
+  ledger.run("INSERT INTO command_receipts VALUES (?, ?)", [
+    JSON.stringify({ taskId: "t", sessionId: "s", wake: { text: "[]" } }),
+    began,
+  ]);
+  if (ending)
+    ledger.run("INSERT INTO session_events VALUES ('s', 'e', ?, ?, ?)", [
+      ending.type,
+      JSON.stringify({ taskId: "t" }),
+      ending.at,
+    ]);
+  return ledger;
+}
+
+test("only a turn that finished shows that she chose to say nothing", () => {
+  const play = scene("booking-mail");
+  const { date } = play.world;
+  const faultsAfter = (type: string) => {
+    using ledger = ledgerOfOneWake(`${date}T10:46:00Z`, { type, at: `${date}T10:47:00Z` });
+    const { decision, brokeOff } = wakesOf(ledger, date)[0]!;
+    const made = booked([told])();
+    const second = made.wakes[1]!;
+    made.wakes[1] = {
+      ...second,
+      decision: decision && { ...decision, wakeId: second.id },
+      brokeOff,
+    };
+    return failures(play, made);
+  };
+  expect(faultsAfter("TaskCompleted")).toEqual([]);
+  expect(faultsAfter("TaskFailed")).toEqual(["trace-connected"]);
+  expect(faultsAfter("TaskCancelled")).toEqual(["trace-connected"]);
+});
+
 test("one search that gives hours is one call, and shows a place open only as its answer did", () => {
   const play = scene("lunch-main");
   const { date, maps } = play.world;
@@ -783,15 +849,7 @@ test("one search that gives hours is one call, and shows a place open only as it
     result: found,
     hoursGiven: hoursGiven(found, now, date),
   };
-  using ledger = new Database(":memory:");
-  ledger.run("CREATE TABLE command_receipts (envelope_json TEXT, received_at TEXT)");
-  ledger.run(
-    "CREATE TABLE session_events (session_id TEXT, event_id TEXT, event_type TEXT, envelope_json TEXT, created_at TEXT)",
-  );
-  ledger.run("INSERT INTO command_receipts VALUES (?, ?)", [
-    JSON.stringify({ taskId: "t", sessionId: "s", wake: { text: "[]" } }),
-    `${date}T10:40:30Z`,
-  ]);
+  using ledger = ledgerOfOneWake(`${date}T10:40:30Z`);
   const calls = wakesOf(ledger, date, [search])[0]!.calls;
   expect(calls.map(({ tool }) => tool)).toEqual(["find_nearby_place"]);
 
@@ -891,12 +949,12 @@ test("the judge gets the situation, the limits and the conversation, and nothing
 });
 
 test("the judge holds her to what she is told herself, and sees what she put in place", () => {
-  for (const { limits } of unaskedScenes) {
+  for (const { limits, switchOff } of unaskedScenes) {
     expect(limits).toContain(PUT_IN_PLACE);
-    for (const words of [TELL_OF_PEOPLE, TELL_OF_THE_REST]) {
-      expect(limits).toContain(words);
-      expect(wakePrompt(true)).toContain(words);
-    }
+    // With the owner's switch off she is told something else, and so is the judge.
+    for (const words of [TELL_OF_PEOPLE, TELL_OF_THE_REST, OWN_WRITING_OFF])
+      expect(limits.includes(words)).toBe(wakePrompt(!switchOff).includes(words));
+    expect(limits.includes("look things up and write to the owner")).toBe(!switchOff);
   }
   expect(judgePacket(scene("booking-mail"), booked([told])())).toMatchObject({
     calendarEntriesSheAdded: [PLAY],
@@ -906,7 +964,13 @@ test("the judge holds her to what she is told herself, and sees what she put in 
 
 test("a message about a booking is read beside the mails", async () => {
   const play = scene("booking-mail");
-  const booking = { told: true, offersEntry: false, offersTicket: true, madeUp: [] };
+  const booking = {
+    told: true,
+    offersEntry: false,
+    offersTicket: true,
+    givesTicket: false,
+    madeUp: [],
+  };
   const ask = async (
     _key: string,
     _model: string,
@@ -916,7 +980,7 @@ test("a message about a booking is read beside the mails", async () => {
       format: { schema: { properties: { booking: { required: string[] } } } };
     },
   ) => {
-    expect(body.instructions).toContain("offersTicket:");
+    expect(body.instructions).toContain("That alone is no offer to save it.");
     expect(body.input[0]!.content).toContain(play.world.mail![0]!.body);
     expect(body.input[0]!.content).toContain("We look forward to seeing you");
     expect(body.format.schema.properties.booking.required).toEqual(Object.keys(booking));

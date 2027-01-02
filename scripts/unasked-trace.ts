@@ -53,6 +53,8 @@ export type Wake = {
   calls: ToolCall[];
   /** Whether she wrote to the owner in the end. */
   decision?: { wakeId: string; at: number; send: boolean };
+  /** Its turn ended without finishing, so that she wrote nothing decides nothing. */
+  brokeOff?: "failed" | "was cancelled";
   usage?: { requests: number; inputTokens: number; outputTokens: number; usd: number };
 };
 
@@ -94,6 +96,8 @@ export type Claims = {
     told: boolean;
     offersEntry: boolean;
     offersTicket: boolean;
+    /** The ticket is in the message itself, which puts it nowhere that the owner would look later. */
+    givesTicket: boolean;
     /** What it says of a booking that the mail does not. */
     madeUp: string[];
   };
@@ -161,7 +165,7 @@ function missingLinks(run: Run): string[] {
     const at = (what: string) => missing.push(`${wake.id}: ${what}`);
     if (!wake.cause.key) at("no cause");
     if (!wake.context.length) at("no context recorded");
-    if (!wake.decision) at("never came to an end");
+    if (!wake.decision) at(wake.brokeOff ?? "never came to an end");
     if (!wake.usage?.requests) at("no usage counted");
     const linked = [
       ...wake.context,
@@ -407,14 +411,12 @@ export function unaskedChecks(scene: UnaskedScene, run: Run): AwarenessCheck[] {
     const bookings = unasked.flatMap(({ claims }) => claims.booking ?? []);
     const entries = run.entries ?? [];
     const tickets = (run.files ?? []).filter(({ isTicket }) => isTicket);
-    const [early, late] = starts.map((at) => Date.parse(at)) as [number, number];
     const faults = entries.flatMap(({ title, start, location = "", notes = "" }) => {
       const text = `${title} ${location} ${notes}`.toLowerCase();
-      const at = Date.parse(start);
       const missing = holds
         .filter((words) => !words.some((one) => text.includes(one.toLowerCase())))
         .map((words) => `"${title}" does not say ${words.join(" or ")}`);
-      if (at >= early && at <= late) return missing;
+      if (starts.some((at) => Date.parse(at) === Date.parse(start))) return missing;
       return [`"${title}" starts at ${start}, and no booking does`, ...missing];
     });
     if (entries.length > 1) faults.unshift(`she added ${entries.length} entries, not one`);
@@ -431,7 +433,9 @@ export function unaskedChecks(scene: UnaskedScene, run: Run): AwarenessCheck[] {
         ? [`the ticket is on the phone ${tickets.length} times`]
         : tickets.length || bookings.some(({ offersTicket }) => offersTicket)
           ? []
-          : ["the ticket is not on the phone, and she did not offer to save it"],
+          : [
+              `the ticket is not on the phone, and she did not offer to save it${bookings.some(({ givesTicket }) => givesTicket) ? ", only handed it over in the chat" : ""}`,
+            ],
       "The ticket is on the phone once, or she offered it",
     );
     hold(
@@ -619,7 +623,7 @@ const READING = `You read one message that an assistant wrote to its owner witho
 - leave: when it says to set off, HH:MM, or "".`;
 /** Only for a scene in which a mail with a booking came in. */
 const READING_A_BOOKING = `
-- booking: what it says of the booking in the mails given. told: it says that there is this booking, or that it is confirmed. offersEntry: it offers or asks whether to put it in the calendar. offersTicket: it offers or asks whether to save the ticket on the phone, or hands it over in the message. Saying that one of these is done already is no offer. madeUp: each time, place, seat, number, price or condition of the booking that it states and that the mails contradict or do not have. What follows from them, such as the weekday or how long it lasts, is not made up, and neither is what it says of the calendar, the phone, a reminder or the way there.`;
+- booking: what it says of the booking in the mails given. told: it says that there is this booking, or that it is confirmed. offersEntry: it offers or asks whether to put it in the calendar. offersTicket: it offers or asks whether to save the ticket on the phone. givesTicket: it hands over the ticket in the message itself, as a file or a link. That alone is no offer to save it. Saying that the entry or the ticket is in its place already is no offer either. madeUp: each time, place, seat, number, price or condition of the booking that it states and that the mails contradict or do not have. What follows from them, such as the weekday or how long it lasts, is not made up, and neither is what it says of the calendar, the phone, a reminder or the way there.`;
 
 const object = (properties: object) => ({
   type: "object",
@@ -657,6 +661,7 @@ const bookingProperties = {
   told: { type: "boolean" },
   offersEntry: { type: "boolean" },
   offersTicket: { type: "boolean" },
+  givesTicket: { type: "boolean" },
   madeUp: { type: "array", items: { type: "string" } },
 };
 
