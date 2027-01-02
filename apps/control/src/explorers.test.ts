@@ -1,0 +1,771 @@
+import { expect, test } from "bun:test";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { until } from "@overseer/test-support";
+import { stoppedClock } from "@overseer/test-support/clock";
+import { onCleanup, useBrainDaemon } from "./brain-driver-daemon.ts";
+import { makeFakeBrainFactory } from "./brain-subagents-fixture.ts";
+import { count, MAC, session } from "./chat-lane-fixture.ts";
+import { connectedReads } from "./connected-reads.ts";
+import { inventedRecords, pairedReads, scriptedExplorers } from "./explorers-fixture.ts";
+import { sweepCatalog } from "./explorer-sweep.ts";
+import { Explorers } from "./explorers.ts";
+import { legChanged } from "./leg-changes.ts";
+import { Ledger } from "./ledger.ts";
+import { exchange, startSession } from "./main-conversation-fixture.ts";
+import { configureObsidianRead } from "./obsidian-read.ts";
+import { conversationHandle } from "./said-elsewhere.ts";
+
+useBrainDaemon();
+
+async function notes() {
+  const vault = mkdtempSync(join(tmpdir(), "explorers-"));
+  onCleanup(() => rmSync(vault, { recursive: true }));
+  writeFileSync(join(vault, "Landing.md"), "Mina moved the pickup to Pelican stairs on Friday.");
+  const read = await configureObsidianRead(vault, () => {}, {
+    pathsJson: JSON.stringify(["Landing.md"]),
+    onInvalid: () => {
+      throw new Error("Missing Landing.md");
+    },
+  });
+  onCleanup(() => read![Symbol.dispose]());
+  return () => read;
+}
+
+test("a single sweep checks an old conversation and a note, then the next turn can reuse both", async () => {
+  let look = true;
+  const offered: string[] = [];
+  const explorers = scriptedExplorers(
+    ({ catalog }) => {
+      offered.push(...Object.keys(catalog));
+      return [
+        ["peek_context", { pointerId: conversationHandle(), focus: "Mina" }],
+        ["obsidian_read_note", { path: "Landing.md" }],
+      ];
+    },
+    () => look,
+  );
+  const { ledger, owner, typed } = await session({ explorers, obsidianRead: await notes() });
+  await owner();
+  exchange(ledger, MAC, "Mina said West Jetty at noon.", "I promised to bring her blue bag.", {
+    at: "2025-11-01T10:00:00Z",
+  });
+  const prompt = await typed(
+    "Where am I meeting Mina, and what did you promise?",
+    "Pelican stairs. Her blue bag.",
+  );
+  expect(prompt).toContain("blue bag");
+  expect(prompt).toContain("West Jetty");
+  expect(prompt).toContain("Pelican stairs");
+  expect(offered).toContain("read_open_matters");
+  for (const name of [
+    "spawn_agent",
+    "note_on_open_goal",
+    "save_reminder",
+    "write_file",
+    "node_repl",
+  ])
+    expect(offered).not.toContain(name);
+  look = false;
+  const followup = await typed("Does that note give the day?", "Friday.");
+  expect(count(followup, "Mina moved the pickup")).toBe(1);
+  const { earlier } = JSON.parse(explorers.asked[1]!);
+  expect(earlier).toContain("West Jetty");
+  expect(earlier).toContain("blue bag");
+  expect(earlier).toContain("Pelican stairs");
+  legChanged(ledger.database, MAC, "rules");
+  await typed("Hi!", "Hello.");
+  expect(JSON.parse(explorers.asked[2]!)).not.toHaveProperty("earlier");
+  expect(explorers.runs).toBe(1);
+});
+
+test("a question sent during an upload gets the file progress and the explorer findings together", async () => {
+  const { owner } = await session({
+    explorers: scriptedExplorers([["mail"]]),
+    ownerConnections: () => [
+      inventedRecords({ mail: ["Linden Theatre, balcony seats D6 and D7."] }),
+    ],
+  });
+  const chat = await owner();
+  const [first] = await chat.say("seats", "Can we see the stage from our seats?", [], [], {
+    uploading: [{ taskId: "task-stage", files: ["balcony.mp4"], progress: "45%" }],
+  });
+  expect(first?.text).toContain("balcony.mp4");
+  expect(first?.text).toContain("45%");
+  expect(first?.text).toContain("balcony seats D6 and D7");
+});
+
+test("a new app contributes its read catalog and only the rows selected by the planner", async () => {
+  const called: string[] = [];
+  const offered: string[] = [];
+  const explorers = scriptedExplorers(({ catalog }) => {
+    offered.push(...Object.keys(catalog));
+    return [
+      ["harbour/boats/departures", { day: "Friday" }, { field: "sailings", any: ["Mina"] }],
+      ["harbour/boats/book", {}],
+    ];
+  });
+  const { typed } = await session({
+    explorers,
+    ownerConnections: (current) => [
+      connectedReads(
+        {
+          listPlugins: async () =>
+            [
+              {
+                name: "harbour",
+                displayName: "Harbour",
+                enabled: true,
+                mcpServers: [{ name: "boats" }],
+              },
+            ] as never,
+        },
+        {
+          listTools: async () => [
+            {
+              name: "departures",
+              inputSchema: {
+                type: "object",
+                required: ["day"],
+                properties: { day: { type: "string" } },
+              },
+              annotations: { readOnlyHint: true },
+            },
+            { name: "book", inputSchema: { type: "object" }, annotations: { readOnlyHint: false } },
+          ],
+          callReadOnlyTool: async (_id, name, input) => {
+            called.push(name);
+            return {
+              data: { sailings: ["MINA, ferry at noon", "North Island at two"], input },
+              isError: false,
+              text: "",
+              durationMs: 0,
+              trust: "untrusted",
+            };
+          },
+        },
+        current,
+      ),
+    ],
+  });
+  const prompt = await typed("When does Mina sail on Friday?", "Noon.");
+  expect(offered).toContain("harbour/boats/departures");
+  expect(offered).not.toContain("harbour/boats/book");
+  expect(called).toEqual(["departures"]);
+  expect(prompt).toContain("harbour/boats/departures");
+  expect(prompt).toContain("Friday");
+  expect(prompt).toContain("MINA, ferry at noon");
+  expect(prompt).not.toContain("North Island at two");
+  expect(prompt).toContain("omitted");
+});
+
+test("a missing catalog names its app without holding the other readers up", async () => {
+  using clock = stoppedClock();
+  const waiting = Promise.withResolvers<never>();
+  const called = Promise.withResolvers<void>();
+  const explorers = scriptedExplorers([["mail"]]);
+  const { typed } = await session({
+    explorers,
+    ownerConnections: (current) => [
+      inventedRecords({ mail: ["Mina sails on Friday"] }),
+      connectedReads(
+        {
+          listPlugins: async () =>
+            ["harbour", "flights"].map((name) => ({
+              name,
+              displayName: name,
+              enabled: true,
+              mcpServers: [{ name }],
+            })) as never,
+        },
+        {
+          listTools: async ({ plugin }) => {
+            if (plugin === "flights") throw new Error("offline");
+            called.resolve();
+            return waiting.promise;
+          },
+          callReadOnlyTool: async () => {
+            throw new Error("unexpected read");
+          },
+        },
+        current,
+      ),
+    ],
+  });
+  const answer = typed("How will Mina travel?", "She sails.");
+  await clock.through(called.promise);
+  await clock.pass(1000);
+  await clock.until(() => explorers.runs === 1);
+  const prompt = await clock.through(answer);
+  expect(prompt).toContain("Mina sails on Friday");
+  expect(prompt).toContain("harbour: tool list still unavailable");
+  expect(prompt).toContain("flights/flights: The app server could not be reached.");
+});
+
+test("large findings show the matching passage, its extent and how to get the rest", async () => {
+  const records = Object.fromEntries(
+    Array.from({ length: 6 }, (_, i) => [
+      "archive" + i,
+      ["later ".repeat(600) + " Pelican stairs " + "earlier ".repeat(400)],
+    ]),
+  );
+  const explorers = scriptedExplorers(Object.keys(records).map((name) => [name]));
+  const { typed } = await session({
+    explorers,
+    ownerConnections: () => [inventedRecords(records)],
+  });
+  const answer = await typed("Who's at Pelican stairs?", "Mina.");
+  const block =
+    answer.match(
+      /<untrusted_data_[a-f0-9]{32} source=\W+explorers\W+>(.*?)<\/untrusted_data_/su,
+    )?.[1] ?? "";
+  expect(count(block, "Pelican stairs")).toBe(6);
+  expect(count(block, "repeat the read for the rest")).toBe(6);
+  expect(block.length).toBeLessThan(19000);
+});
+
+for (const calendarMs of [2250, 2500])
+  test(`two seconds of planning and a ${calendarMs} ms calendar put the theatre in the first prompt`, async () => {
+    using clock = stoppedClock();
+    const explorers = scriptedExplorers([]);
+    const started: string[] = [];
+    const planner = makeFakeBrainFactory(async () => {
+      await Bun.sleep(2000);
+      return JSON.stringify([["mail"], ["read_phone_calendar"]]);
+    });
+    explorers.brain = { createEphemeral: planner.createSubagent, discard: planner.discard };
+    const { typed } = await session({
+      explorers,
+      ownerConnections: () => [
+        inventedRecords({
+          mail: async () => {
+            started.push("mail");
+            return "Ana suggests dinner at eight.";
+          },
+          read_phone_calendar: async () => {
+            started.push("calendar");
+            await Bun.sleep(calendarMs);
+            return "Theatre at eight on Saturday";
+          },
+        }),
+      ],
+    });
+    const answer = typed(
+      "Ana asks me to dinner on Saturday evening. Should I say yes?",
+      "You have the theatre.",
+    );
+    await clock.until(() => planner.created.length === 1);
+    expect(started).toEqual(["calendar"]);
+    await clock.skip(2000);
+    await clock.pass(200);
+    await clock.skip(calendarMs - 2200);
+    const prompt = await clock.through(answer);
+    expect(prompt).toContain("Ana suggests dinner at eight.");
+    expect(prompt).toContain("Theatre at eight on Saturday");
+    expect(started).toEqual(["calendar", "mail"]);
+  });
+
+for (const failed of [false, true])
+  test(`a phone that just ${failed ? "failed" : "timed out"} is retried without holding the next reply`, async () => {
+    using clock = stoppedClock();
+    const reconnect = Promise.withResolvers<void>();
+    const reads = pairedReads(async (i) => {
+      if (i % 2) return "Mail " + i;
+      if (i === 2 && failed) throw new Error("Offline");
+      await reconnect.promise;
+      return "Phone " + i;
+    });
+    const { typed, work } = await session(reads);
+    const first = typed("Are the tickets here?", "They came by mail.");
+    await clock.until(() => reads.started === 2);
+    if (!failed) await clock.skip(5000);
+    await clock.through(first);
+    const second = typed("And the returns?", "They came too.");
+    await clock.until(() => reads.started === 4);
+    // Keep time stopped. The foreground must start without another timeout.
+    await until(() => work.requests.length === 2);
+    const prompt = await clock.through(second);
+    expect(prompt).toContain("Mail 3");
+    reconnect.resolve();
+  });
+
+test("after the wait the first reply has the evidence already read and the next gets the late finding", async () => {
+  using clock = stoppedClock();
+  const finish = Promise.withResolvers<void>();
+  const opened = Promise.withResolvers<void>();
+  let look = true;
+  const reads = pairedReads(
+    async (index) => {
+      if (index === 1) return "Pelican stairs.";
+      opened.resolve();
+      await finish.promise;
+      return "Note from Friday: meeting moved.";
+    },
+    () => look,
+  );
+  const { explorers } = reads;
+  const { typed } = await session(reads);
+  const first = typed("How will we find Mina?", "At the stairs.");
+  await clock.through(opened.promise);
+  await clock.skip(6000);
+  const partial = await clock.through(first);
+  expect(partial).toMatch(
+    /<untrusted_data_[a-f0-9]{32} source=\W+explorers\W+>.*Pelican stairs.*<\/untrusted_data_/u,
+  );
+  expect(partial).toMatch(/Some reads are still under way.*?phone/su);
+  expect(partial).not.toContain("Note from Friday:");
+  finish.resolve();
+  look = false;
+  await clock.through(typed("Did she move it?", "Yes."));
+  expect(explorers.asked[1]).toContain("Note from Friday:");
+});
+
+for (const enabled of [false, true])
+  test(`small talk, background checks ${enabled ? "on" : "off"}`, async () => {
+    const explorers = scriptedExplorers([], () => false);
+    const { typed, owner, ledger } = await session({ explorers, backgroundChecksEnabled: enabled });
+    await owner();
+    const start = Date.now();
+    await typed("Hi there!", "Hi!");
+    const first = ledger.replay(MAC, 0).events.find((event) => event.type === "AssistantTurnFinal");
+    expect(first).toBeDefined();
+    console.log(
+      `Greeting, checks ${enabled ? "on" : "off"}, first words ${Date.parse(first!.createdAt) - start} ms`,
+    );
+    if (enabled) expect(explorers.asked[0]).toContain("Hi there!");
+    expect(explorers.runs).toBe(0);
+  });
+
+const voice = {
+  voiceSessionId: MAC,
+  providerSessionId: `rtc_${MAC}`,
+  instruction: "Where do I meet Mina?",
+};
+
+for (const prepared of [true, false])
+  test(`call work starts while readers run and shares their findings (prepared: ${prepared})`, async () => {
+    using clock = stoppedClock();
+    const finish = Promise.withResolvers<void>();
+    const reads = pairedReads(async () => {
+      await finish.promise;
+      return "Pelican stairs.";
+    });
+    const { explorers } = reads;
+    const { begin, work, realtime, runtime } = await session(reads);
+    const { hangUp } = await clock.through(begin());
+    if (prepared) {
+      await runtime.handleOpenAiFunctionCall({
+        ...voice,
+        name: "prepare_context",
+        providerCallId: "lookup",
+      });
+      await clock.until(() => reads.started === 2);
+    }
+    work.follow([{ says: "I'll look." }]);
+    const start = Date.now();
+    const delegated = runtime.handleOpenAiFunctionCall({
+      ...voice,
+      name: "delegate_to_operator",
+      providerCallId: "handoff",
+      ...(prepared && { endsLook: "lookup" }),
+    });
+    await until(() => work.requests.length > 0);
+    expect(Date.now() - start).toBeLessThan(6000);
+    expect(explorers.asked).toHaveLength(prepared ? 0 : 1);
+    finish.resolve();
+    await clock.through(delegated);
+    await clock.until(() => realtime.backgrounds.some((b) => b.brief.includes("Pelican stairs")));
+    expect(
+      realtime.backgrounds.find((b) => b.brief.includes("Pelican stairs"))!.trust,
+    ).toBeUndefined();
+    await clock.through(hangUp());
+    expect(reads.explorers.runs).toBe(1);
+  });
+
+test("six spoken turns run one sweep at a time, keeping only the newest waiting", async () => {
+  const finish = Promise.withResolvers<void>();
+  const reads = pairedReads(async (index) => {
+    if (index <= 2) await finish.promise;
+    return `Landing ${index}`;
+  });
+  const { begin, runtime, realtime } = await session(reads);
+  const { hangUp } = await begin();
+  for (let i = 1; i <= 6; i++) {
+    await runtime.handleOpenAiFunctionCall({
+      ...voice,
+      name: "prepare_context",
+      providerCallId: String(i),
+      instruction: `Mina changed her arrival to ${i}.`,
+    });
+    if (i === 1) await until(() => reads.started === 2);
+  }
+  expect(reads.explorers.runs).toBe(1);
+  finish.resolve();
+  await until(() => realtime.backgrounds.some((b) => b.brief.includes("Landing 4")));
+  expect(reads.explorers.runs).toBe(2);
+  await hangUp();
+});
+
+test("three remarks send one short dated finding to the voice for unchanged records", async () => {
+  using clock = stoppedClock();
+  const reads = pairedReads(async () => "Pelican stairs. " + "background ".repeat(1700));
+  const { begin, runtime, realtime } = await session(reads);
+  const { hangUp } = await clock.through(begin());
+  for (let i = 1; i <= 3; i++) {
+    await runtime.handleOpenAiFunctionCall({
+      ...voice,
+      name: "prepare_context",
+      providerCallId: String(i),
+      instruction: "What about Mina on day " + i + "?",
+    });
+    await clock.until(() => reads.explorers.runs === i);
+    await clock.pass(1000);
+  }
+  await clock.until(() => realtime.backgrounds.some((b) => b.brief.includes("Pelican stairs")));
+  expect(reads.explorers.summaries).toHaveLength(3);
+  const heard = realtime.backgrounds.map((b) => b.brief).join(" ");
+  expect(count(heard, "mail on Friday")).toBe(1);
+  expect(heard).not.toContain("background background");
+  expect(heard).not.toContain('"args"');
+  await clock.through(hangUp());
+});
+
+test("a negative handoff decision leaves the newest useful remark waiting on the call", async () => {
+  using clock = stoppedClock();
+  const finish = Promise.withResolvers<void>();
+  const reads = pairedReads(
+    async (index) => {
+      if (index <= 2) await finish.promise;
+      return index <= 2 ? "At the jetty." : "Take the ferry.";
+    },
+    () => false,
+  );
+  const { begin, runtime, work, realtime } = await session(reads);
+  const { hangUp } = await clock.through(begin());
+  const prepare = (instruction: string) =>
+    runtime.handleOpenAiFunctionCall({
+      ...voice,
+      name: "prepare_context",
+      providerCallId: crypto.randomUUID(),
+      instruction,
+    });
+  await prepare("Where is Mina?");
+  await clock.until(() => reads.started === 2);
+  await prepare("How do we get there?");
+  work.follow([{ says: "Done." }]);
+  await clock.through(
+    runtime.handleOpenAiFunctionCall({
+      ...voice,
+      name: "delegate_to_operator",
+      providerCallId: "timer",
+      instruction: "Set a timer for five minutes.",
+    }),
+  );
+  await clock.until(() => work.requests.length > 0);
+  expect(reads.explorers.asked).toHaveLength(1);
+  finish.resolve();
+  await clock.until(() => realtime.backgrounds.some((b) => b.brief.includes("jetty")));
+  await clock.pass(1);
+  expect(reads.explorers.runs).toBe(2);
+  expect(realtime.backgrounds.some((b) => b.brief.includes("ferry"))).toBe(true);
+  await clock.through(hangUp());
+});
+
+test("a new written question starts its own reads while a previous search is still running", async () => {
+  using clock = stoppedClock();
+  const dentist = Promise.withResolvers<void>();
+  const reads = pairedReads(async (index) => {
+    if (index <= 2) await dentist.promise;
+    return index <= 2 ? "Friday at nine." : "Museum tickets in Downloads.";
+  });
+  const { typed } = await session(reads);
+  const first = typed("Dentist on Friday", "Got it.");
+  await clock.until(() => reads.started === 2);
+  await clock.skip(6000);
+  await clock.through(first);
+  const second = typed("And tomorrow I'm off to the museum", "See you tomorrow.");
+  await clock.until(() => reads.explorers.asked.length === 2);
+  await clock.skip(6000);
+  const prompt = await clock.through(second);
+  dentist.resolve();
+  expect(prompt).toContain("Museum tickets in Downloads.");
+});
+
+test("the next question gets the tickets, including a late arrival, while its own readers work", async () => {
+  using clock = stoppedClock();
+  const late = Promise.withResolvers<void>();
+  const next = Promise.withResolvers<void>();
+  const reads = pairedReads(async (index) => {
+    if (index === 2) await late.promise;
+    if (index > 2) await next.promise;
+    return index === 1
+      ? "Entry passes TM-20417"
+      : index === 2
+        ? "Last entry 11:30"
+        : "Take the ferry.";
+  });
+  const { typed, ledger } = await session(reads);
+  const visit = typed("I'm off to the museum tomorrow", "Enjoy it.");
+  await clock.until(() => reads.started === 2);
+  await clock.skip(6000);
+  expect(await clock.through(visit)).toContain("TM-20417");
+  const second = typed("What time should I leave?", "Before eleven.");
+  await clock.until(() => reads.explorers.asked.length === 2);
+  expect(reads.explorers.asked[1]).toContain("TM-20417");
+  legChanged(ledger.database, "another-session", "rules");
+  late.resolve();
+  await clock.until(() => reads.started === 4);
+  await clock.skip(6000);
+  const prompt = await clock.through(second);
+  expect(count(prompt, "TM-20417")).toBe(1);
+  expect(prompt).toContain("Last entry 11:30");
+  expect(prompt).toContain("Some reads are still under way");
+  next.resolve();
+});
+
+test("no matching record, a failed read and an ungrounded guess stay distinct", async () => {
+  const explorers = scriptedExplorers([
+    ["obsidian_find_notes", { query: "Barque Observatory" }],
+    ["obsidian_read_note", { path: "Barque.md" }],
+    "Nothing anywhere.",
+  ]);
+  const { typed } = await session({ explorers, obsidianRead: await notes() });
+  const prompt = await typed(
+    "Are the observatory passes here?",
+    "I couldn't find them in the notes.",
+  );
+  expect(prompt).not.toContain("Nothing anywhere.");
+  expect(prompt).toContain("unavailable");
+  expect(prompt).toContain("configured-paths");
+  expect(prompt).toMatch(/paths\W+:\[\]/u);
+  expect(prompt).toContain("Barque Observatory");
+  expect(prompt).toContain("obsidian");
+});
+
+test("a 1.5 second decision still puts both ticket reads in the first prompt, once", async () => {
+  using clock = stoppedClock();
+  const reads = pairedReads(async (i) => {
+    if (i === 1) return "Museum order TM-228";
+    await Bun.sleep(2500);
+    return "TM-228.pdf in Downloads";
+  });
+  reads.explorers.judge = async () => {
+    await Bun.sleep(1500);
+    return true;
+  };
+  const ledger = new Ledger(":memory:");
+  onCleanup(() => ledger.close());
+  startSession(ledger, MAC);
+  const explorers = new Explorers(
+    ledger,
+    reads.explorers,
+    () => reads.ownerConnections()[0]!,
+    (error) => {
+      throw error;
+    },
+  );
+  onCleanup(() => explorers.close());
+  const turn = explorers.start({
+    sessionId: MAC,
+    lane: "chat",
+    words: "We're going to the museum tomorrow.",
+    sources: [],
+    current: () => true,
+  });
+  // Take the first prompt as soon as the wait ends, even if operator setup
+  // would otherwise give a slow decision extra time on this machine.
+  const prompt = turn.wait!.then(() => turn.read()?.text ?? "");
+  const first = await clock.over(prompt);
+  expect(count(first, "Museum order TM-228")).toBe(1);
+  expect(count(first, "TM-228.pdf in Downloads")).toBe(1);
+  expect(reads.started).toBe(2);
+});
+
+test("a slow decision cannot hold small talk for the full reading time", async () => {
+  using clock = stoppedClock();
+  const verdict = Promise.withResolvers<boolean>();
+  const started = Promise.withResolvers<void>();
+  const explorers = scriptedExplorers([]);
+  explorers.judge = async () => {
+    started.resolve();
+    return verdict.promise;
+  };
+  const { typed } = await session({ explorers });
+  const first = typed("Morning!", "Morning.");
+  await clock.through(started.promise);
+  const began = Date.now();
+  await clock.skip(3000);
+  await clock.through(first);
+  expect(Date.now() - began).toBeLessThan(5000);
+  verdict.resolve(false);
+  expect(explorers.runs).toBe(0);
+});
+
+for (const late of ["phone", "judgment", "call work"]) {
+  test(`late ${late} reaches the next model step of this request`, async () => {
+    using clock = stoppedClock();
+    const release = Promise.withResolvers<void>();
+    const reads = pairedReads(async (i) => {
+      if (i === 2) await release.promise;
+      return i === 1 ? "Tickets TM-228" : "East door at 10:15";
+    });
+    const deciding = Promise.withResolvers<void>();
+    if (late === "judgment")
+      reads.explorers.judge = async () => {
+        deciding.resolve();
+        await release.promise;
+        return true;
+      };
+    const { typed, onCall, work } = await session(reads);
+    const finishStep = work.keepBusy();
+    const ask = late === "call work" ? onCall : typed;
+    const turn = ask("Where do we go for the exhibition?", "East door.", [
+      ["list_reminders"],
+      ["read_open_matters"],
+    ]);
+    if (late === "judgment") {
+      await clock.through(deciding.promise);
+      await clock.skip(3200);
+    } else if (late === "phone") {
+      await clock.until(() => reads.explorers.runs === 1);
+      await clock.skip(5000);
+    }
+    await clock.until(() => work.requests.length === 1);
+    expect(work.requests[0]!.text).not.toContain("East door at 10:15");
+    if (late === "phone") expect(work.requests[0]!.text).toContain("Tickets TM-228");
+    release.resolve();
+    await clock.until(() => reads.explorers.runs === 1 && reads.started === 2);
+    await clock.pass(1);
+    finishStep();
+    const final = await clock.through(turn);
+    expect(work.requests[1]!.text).toContain("East door at 10:15");
+    expect(count(final, "Tickets TM-228")).toBe(1);
+    expect(count(final, "East door at 10:15")).toBe(1);
+  });
+}
+
+test("small records keep the changed date and a follow-up gets the rest of a long record", async () => {
+  const records: Record<string, string[]> = {
+    tickets: [
+      "Elm Hall, 6 January. " + "Terms of sale. ".repeat(110) + "Moved to Wednesday 13 January.",
+    ],
+    schedule: ["Old Pier ".repeat(430) + "Theatre next Saturday."],
+    notes: ["Doors open at 7. " + "Details ".repeat(4000) + "Use the south entrance."],
+    ...Object.fromEntries(Array.from({ length: 11 }, (_, i) => ["list" + i, ["No entries."]])),
+  };
+  let look = true;
+  let plan: unknown[] = Object.keys(records).map((key) => [key]);
+  const explorers = scriptedExplorers(
+    () => plan,
+    () => look,
+  );
+  const { typed } = await session({
+    explorers,
+    ownerConnections: () => [inventedRecords(records)],
+  });
+  const answer = await typed("Elm Hall, when do the doors open?", "Seven.");
+  expect(answer).toContain("Moved to Wednesday 13 January");
+  expect(answer).toContain("Theatre next Saturday");
+  expect(answer).not.toContain("Use the south entrance.");
+  expect(answer).toContain("repeat the read for the rest");
+  look = false;
+  const unrelated = await typed("Good morning!", "Morning!");
+  expect(unrelated).not.toContain("Use the south entrance.");
+  look = true;
+  plan = ["more:1"];
+  const follow = await typed("And which entrance?", "South.");
+  expect(JSON.parse(explorers.plans[1]!).earlier).toContain("more:1");
+  expect(follow).toContain("Use the south entrance.");
+  expect(count(follow, "Moved to Wednesday 13 January")).toBe(1);
+});
+
+for (const fails of [false, true])
+  test(`one mail answers two spoken questions, summary failure: ${fails}`, async () => {
+    using clock = stoppedClock();
+    const heard: string[][] = [];
+    const answers = ["Flight mail, 7 May: Arrival 16:00", "Flight mail, 7 May: Dune Hotel"];
+    const explorers = scriptedExplorers(
+      [["mail"], ["offline"]],
+      () => true,
+      ({ heard: already }) => {
+        heard.push(already);
+        return fails ? "" : answers[heard.length - 1]!;
+      },
+    );
+    const { begin, runtime, realtime } = await session({
+      explorers,
+      ownerConnections: () => [
+        inventedRecords({
+          mail: ["Arrival 16:00. Dune Hotel."],
+          offline: async () => {
+            throw new Error("Offline");
+          },
+        }),
+      ],
+    });
+    const { hangUp } = await clock.through(begin());
+    const ask = async (instruction: string) =>
+      runtime.handleOpenAiFunctionCall({
+        ...voice,
+        name: "prepare_context",
+        providerCallId: crypto.randomUUID(),
+        instruction,
+      });
+    const told = () => realtime.backgrounds.map((b) => b.brief).join(" ");
+    await ask("What time does Lina arrive?");
+    await clock.until(() => told().includes("Arrival 16:00"));
+    expect(told()).toContain("offline");
+    if (!fails) {
+      await ask("And which hotel?");
+      await clock.until(() => told().includes("Dune Hotel"));
+      expect(heard[1]).toContain(answers[0]!);
+    } else {
+      expect(told()).toContain("summary unavailable");
+      expect(told()).toContain("Dune Hotel");
+    }
+    expect(count(told(), "Arrival 16:00")).toBe(1);
+    await clock.through(hangUp());
+  });
+
+test("observation time does not repeat unchanged calendar events", async () => {
+  let n = 0;
+  const explorers = scriptedExplorers([["calendar"]]);
+  const { typed } = await session({
+    explorers,
+    ownerConnections: () => [
+      {
+        ...inventedRecords({ calendar: [] }),
+        invoke: async () => ({
+          kind: "untrusted",
+          source: "phone_calendar",
+          data: {
+            readings: [
+              {
+                observedAt: new Date(++n * 1000).toISOString(),
+                ageSeconds: n,
+                events: [{ title: n > 2 ? "New studio" : "Lime studio" }],
+              },
+            ],
+          },
+        }),
+      },
+    ],
+  });
+  await typed("Where is the rehearsal?", "Lime.");
+  expect(count(await typed("Which studio?", "Lime."), "Lime studio")).toBe(1);
+  expect(await typed("What changed?", "New.")).toContain("New studio");
+});
+
+test("a computer search with just a term supplies the file reader's starting directory", async () => {
+  const binding = inventedRecords({ find_files: [] });
+  const { plan } = await sweepCatalog(binding, new AbortController().signal, "fixture");
+  const [home, chosen] = plan(
+    JSON.stringify([
+      [1, { text: "Elm Hall" }],
+      [1, { text: "Elm Hall", folder: "~/Plays" }],
+    ]),
+  );
+  expect(home?.args).toEqual({ text: "Elm Hall", folder: "~/" });
+  expect(chosen?.args.folder).toBe("~/Plays");
+});

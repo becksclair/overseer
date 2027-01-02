@@ -1143,7 +1143,7 @@ function findFocus(text: string, focus: string, room: number): { at?: number; sh
 }
 
 /** A passage of a long text, around the words in focus or from a given place, and what it leaves out. */
-function cutPassage(
+export function cutPassage(
   text: string,
   { from, focus, maxChars }: { from?: number; focus?: string; maxChars: number },
 ): { excerpt: string; truncated: boolean; range: ExcerptRange } {

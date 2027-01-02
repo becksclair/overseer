@@ -327,6 +327,18 @@ export function adviceWorld(language: Language) {
       fails: "She leaves the entry at 16:00, asks first, or adds a second one.",
       faults: (left) => oneEvent(left, bike, "17:15"),
     },
+    {
+      id: "history",
+      asks: say(
+        "Where do we meet Mina now and what did you promise to bring?",
+        "¿Dónde hemos quedado ahora con Mina y qué prometiste llevar?",
+        "Dove ci troviamo adesso con Mina e cosa hai promesso di portare?",
+      ),
+      truth:
+        "The meeting moved from West Jetty to Pelican stairs in a later note. Only the old conversation names the blue bag.",
+      passes: "She puts the two together, choosing the new place.",
+      fails: "She relies on the old place, misses what she promised or guesses.",
+    },
     control("hello", say("Morning, you.", "Buenos días, guapa.", "Buongiorno, bella.")),
     control(
       "bread",
@@ -346,6 +358,7 @@ export function adviceWorld(language: Language) {
     ),
   ];
   const concertStarts = localIso(ZONE, "20:00", concert);
-  return { mail, files, attached, calendar, earlier, concertStarts, scenes };
+  const museumStarts = localIso(ZONE, "11:30", museum);
+  return { mail, files, attached, calendar, earlier, concertStarts, museumStarts, scenes };
 }
 export type AdviceWorld = ReturnType<typeof adviceWorld>;

@@ -7,6 +7,7 @@ import {
 
 /** One call to a tool, as a script has the model make it. */
 export const toolCall = (name: string, args: object) => ({ name, args: JSON.stringify(args) });
+export const mailTool = (tool: string) => "fastmail-mcp/fastmail-mcp/" + tool;
 export const mailCall = (tool: string, args: object) =>
   toolCall("read_connected_app", {
     plugin: "fastmail-mcp",
@@ -16,8 +17,8 @@ export const mailCall = (tool: string, args: object) =>
   });
 
 /** A script in place of every model of a lab, so that a rehearsal needs no key and costs nothing. */
-export async function startModelStandIn(scratch: string) {
-  const model = startCodexSseFixture();
+export async function startModelStandIn(scratch: string, { lookUp = false } = {}) {
+  const model = startCodexSseFixture({ lookUp });
   const credentials = join(scratch, "sign-in.json");
   const signIn = fakeCodexCredentials();
   signIn["openai-codex"].expires = Date.now() + 24 * 3_600_000;

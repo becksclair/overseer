@@ -238,6 +238,9 @@ const handleOf = (
 ) =>
   `said_${isAll ? "all_" : ""}${Date.parse(from).toString(36)}_${Date.parse(to).toString(36)}` +
   (before ? `_${before.sequence.toString(36)}_${keyOf(before.sessionId)}` : "");
+/** All of the conversation, including earlier words in this very thread. */
+export const conversationHandle = (to = new Date().toISOString()) =>
+  handleOf(new Date(0).toISOString(), to, { isAll: true });
 const HANDLE = /^said_(all_)?([0-9a-z]{1,12})_([0-9a-z]{1,12})(?:_([0-9a-z]{1,12})_([\w-]{16}))?$/;
 export const isSaidHandle = (pointerId: string) => HANDLE.test(pointerId);
 
@@ -1421,7 +1424,7 @@ export function describeCovered(
   const generation = Number(threadId.slice(sessionId.length + 1));
   const lane = laneOfThread(database, sessionId, generation);
   const to = answeredBy(database, { sessionId, lane }, until.toISOString());
-  const handle = handleOf(new Date(0).toISOString(), to, { isAll: true });
+  const handle = conversationHandle(to);
   return `The summary may leave out some of what was said before ${clock.day(to)}, ${clock.time(to)} (${clock.zone}), or its exact words. With ${handle}, peek_context opens all of it: what the owner and you wrote to each other here, and what was said on other devices and on calls. It starts from the newest, and \`focus\` finds words in any of it.`;
 }
 

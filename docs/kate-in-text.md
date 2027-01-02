@@ -4,6 +4,22 @@ Design for the rest of stage 3 of [ADR 0005](adr/0005-one-continuous-conversatio
 
 In the whole daemon one foreground task may be unfinished in each lane. One `OperatorSlot` and one event subscription per lane enforce that. So a job left over from a call holds up the next work of a call, and no chat.
 
+## Before she answers
+
+A model judges whether looking further could change the response, even for a detail mentioned in passing. It sees the conversation and the latest words or event. The chat, the owner's messages to her number and work from a call share this check. On a call the voice gateway can already have asked it. Every app event starts the same search directly, without a judgment.
+
+When a search starts, the daemon opens the errand lists and calendars. It requests live appointments from yesterday through the next two weeks. A temporary worker on the subscription Brain route (GPT-6.1 Terra, reasoning off) plans the relevant reads in parallel. It sees the conversation, prior findings and compact tool signatures. Connected apps have one second to supply their read catalogs. A failure names the missing app and reason.
+
+The daemon runs the plan together, reusing any default reads it covers. In conversation only the selected evidence goes to the assistant. App events receive the errand lists and both calendars even if the subscription is unavailable. Every other read needs a selection, including inbox and contact lists that take no arguments. The planner can specify literal matches within a list and reads from that app to open matching records and their attachments by ID. A download link lets the assistant save a file without looking up the tools or opening the mail again. The assistant gets the source, time and arguments, including misses, failures and pending reads. Calendars and errand lists stay whole. Other records share roughly 16,000 characters, with short ones first. A focused passage says what it leaves out and counts as delivered, including on an event. The planner can ask for the full cached result when a new question needs the rest. The observation time alone doesn't make a calendar new. The calendar includes pending writes and markers for events she added. She can act on relevant discoveries as on her own reads.
+
+Text overlaps the decision with setup and waits up to three seconds for it. If a search starts in time, she waits for the selected reads to finish, up to five seconds overall. A later positive decision still starts a search. A source that failed or timed out is tried again without holding up another answer for the next minute. A successful response restores the usual wait.
+
+The Brain picks up new results before each model request in the same run, even after the initial prompt. This also covers app events and work handed over from a call. These updates carry their sources and stay with the run. They never interrupt tools, create an owner turn or start a new reply.
+
+The conversation keeps pending and undelivered findings alongside the most recent completed search. The Brain records which facts its thread already has and receives only new evidence in a separate fenced block. Each event has its own prompt. Each finding is marked as received independently, even while another source is still pending. Findings that arrive too late for the event still reach the next regular turn without piling up in later events, judgments or search plans. These observations keep their source labels without counting as tools the request itself used. A reset clears the affected conversation.
+
+On a call the search runs alongside the existing quiet preparation and memory recall. One explorer sweep runs at a time. Only the newest spoken context worth checking waits behind it. The same worker route condenses new results into short dated facts for the voice, grouping simultaneous results without waiting for a slow source. The worker gets what the voice already heard and considers each remark afresh, so one mail can answer two different questions. Only new facts go to the voice. A failed read names the source. If the summary fails, the voice gets source passages directly. Work handed over by the call starts immediately and can reuse the same search. Calls with others retain their existing limits.
+
 ## Two lanes
 
 | Lane   | Takes                                                         | Thread                                               |

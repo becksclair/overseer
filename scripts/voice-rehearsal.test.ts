@@ -1,4 +1,8 @@
 import { afterEach, expect, spyOn, test } from "bun:test";
+import { useBrainDaemon } from "../apps/control/src/brain-driver-daemon.ts";
+import { MAC, session as chatSession } from "../apps/control/src/chat-lane-fixture.ts";
+import { scriptedExplorers, inventedRecords } from "../apps/control/src/explorers-fixture.ts";
+import { adviceWorld } from "./look-before-advice-scenes.ts";
 import { stoppedClock } from "../packages/test-support/src/clock.ts";
 import { until } from "../packages/test-support/src/index.ts";
 import {
@@ -84,6 +88,71 @@ async function saysOnly(side: { said: () => string }, text: string) {
   expect(side.said()).toBe(text);
 }
 
+useBrainDaemon();
+for (const enabled of [false, true])
+  test(`unasked help on a rehearsal line, readers ${enabled ? "on" : "off"}`, async () => {
+    const { mail, files, scenes } = adviceWorld("en");
+    const waiting = Promise.withResolvers<void>();
+    const explorers = scriptedExplorers([
+      ["mail", {}],
+      ["phone", {}],
+    ]);
+    const { work, realtime, begin } = await chatSession({
+      explorers,
+      backgroundChecksEnabled: enabled,
+      ownerConnections: () => [
+        inventedRecords({
+          mail: mail.map((m) => m.body),
+          phone: async () => {
+            await waiting.promise;
+            return files.map((f) => f.path).join("\n");
+          },
+        }),
+      ],
+    });
+    const { hangUp } = await begin();
+    const heard: string[] = [];
+    const { line, connect } = await openLine(async (_, history) => {
+      if (!history.some((item) => item.role === "user")) return says("");
+      heard.push(history.map((item) => item.content).join("\n"));
+      return says("Okay.");
+    });
+    const assistant = await connect("assistant");
+    realtime.addBackground = ({ brief }) =>
+      assistant.send({ type: "session.thinking.append", content: brief });
+    assistant.pickUp();
+    await settled();
+    await line.callerSays(scenes.find((scene) => scene.id === "museum")!.asks);
+    const started = performance.now();
+    const words = assistant.events
+      .filter((e) => e.type === "session.input_transcript.delta")
+      .map((e) => e.delta)
+      .join("");
+    await work.runtime.handleOpenAiFunctionCall({
+      voiceSessionId: MAC,
+      providerSessionId: "rtc_mac",
+      providerCallId: crypto.randomUUID(),
+      name: "prepare_context",
+      instruction: words,
+    });
+    await assistant.seen("session.output_transcript.delta");
+    console.log(
+      `Rehearsal line, readers ${enabled ? "on" : "off"}, first words ${Math.round(performance.now() - started)} ms`,
+    );
+    expect(heard[0]).toContain("Tide Museum");
+    expect(heard[0]!.includes("Entry between 11:30")).toBe(enabled);
+    expect(heard[0]).not.toContain("TM-20417.pdf");
+    waiting.resolve();
+    if (enabled) {
+      await until(
+        () => assistant.events.filter((e) => e.type === "session.thinking.appended").length === 2,
+      );
+      await line.callerSays("And my phone?");
+      await until(() => heard.length === 2);
+      expect(heard[1]).toContain("TM-20417.pdf");
+    }
+    await hangUp();
+  });
 test("she hears a scripted caller, answers, and hands the request over", async () => {
   const { line, connect } = await openLine(async (_, history) =>
     history.at(-1)?.role === "user" ? says("On it.", true) : says(""),

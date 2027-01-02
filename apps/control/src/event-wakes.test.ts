@@ -23,6 +23,7 @@ import { count, MAC, working } from "./chat-lane-fixture.ts";
 import { BURST, dm, friendWrites, now, owner } from "./event-wakes-fixture.ts";
 import { CHAT_BURST, wakePrompt } from "./event-wakes.ts";
 import { saveCall } from "./main-conversation-fixture.ts";
+import { pairedReads, scriptedExplorers } from "./explorers-fixture.ts";
 import { googleCalendarRead } from "./google-calendar-read.ts";
 import { configureObsidianRead } from "./obsidian-read.ts";
 import { FakePhoneLines } from "./phone-runtime-fixture.ts";
@@ -1103,54 +1104,204 @@ test("she opens a link that a message brought along, and none that she made up",
   expect(opened).toEqual([sent]);
 });
 
-test("an event of any app comes with the owner's lists and calendar as they are then", async () => {
+test.each(["before", "after"])(
+  "a mailbox search %s the late tickets arrive leaves them for the museum follow-up",
+  async (when) => {
+    using clock = stoppedClock();
+    const tickets = Promise.withResolvers<void>();
+    let look = true;
+    const reads = pairedReads(
+      async (index) => {
+        if (index <= 2) await tickets.promise;
+        return index === 1 ? "Museum entry TM-20417 at 11:30" : "Parcel waiting at the depot.";
+      },
+      () => look,
+    );
+    const { work, typed, subscribe, deliver, settle } = await owner(clock, reads);
+    const first = typed("I'm off to the museum tomorrow", "Enjoy it.");
+    await clock.until(() => reads.started === 2);
+    await clock.skip(6000);
+    expect(await clock.through(first)).not.toContain("TM-20417");
+    if (when === "after") tickets.resolve();
+    work.follow([NOTHING]);
+    await deliver(subscribe(), "parcel", { mailbox: "kate" });
+    await settle(1);
+    expect(work.requests.at(-1)!.text).toContain("Parcel waiting");
+    if (when === "before") tickets.resolve();
+    look = false;
+    const prompt = await clock.through(typed("What time should I leave?", "Leave at ten."));
+    expect(count(prompt, "TM-20417")).toBe(1);
+    expect(reads.explorers.asked.at(-1)).toContain("TM-20417");
+    expect(reads.explorers.runs).toBe(2);
+  },
+);
+
+test("a night of mail leaves only the latest finished lookup for the morning", async () => {
   using clock = stoppedClock();
-  const vault = mkdtempSync(join(tmpdir(), "event-facts-"));
-  onCleanup(() => rmSync(vault, { recursive: true }));
-  const list = (text: string) => writeFileSync(join(vault, "Groceries.md"), text);
-  list("- [ ] fennel");
-  const notes = await configureObsidianRead(vault, () => {});
-  onCleanup(() => notes![Symbol.dispose]());
-  const friend = friendWrites();
-  const { work, subscribe, deliver, settle } = await owner(clock, {
-    whatsappRead: friend.whatsappRead,
-    dashboardRead: () => notes,
-    googleCalendarRead: googleCalendarRead("team@example.invalid", async () => ({
-      structuredContent: { summary: "Pottery", events: [] },
-    })),
-    phoneReadings: {
-      currentLocation: async () => undefined,
-      bind: () => ({
-        tools: [{ name: "read_phone_calendar", description: "", inputSchema: z.strictObject({}) }],
-        async invoke() {
-          throw new Error("Out of reach");
-        },
-      }),
-    } as never,
-  });
-  const whatsapp = subscribe({ plugin: "whatsapp-mcp", eventName: "whatsapp.chat_activity" });
-  work.follow([NOTHING, NOTHING, NOTHING]);
-  await deliver(whatsapp, "one", dm);
-  list("- [ ] oat milk");
-  await settle(1);
-  const [asked] = work.requests;
-  expect(asked!.text).toContain("oat milk");
-  expect(asked!.text).not.toContain("fennel");
-  expect(asked!.text).toContain("Pottery");
-  expect(asked!.text).toMatch(/read_phone_calendar\W+result\W+kind\W+unavailable/u);
-
-  await deliver(whatsapp, "two", { ...dm, chat_id: "rowers", chat_kind: "group" });
-  await settle(2);
-  expect(work.requests.at(-1)!.text).toContain("oat milk");
-
-  await deliver(subscribe(), "three", { mailbox: "kate" });
-  await settle(3);
-  const other = work.requests.at(-1)!;
-  expect(other.text).toContain("mailbox");
-  expect(other.text).toContain("oat milk");
-  expect(other.text).toContain("Pottery");
-  expect(other.tools).toContain("calendar_list_upcoming");
+  let look = true;
+  const reads = pairedReads(
+    async (index) => {
+      return `Parcel reference PX-${index}.`;
+    },
+    () => look,
+  );
+  const { work, typed, subscribe, deliver, settle } = await owner(clock, reads);
+  const mailbox = subscribe();
+  for (let i = 1; i <= 20; i++) {
+    work.follow([NOTHING]);
+    await deliver(mailbox, `parcel-${i}`, { mailbox: "kate" });
+    await settle(i);
+  }
+  expect(count(work.requests.at(-1)!.text, "Parcel reference")).toBe(2);
+  look = false;
+  const morning = await clock.through(typed("Good morning", "Morning!"));
+  expect(count(reads.explorers.asked.at(-1)!, "Parcel reference")).toBe(2);
+  expect(count(morning, "Parcel reference")).toBe(2);
+  expect(morning).toContain("PX-40.");
 });
+
+test("one slow phone per event never brings all the quick mail back", async () => {
+  using clock = stoppedClock();
+  const delayed = Promise.withResolvers<void>();
+  let look = true;
+  const reads = pairedReads(
+    async (index) => {
+      if (index % 2 === 1) return "Quick mail code " + index;
+      await delayed.promise;
+      return "Late phone code " + index;
+    },
+    () => look,
+  );
+  const { work, typed, subscribe, deliver, ends } = await owner(clock, reads);
+  const mailbox = subscribe();
+  for (let i = 1; i <= 5; i++) {
+    work.follow([NOTHING]);
+    await deliver(mailbox, "parcel-" + i, { mailbox: "kate" });
+    await clock.pass(BURST);
+    await clock.until(() => reads.explorers.runs === i);
+    await clock.skip(6000);
+    await clock.until(() => ends().length === i);
+    expect(count(work.requests.at(-1)!.text, "Quick mail code")).toBe(1);
+  }
+  delayed.resolve();
+  await clock.pass(1);
+  look = false;
+  const morning = await clock.through(typed("How are those parcels doing?", "Here they are."));
+  expect(count(morning, "Quick mail code")).toBe(1);
+  expect(count(morning, "Late phone code")).toBe(5);
+});
+
+test("late mail findings skip later events and reach the next conversation once", async () => {
+  using clock = stoppedClock();
+  const delayed = Promise.withResolvers<void>();
+  let look = true;
+  const reads = pairedReads(
+    async (index) => {
+      if (index <= 2) await delayed.promise;
+      return index === 1 ? "Late pickup code RZ-118." : `Parcel reference PX-${index}.`;
+    },
+    () => look,
+  );
+  const { work, typed, subscribe, deliver, settle } = await owner(clock, reads);
+  const mailbox = subscribe();
+  work.follow([NOTHING]);
+  await deliver(mailbox, "pickup", { mailbox: "kate" });
+  await clock.pass(BURST);
+  await clock.until(() => reads.started === 2);
+  await clock.skip(6000);
+  await settle(1);
+  delayed.resolve();
+  for (const i of [2, 3]) {
+    work.follow([NOTHING]);
+    await deliver(mailbox, `parcel-${i}`, { mailbox: "kate" });
+    await settle(i);
+    expect(work.requests.at(-1)!.text).not.toContain("RZ-118");
+  }
+  expect(reads.explorers.plans.at(-1)).not.toContain("RZ-118");
+  look = false;
+  for (const words of ["What's the pickup code?", "And the address?"]) {
+    const prompt = await clock.through(typed(words, "Here it is."));
+    expect(count(prompt, "RZ-118")).toBe(1);
+  }
+});
+
+test("an isolated event prompt does not mark its findings as seen by later call work", async () => {
+  using clock = stoppedClock();
+  let look = true;
+  const reads = pairedReads(
+    async (index) => {
+      return index === 1 ? "Parcel collection code NP-129." : "Collection at the depot.";
+    },
+    () => look,
+  );
+  const { work, onCall, subscribe, deliver, settle } = await owner(clock, reads);
+  work.follow([NOTHING]);
+  await deliver(subscribe(), "delivery", { mailbox: "kate" });
+  await settle(1);
+  expect(work.requests.at(-1)!.text).toContain("NP-129");
+  look = false;
+  const prompt = await clock.through(onCall("Where is the collection code?", "Here it is."));
+  expect(count(prompt, "NP-129")).toBe(1);
+  const later = await clock.through(onCall("Is that all?", "All done."));
+  expect(count(later, "NP-129")).toBe(1);
+});
+
+for (const available of [true, false])
+  test(`messages, groups and other events always get the lists and both calendars (planner available: ${available})`, async () => {
+    using clock = stoppedClock();
+    const vault = mkdtempSync(join(tmpdir(), "event-facts-"));
+    const explorers = scriptedExplorers([], () => false);
+    onCleanup(() => rmSync(vault, { recursive: true }));
+    const list = (text: string) => writeFileSync(join(vault, "Groceries.md"), text);
+    list("- [ ] fennel");
+    const notes = await configureObsidianRead(vault, () => {});
+    onCleanup(() => notes![Symbol.dispose]());
+    const friend = friendWrites();
+    const { work, subscribe, deliver, settle } = await owner(clock, {
+      whatsappRead: friend.whatsappRead,
+      explorers: { ...explorers, available: async () => available },
+      dashboardRead: () => notes,
+      googleCalendarRead: googleCalendarRead("team@example.invalid", async () => ({
+        structuredContent: { summary: "Pottery", events: [] },
+      })),
+      phoneReadings: {
+        currentLocation: async () => undefined,
+        bind: () => ({
+          tools: [
+            { name: "read_phone_calendar", description: "", inputSchema: z.strictObject({}) },
+          ],
+          async invoke() {
+            throw new Error("Out of reach");
+          },
+        }),
+      } as never,
+    });
+    const whatsapp = subscribe({ plugin: "whatsapp-mcp", eventName: "whatsapp.chat_activity" });
+    work.follow([NOTHING, NOTHING, NOTHING]);
+    await deliver(whatsapp, "one", dm);
+    list("- [ ] oat milk");
+    await settle(1);
+    const [asked] = work.requests;
+    expect(asked!.text).toContain("oat milk");
+    expect(asked!.text).not.toContain("fennel");
+    expect(asked!.text).toContain("Pottery");
+    expect(asked!.text).toMatch(/read_phone_calendar\W+args\W+result\W+kind\W+unavailable/u);
+
+    await deliver(whatsapp, "two", { ...dm, chat_id: "rowers", chat_kind: "group" });
+    await settle(2);
+    expect(work.requests.at(-1)!.text).toContain("oat milk");
+
+    await deliver(subscribe(), "three", { mailbox: "kate" });
+    await settle(3);
+    const other = work.requests.at(-1)!;
+    expect(other.text).toContain("mailbox");
+    expect(other.text).toContain("oat milk");
+    expect(other.text).toContain("Pottery");
+    expect(explorers.asked).toHaveLength(0);
+    expect(explorers.plans).toHaveLength(available ? 3 : 0);
+    if (available) expect(explorers.plans.at(-1)).toContain("mailbox");
+    expect(other.tools).toContain("calendar_list_upcoming");
+  });
 
 test("what people write has her look with all that a message brought before, and so do typed words", async () => {
   using clock = stoppedClock();
@@ -1187,9 +1338,6 @@ test("what people write has her look with all that a message brought before, and
       "Opening hours come from Google Maps.",
       "Local date and time when this context was prepared:",
       "The latest of the conversation with the owner",
-      ...["read_errand_lists", "calendar_list_upcoming", "read_phone_calendar"].map(
-        (name) => `\\"name\\":\\"${name}\\"`,
-      ),
     ])
       expect(text).toContain(part);
   }
@@ -1279,4 +1427,29 @@ test("messages that waited in an older version still wake her", async () => {
   await settle(1);
   expect(wakes()[0]!.text).toBe("Ilo");
   expect(work.requests[0]!.text).toContain("Lunch?");
+});
+
+test("late evidence reaches the same app event on its next model step", async () => {
+  using clock = stoppedClock();
+  const late = Promise.withResolvers<void>();
+  const reads = pairedReads(async (i) => {
+    if (i === 2) await late.promise;
+    return i === 1 ? "Meeting at Elm Hall" : "Aisle 9, seat 32";
+  });
+  const { work, subscribe, deliver, settle } = await owner(clock, reads);
+  const finish = work.keepBusy();
+  work.follow([["list_reminders"], NOTHING]);
+  await deliver(subscribe(), "notice", { mailbox: "kate" });
+  await clock.pass(BURST);
+  await clock.until(() => reads.explorers.runs === 1);
+  await clock.skip(6000);
+  await clock.until(() => work.requests.length === 1);
+  expect(work.requests[0]!.text).not.toContain("Aisle 9");
+  late.resolve();
+  await clock.pass(1);
+  finish();
+  await settle(1);
+  const answer = work.requests.at(-1)!.text;
+  expect(count(answer, "Meeting at Elm Hall")).toBe(1);
+  expect(count(answer, "Aisle 9, seat 32")).toBe(1);
 });
