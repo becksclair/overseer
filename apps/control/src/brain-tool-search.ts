@@ -1,4 +1,3 @@
-import { markCorrectionToolName } from "./learning/brain-learning-tools.ts";
 import { PROCEDURE_TOOL_NAMES } from "./learning/discovery.ts";
 import { callCalendarTool } from "./call-calendars.ts";
 import { standingTools } from "./standing-instructions.ts";
@@ -155,13 +154,10 @@ const toolSearchArgsSchema = z.strictObject({
   limit: z.number().int().min(1).max(10).optional(),
 });
 
-/** Bound for some requests of a conversation and not for others, by how each one arrived. */
-const PER_REQUEST_TOOLS: ReadonlySet<string> = new Set([markCorrectionToolName]);
-
 /**
  * Names the tools behind the search, so it never suggests one that this request did not get.
  * It is part of the cached prompt: the same tools always give the same words, whatever their order
- * and whichever of them are loaded. Those that come and go between requests are left out.
+ * and whichever of them are loaded.
  */
 const toolSearchTool = (deferred: readonly ToolDefinition[]) => ({
   name: TOOL_SEARCH_TOOL_NAME,
@@ -169,7 +165,6 @@ const toolSearchTool = (deferred: readonly ToolDefinition[]) => ({
     "Find and load deferred Overseer tools by name or by what they do. Behind it for this " +
     `request: ${deferred
       .map(({ name }) => name)
-      .filter((name) => !PER_REQUEST_TOOLS.has(name))
       .toSorted()
       .join(", ")}. Some requests have more, which a search finds. ` +
     "The matching tools are yours right after it, to be called directly. " +

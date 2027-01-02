@@ -1,12 +1,9 @@
-import type { Database } from "bun:sqlite";
-import type { OperatorModelSelection } from "@overseer/operator-contract";
 import {
   LEARNING_EXECUTOR,
   learningExecutor,
   type LearningExecutorOptions,
 } from "../learning-executor.ts";
 import type { RoutineExecutor } from "../routine-runs.ts";
-import type { RoutineOwner, RoutineTranscriptStore } from "../routine-transcripts.ts";
 import { procedureDiscovery } from "./discovery.ts";
 import {
   LearningProfileError,
@@ -14,8 +11,7 @@ import {
   resolveLearningLibrary,
   type LearningLibrary,
 } from "./library.ts";
-import type { NativeReviewPaths } from "./native-review.ts";
-import { learningRoutineTools } from "./routine-tools.ts";
+import type { ReviewPaths } from "./review.ts";
 
 /** Fixed operator-facing messages so invalid configuration never leaks paths or settings. */
 const SAFE_ERROR_MESSAGES: Record<LearningProfileErrorCode, string> = {
@@ -27,19 +23,13 @@ const SAFE_ERROR_MESSAGES: Record<LearningProfileErrorCode, string> = {
 const SAFE_DISABLED_LEDGER_MESSAGE =
   "Isolated learning cannot use a production ledger; learning is disabled.";
 
-export type DaemonNativeLearning = {
-  paths: NativeReviewPaths;
-  signal: AbortSignal;
-};
-
 export type DaemonLearningConfig =
   | {
       enabled: true;
       library: Extract<LearningLibrary, { enabled: true }>;
-      paths: NativeReviewPaths;
+      paths: ReviewPaths;
       offersProcedures: true;
       procedureDiscovery: ReturnType<typeof procedureDiscovery>;
-      nativeLearning: DaemonNativeLearning;
     }
   | {
       enabled: false;
@@ -47,7 +37,6 @@ export type DaemonLearningConfig =
       paths: null;
       offersProcedures: false;
       procedureDiscovery: undefined;
-      nativeLearning: undefined;
       disabledReason: string;
     };
 
@@ -56,14 +45,13 @@ export type ConfigureDaemonLearningOptions = {
   /** Trusted authority flag; only `true` when `memoryProfile === "production"`. */
   productionOwner: boolean;
   runtimeLedgerPath: string;
-  signal: AbortSignal;
   homeDirectory?: string;
   onError?: (message: string) => void;
 };
 
 /**
- * Resolve the daemon's learning library once and derive the shared discovery, foreground native
- * learning, and scheduled review inputs from the exact same paths. Any invalid or unisolated
+ * Resolve the daemon's learning library once and derive the shared discovery and the review's inputs
+ * from the exact same paths. Any invalid or unisolated
  * configuration fails closed with learning disabled and zero fallback to production.
  */
 export function configureDaemonLearning(
@@ -87,7 +75,6 @@ export function configureDaemonLearning(
       paths: null,
       offersProcedures: false,
       procedureDiscovery: undefined,
-      nativeLearning: undefined,
       disabledReason: message,
     };
   }
@@ -99,55 +86,25 @@ export function configureDaemonLearning(
       paths: null,
       offersProcedures: false,
       procedureDiscovery: undefined,
-      nativeLearning: undefined,
       disabledReason: SAFE_DISABLED_LEDGER_MESSAGE,
     };
   }
 
-  const paths: NativeReviewPaths = {
-    workspace: library.workspace,
-    ledgerPath: library.ledgerPath,
-    statePath: library.statePath,
-  };
+  const paths: ReviewPaths = { workspace: library.workspace, statePath: library.statePath };
   return {
     enabled: true,
     library,
     paths,
     offersProcedures: true,
     procedureDiscovery: procedureDiscovery(paths.workspace),
-    nativeLearning: { paths, signal: options.signal },
   };
 }
 
-export type DaemonLearningExecutorOptions = {
-  brain: LearningExecutorOptions["brain"];
-  model: OperatorModelSelection;
-  database: Database;
-  transcripts: Pick<RoutineTranscriptStore, "records"> &
-    Partial<Pick<RoutineTranscriptStore, "transcripts">>;
-  owner: RoutineOwner;
-};
-
-/**
- * Build the daemon's learning routine executor using the exact same resolved paths and shutdown
- * signal as foreground discovery and native learning. Returns an empty map when disabled so a
- * disabled profile can never run a native or legacy review.
- */
+/** The daemon's learning routine over the same paths as discovery, or none when it is disabled. */
 export function daemonLearningExecutors(
   learning: DaemonLearningConfig,
-  options: DaemonLearningExecutorOptions,
+  options: Omit<LearningExecutorOptions, "paths">,
 ): Readonly<Record<string, RoutineExecutor>> {
   if (!learning.enabled) return {};
-  return {
-    [LEARNING_EXECUTOR]: learningExecutor({
-      brain: options.brain,
-      model: options.model,
-      tools: learningRoutineTools(learning.paths),
-      database: options.database,
-      transcripts: options.transcripts,
-      owner: options.owner,
-      nativePaths: learning.paths,
-      signal: learning.nativeLearning.signal,
-    }),
-  };
+  return { [LEARNING_EXECUTOR]: learningExecutor({ ...options, paths: learning.paths }) };
 }

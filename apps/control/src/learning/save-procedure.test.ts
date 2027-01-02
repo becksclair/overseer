@@ -121,7 +121,7 @@ test("what she is told to forget is no longer found, and comes back as it was wh
   expect(await found()).toMatchObject({ kind: "unavailable" });
 
   // Learning the same thing again makes no second one. She says that there is one.
-  expect(await write(invoice)).toEqual(denied("had you forget"));
+  expect(await write(invoice)).toEqual(denied("was set aside"));
   expect(await listSkills(workspace)).toEqual([]);
 
   expect(await write({ ...bringBack, name: "invoices" })).toMatchObject({

@@ -534,7 +534,6 @@ test("every tool works on every surface of the owner, or says why where it is bo
     "end_phone_call",
     "end_voice_call",
     "look_at_phone_screen", // A private call must have a shared screen.
-    "mark_owner_correction", // Only a typed request is in the record that it corrects.
     "read_call_calendar", // What the app shares of its calendar for its own call.
     "send_dtmf",
   ]);

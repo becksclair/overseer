@@ -120,7 +120,6 @@ const NO_PLACES: ReadonlySet<string> = new Set([
   "js",
   "js_add_node_module_dir",
   "js_reset",
-  "mark_owner_correction",
   "memory_retain",
   "open_link",
   "open_map",
