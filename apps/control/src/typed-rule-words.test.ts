@@ -21,7 +21,7 @@ const NOTE = "[System update: This note is from the daemon, not from the owner. 
 const SAVED = "standing rules were saved from what was said here.";
 
 async function start(chatLane = false) {
-  const work = await startTypedWork({ judgeRuleChange: async () => true }, { isOn: chatLane });
+  const work = await startTypedWork({}, { isOn: chatLane });
   const mac = await work.owner("mac");
   /** In Settings. */
   const change = (text: string, now?: string) => {

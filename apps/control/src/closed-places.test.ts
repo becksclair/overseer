@@ -111,8 +111,12 @@ describe("what is closed", () => {
     ".local/share/kwalletd/kdewallet.kwl",
     ".aws/credentials",
     ".azure/tokens.json",
+    ".aws/sso/cache/a.json",
     ".docker/config.json",
+    ".docker/contexts/tls/a/docker/key.pem",
     ".kube/config",
+    ".kube/homelab.yaml",
+    ".kube/cache/oidc-login/a",
     ".config/gcloud/credentials.db",
     ".config/gh/hosts.yml",
     ".config/git/credentials",
@@ -146,11 +150,17 @@ describe("what is closed", () => {
       .map((browser) => `Library/Application Support/${browser}/Default/Cookies`),
     "Library/Application Support/Firefox/Profiles/a.default/logins.json",
     "Library/Application Support/zen/Profiles/a.default/logins.json",
-    "Library/Safari/History.db",
+    "Library/Safari/LocalStorage/a.localstorage",
     "Library/Cookies/Cookies.binarycookies",
     "Library/Containers/com.apple.Safari/Data/Library/Cookies/Cookies.binarycookies",
     "Library/Containers/com.apple.Safari.WebApp.4711/Data/Library/Cookies/Cookies.binarycookies",
     ".config/google-chrome/Default/Cookies",
+    ".config/google-chrome/Default/Cookies-journal",
+    ".config/google-chrome/Default/Network/Cookies",
+    ".config/google-chrome/Default/Login Data",
+    ".config/google-chrome/Default/Web Data",
+    ".config/google-chrome/Default/Local Storage/leveldb/a.log",
+    ".config/google-chrome/Default/Local Extension Settings/a/b.log",
     ".config/google-chrome-beta/Default/Cookies",
     ".config/chromium/Default/Cookies",
     ".config/BraveSoftware/Brave-Browser/Default/Cookies",
@@ -163,6 +173,9 @@ describe("what is closed", () => {
     ".config/zen/a.default/logins.json",
     ".zen/a.default/logins.json",
     ".mozilla/firefox/a.default/logins.json",
+    ".mozilla/firefox/a.default/key4.db",
+    ".mozilla/firefox/a.default/cookies.sqlite",
+    ".mozilla/firefox/a.default/sessionstore-backups/recovery.jsonlz4",
     "snap/firefox/common/.mozilla/firefox/a.default/logins.json",
     "snap/chromium/common/chromium/Default/Cookies",
     "snap/opera/current/.config/opera/Default/Cookies",
@@ -243,7 +256,6 @@ describe("what is closed", () => {
       "shared-owner-face.json",
       "shared-owner-face.json.77.5f1c.tmp",
       "plugin-state/oauth/a.json",
-      "diagnostics/a.log",
     ])
       await expectClosed(put(join(home, folder, name)), { ledger });
     for (const name of [
@@ -252,7 +264,7 @@ describe("what is closed", () => {
       "ledger of 2025.txt",
       "ledger.sqlite-notes.txt",
       "onepassword.json.txt",
-      "diagnostics-of-the-car.txt",
+      "diagnostics/a.jsonl",
       "my-account.token.txt",
     ])
       await expectOpen(put(join(home, folder, name)), { ledger });
@@ -319,6 +331,35 @@ describe("what is closed", () => {
   });
 });
 
+test.each([
+  ".config/google-chrome/Default/History",
+  ".config/google-chrome/Default/Bookmarks",
+  ".config/google-chrome/Default/Preferences",
+  ".config/google-chrome-beta/Default/History",
+  ".config/BraveSoftware/Brave-Browser/Default/History",
+  ".mozilla/firefox/a.default/places.sqlite",
+  ".mozilla/firefox/a.default/prefs.js",
+  "Library/Application Support/Google/Chrome/Default/History",
+  "Library/Application Support/Arc/User Data/Default/Bookmarks",
+  "Library/Safari/History.db",
+  "Library/Safari/Bookmarks.plist",
+  ".ssh/config",
+  ".ssh/config.d/home",
+  ".ssh/known_hosts",
+  ".ssh/id_ed25519.pub",
+  ".docker/daemon.json",
+  ".docker/contexts/meta/a/meta.json",
+  ".kube/kuberc",
+  ".aws/config",
+  ".config/gh/config.yml",
+  ".config/gcloud/configurations/config_default",
+  ".overseer/diagnostics/a.jsonl",
+  "Library/Application Support/Overseer/diagnostics/a.jsonl",
+  ".local/share/overseer/diagnostics/a.jsonl",
+])("history, bookmarks, settings and diagnostics are open beside the keys: %s", async (path) => {
+  await expectOpen(put(path));
+});
+
 test("the owner's own files stay open, whatever they are called", async () => {
   for (const path of [
     "Documents/passwords and keys.txt",
@@ -367,7 +408,7 @@ test("the data of another app is not looked at to find out that it is closed", a
       await expect(closed.follow(join(home, path, "Data/a"))).rejects.toThrow(CLOSED);
     }
     const seen = looks.flatMap((look) => look.mock.calls.map(([path]) => String(path)));
-    expect(seen).toContain(join(home, ".ssh"));
+    expect(seen).toContain(join(home, ".gnupg"));
     expect(seen.filter((path) => containers.some((name) => path.includes(name)))).toEqual([]);
   } finally {
     for (const look of looks) look.mockRestore();
@@ -385,9 +426,9 @@ describe("other ways to a closed place", () => {
 
     // What a closed place links to is closed by that way, also with another link in between.
     put("dotfiles/ssh-config");
-    symlinkSync(join(home, "dotfiles/ssh-config"), join(home, ".ssh/config"));
-    symlinkSync(join(home, ".ssh/config"), join(home, "second"));
-    for (const way of [".ssh/config", "second"])
+    symlinkSync(join(home, "dotfiles/ssh-config"), join(home, ".ssh/work"));
+    symlinkSync(join(home, ".ssh/work"), join(home, "second"));
+    for (const way of [".ssh/work", "second"])
       expect((await read(join(home, way))).reason).toContain(CLOSED);
 
     const environment = { OVERSEER_BRAIN_CREDENTIALS: join(home, "keep/brain.json") };
@@ -508,15 +549,15 @@ describe("other ways to a closed place", () => {
 describe("a search that starts above a closed place", () => {
   test("reads nothing in it and names it as closed", async () => {
     put("a.txt");
-    put(".ssh/id.txt");
+    put(".gnupg/id.txt");
     put(".netrc");
-    symlinkSync(join(home, ".ssh"), join(home, "work"));
-    symlinkSync(join(home, ".ssh/id.txt"), join(home, "letter.txt"));
+    symlinkSync(join(home, ".gnupg"), join(home, "work"));
+    symlinkSync(join(home, ".gnupg/id.txt"), join(home, "letter.txt"));
     const { data } = await find({ text: KEY });
     expect(data.found.map(({ path }: { path: string }) => path)).toEqual(["a.txt"]);
     expect(data.closedToWorkers).toEqual({
       count: 4,
-      names: [".netrc", ".ssh/", "letter.txt", "work"],
+      names: [".gnupg/", ".netrc", "letter.txt", "work"],
     });
     // Closed places are not among those it is told to look in itself.
     expect(data).not.toHaveProperty("foldersNotSearched");
@@ -524,7 +565,7 @@ describe("a search that starts above a closed place", () => {
 
     const listed = (await find({})).data;
     expect(listed.found.map(({ path }: { path: string }) => path)).toEqual(["a.txt"]);
-    expect(listed.closedToWorkers.names).toContain(".ssh/");
+    expect(listed.closedToWorkers.names).toContain(".gnupg/");
     expect((await find({ name: "a*" })).data).not.toHaveProperty("closedToWorkers");
   });
 

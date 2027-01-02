@@ -86,7 +86,7 @@ function saidAround({ database, objectives }: Ledger, turns: readonly TurnRef[])
           const text = withoutCredentials(words);
           const inRequest = role === "user" && turns.some((turn) => turn.id === id);
           return inRequest ? { role, text, inRequest } : { role, text };
-        }) ?? readConversation(database, place.turn.sessionId, [], turns).lines,
+        }) ?? readConversation(database, place.turn.sessionId, turns).lines,
     ),
   };
 }

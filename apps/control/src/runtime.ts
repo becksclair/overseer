@@ -1,3 +1,4 @@
+import { withoutAccessKeys } from "./access-keys.ts";
 import type { AfterCallTurn, AskAfterCall } from "./after-call-turn.ts";
 import {
   deviceCalendarItems,
@@ -215,7 +216,6 @@ import {
   listApprovals,
   readHeardElsewhere,
   readConversation,
-  readRefusedWords,
   readSaidElsewhere,
   readTypedElsewhere,
   describePromise,
@@ -5014,33 +5014,15 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       sessionLocale(voiceSessionId),
       withSeconds,
     );
-  const ownerRules = (
-    sessionId: string,
-    timeZone = zoneOf(sessionId),
-    said?: ReturnType<typeof readRefusedWords>["said"],
-  ) =>
+  const ownerRules = (sessionId: string, timeZone = zoneOf(sessionId)) =>
     hasOwnerRules(sessionId)
       ? [
-          ledger.standingInstructions.prompt(clockIn(timeZone), said),
+          ledger.standingInstructions.prompt(clockIn(timeZone)),
           describeRemovals(ledger.database, sessionId, timeZone),
         ]
           .filter(Boolean)
           .join("\n")
       : undefined;
-  /**
-   * The same for the thread of a request, with what the owner said where a change of a rule was
-   * refused. That thread can give it back once it is taken back where it was said.
-   */
-  const rulesForWork = (task: ThreadOf) => {
-    const refused = readRefusedWords(
-      ledger.database,
-      task.sessionId,
-      ledger.standingInstructions.refused,
-      canPeekContext(task.sessionId, true),
-    );
-    recordRead(task, refused.given);
-    return ownerRules(task.sessionId, undefined, refused.said);
-  };
   const ambientGuidance = (id: string) => {
     if (options.liveContextEnabled === false || !isPrivatePersona(id)) return "";
     return (
@@ -8615,6 +8597,18 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           timeZone: () => options.ownerClock?.timeZone,
           calendar: goalCalendarBinding,
           reads: unattendedReads,
+          ownersThings({ origin }, signal) {
+            const sessionId = ownerSession(origin?.sessionId);
+            if (!sessionId) return;
+            const current = { sessionId, isCurrent: () => !signal.aborted };
+            return service.ownersThings(
+              current,
+              options.phoneFiles && options.phoneFiles.isThere()
+                ? (input, aborted) =>
+                    saveOnPhone({ ...current, uploads: sessionId }, input, aborted)
+                : undefined,
+            );
+          },
         }),
         rules: unattendedRules,
         postsInChat: () => ledger.ownWriting().enabled,
@@ -9945,7 +9939,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                 }),
                 ...(currentTrustTier === "owner" &&
                   foregroundTools &&
-                  !lookup && { standingInstructions: () => rulesForWork(claimed) }),
+                  !lookup && { standingInstructions: () => ownerRules(claimed.sessionId) }),
                 ...(binding && { tools: binding }),
                 ...(byReference && {
                   uploads: {
@@ -10536,7 +10530,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             ...(tools &&
               !task.requiredLookup &&
               followupTrustTier === "owner" && {
-                standingInstructions: () => rulesForWork(task),
+                standingInstructions: () => ownerRules(task.sessionId),
               }),
           });
         }
@@ -16252,12 +16246,25 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   /** Saves files to the owner's phone, for the task they asked it in. */
   async function saveToPhone(
     asked: { sessionId: string; taskId: string; onLine: boolean },
+    input: SaveToPhone,
+    signal?: AbortSignal,
+  ) {
+    const uploads = asked.onLine ? ownerSession() : asked.sessionId;
+    const isCurrent = () => !!runningTask(asked.sessionId, asked.taskId);
+    return saveOnPhone({ sessionId: asked.sessionId, uploads, isCurrent }, input, signal);
+  }
+
+  async function saveOnPhone(
+    {
+      sessionId,
+      uploads,
+      isCurrent,
+    }: { sessionId: string; uploads: string | undefined; isCurrent: () => boolean },
     { files: names, ...where }: SaveToPhone,
     signal?: AbortSignal,
   ) {
     const { phoneFiles } = options;
-    const uploads = asked.onLine ? ownerSession() : asked.sessionId;
-    if (!phoneFiles || !runningTask(asked.sessionId, asked.taskId))
+    if (!phoneFiles || !isCurrent())
       return { kind: "denied", reason: "Nothing was saved. This request has ended." };
     const files = [];
     for (const name of names) {
@@ -16287,10 +16294,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         return { kind: "denied", reason: "Nothing was saved. " + handOverFailure(name, error) };
       }
     }
-    if (signal?.aborted || !runningTask(asked.sessionId, asked.taskId))
+    if (signal?.aborted || !isCurrent())
       return { kind: "denied", reason: "Nothing was saved. This request has ended." };
     try {
-      return await phoneFiles.save(files, where, asked.sessionId, signal);
+      return await phoneFiles.save(files, where, sessionId, signal);
     } catch (error) {
       // No phone was chosen, so none was contacted.
       if (!(error instanceof Refused)) throw error;
@@ -16580,19 +16587,21 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             outcome: "approval_required",
           });
         task.awaitsApproval = event.approval;
+        // She can name a key that she looks for. This is stored, and shown on the owner's screens.
+        const activity = event.activity && withoutAccessKeys(event.activity);
         // Calls that name a step one right after the other belong to it, and it began with the
         // first. Named again after anything else, it was begun anew.
-        if (event.activity) {
-          if (event.activity !== task.step?.text || task.step.isPast)
-            task.step = { text: event.activity, at: Date.now() };
+        if (activity) {
+          if (activity !== task.step?.text || task.step.isPast)
+            task.step = { text: activity, at: Date.now() };
         } else if (task.step) task.step.isPast = true;
         append(task, {
           ...base,
           type: "TaskProgress",
           payload: {
-            message: event.text,
-            ...(event.activity !== undefined && { activity: event.activity }),
-            ...(event.review && { review: event.review }),
+            message: withoutAccessKeys(event.text),
+            ...(activity !== undefined && { activity }),
+            ...(event.review && { review: withoutAccessKeys(event.review) }),
             ...(event.itemId ? { itemId: event.itemId } : {}),
             ...(event.detail ? { detail: event.detail } : {}),
             ...(event.item ? { item: event.item } : {}),
@@ -22957,7 +22966,6 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         if (question.trigger === "voice") {
           const captured = await service.dispatchDesktopSnapshotAction(question.voiceSessionId, {
             kind: "capture_window_snapshot",
-            allowMessaging: false,
             turnId: question.turnId,
           });
           if (!isStillValid()) {

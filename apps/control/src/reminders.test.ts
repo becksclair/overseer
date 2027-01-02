@@ -41,44 +41,47 @@ function call(base: string, token: string, route: string, init: RequestInit = {}
 const T0 = Date.parse("2026-12-11T09:00:00.000Z");
 const reminderIds = (entries: { id: string }[]) => entries.map(({ id }) => id);
 
-test("the foreground routine list pages only anonymous action schedules without advancing them", () => {
+test("the foreground routine list names every routine and what it runs without advancing them", () => {
   const ledger = new Ledger(":memory:");
   try {
     const store = ledger.reminders;
-    const routine = {
-      title: "Synthetic /private/path",
-      timezone: "UTC",
-      cron: "0 10 * * *",
-      action: { executor: "fixture", input: { note: "synthetic input" } },
-    };
-    const active = (hour: number) => ({
-      state: "active" as const,
-      nextDueAt: new Date(T0 + (hour - 9) * HOUR).toISOString(),
-    });
-    const paused = { state: "paused" } as const;
+    const schedule = { timezone: "UTC", cron: "0 10 * * *" };
+    const action = { executor: "fixture", input: { topics: ["ferries"] } };
     const changes = () => ledger.database.query("SELECT total_changes() AS n").get();
-    expect(store.foregroundRoutines()).toEqual({ entries: [], hasMore: false });
-    store.stageRoutine({ ...routine, clientRequestId: "stage" }, T0);
-    const id = store.createRoutine(routine, T0 + 1);
+    expect(store.foregroundRoutines()).toEqual([]);
+    store.stageRoutine({ ...schedule, title: "Staged", action, clientRequestId: "stage" }, T0);
+    const id = store.createRoutine({ ...schedule, title: "Paused", action }, T0 + 1);
     store.pauseRoutine(id, 1, T0 + 2);
-    const tied = [13, 11].map((hour) => ({
-      id: store.createRoutine({ ...routine, cron: `0 ${hour} * * *` }, T0 + 3),
-      entry: active(hour),
-    }));
-    tied.sort((a, b) => a.id.localeCompare(b.id));
-    store.createRoutine(routine, T0 + 4);
-    const { reminder } = store.create({ title: "Reminder", dueAt: active(12).nextDueAt }, T0 + 5);
-    const entries = [active(10), ...tied.map(({ entry }) => entry), paused, paused];
+    const titles = ["Morning paper", "Ferry times", "Backups", "Plants", "Bins", "Rent"];
+    for (const [index, title] of titles.entries())
+      store.createRoutine({ ...schedule, title, action }, T0 + 3 + index);
+    const { reminder } = store.create(
+      { title: "Reminder", dueAt: new Date(T0 + 3 * HOUR).toISOString() },
+      T0 + 20,
+    );
+    const nextDueAt = new Date(T0 + HOUR).toISOString();
+    const routines = [
+      ...titles.toReversed().map((title) => ({
+        title,
+        runs: action,
+        cron: schedule.cron,
+        timezone: "UTC",
+        state: "active",
+        nextDueAt,
+      })),
+      ...["Paused", "Staged"].map((title) => ({
+        title,
+        runs: action,
+        cron: schedule.cron,
+        timezone: "UTC",
+        state: "paused",
+      })),
+    ];
     const before = changes();
-    expect(store.foregroundRoutines()).toEqual({ entries, hasMore: false });
+    expect<unknown>(store.foregroundRoutines()).toEqual(routines);
     expect(changes()).toEqual(before);
-    store.update(reminder.id, { revision: reminder.revision, enabled: false }, T0 + 6);
-    expect(store.foregroundRoutines()).toEqual({ entries, hasMore: false });
-    store.createRoutine({ ...routine, cron: "0 14 * * *" }, T0 + 7);
-    expect(store.foregroundRoutines()).toEqual({
-      entries: [active(14), ...entries.slice(0, 4)],
-      hasMore: true,
-    });
+    store.update(reminder.id, { revision: reminder.revision, enabled: false }, T0 + 21);
+    expect<unknown>(store.foregroundRoutines()).toEqual(routines);
   } finally {
     ledger.close();
   }

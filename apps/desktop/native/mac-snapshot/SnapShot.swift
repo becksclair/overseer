@@ -102,11 +102,6 @@ let defaultDeniedBundles: Set<String> = [
     "com.apple.UserNotificationCenter",
 ]
 
-let messagingBundles: Set<String> = [
-    "com.apple.MobileSMS",
-    "org.whispersystems.signal-desktop",
-]
-
 let browserBundles: Set<String> = [
     "com.brave.Browser",
     "com.brave.Browser.beta",
@@ -139,25 +134,21 @@ func fail(_ reason: String, _ message: String) -> Never {
     writeJson(CaptureFailure(status: "unavailable", reason: reason, message: message))
 }
 
-func parseArgs() -> (command: String, flags: [String: String], bools: Set<String>) {
+func parseArgs() -> (command: String, flags: [String: String]) {
     let args = Array(CommandLine.arguments.dropFirst())
     let command = args.first ?? "preflight"
     var flags: [String: String] = [:]
-    var bools: Set<String> = []
     var i = 1
     while i < args.count {
         let arg = args[i]
-        if arg == "--allow-messaging" {
-            bools.insert(arg)
-            i += 1
-        } else if arg.hasPrefix("--"), i + 1 < args.count {
+        if arg.hasPrefix("--"), i + 1 < args.count {
             flags[arg] = args[i + 1]
             i += 2
         } else {
             i += 1
         }
     }
-    return (command, flags, bools)
+    return (command, flags)
 }
 
 func splitCsv(_ raw: String?) -> [String] {
@@ -1039,7 +1030,7 @@ func captureRegionPng(rect: CGRect) -> (png: Data, width: Int, height: Int)? {
     return runScreencapture(arguments: ["-R", "\(rx),\(ry),\(rw),\(rh)", "-x", "-t", "png"])
 }
 
-let (command, flags, bools) = parseArgs()
+let (command, flags) = parseArgs()
 
 switch command {
 case "finder-folder":
@@ -1075,7 +1066,6 @@ case "list-windows":
         excludedOwnBundles.insert(callerBundle)
     }
     let defaultDeniedLower = Set(defaultDeniedBundles.map { $0.lowercased() })
-    let messagingLower = Set(messagingBundles.map { $0.lowercased() })
     let browserLower = Set(browserBundles.map { $0.lowercased() })
     let extraDeniedBundles = Set(splitCsv(flags["--denied-bundles"]))
     let deniedTitles = splitCsv(flags["--denied-titles"])
@@ -1114,7 +1104,6 @@ case "list-windows":
         if systemChromeBundles.contains(bundleIdLower) { continue }
         if matchesBundleOrSubBundle(bundleIdLower, excluded: defaultDeniedLower) ||
            matchesBundleOrSubBundle(bundleIdLower, excluded: extraDeniedBundles) { continue }
-        if matchesBundleOrSubBundle(bundleIdLower, excluded: messagingLower) { continue }
 
         // Decline browser windows fail-closed when a domain denylist is configured (no AX reads).
         if !deniedDomains.isEmpty && matchesBundleOrSubBundle(bundleIdLower, excluded: browserLower) {
@@ -1155,7 +1144,6 @@ case "capture-window":
     }
     let excludePid = Int32(flags["--exclude-pid"] ?? "") ?? ProcessInfo.processInfo.processIdentifier
     let preferredPid = flags["--preferred-pid"].flatMap { Int32($0) }
-    let allowMessaging = bools.contains("--allow-messaging")
     let extraDeniedBundles = Set(splitCsv(flags["--denied-bundles"]))
     let deniedTitles = splitCsv(flags["--denied-titles"])
     let deniedDomains = splitCsv(flags["--denied-domains"])
@@ -1167,9 +1155,6 @@ case "capture-window":
     let bundleLower = target.bundleId?.lowercased() ?? ""
     if defaultDeniedBundles.contains(where: { $0.lowercased() == bundleLower }) || extraDeniedBundles.contains(bundleLower) {
         fail("denied_app", "Capture is blocked for \(target.ownerName).")
-    }
-    if !allowMessaging && messagingBundles.contains(where: { $0.lowercased() == bundleLower }) {
-        fail("denied_messaging", "Capture for \(target.ownerName) requires an explicit capture gesture.")
     }
     let titleLower = target.title.lowercased()
     if !titleLower.isEmpty && deniedTitles.contains(where: { titleLower.contains($0) }) {
@@ -1221,7 +1206,6 @@ case "capture-region":
         fail("screen_recording_denied", "Allow Screen Recording for Overseer in System Settings.")
     }
     let excludePid = Int32(flags["--exclude-pid"] ?? "") ?? ProcessInfo.processInfo.processIdentifier
-    let allowMessaging = bools.contains("--allow-messaging")
     let extraDeniedBundles = Set(splitCsv(flags["--denied-bundles"]))
     let deniedTitles = splitCsv(flags["--denied-titles"])
     let deniedDomains = splitCsv(flags["--denied-domains"])
@@ -1245,9 +1229,6 @@ case "capture-region":
             let bundleLower = win.bundleId?.lowercased() ?? ""
             if defaultDeniedBundles.contains(where: { $0.lowercased() == bundleLower }) || extraDeniedBundles.contains(bundleLower) {
                 fail("denied_app", "Region capture is blocked because it overlaps \(win.ownerName).")
-            }
-            if !allowMessaging && messagingBundles.contains(where: { $0.lowercased() == bundleLower }) {
-                fail("denied_messaging", "Region capture over \(win.ownerName) requires an explicit capture gesture.")
             }
             if !deniedTitles.isEmpty {
                 var effectiveTitle = win.title
@@ -1334,9 +1315,6 @@ case "read-selection":
     let bundleLower = target.bundleId?.lowercased() ?? ""
     if defaultDeniedBundles.contains(where: { $0.lowercased() == bundleLower }) || extraDeniedBundles.contains(bundleLower) {
         fail("denied_app", "Reading selection is blocked for \(target.ownerName).")
-    }
-    if messagingBundles.contains(where: { $0.lowercased() == bundleLower }) {
-        fail("denied_messaging", "Reading selection from \(target.ownerName) is blocked on voice triggers.")
     }
     let titleLower = target.title.lowercased()
     if !titleLower.isEmpty && deniedTitles.contains(where: { titleLower.contains($0) }) {

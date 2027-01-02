@@ -1458,7 +1458,7 @@ describe("what a run may do", () => {
 test("objectives do not appear among the routines that a session can list", async () => {
   const { create, ledger } = world();
   await create({ next: { kind: "wake", at: iso(30) } });
-  expect(ledger.reminders.foregroundRoutines()).toEqual({ entries: [], hasMore: false });
+  expect(ledger.reminders.foregroundRoutines()).toEqual([]);
   expect(ledger.reminders.scheduled()).toEqual([]);
 });
 

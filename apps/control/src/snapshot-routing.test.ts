@@ -617,7 +617,6 @@ describe("Snapshot HTTP fence and TaskSteer canary exclusion (Phase 1a)", () => 
 
       const cap = await service.dispatchDesktopSnapshotAction(sessionId, {
         kind: "capture_window_snapshot",
-        allowMessaging: false,
       });
       expect(cap).toEqual({ status: "captured", snapshotId: "snap-123" });
 
@@ -630,7 +629,7 @@ describe("Snapshot HTTP fence and TaskSteer canary exclusion (Phase 1a)", () => 
         appName: "Code",
       });
       expect(receivedActions.map((message) => message.action)).toEqual([
-        { kind: "capture_window_snapshot", allowMessaging: false },
+        { kind: "capture_window_snapshot" },
         { kind: "read_selection" },
       ]);
 

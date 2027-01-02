@@ -38,7 +38,6 @@ const IMAGE_MAGIC =
   /data:[a-z0-9.+-]*image[a-z0-9.+-]*(?:\/|;|,)|;base64(?:,|$)|iVBORw0KGgo|\/9j\/4AAQSkZJRg|R0lGOD[ld]h|137,80,78,71,13,10,26,10|"0":137,"1":80,"2":78,"3":71/iu;
 const PNG_HEX =
   /89(?:[,:-](?:0x)?|0x)?50(?:[,:-](?:0x)?|0x)?4e(?:[,:-](?:0x)?|0x)?47(?:[,:-](?:0x)?|0x)?0d(?:[,:-](?:0x)?|0x)?0a(?:[,:-](?:0x)?|0x)?1a(?:[,:-](?:0x)?|0x)?0a/iu;
-const AUTH_HEADER = /\b(?:bearer|basic)\s+[a-z0-9._~+/=-]{16,}/iu;
 const SECRET_TOKEN =
   /\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b|\b(?:fw_(?=[A-Za-z0-9]*[A-Z])(?=[A-Za-z0-9]*\d)[A-Za-z0-9]{16,}|sk-(?:proj-|ant-|live-|test-)?(?=[A-Za-z0-9_-]*[A-Z])(?=[A-Za-z0-9_-]*\d)[A-Za-z0-9_-]{20,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{20,}|xox[baprs]-[A-Za-z0-9-]{16,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{30,})\b|-----BEGIN\s+[A-Z0-9 ]*(?:PRIVATE KEY|CERTIFICATE|RSA|EC|OPENSSH)-----/u;
 
@@ -3875,13 +3874,12 @@ export class ObservationRun {
           return "report";
         throw unavailable();
       }
-      // Only a spoken answer can survive. Suppress protocol dumps, opaque echoes and ids.
+      // Only a spoken answer can survive. Suppress protocol dumps and ids.
       const compact = text.replaceAll(/\s/gu, "");
       if (
         /untrusted_data_|proposalCorrection|priorSteps|possibleFileNames|priorFileFacts|checkedFileName|requestedFolders|listedInputFilename|listedFiles|enteredSaveName|filePanelSubmitted|filesWritten|inputsSince|quietSeconds|alertShown|searchedFor|(?:unavailableM|m)enuCommands|menuNote|choiceCount|offeredChoices|finish_with|notReady|finderRoot|directChildOf|lastCapturedApp|unsupportedHere|soleFileNameMatches(?:Visible|Listed)Title|firstWindowTitle|firstSelection|verifiedInputs|titleRevisits|attemptsByInput|priorActionAttempts|workingContext|recentViews|strategySignal|repeated_(?:transition|input)|returned_selection|(?:view|selection)#\d|[{[]\s*"|<\/?think\b/iu.test(
           text,
-        ) ||
-        hasOpaqueOrMalformedEcho(text)
+        )
       ) {
         // The work behind the answer is done. Ask once for the same facts in plain words.
         if (mayClarify && desktop.canReport?.("observed") !== false) return "report";
@@ -4153,48 +4151,6 @@ function isOpaqueBlob(candidate: string) {
     if (isOpaqueSegment(segment)) opaqueChars += segment.length;
   }
   return opaqueChars >= 28;
-}
-
-function hasOpaqueOrMalformedEcho(text: string) {
-  if (
-    SECRET_TOKEN.test(text) ||
-    SECRET_TOKEN.test(text.replaceAll(/[\r\n]/gu, "")) ||
-    AUTH_HEADER.test(text)
-  )
-    return true;
-  for (const match of text.matchAll(/[A-Za-z0-9+/_-]{24,}(?:={1,2}(?![A-Za-z0-9+/_=-]))?/gu)) {
-    if (isOpaqueBlob(match[0])) return true;
-  }
-  let wrapped = "";
-  let wrappedLines = 0;
-  let prevTrimmedEnd = "";
-  const flush = () => {
-    const hit = wrappedLines >= 2 && (SECRET_TOKEN.test(wrapped) || isOpaqueBlob(wrapped));
-    wrapped = "";
-    wrappedLines = 0;
-    return hit;
-  };
-  for (const line of text.split(/\r?\n/u)) {
-    const trimmed = line.trim();
-    const leading =
-      !wrappedLines && prevTrimmedEnd
-        ? /[A-Za-z0-9+/_-]{12,}$/u.exec(prevTrimmedEnd)?.[0]
-        : undefined;
-    const body = wrappedLines || leading ? trimmed.replace(/[.,;!?)]+$/u, "") : trimmed;
-    if (/^[A-Za-z0-9+/_-]{12,}={0,2}$/u.test(body)) {
-      if (leading) {
-        wrapped = leading;
-        wrappedLines = 1;
-      }
-      wrapped += body;
-      wrappedLines++;
-      if (body !== trimmed && flush()) return true;
-    } else if (flush()) {
-      return true;
-    }
-    prevTrimmedEnd = line.trimEnd();
-  }
-  return flush();
 }
 
 function observationText(

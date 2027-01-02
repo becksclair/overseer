@@ -256,7 +256,6 @@ const refusalCases: [string, { bundleId?: string; env?: NodeJS.ProcessEnv }][] =
   ["Pinentry Wayland Qt", { bundleId: "org.gnupg.pinentry-qt" }],
   ["GNOME Shell", { bundleId: "org.gnome.Shell" }],
   ["Seahorse", { bundleId: "org.gnome.seahorse.application" }],
-  ["Signal", { bundleId: "org.whispersystems.signal-desktop" }],
   ["a denied title", { env: { OVERSEER_SNAPSHOT_DENIED_TITLES: "private" } }],
   [
     "a browser when domains are denied",
@@ -296,6 +295,26 @@ const refusalCases: [string, { bundleId?: string; env?: NodeJS.ProcessEnv }][] =
     { bundleId: "zen-browser", env: { OVERSEER_SNAPSHOT_DENIED_DOMAINS: "example.test" } },
   ],
 ];
+
+test("linux observation captures a chat like any other window", async () => {
+  const bundleId = "org.signal.Signal";
+  const fixture = setupLinux({
+    rows: [{ ...baseLinuxRow(), app_id: bundleId, wm_class: "Signal" }],
+  });
+  const png = new Uint8Array([7]);
+  const capture = linuxWindowObservation(
+    fixture.env,
+    home,
+    async () => png,
+    async () => ({ type: "list_windows", windows: linuxRows }),
+  )!;
+  const result = await capture(
+    { ...linuxTarget, bundleId },
+    new AbortController().signal,
+    () => true,
+  );
+  expect(result.png).toBe(png);
+});
 
 test.each(refusalCases)("linux observation refuses %s", async (_name, options) => {
   const bundleId = options.bundleId ?? linuxTarget.bundleId;
