@@ -160,6 +160,7 @@ const beforeInput = new Set([
   "MacosAppLaunchDisabled",
   "ApplicationNotFound",
   "ApplicationUnsupported",
+  "ApplicationAmbiguous",
   "ApplicationLaunchFailed",
   "DesktopBusy",
   "SKY_CUA_INVALID_REQUEST",

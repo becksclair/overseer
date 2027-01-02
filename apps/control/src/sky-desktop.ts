@@ -345,7 +345,13 @@ const reasons: Record<string, string> = {
   ApplicationNotFound: "No installed app has this ID.",
   ApplicationUnsupported:
     "This app has no window of its own to open, for example a terminal program.",
+  ApplicationAmbiguous:
+    "This app may be open already: an open window could be its own or a similar app's. Nothing was started. Look at the open windows.",
   ApplicationLaunchFailed: "The system could not start this app.",
+  ApplicationLaunchUncertain:
+    "The system did not confirm the start in time. The app may still open, so look at the open windows before opening it again.",
+  ApplicationWindowMissing:
+    "The app was started, but no window of its own has appeared yet. Look at the open windows before opening it again.",
   DesktopBusy: "Another desktop request is running.",
   InvalidRequest: "The desktop service does not accept this input.",
   AccessibilityCoverageLimited:
@@ -431,10 +437,11 @@ export function createSkyDesktop(
 }
 
 /** Opens an installed app outside a desktop task, or finds it running. */
-export async function openInstalledApp(id: string, signal: AbortSignal, env = process.env) {
+export async function openInstalledApp(id: string, env = process.env) {
+  // The service limits how long a launch takes.
   const opened = await installedService(env)?.launch(id, {
-    signal,
-    isCurrent: () => !signal.aborted,
+    signal: new AbortController().signal,
+    isCurrent: () => true,
   });
   return opened?.kind === "confirmed";
 }
@@ -1151,11 +1158,15 @@ export function skyDesktop(
     const completed = outcome.kind === "confirmed";
     const pid = target?.pid ?? (completed ? outcome.pid : undefined);
     const windows = await list(live).catch(() => []);
-    const owned = windows.filter((window) =>
+    const sameProcess = windows.filter((window) =>
       launch ? window.pid === pid : sameWindow(window, target!),
     );
-    const window =
-      owned.find(({ focused }) => focused) ?? (owned.length === 1 ? owned[0] : undefined);
+    // A browser's process also owns the windows of its web apps.
+    const named = launch
+      ? sameProcess.filter(({ appId }) => entryName(appId) === entryName(call.args.bundle_id))
+      : sameProcess;
+    const owned = named.length ? named : sameProcess;
+    const window = owned.length === 1 ? owned[0] : named.find(({ focused }) => focused);
     const seen = window && (await see(window, live).catch(() => undefined));
     if (!isLive(live)) {
       seen?.png.fill(0);
@@ -1171,10 +1182,13 @@ export function skyDesktop(
       ...(proven && {
         proof: {
           kind: launch ? ("app_window" as const) : ("window_focused" as const),
-          observed: clip((window ?? owned[0]!).title),
+          observed: window ? clip(window.title) : `The app has ${owned.length} windows open.`,
         },
       }),
-      ...("code" in outcome && { code: outcome.code }),
+      ...("code" in outcome && {
+        code: outcome.code,
+        ...(launch && reasons[outcome.code] && { note: reasons[outcome.code] }),
+      }),
       ...(seen && { observation: view(seen.observed, seen.png) }),
       ...(launch && !window && attached(owned)),
     };
@@ -2731,6 +2745,9 @@ function describe({ pid, windowId, appId, app, title, focused, hidden, display }
 
 const webBrowser = (id: string) =>
   `For websites use ${id}, the default browser of this computer, even if another one is in front or looks alike. If it isn't open, open it with desktop_launch_app. If it has several profiles, use the owner's personal one. Use another browser or profile only when the owner means that one.`;
+
+/** A window may report the name of its desktop entry with or without `.desktop`. */
+const entryName = (id: string) => id.toLowerCase().replace(/\.desktop$/u, "");
 
 /** Windows that accompany another result, with a count of those that do not fit. */
 function attached(windows: SkyWindow[]) {

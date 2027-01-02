@@ -22,10 +22,8 @@ const CONNECT_POLL_MS = 500;
  * The shared relay keeps tabs between calls. A short-lived client owns no profile or credentials.
  * `open` starts the owner's browser when the chosen one isn't connected.
  */
-export function localBrowse(
-  env = process.env,
-  open?: (signal: AbortSignal) => Promise<boolean>,
-): Browse | undefined {
+export function localBrowse(env = process.env, open?: () => Promise<boolean>): Browse | undefined {
+  const openBrowser = open && shared(open);
   const selected = env.OVERSEER_BROWSE_ID?.trim();
   const command = env.OVERSEER_BROWSE_BINARY || "browse";
   if (!Bun.which(command, { PATH: env.PATH ?? "" })) return;
@@ -66,7 +64,7 @@ export function localBrowse(
           if (text === undefined) throw new Error("No Browse reply");
           return name === "snapshot" ? text : JSON.parse(text);
         };
-        if (open) await connected(call, browser, () => open(signal), signal);
+        if (openBrowser) await connected(call, browser, openBrowser, signal);
         return await work(call, browser);
       } finally {
         await client.close();
@@ -100,6 +98,15 @@ const status = z.object({
   ),
 });
 
+/** Joins a call that is still running. The desktop service refuses a second launch meanwhile. */
+export function shared<T>(work: () => Promise<T>) {
+  let running: Promise<T> | undefined;
+  return () =>
+    (running ??= work().finally(() => {
+      running = undefined;
+    }));
+}
+
 /** Opens the browser once if it isn't connected, and gives its extension time to report back. */
 export async function connected(
   call: BrowseCall,
@@ -109,9 +116,16 @@ export async function connected(
   { waitMs = CONNECT_MS, pollMs = CONNECT_POLL_MS } = {},
 ) {
   const isConnected = async () => hasBrowser(status.parse(await call("status", {})), browser);
-  if ((await isConnected()) || !(await open())) return;
-  const until = Date.now() + waitMs;
-  while (!(await isConnected()) && Date.now() < until) await sleep(pollMs, undefined, { signal });
+  if (await isConnected()) return;
+
+  // The launch goes on without this caller, since others may be waiting for it too.
+  let until = Infinity;
+  void open().then(
+    (isOpen) => (until = isOpen ? Date.now() + waitMs : 0),
+    () => (until = 0),
+  );
+  do await sleep(pollMs, undefined, { signal });
+  while (!(await isConnected()) && Date.now() < until);
 }
 
 const hasBrowser = ({ extension }: z.infer<typeof status>, browser: string) =>

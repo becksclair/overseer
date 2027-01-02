@@ -2255,6 +2255,34 @@ describe("app control", () => {
     expect(asked).toEqual(["example-browser-nightly"]);
   });
 
+  test("a browser's own window counts, not a focused web app of the same process", async () => {
+    const native = nativeDriver();
+    const now = { signal: new AbortController().signal, isCurrent: () => true };
+    const base = { ...(await native.listWindows(now))[0]!, pid: 50, focused: false };
+    const page = { ...base, windowId: 1, appId: "example-browser", title: "Shop" };
+    const webApp = { ...base, windowId: 2, appId: "example-app-1", title: "Music", focused: true };
+    let windows = [webApp, page];
+    desktop.dispose();
+    replaceDesktop(
+      driver({
+        ...native,
+        listWindows: async () => windows,
+        launch: async () => ({ kind: "confirmed", codes: [], pid: 50 }) as const,
+      }),
+    );
+    const call = { bundle_id: "example-browser.desktop" };
+    expect(await invoke("desktop_launch_app", call)).toMatchObject({ proof: { observed: "Shop" } });
+
+    windows = [webApp, { ...page, appId: "example-app-2" }];
+    const unclear = expectAction(await invoke("desktop_launch_app", call));
+    expect(unclear).toMatchObject({
+      effect: "verified",
+      proof: { observed: "The app has 2 windows open." },
+      windows: [{ title: "Music" }, { title: "Shop" }],
+    });
+    expect(unclear.observation).toBeUndefined();
+  });
+
   test("launches by bundle ID and observes the app's window", async () => {
     service.act = () => {
       service.windows.unshift({
@@ -2282,6 +2310,12 @@ describe("app control", () => {
     expect(await invoke("desktop_launch_app", { bundle_id: "missing-app" })).toMatchObject({
       kind: "refused",
       code: "ApplicationNotFound",
+    });
+    service.act = () => ({ type: "error", code: "ApplicationWindowMissing", message: "Private" });
+    expect(await invoke("desktop_launch_app", { bundle_id: "slow-app" })).toMatchObject({
+      effect: "unknown",
+      code: "ApplicationWindowMissing",
+      note: expect.stringContaining("was started"),
     });
     for (const bundle_id of ["/bin/ls", "-x", "a b"])
       expect(await invoke("desktop_launch_app", { bundle_id })).toMatchObject({

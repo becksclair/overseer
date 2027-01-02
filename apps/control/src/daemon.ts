@@ -621,9 +621,9 @@ async function startDaemon(
       ? (desktopInstance ?? crypto.randomUUID())
       : undefined;
   const browser = localDesktop ? defaultBrowser() : undefined;
-  const openBrowser = async (signal: AbortSignal) => {
+  const openBrowser = async () => {
     const id = browser?.();
-    return id !== undefined && (await openInstalledApp(id, signal));
+    return id !== undefined && (await openInstalledApp(id));
   };
   const diagnostics = openDiagnostics({
     ledgerPath,

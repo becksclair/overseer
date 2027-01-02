@@ -8,6 +8,7 @@ import {
   browserReady,
   connected,
   onlyPairing,
+  shared,
   type Browse,
   type BrowseCall,
 } from "./objective-browse.ts";
@@ -198,9 +199,36 @@ test("a closed browser is opened once, and its extension gets time to connect", 
 
   row.connected = false;
   await ready(false);
-  expect([opened, looks]).toEqual([2, 5]);
+  expect([opened, looks]).toEqual([2, 6]);
   await ready(true, 0);
-  expect([opened, looks]).toEqual([3, 7]);
+  expect([opened, looks]).toEqual([3, 8]);
+});
+
+test("two goals share one launch, and stopping one leaves the other waiting", async () => {
+  let opened = 0;
+  const launch = Promise.withResolvers<boolean>();
+  const open = shared(() => {
+    opened++;
+    return launch.promise;
+  });
+  const row = { id: "personal", connected: false };
+  const call: BrowseCall = async () => ({ extension: { browsers: [row] }, tabs: [] });
+  const stop = new AbortController();
+  const wait = (signal: AbortSignal) =>
+    connected(call, "personal", open, signal, { waitMs: 1_000, pollMs: 1 });
+  const first = wait(stop.signal);
+  const second = wait(new AbortController().signal);
+  stop.abort();
+  await expect(first).rejects.toThrow();
+
+  launch.resolve(true);
+  await launch.promise;
+  row.connected = true;
+  await second;
+  expect(opened).toBe(1);
+
+  await open();
+  expect(opened).toBe(2);
 });
 
 test("a page, tool title or assistant message cannot supply a purchase turn", async () => {
