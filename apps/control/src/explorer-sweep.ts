@@ -333,6 +333,7 @@ export async function readFinding({ name, args, filter, invoke }: SweepRead) {
   const failure =
     typeof error === "string" ? error : typeof reason === "string" ? reason : "read unavailable";
   return {
+    count: isPlainRecord(data) && Array.isArray(data.results) ? data.results.length : 0,
     id: createHash("sha256").update(comparable).digest("hex"),
     text,
     name,
@@ -345,8 +346,26 @@ export async function readFinding({ name, args, filter, invoke }: SweepRead) {
 }
 
 /** Give the useful passage of a long record and say how to get all of it. */
-export function passage(label: string, body: string, focus: string, room: number) {
+export function passage(label: string, body: string, focus: string, room: number, name?: string) {
   const { excerpt, range } = cutPassage(body, { focus, maxChars: room });
+  // Never strand a remembered statement on one side of the excerpt
+  // boundary and the exchange that followed it on the other.
+  if (name === "memory_recall") {
+    const data = JSON.parse(body);
+    if (Array.isArray(data?.results)) {
+      let from = body.indexOf('"results":[') + '"results":['.length;
+      const results = data.results.filter((item: unknown) => {
+        const to = from + JSON.stringify(item).length;
+        const overlaps = from < range.to && to > range.from;
+        from = to + 1;
+        return overlaps;
+      });
+      if (results.length)
+        return (
+          label + " excerpt, repeat the read for the rest: " + JSON.stringify({ ...data, results })
+        );
+    }
+  }
   return `${label} excerpt ${range.from}–${range.to} of ${range.total}, repeat the read for the rest: ${excerpt}`;
 }
 
@@ -361,8 +380,64 @@ function plain(value: unknown): string {
 
 /** If the voice summarizer fails, let the voice read the source passage itself. */
 export function voicePassage(name: string, body: string, focus: string) {
+  if (name === "memory_recall") return passage(name, body, focus, 1200, name);
   const { excerpt, range } = cutPassage(plain(JSON.parse(body)), { focus, maxChars: 1200 });
   return (
     name + " — " + excerpt + (range.total > excerpt.length ? " (excerpt, reopen for the rest)" : "")
   );
+}
+
+/** Emit complete JSON selections, even if a string escape or a tool number
+ * spans packets. The final plan still goes through the normal decoder. */
+export function streamSelections(accept: (row: unknown) => void) {
+  let text = "";
+  let depth = 0;
+  let quoted = false;
+  let escaped = false;
+  let finished = false;
+  const emit = () => {
+    if (text.trim()) {
+      let row: unknown;
+      try {
+        row = JSON.parse(text);
+      } catch {
+        finished = true;
+        return;
+      }
+      accept(row);
+    }
+    text = "";
+  };
+  return (delta: string) => {
+    for (const char of delta) {
+      if (finished) return;
+      if (!depth) {
+        if (char !== "[") {
+          text += char;
+          continue;
+        }
+        if (!/^\s*(?:```(?:json)?\s*)?$/iu.test(text)) {
+          finished = true;
+          return;
+        }
+        text = "";
+        depth++;
+        continue;
+      }
+      if (!quoted && depth === 1 && (char === "," || char === "]")) {
+        finished = char === "]";
+        emit();
+        continue;
+      }
+      text += char;
+      if (escaped) escaped = false;
+      else if (quoted && char === "\\") escaped = true;
+      else if (char === '"') quoted = !quoted;
+      else if (!quoted && (char === "[" || char === "{")) depth++;
+      else if (!quoted && (char === "]" || char === "}")) {
+        depth--;
+        if (depth === 1) emit();
+      }
+    }
+  };
 }

@@ -13,7 +13,7 @@ import type { CollectiveFetch } from "./hindsight-collective.ts";
 import { configureHindsight, startLedgerCapture } from "./hindsight-daemon.ts";
 import { formatHindsightMemories } from "./live-context-briefing.ts";
 import { FakePhoneLines, openCall } from "./phone-runtime-fixture.ts";
-import { startTypedWork, type Step } from "./typed-work-fixture.ts";
+import { CARDS, startTypedWork, type Step } from "./typed-work-fixture.ts";
 
 useBrainDaemon();
 
@@ -91,6 +91,26 @@ function memoryService() {
   return { items, transport };
 }
 
+function configured(
+  ledger: import("./ledger.ts").Ledger,
+  service: ReturnType<typeof memoryService>,
+) {
+  return configureHindsight(
+    ledger.database,
+    {
+      OVERSEER_HINDSIGHT_DEV_BASE_URL: "https://synthetic.invalid",
+      OVERSEER_HINDSIGHT_DEV_PEER_ID: PEER,
+      OVERSEER_HINDSIGHT_DEV_BANK_ID: "synthetic",
+      OVERSEER_HINDSIGHT_DEV_COMPANION_TOKEN: "synthetic-read",
+      OVERSEER_HINDSIGHT_DEV_CAPTURE_TOKEN: "synthetic-write",
+      OVERSEER_HINDSIGHT_DEV_CAPTURE: "1",
+    },
+    fail,
+    "development",
+    service.transport,
+  )!;
+}
+
 const TALE = "And then the tide came in. ".repeat(50).trim();
 
 /** How many memories each way of asking makes. */
@@ -110,20 +130,7 @@ async function asksForRule(way: keyof typeof SAVES) {
   const service = memoryService();
   let hindsight!: HindsightIntegration;
   const work = await startTypedWork((ledger) => {
-    hindsight = configureHindsight(
-      ledger.database,
-      {
-        OVERSEER_HINDSIGHT_DEV_BASE_URL: "https://synthetic.invalid",
-        OVERSEER_HINDSIGHT_DEV_PEER_ID: PEER,
-        OVERSEER_HINDSIGHT_DEV_BANK_ID: "synthetic",
-        OVERSEER_HINDSIGHT_DEV_COMPANION_TOKEN: "synthetic-read",
-        OVERSEER_HINDSIGHT_DEV_CAPTURE_TOKEN: "synthetic-write",
-        OVERSEER_HINDSIGHT_DEV_CAPTURE: "1",
-      },
-      fail,
-      "development",
-      service.transport,
-    )!;
+    hindsight = configured(ledger, service);
     return {
       openAiRealtime: new FakePhoneLines(),
       hindsight,
@@ -300,3 +307,65 @@ test("a summary has the marks of what it was made from, and every reader is told
   expect(say("es-ES")).toContain("se cambió después, y la lista actual la recoge");
   await work.stop();
 });
+
+for (const isOn of [true, false])
+  test(`calendar correction travels with a single older hit in ${isOn ? "chat" : "work"}`, async () => {
+    const service = memoryService();
+    let hindsight!: HindsightIntegration;
+    const work = await startTypedWork(
+      (ledger) => ({ hindsight: (hindsight = configured(ledger, service)) }),
+      { isOn },
+    );
+    const owner = await work.owner(MAC, undefined, { ...CARDS, chatApprovalCards: 1 });
+    await owner.say(
+      "book",
+      "When is the pottery class?",
+      [],
+      [{ says: "Your pottery class is on Monday." }],
+    );
+    await owner.say(
+      "correct",
+      "The studio moved it to Thursday.",
+      [],
+      [{ says: "Thursday it is." }],
+    );
+    const stop = startLedgerCapture(work.ledger, hindsight, fail);
+    try {
+      await until(() => service.items.length === 4);
+      const onlyOld = service.items[1]!;
+      const justAsked = service.items[2]!;
+      const current = hindsight.bind({
+        scope: { sessionId: MAC, threadGeneration: 1 },
+        trigger: "user",
+        commandId: "correct",
+        claimRetain: () => false,
+        isCurrent: () => true,
+      });
+      service.items.splice(0, service.items.length, justAsked, onlyOld);
+      const first = await current.invoke("memory_recall", { query: "pottery" });
+      if (first.kind !== "recall") throw Error("missing recall");
+      expect(first.value.results.map((r) => r.text)).toEqual(["Your pottery class is on Monday."]);
+      expect(first.value.results[0]!.context).toBeUndefined();
+      expect(first.value.page?.continuation).toBeString();
+      service.items.shift();
+      const seen = await owner.say(
+        "ask",
+        "What day is pottery?",
+        [],
+        [["memory_recall", { query: "pottery" }], { says: "Thursday." }],
+      );
+      expect(seen.at(-1)?.isChat).toBe(isOn);
+      const last = JSON.parse(seen.at(-1)!.text).findLast(
+        (m: { role: string }) => m.role === "tool",
+      );
+      const result = String(last?.content);
+      expect(result).toContain("on Monday");
+      expect(result).toContain("moved it to Thursday");
+      expect(result).toContain("Thursday it is");
+      expect(result).toContain("eventTime");
+      expect(result).toContain("sourceRole");
+      expect(result).not.toContain("What day is pottery?");
+    } finally {
+      await stop();
+    }
+  });

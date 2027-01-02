@@ -265,6 +265,10 @@ export class CollectiveMemory {
   ) => ReadonlyMap<string, OutdatedRules>;
   /** How often the service refused the grant behind recall and the owner card. */
   rejections = 0;
+  includeExchange?: (
+    anchors: { claim: Claim; documents: string[] }[],
+    commandId?: string,
+  ) => Set<Claim>;
   readonly destination: string;
   readonly documentId = (id: string) => "collective-" + digest(JSON.stringify(["overseer", id]));
 
@@ -424,7 +428,12 @@ export class CollectiveMemory {
     return (await this.#verify("companion", signal)).private_only;
   }
 
-  async recall(input: unknown, canDispatch?: () => boolean, cancelled?: AbortSignal) {
+  async recall(
+    input: unknown,
+    canDispatch?: () => boolean,
+    cancelled?: AbortSignal,
+    commandId?: string,
+  ) {
     const request = this.recallInput.safeParse(input).data;
     if (!request) throw unavailable();
     const signal = AbortSignal.any([
@@ -511,6 +520,12 @@ export class CollectiveMemory {
     const isSettled = new Set<Claim>();
     // The service does not repeat the labels in what it writes from a memory. It can write a summary
     // from others, and those come first.
+    const documents = new Map<Claim, Set<string>>();
+    for (const { claim, saved, found } of shown) {
+      const ids = new Set(found.provenance.flatMap((p) => p.document_id ?? []));
+      if (saved) ids.add(this.documentId(saved.id));
+      documents.set(claim, ids);
+    }
     const settle = ({ claim, found }: (typeof shown)[number]): Claim => {
       if (isSettled.has(claim)) return claim;
       isSettled.add(claim);
@@ -518,6 +533,8 @@ export class CollectiveMemory {
         const source = byId.get(id);
         return source && settle(source);
       });
+      for (const source of from)
+        if (source) for (const id of documents.get(source)!) documents.get(claim)!.add(id);
       const drawn = joinSources(from.map((source) => source?.sources ?? []));
       if (!claim.sources && areNamed(drawn) && drawn.length) claim.sources = drawn;
       const since = [claim, ...from].flatMap((one) => (one && rules.get(one)) ?? []);
@@ -553,10 +570,15 @@ export class CollectiveMemory {
       return claim;
     };
     for (const entry of shown) settle(entry);
+    const repeated = this.includeExchange?.(
+      Array.from(documents, ([claim, ids]) => ({ claim, documents: [...ids] })),
+      commandId,
+    );
     return {
       source: "hindsight" as const,
       trust: "untrusted" as const,
       results: shown.map(({ claim }) => claim),
+      repeated,
       /**
        * The same for a call, with each summary of a single result replaced by that result. A long
        * one can be cut there before it comes to what the summary says, so then both stay.

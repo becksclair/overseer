@@ -1,4 +1,5 @@
 import { areNamed, type Sources, type VoiceLocale } from "@overseer/protocol";
+import { deliveredMemories } from "./memory-read.ts";
 import type { CallDevice } from "./service.ts";
 
 /**
@@ -654,6 +655,7 @@ export class AmbientSlots implements AmbientContext {
       this.#setAside(slot);
       slot.partial = false;
       slot.lost = false;
+      deliveredMemories(items);
       slot.delivered = byKey(items);
       slot.stated = statedBy(items);
       slot.confirmedAtMs =
@@ -1033,6 +1035,7 @@ export class AmbientSlots implements AmbientContext {
         const path = slot.lost ? "compaction" : slot.metrics.deliveries ? "update" : "late";
         slot.pending = undefined;
         pending.settle();
+        deliveredMemories(items);
         this.#record(slot, texts, path, Buffer.byteLength(brief));
         this.#report();
         this.#resume();

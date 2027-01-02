@@ -10,7 +10,7 @@ import { makeFakeBrainFactory } from "./brain-subagents-fixture.ts";
 import { count, MAC, session } from "./chat-lane-fixture.ts";
 import { connectedReads } from "./connected-reads.ts";
 import { inventedRecords, pairedReads, scriptedExplorers } from "./explorers-fixture.ts";
-import { sweepCatalog } from "./explorer-sweep.ts";
+import { passage, streamSelections, sweepCatalog } from "./explorer-sweep.ts";
 import { Explorers } from "./explorers.ts";
 import { legChanged } from "./leg-changes.ts";
 import { Ledger } from "./ledger.ts";
@@ -865,4 +865,63 @@ test("a stuck OS call cannot hold the sweep after the file search is aborted", a
   await clock.skip(2100);
   expect(stop.aborted).toBe(true);
   expect(await reply).toContain("Disk search incomplete");
+});
+
+test("a complete planner selection starts before the next comma, including escaped JSON", () => {
+  const selected: unknown[] = [];
+  const write = streamSelections((row) => selected.push(row));
+  const first = [1, { query: 'pottery ], "class"' }];
+  for (const c of "[12," + JSON.stringify(first)) write(c);
+  expect(selected).toEqual([12, first]);
+  write(',"more:2"]');
+  expect(selected).toEqual([12, first, "more:2"]);
+});
+
+test("even a short explorer excerpt keeps the dated change with the old calendar answer", () => {
+  const context = "user 2026-09-10 10:02: moved to Thursday. assistant 10:03: updated.";
+  const body = JSON.stringify({
+    results: [{ text: "Monday pottery " + "x".repeat(20000), context }, { text: "unrelated" }],
+  });
+  const result = passage("memory", body, "Monday pottery", 80, "memory_recall");
+  expect(result).toContain("Monday pottery");
+  expect(result).toContain(context);
+  expect(result).not.toContain("unrelated");
+});
+
+test("after an answer, only a new finding still owed to this turn can become an addition", async () => {
+  using clock = stoppedClock();
+  const release = Promise.withResolvers<void>();
+  const reads = pairedReads(async (i) => {
+    if (i === 2) await release.promise;
+    return i === 1 ? "stubs" : "new door";
+  });
+  const ledger = new Ledger(":memory:");
+  onCleanup(() => ledger.close());
+  startSession(ledger, MAC);
+  const explorers = new Explorers(
+    ledger,
+    reads.explorers,
+    () => reads.ownerConnections()[0]!,
+    (error) => {
+      throw error;
+    },
+  );
+  onCleanup(() => explorers.close());
+  const turn = explorers.start({
+    sessionId: MAC,
+    lane: "chat",
+    words: "Where?",
+    sources: [],
+    current: () => true,
+  });
+  await clock.over(turn.wait!);
+  expect(turn.read()?.text).toContain("stubs");
+  const offers: string[] = [];
+  const done = turn.afterAnswer!(({ text }) => offers.push(text));
+  release.resolve();
+  await clock.over(done);
+  expect(offers).toHaveLength(1);
+  expect(offers[0]).toContain("new door");
+  expect(offers[0]).not.toContain("stubs");
+  expect(turn.update("nonce")).toBeUndefined();
 });

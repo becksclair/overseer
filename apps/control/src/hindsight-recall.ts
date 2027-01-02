@@ -41,6 +41,8 @@ export const saidLater = (later: Dated, than: Dated) =>
 
 type Snapshot = {
   results: Claim[];
+  firstEnd?: number;
+  repeated?: Set<Claim>;
   truncated?: boolean;
   omitted?: number;
   privateOnly?: boolean;
@@ -123,7 +125,11 @@ function fragment(claim: Claim, index: number, offset: number, budget: number) {
 export class RecallPages {
   readonly #pending = new Map<string, Cursor>();
 
-  constructor(private readonly memory: CollectiveMemory | HindsightMemory) {}
+  readonly #seen = new Set<string>();
+  constructor(
+    private readonly memory: CollectiveMemory | HindsightMemory,
+    private readonly commandId?: string,
+  ) {}
 
   async read(
     { query, continuation }: { query: string; continuation?: string },
@@ -154,8 +160,19 @@ export class RecallPages {
       }
       ({ snapshot, index, offset } = cursor);
     } else {
-      snapshot = await this.memory.recall({ query }, current, signal);
+      snapshot = await this.memory.recall({ query }, current, signal, this.commandId);
       if (!current()) return;
+      const fresh: Claim[] = [];
+      const rest: Claim[] = [];
+      const ranked = new Set<string>();
+      for (const claim of snapshot.results) {
+        const key = JSON.stringify(claim);
+        if (snapshot.repeated?.has(claim) || this.#seen.has(key) || ranked.has(key))
+          rest.push(claim);
+        else fresh.push(claim);
+        ranked.add(key);
+      }
+      snapshot = { ...snapshot, results: [...fresh, ...rest], firstEnd: fresh.length };
     }
 
     const { results: claims, truncated = false, omitted = 0 } = snapshot;
@@ -163,13 +180,18 @@ export class RecallPages {
     const next = crypto.randomUUID();
     const page = { partial: true, more: true, continuation: next, truncated, omitted };
     let remaining = pageBytes - fenceBytes - bytes({ results, ...page, ownerSaidLater: true });
-    while (index < claims.length) {
+    const end =
+      snapshot.firstEnd !== undefined && (index < snapshot.firstEnd || !continuation)
+        ? snapshot.firstEnd
+        : claims.length;
+    while (index < end) {
       const claim = claims[index]!;
       // Avoid repeatedly serializing an entire large result for each fragment.
       if (!offset && claim.text.length + (claim.context?.length ?? 0) <= remaining) {
         const size = bytes(claim) + (results.length ? 1 : 0);
         if (size <= remaining) {
           results.push(claim);
+          this.#seen.add(JSON.stringify(claim));
           remaining -= size;
           index++;
           continue;
@@ -180,6 +202,7 @@ export class RecallPages {
       results.push(piece.item);
       if (piece.item.more) offset = piece.next;
       else {
+        this.#seen.add(JSON.stringify(claim));
         index++;
         offset = 0;
       }

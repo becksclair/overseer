@@ -3,6 +3,7 @@ import { isPrivatePersona } from "@overseer/personas";
 import type { VoiceLocale } from "@overseer/protocol";
 import type { T3MovedTo, T3ReadOnlyInspector } from "@overseer/t3-operator";
 import { z } from "zod";
+import { memoryRead, trackMemory } from "./memory-read.ts";
 import {
   callEpisodeSummarySchema,
   describeEpisodeCall,
@@ -1312,7 +1313,10 @@ export type BriefingSource = (typeof briefingSources)[number];
 const remoteSources = new Set<AmbientSource>(["card", "recall", "calendar", "threads"]);
 
 type CacheEntry<T> = { value: T; fetchedAt: number };
-type Loaded = Pick<AmbientState, "outcome" | "items" | "freshUntilMs" | "reaches" | "isCurrent">;
+type Loaded = { cached?: boolean; count?: number } & Pick<
+  AmbientState,
+  "outcome" | "items" | "freshUntilMs" | "reaches" | "isCurrent"
+>;
 /** A read that took longer than a later one must not replace its answer. */
 const latest = <T extends CacheEntry<unknown>>(cached: T | undefined, next: T) =>
   cached && cached.fetchedAt > next.fetchedAt ? cached : next;
@@ -1441,7 +1445,32 @@ export class LiveContextBriefingBuilder {
     ) => {
       if (call.sources && !call.sources.includes(source)) return;
       const startedAt = performance.now();
-      const settle = (loaded: Loaded) =>
+      const finish =
+        source === "card" || source === "recall"
+          ? memoryRead(read.sessionId, source === "card" ? "card" : "startup")
+          : undefined;
+      const settle = ({ cached, count, ...loaded }: Loaded) => {
+        if (finish && loaded.outcome !== "disabled") {
+          const outcome = loaded.outcome;
+          const status =
+            outcome === "timeout"
+              ? "timeout"
+              : outcome === "cancelled" || outcome === "cleared"
+                ? "cancelled"
+                : outcome === "unavailable" || outcome === "offline"
+                  ? "failed"
+                  : loaded.items.length
+                    ? "found"
+                    : "empty";
+          trackMemory(
+            loaded.items,
+            finish(
+              status,
+              count ?? loaded.items.length,
+              cached ?? (outcome === "cached" || outcome === "offline"),
+            ),
+          );
+        }
         report({
           source,
           trust: isTrusted(source, loaded.items) ? "owner_memory" : "untrusted",
@@ -1451,6 +1480,7 @@ export class LiveContextBriefingBuilder {
           }),
           ...loaded,
         });
+      };
       tasks.set(
         source,
         untilAborted((async () => load())(), read.signal).then(settle, () => {
@@ -1471,13 +1501,19 @@ export class LiveContextBriefingBuilder {
       };
     };
     // The last good copy goes out at once. The refresh then sends only what changed.
-    if (card?.current().length && (!call.sources || call.sources.includes("card")))
+    if (card?.current().length && (!call.sources || call.sources.includes("card"))) {
+      const loaded = cardState("cached");
+      trackMemory(
+        loaded.items,
+        memoryRead(read.sessionId, "card")("found", loaded.items.length, true),
+      );
       report({
         source: "card",
         trust: "owner_memory",
         observedAtMs: read.nowMs,
-        ...cardState("cached"),
+        ...loaded,
       });
+    }
     start("card", async () => {
       if (fixture && read.dashboard) return found(cardItems(fixture.ownerCard ?? [], read.locale));
       return card ? cardState(await card.refresh()) : disabled;
@@ -1977,7 +2013,13 @@ export class LiveContextBriefingBuilder {
       // A memory saved elsewhere is not announced, so an empty answer is trusted for less time.
       const until =
         cached.fetchedAt + (cached.value.length ? DOSSIER_CACHE_TTL_MS : FAST_CACHE_TTL_MS);
-      if (nowMs < until) return { ...reused(found(items(cached.value), until)), isCurrent };
+      if (nowMs < until)
+        return {
+          ...reused(found(items(cached.value), until)),
+          cached: true,
+          count: cached.value.length,
+          isCurrent,
+        };
     }
     let value: readonly HindsightBackgroundItem[];
     try {
@@ -1991,7 +2033,7 @@ export class LiveContextBriefingBuilder {
     const next = { value, fetchedAt: nowMs, revision, grant };
     this.#recallCache = latest(this.#recallCache, next);
     const until = nowMs + (value.length ? DOSSIER_CACHE_TTL_MS : FAST_CACHE_TTL_MS);
-    return { ...found(items(value), until), isCurrent };
+    return { ...found(items(value), until), count: value.length, isCurrent };
   }
 
   async #calendar({ nowMs, zone, signal, locale, fresh }: Read): Promise<Loaded> {
