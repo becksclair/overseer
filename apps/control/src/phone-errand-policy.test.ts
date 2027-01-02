@@ -102,6 +102,7 @@ describe("standing errand policy", () => {
     );
     expect(
       authorized({
+        booking: { fits: true, payment: "none" },
         totalEur: 70,
         fees: [
           { description: "Delivery", amountEur: 6.4 },
@@ -118,7 +119,60 @@ describe("standing errand policy", () => {
     ).toBe(true);
   });
 
-  test("a budget alone never authorizes a commitment", () => {
+  test("a table within €60 includes cover, a sitting and ordinary no-show terms", () => {
+    const offer = {
+      action: "booking" as const,
+      totalEur: 60,
+      fees: [{ description: "Cover", amountEur: 2 }],
+      otherTerms: ["90 minutes", "€10 no-show fee"],
+      booking: { fits: true, payment: "none" as const },
+    };
+    const limits: PhoneErrandPolicy = {
+      permittedActions: ["booking"],
+      maxBudgetEur: 60,
+      maxFeeEur: undefined,
+      standingPreferences: ["By the window"],
+    };
+    expect(authorized(offer, limits)).toBe(true);
+    const smallChange = {
+      ...offer,
+      substitutions: [{ original: "terrace", replacement: "garden terrace" }],
+    };
+    expect(authorized(smallChange, { ...limits, approvedSubstitutions: undefined })).toBe(true);
+    expect(authorized(smallChange, { ...limits, allowSubstitutions: false })).toBe(false);
+    expect(authorized({ ...offer, totalEur: 60.01 }, limits)).toBe(false);
+    expect(authorized(offer, { ...limits, maxFeeEur: 1 })).toBe(false);
+    for (const payment of ["charge", "guarantee"] as const)
+      expect(authorized({ ...offer, booking: { fits: true, payment } }, limits)).toBe(false);
+    expect(authorized({ ...offer, booking: { fits: false, payment: "none" } }, limits)).toBe(false);
+  });
+
+  test("Book a table, up to €60 a head.", () => {
+    const offer = {
+      action: "booking" as const,
+      totalEur: null,
+      fees: [{ description: "Cover", amountEur: 2 }],
+      otherTerms: ["90-minute table"],
+      booking: { fits: true, payment: "none" as const },
+    };
+    const limits = { permittedActions: undefined, maxBudgetEur: 60, maxFeeEur: undefined };
+    expect(authorized(offer, limits)).toBe(true);
+    expect(authorized(offer, { ...limits, permittedActions: ["booking"] })).toBe(true);
+    expect(authorized(offer, { ...limits, permittedActions: [] })).toBe(false);
+    expect(authorized(offer, { ...limits, maxBudgetEur: 1 })).toBe(false);
+    expect(
+      authorized({ ...offer, booking: { ...offer.booking, total: 61, currency: "EUR" } }, limits),
+    ).toBe(false);
+    expect(authorized({ ...offer, action: "purchase" }, { maxBudgetEur: 60 })).toBe(false);
+  });
+
+  test("a deposit listed only as a fee has no authority for payment", () => {
+    const fees = [{ description: "Deposit", amountEur: 2 }];
+    expect(authorized({ fees })).toBe(false);
+    expect(authorized({ fees, action: "booking" }, { permittedActions: ["booking"] })).toBe(false);
+  });
+
+  test("a budget alone never authorizes a purchase", () => {
     expect(authorized({}, { permittedActions: undefined })).toBe(false);
     expect(authorized({}, { permittedActions: [] })).toBe(false);
     expect(authorized({ action: "booking" })).toBe(false);
@@ -139,21 +193,23 @@ describe("standing errand policy", () => {
       { approvedSubstitutions: ["organic pads"] },
       { allowSubstitutions: false },
     ] satisfies PhoneErrandPolicy[])
-      expect(formatPolicyPromptConstraints({ ...booking, ...limit }, "en")).toEqual([
-        expect.stringContaining("before accepting a price"),
-      ]);
+      expect(formatPolicyPromptConstraints({ ...booking, ...limit }, "en")).toEqual(
+        expect.arrayContaining([
+          ORDINARY_CHARGES.en,
+          expect.stringContaining("private limits"),
+          expect.stringContaining("Never disclose limits"),
+        ]),
+      );
   });
 
   test.each([
     [
       "en",
       [
-        "substitution",
+        "clearly different product",
         "deposit",
         "full price in advance",
         "card guarantee",
-        "cancellation charge",
-        "unexpected fee",
         "in none of the places you can look",
       ],
     ],
@@ -164,8 +220,6 @@ describe("standing errand policy", () => {
         "señal",
         "pago completo por adelantado",
         "tarjeta como garantía",
-        "cargo por cancelar",
-        "recargo inesperado",
         "no está en ningún sitio donde puedas mirar",
       ],
     ],
@@ -176,13 +230,10 @@ describe("standing errand policy", () => {
         "caparra",
         "intero prezzo in anticipo",
         "carta a garanzia",
-        "penale",
-        "supplemento inatteso",
         "non è in nessuno dei posti dove puoi guardare",
       ],
     ],
   ] as const)("the rule in %s names what goes to the owner first", (language, named) => {
-    // It has to stand with limits as well, where the text on ordinary charges is left out.
     for (const limits of [{}, { maxBudgetEur: 40 }]) {
       const rules = buildFallbackConstraints(language, {
         goal: "Book an eye test",
@@ -221,7 +272,7 @@ describe("standing errand policy", () => {
         expect(settles).toContain(again);
         expect(settles).not.toContain(promise);
         expect(settles).toContain(contact);
-        expect(settles.includes(charges)).toBe(!maxBudgetEur);
+        expect(settles).toContain(charges);
       }
     },
   );
@@ -248,8 +299,14 @@ describe("standing errand policy", () => {
       }),
     ).toBe(false);
     expect(
-      authorized({ fees: [{ description: "Delivery", amountEur: 5 }] }, { maxFeeEur: undefined }),
-    ).toBe(false);
+      authorized(
+        {
+          booking: { fits: true, payment: "none" },
+          fees: [{ description: "Delivery", amountEur: 5 }],
+        },
+        { maxFeeEur: undefined },
+      ),
+    ).toBe(true);
   });
 
   test("every substitution must be on the approved list", () => {

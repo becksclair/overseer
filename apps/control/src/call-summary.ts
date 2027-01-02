@@ -128,7 +128,7 @@ const writeIn = (locale: VoiceLocale) =>
 const VALUES =
   "Give days, times, prices, conditions and codes as they stood at the end of the call, after every correction. Write codes and numbers in digits, and say what each one is for.";
 const ACTIONS =
-  'The phone recorded "actions" even where nobody spoke. Say what mattered to the goal, including failed attempts. network_key means the normal keypad and audio_tone means sound. Give the count and purpose, never infer the digits or an unreported method. Held means the action waited and did not go through. Sending does not establish acceptance. "endedBy" tells who ended the call. Only "assistant" means she hung up. "overseer" means a service command, "this_phone" a local disconnect of unknown origin and "voice" a voice connection failure.';
+  'The phone recorded "actions" even where nobody spoke. Say what mattered to the goal, including failed attempts. network_key means the normal keypad and audio_tone means sound. Give enteredNumber when present. Otherwise give the count and purpose. Never infer digits or an unreported method. Held means the action waited and did not go through. Sending does not establish acceptance. "endedBy" tells who ended the call. Only "assistant" means she hung up. "overseer" means a service command, "this_phone" a local disconnect of unknown origin and "voice" a voice connection failure.';
 const RECOGNITION =
   'Speech recognition wrote the words down and can have misheard or cut some. In Italian "sei" is both "six" and "you are". Where a value that matters was not clearly settled, say so and what was heard, and never choose one yourself.';
 
@@ -157,8 +157,8 @@ async function readTwice<T>(
 }
 const OUTCOMES =
   '"outcome" is what is on record for a finding. "answered": it is settled. "empty": nothing was found. "uncertain": something in it is open, or nobody knows whether it was done. "not_done" and "failed": something in it was not done. "unrecorded": only its text says how it ended.';
-const UNCHECKED =
-  "Nobody checked who they were or whether it is true, so give it as what they said.";
+const CALLER_ACCOUNT =
+  "Attribute claims to the caller. Mention doubts about their identity only when something suggests a mismatch.";
 
 const systemPrompt = (
   {
@@ -181,7 +181,7 @@ const systemPrompt = (
     `${writeIn(locale)} Your first sentence is the result: the answer to what they wanted, or that there is none. It names the place, which is "venueName", and the day and time of anything that was booked. Then what they have to do, bring or pay, and what is still open. That includes what the place asked and got no answer to, unless "open" has it already.`,
     VALUES,
     `Say only what the call and "record" show. Keep what the venue confirmed apart from what ${caller} only said or asked, and what was offered or explained apart from what was agreed. A yes answers the question before it.`,
-    ...(isCallBack ? [UNCHECKED] : []),
+    ...(isCallBack ? [CALLER_ACCOUNT] : []),
     RECOGNITION,
     ...(actions ? [ACTIONS] : []),
     ...(details
@@ -229,7 +229,7 @@ const incomingPrompt = (
     EVIDENCE,
     `${writeIn(locale)} Start with who rang, as far as they said, and what they wanted. Then every message they left, what they expect of the owner and by when, and what ${assistant} told or promised them. If the call broke off, say so.`,
     VALUES,
-    `Say only what the call${afterCall ? ' and "afterCall"' : ""} show${afterCall ? "" : "s"}. ${UNCHECKED}`,
+    `Say only what the call${afterCall ? ' and "afterCall"' : ""} show${afterCall ? "" : "s"}. ${CALLER_ACCOUNT}`,
     RECOGNITION,
     ...(afterCall
       ? [

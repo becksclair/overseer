@@ -28,7 +28,6 @@ const DEFAULT_MAX_RESULTS = 25;
 const MAX_RESULTS_CAP = 50;
 const MAX_TITLE_CHARS = 120;
 const MAX_TITLE_BYTES = 256;
-const MAX_NOTES_CHARS = 500;
 const MAX_INSPECT_TEXT_CHARS = 2_048;
 const MAX_REPLY_BYTES = 512 * 1024;
 const MAX_CALENDAR_LIST_PAGES = 10;
@@ -74,20 +73,18 @@ const listInputSchema = z.strictObject({
   maxResults: z.int().min(1).max(MAX_RESULTS_CAP).optional(),
 });
 
-const safeBoundedText = (max: number) =>
-  z
-    .string()
-    .trim()
-    .min(1)
-    .max(max)
-    .refine((value) => !loneSurrogate.test(value) && !value.includes("\0"));
+const eventText = z
+  .string()
+  .trim()
+  .min(1)
+  .refine((value) => !loneSurrogate.test(value) && !value.includes("\0"));
 
 export const createEventInputSchema = z.strictObject({
-  title: safeBoundedText(200),
+  title: eventText,
   start: timestampSchema,
   end: timestampSchema,
-  location: safeBoundedText(300).optional(),
-  notes: safeBoundedText(MAX_NOTES_CHARS).optional(),
+  location: eventText.optional(),
+  notes: eventText.optional(),
   timeZone: timeZoneSchema.optional(),
 });
 
@@ -744,7 +741,7 @@ export function phoneCalendarList(
   };
 }
 
-/** What goes into the calendar from a call, without personal data that nobody needs there. */
+/** What goes into the calendar from a call, with the details the owner needs. */
 export async function cleanEvent(
   {
     title,
@@ -754,15 +751,15 @@ export async function cleanEvent(
   config: Pick<PaCalendarWriteConfig, "extraSecrets" | "extraScrubber" | "asyncScrubber">,
 ) {
   const { extraSecrets, extraScrubber, asyncScrubber } = config;
-  const scrubbed = async (value: string, controls: RegExp, maxChars: number) => {
-    const text = scrubPersonalData(value, { extraSecrets, extraScrubber });
+  const scrubbed = async (value: string, controls: RegExp) => {
+    const text = scrubPersonalData(value, { extraSecrets, extraScrubber, matterCodes: [] });
     const clean = await applyAsyncScrubber(text, asyncScrubber);
-    return truncateCodePoints(clean.replace(controls, " ").trim(), maxChars);
+    return clean.replace(controls, " ").trim();
   };
-  const cleanTitle = await scrubbed(title, /[\r\n\t\p{Cc}]+/gu, 200);
+  const cleanTitle = await scrubbed(title, /[\r\n\t\p{Cc}]+/gu);
   if (!cleanTitle) return;
-  const cleanLocation = location && (await scrubbed(location, /[\r\n\t\p{Cc}]+/gu, 300));
-  const cleanNotes = notes && (await scrubbed(notes, /(?:(?!\n|\r|\t)\p{Cc})+/gu, MAX_NOTES_CHARS));
+  const cleanLocation = location && (await scrubbed(location, /[\r\n\t\p{Cc}]+/gu));
+  const cleanNotes = notes && (await scrubbed(notes, /(?:(?!\n|\r|\t)\p{Cc})+/gu));
   return {
     title: cleanTitle,
     ...(cleanLocation && { location: cleanLocation }),
@@ -905,7 +902,7 @@ export function paCalendarCreateEvent(
             description:
               `Create a confirmed booking or appointment on Bex's dedicated "${paCalendarName}" Google Calendar ` +
               "(auto-resolves or auto-creates it; never writes to Bex's primary calendar). " +
-              "Include confirmation references or venue phone numbers in notes (scrubbed and bounded to 500 chars).",
+              "Include confirmation references or venue phone numbers in notes.",
             inputSchema: createEventInputSchema,
             validateRawArguments: true as const,
           },

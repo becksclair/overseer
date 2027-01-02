@@ -135,6 +135,7 @@ test("lists all three portable formats from the default roots without activating
     ["agent", "agent"],
     ["cursor", "cursor"],
     ["codex", "codex"],
+    ["picture-studio", "agent"],
     ["skyphone", "agent"],
   ]);
   expect(catalog.plugins[0]?.components).toEqual({

@@ -141,10 +141,10 @@ const GOAL_TERMS: CallLanguageCatalog<string> = {
 };
 const GOAL_BOOKING: CallLanguageCatalog<string> = {
   "es-ES":
-    "Antes de reservar, contrasta la oferta completa con el encargo vigente, incluidos los cambios de hora y el precio total en el local. Si encaja y no hay señal, cobro ni garantía, tienes autoridad para aceptar directamente. Una señal, un cobro o una garantía exige delegar la oferta en escalate_to_owner con booking e importe y recibir autorización para esa oferta antes de aceptar. Si falta el precio, decide si hace falta preguntar y comunica lo que queda por saber.",
-  en: "Before booking, compare the whole offer with the current agreement, including any change of time and the full price payable at the venue. When it fits and there is no deposit, charge or guarantee, you have authority to accept directly. A deposit, charge or guarantee needs a delegated escalate_to_owner check with booking and amount and authorization for that exact offer before you accept. If a price is missing, judge whether to ask and report what remains unknown.",
+    "Antes de reservar, contrasta la oferta completa con el encargo vigente, incluidos los cambios de hora y el precio total en el local. Si encaja, puedes aceptar y comunicar los cargos y condiciones habituales de cancelación o incomparecencia. Si exigen pagar ahora, incluso una señal, o dar la tarjeta, debes delegar la oferta en escalate_to_owner con booking e importe y recibir autorización para esa oferta antes de aceptar. Si falta el precio, decide si hace falta preguntar y comunica lo que queda por saber.",
+  en: "Before booking, compare the whole offer with the current agreement, including any change of time and the full price payable at the venue. When it fits, accept and report ordinary charges and usual cancellation or no-show terms. Paying now, including a deposit, or providing a card requires a delegated escalate_to_owner check with booking and amount and authorization for that exact offer before you accept. If a price is missing, judge whether to ask and report what remains unknown.",
   "it-IT":
-    "Prima di prenotare confronta tutta l'offerta con la commissione in vigore, compresi un cambio d'orario e il totale da pagare sul posto. Se ci sta e non ci sono caparre, addebiti o garanzie, puoi accettare tu, direttamente. Per una caparra, un addebito o una garanzia delega l'offerta a escalate_to_owner con booking e importo, e prima di accettare aspetta il via libera per quell'offerta. Se manca il prezzo, valuta se chiederlo e riferisci quello che resta da sapere.",
+    "Prima di prenotare confronta tutta l'offerta con la commissione in vigore, compresi un cambio d'orario e il totale da pagare sul posto. Se ci sta, puoi accettare e riferire i costi e le consuete condizioni di cancellazione o mancata presentazione. Se chiedono un pagamento immediato, anche una caparra, o la carta, delega l'offerta a escalate_to_owner con booking e importo, e prima di accettare aspetta il via libera per quell'offerta. Se manca il prezzo, valuta se chiederlo e riferisci quello che resta da sapere.",
 };
 const GOAL_READ_ONLY: CallLanguageCatalog<string> = {
   "es-ES": "Solo consulta el estado o pide información. No reserves ni cambies nada.",
@@ -491,15 +491,19 @@ export class GoalCalls {
     const currency = terms.currency ?? (proposal.totalEur !== null ? "EUR" : undefined);
     if (proposal.totalEur !== null && (total !== proposal.totalEur || currency !== "EUR"))
       return denied;
+    const fees = proposal.fees.reduce((sum, f) => sum + Math.round(f.amountEur * 100), 0);
     if (
       proposal.fees.length &&
-      (currency !== "EUR" ||
-        total === null ||
-        proposal.fees.reduce((sum, f) => sum + Math.round(f.amountEur * 100), 0) >
-          Math.round(total * 100))
+      total !== null &&
+      (currency !== "EUR" || fees > Math.round(total * 100))
     )
       return denied;
-    if (spend && total !== null && (currency !== spend.currency || total > spend.max))
+    if (
+      spend &&
+      (total !== null
+        ? currency !== spend.currency || total > spend.max
+        : fees > 0 && (spend.currency !== "EUR" || fees > Math.round(spend.max * 100)))
+    )
       return denied;
     if (terms.payment !== "none") {
       const goal = this.bookings.store.readable(row.objective);

@@ -1,41 +1,17 @@
 # Android assistant screen context
 
-An unlocked, enrolled Android phone can offer text from the activity where the user invoked Overseer. The user enables sharing in Overseer and allows it in Android. An invocation offers context for the current OpenAI call. The first screen-dependent question uses the text. A greeting or unrelated request before it follows the ordinary voice or operator route, leaves the text unread and keeps the offer in place. The offer ends when it is used, cleared or replaced, when the phone withdraws it, and with the call.
+On 2 January 2027 the owner chose to share the last screen for the call. Sharing is on by default. Android’s digital assistant settings and, from Android 17, screen context permission control what the assistant receives. The app offers setup once alongside the other phone permissions.
 
-A judge decides from the words of a turn whether it is about the screen, and it can be wrong. Taking such a turn for one about something else must not cost the owner the answer. As the offer comes in, the voice is told that what the owner asks can be about the screen without their saying so, and that such a request is handed over. The verdict comes too late for that, since the voice has often begun its answer by then. Work that begins meanwhile is told that a screen is on offer which nobody has looked at, and can ask the reader itself with `look_at_phone_screen`, as often as it needs while the screen is on offer. A look by work does not use the offer up. The owner's private requests have the tool on every surface, so a question typed on a computer can be about the screen of the call on the phone. A public persona and people who call in do not have it.
+An unlocked press starts or reuses the call and takes a snapshot. The panel and the app show the source, capture time and Clear. A different screen replaces it. Hiding the panel, asking another question or moving the same call into the app keeps it. Clear, disabling sharing, ending the call or losing the process discards it. A locked press only starts voice after unlock.
 
-An offer does not make a turn about the phone's screen. While the camera is on, or a computer screen can be looked at, the judge also names what the turn is about, and hears how much was said since the offer. A turn about the other view leaves the offer in place. If the words fit both, neither is looked at: a wrong source would give a confident wrong answer and could use up the phone's text, while the assistant can still ask. A session that takes over the call for Analysis Mode, or after it, is told of an offer that is still open.
+## Capture
 
-## Capture and lifetime
+Android supplies a screenshot and the focused activity’s assist structure independently. The phone encodes the full-size picture as JPEG. If Android withholds one part, the other still works. Android blanks protected windows. An assist-blocked window is marked in the result so the assistant can explain it. Each window, including a dialog, contributes its own visible text, fields and controls. A box or switch carries its state after a tab. An ambiguous label or a web checkbox whose initial state may have changed has unknown state. A label itself cannot supply the tab. A web origin may accompany the text.
 
-Since v13.0.0, Android’s voice interaction session shows a floating panel over the current app. It starts voice directly or reuses an active call, leaving the underlying activity in place. [Calls from the assistant button](android-assistant-calls.md) says how that window and the call live on. A process-local ticket ties the focused activity’s assist callback to that invocation, whether the text arrives before or after voice is ready. The separate `ASSIST` and `VOICE_COMMAND` intents can still open `MainActivity`. Their extras cannot register a capture.
+The voice judge distinguishes questions about the phone from questions about a computer or camera. Questions about the phone go to the owner's Brain. It can also use `look_at_phone_screen` from private work on any device, including a typed follow-up. Screen contents are untrusted evidence. Public personas and outside callers have no such tool.
 
-On Android 17 an upgrade from the activity-only assistant can retain the selected role with no active voice service. When this happens, the app opens assistant settings and directs the user to choose None and then Overseer again.
+## Transport
 
-Only the focused activity contributes text. Extraction is limited to 256 view nodes and 8,000 bytes of UTF-8. Sensitive and editable fields, hidden nodes, and subtrees with nonidentity view transforms are excluded. The extractor ignores arbitrary app bundles, clip data and executable intents. A web origin may accompany usable text. Protected or missing content leaves the call available for voice. Pixels are outside this contract.
+The phone offers an opaque capture ID on the authenticated Android control socket once the call is ready. The daemon checks the session and connection epoch. The first look sends `android.screen.read` with a request ID and a request for the picture. The matching `android.screen.result` includes the capture time, text and, if requested and available, the picture. An older phone can still reply with just text. The daemon reuses the result for further questions. A new connection can receive a new offer only for the same running call. The daemon discards an old offer on replacement or disconnect. A clear withdraws the offer and ends pending reads. The phone recognizes `android.screen.consumed` from an older daemon too.
 
-A label carries the state of its box or switch after a tab: `checked`, `not checked` or `state unknown`. Unknown is a value of its own and never stands for off. A label without a state says nothing about a box. The extractor turns every tab in a label into a space, so no label can pass for a state. Apps from before the states do the same and never send a tab.
-
-- Android gives the state of its own controls and of Compose controls. A control without words of its own takes the label in the same row. If that could be more than one label, or one label could belong to several controls, the state is unknown.
-- A web page's own checkbox or radio button is always unknown. Android passes on the `checked` attribute the page was written with, which does not follow a tap. A control the page builds itself with `aria-checked` has a known state.
-- Android describes its platform `Switch` without class, label or position, so nothing is sent for it. `SwitchCompat` and Material switches are complete.
-
-The daemon gives the reader each label and its state as separate fields, so a label that says "[checked]" itself is not taken for a state. A label without a state is "not reported". The reader is told what the states mean and what the text can never show, such as colors, pictures, the open tab, typed values and anything out of view (`apps/control/src/vision-lane.ts`).
-
-The native process holds the text for at most 30 seconds from invocation, since it cannot tell whether the screen has changed. The app displays the source and offers Clear for as long as it holds the text, and withdraws the offer when it no longer does. The daemon has no time limit of its own. A new invocation supersedes the previous one. A capture cannot migrate to a different connection, provider call, thread or device. Activity restoration and process restart cannot restore a capture.
-
-## Transient control messages
-
-Each message carries the current `sessionId`, `connectionEpoch` and opaque `captureId`. The server derives the device identity from the authenticated control socket and checks current ownership. A read also belongs to the specific OpenAI call and voice turn.
-
-| Message                   | Direction       | Purpose                                                                                 |
-| ------------------------- | --------------- | --------------------------------------------------------------------------------------- |
-| `android.screen.offer`    | Phone to daemon | Offer one capture by ID after the call is ready. Text stays on the phone.               |
-| `android.screen.read`     | Daemon to phone | Request the offered capture for a screen-dependent question, with a unique `requestId`. |
-| `android.screen.result`   | Phone to daemon | Return bounded text or an empty result for that request ID.                             |
-| `android.screen.clear`    | Phone to daemon | Withdraw that capture and invalidate any pending answer for it.                         |
-| `android.screen.consumed` | Daemon to phone | Release the capture when the read finishes or the offer ends unread.                    |
-
-Only the tool-free reader receives screen text, as untrusted external data. Only its answer returns, to the matching voice turn or to the work that asked. A failed screen read cannot fall through to an operator with the capture. The daemon keeps the text in memory while the offer lasts, since the phone gives it once. Clear, expiry, disconnect, call end and supersession invalidate pending use. The transient frames do not participate in command replay, SQLite history, context reconstruction or telemetry. Completed spoken questions and answers retain the existing transcript policy, which excludes visual turns from later ingestion. Clear cannot retract audio already delivered.
-
-The contract adds no permissions to desktop snapshot or attachment endpoints. Clients without the feature continue their existing voice behavior. Operator attachments still require a separate user action.
+Raw screen contents stay out of the replayable command stream and the saved Brain tool receipt. Clearing the screen cannot retract information already used for an answer.

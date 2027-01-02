@@ -8,8 +8,8 @@ final class AssistantUnlockState {
     private long deadline;
     private Phase phase;
 
-    String begin(boolean enabled, long now) {
-        if (!enabled || current(pending, now)) return null;
+    String begin(long now) {
+        if (current(pending, now)) return null;
         pending = UUID.randomUUID().toString();
         deadline = now + AssistantLaunchState.TTL_MILLIS;
         phase = Phase.STARTING;

@@ -258,22 +258,15 @@ const EN = {
     needsDecision: "This needs your decision.",
     howToGoOn: "Please confirm how to proceed.",
     venue: "the venue",
+    callService: (venue: string, number: string) => `Shall I call ${venue} on ${number}?`,
+    ukCharge: (rate: string) =>
+      `up to ${rate}/min in the UK plus the provider’s access charge, rates abroad may differ`,
+    ukPremium:
+      "up to £3.60/min plus the provider’s access charge and 5p–£6 per call in the UK, rates abroad may differ",
+    unknownCharge: "premium rate, exact charge unknown",
     checkNumber: (venue: string) => `The number for ${venue} needs verification.`,
     confirmNumber: (venue: string, numbers: string) =>
-      `Please confirm the number for ${venue} before I call. The available details are unverified, out of date or conflicting: ${numbers}.`,
-    foundNumber: (venue: string, goal: string, numbers: string) =>
-      `Before calling ${venue} (${goal}), I found ${numbers} only in email, WhatsApp or a single web page, and nothing confirms it.`,
-    dialNumber: (numbers: string) => `Should I dial ${numbers}?`,
-    dialAndUsual: (numbers: string) =>
-      `Should I dial ${numbers}, and what "the usual" order is there?`,
-    dialAndOrder: (numbers: string, order: string) =>
-      `Should I dial ${numbers} and order "${order}"?`,
-    checkOrder: (venue: string) => `Please confirm the order for ${venue}.`,
-    whatToOrder: (venue: string) =>
-      `What should I order at ${venue}? I could not verify your current usual order.`,
-    foundOrder: (venue: string, goal: string) =>
-      `Before calling ${venue} (${goal}), I found the order only in email or WhatsApp receipts, and nothing confirms it.`,
-    orderThat: (order: string) => `Should I order "${order}" and remember it as your usual?`,
+      `Please confirm the number for ${venue}. The listing doesn’t match: ${numbers}.`,
     missing: (venue: string, goal: string) =>
       `Before calling ${venue} (${goal}), I could not find out everything I need.`,
     numberOf: (venue: string) => `the phone number for ${venue}`,
@@ -713,20 +706,15 @@ const ES: ErrandTexts = {
     needsDecision: "Esto necesita tu decisión.",
     howToGoOn: "Dime cómo sigo.",
     venue: "ese local",
+    callService: (venue, number) => `¿Llamo a ${venue} al ${number}?`,
+    ukCharge: (rate) =>
+      `hasta ${rate}/min en el Reino Unido más la tarifa de acceso del operador, desde el extranjero puede variar`,
+    ukPremium:
+      "hasta 3,60 £/min más el acceso del operador y de 5 peniques a 6 £ por llamada en el Reino Unido, desde el extranjero puede variar",
+    unknownCharge: "tarifa especial, importe exacto desconocido",
     checkNumber: (venue) => `Hay que comprobar el número de ${venue}.`,
     confirmNumber: (venue, numbers) =>
-      `Confírmame el número de ${venue} antes de que llame. Lo que hay está sin comprobar, anticuado o se contradice: ${numbers}.`,
-    foundNumber: (venue, goal, numbers) =>
-      `Antes de llamar a ${venue} (${goal}): solo he encontrado ${numbers} en correos, WhatsApp o una única página web, y nada lo confirma.`,
-    dialNumber: (numbers) => `¿Llamo al ${numbers}?`,
-    dialAndUsual: (numbers) => `¿Llamo al ${numbers}? ¿Y qué es «lo de siempre» allí?`,
-    dialAndOrder: (numbers, order) => `¿Llamo al ${numbers} y pido «${order}»?`,
-    checkOrder: (venue) => `Confírmame el pedido de ${venue}.`,
-    whatToOrder: (venue) =>
-      `¿Qué pido en ${venue}? No he podido comprobar qué es ahora lo de siempre.`,
-    foundOrder: (venue, goal) =>
-      `Antes de llamar a ${venue} (${goal}): el pedido solo aparece en recibos de correo o WhatsApp, y nada lo confirma.`,
-    orderThat: (order) => `¿Pido «${order}» y lo recuerdo como lo de siempre?`,
+      `¿Es ${numbers} el número de ${venue}? Los datos no coinciden.`,
     missing: (venue, goal) =>
       `Antes de llamar a ${venue} (${goal}): no he podido averiguar todo lo que necesito.`,
     numberOf: (venue) => `el teléfono de ${venue}`,
@@ -1162,20 +1150,14 @@ const IT: ErrandTexts = {
     needsDecision: "Qui devi decidere tu.",
     howToGoOn: "Come vuoi che proceda?",
     venue: "il locale",
+    callService: (venue, number) => `Chiamo ${venue} al numero ${number}?`,
+    ukCharge: (rate) =>
+      `fino a ${rate}/min nel Regno Unito più il costo di accesso dell’operatore, dall’estero può variare`,
+    ukPremium:
+      "fino a 3,60 £/min più l’accesso dell’operatore e da 5 pence a 6 £ a chiamata nel Regno Unito, dall’estero può variare",
+    unknownCharge: "tariffa speciale, importo esatto sconosciuto",
     checkNumber: (venue) => `C’è da verificare il numero di ${venue}.`,
-    confirmNumber: (venue, numbers) =>
-      `Mi confermi il numero di ${venue} prima che chiami? Ho trovato informazioni incerte, datate o discordanti: ${numbers}.`,
-    foundNumber: (venue, goal, numbers) =>
-      `Prima di chiamare ${venue} (${goal}), ho cercato il numero. Ho trovato ${numbers} solo nelle email, su WhatsApp o su un’unica pagina web, senza altre conferme.`,
-    dialNumber: (numbers) => `Chiamo il ${numbers}?`,
-    dialAndUsual: (numbers) => `Chiamo il ${numbers}? E lì cosa prendi di solito?`,
-    dialAndOrder: (numbers, order) => `Chiamo il ${numbers} e ordino «${order}»?`,
-    checkOrder: (venue) => `Mi confermi cosa vuoi ordinare da ${venue}?`,
-    whatToOrder: (venue) =>
-      `Cosa ti ordino da ${venue}? Non ho potuto verificare il tuo ordine abituale.`,
-    foundOrder: (venue, goal) =>
-      `Prima di chiamare ${venue} (${goal}), ho trovato l’ordine solo nelle ricevute arrivate per email o su WhatsApp, senza altre conferme.`,
-    orderThat: (order) => `Ordino «${order}» e me lo segno come il tuo solito?`,
+    confirmNumber: (venue, numbers) => `È ${numbers} il numero di ${venue}? I dati non coincidono.`,
     missing: (venue, goal) => `Per chiamare ${venue} (${goal}) mi manca ancora qualche dettaglio.`,
     numberOf: (venue) => `il numero di telefono di ${venue}`,
     whichNumber: (venue, numbers) =>

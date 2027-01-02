@@ -108,12 +108,16 @@ final class CallWindow {
         Bundle args = new Bundle();
         args.putBoolean(PRESSED, true);
         args.putString(CALL, AssistantVoice.runningCall());
-        return show(args, VoiceInteractionSession.SHOW_WITH_ASSIST);
+        return show(args, VoiceInteractionSession.SHOW_WITH_ASSIST | VoiceInteractionSession.SHOW_WITH_SCREENSHOT);
     }
 
     /** The app's connection to the call is there again. */
     static void connected() {
         MAIN.post(() -> { if (window != null) window.follow(); });
+    }
+
+    static void screenChanged() {
+        if (window != null) window.renderPersona();
     }
 
     static void refresh() {

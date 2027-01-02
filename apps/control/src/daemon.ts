@@ -1,3 +1,4 @@
+import { PictureSettingsStore } from "./picture-settings.ts";
 import { whatsappServer, startWhatsAppSubscriptions } from "./whatsapp-awareness.ts";
 import { PhoneRecordings } from "./phone-recordings.ts";
 import { WhatsAppAudioReader } from "./whatsapp-audio.ts";
@@ -148,6 +149,7 @@ import { configuredPlaceSearch } from "./phone-places.ts";
 import { isWithheldFromMemory } from "./private-memory.ts";
 import { SpatialTraceRing } from "./analysis-spatial-trace.ts";
 import { SessionFlightRecorder } from "./analysis-flight-recorder.ts";
+import { defaultBrowser } from "./default-browser.ts";
 import { createSkyDesktop } from "./sky-desktop.ts";
 import { openFinderFiles } from "./finder-files.ts";
 import { createDesktopPreview } from "./desktop-preview.ts";
@@ -618,6 +620,7 @@ async function startDaemon(
     process.platform === "darwin" || process.platform === "linux"
       ? (desktopInstance ?? crypto.randomUUID())
       : undefined;
+  const browser = localDesktop ? defaultBrowser() : undefined;
   const diagnostics = openDiagnostics({
     ledgerPath,
     environment: process.env,
@@ -1764,7 +1767,11 @@ async function startDaemon(
     desktop: localDesktop
       ? {
           installed: () => skyCuaClient().isInstalled && computerUse(),
-          open: () => createSkyDesktop(process.env, undefined, desktopLogins()),
+          open: () =>
+            createSkyDesktop(process.env, undefined, {
+              browser: browser?.(),
+              logins: desktopLogins(),
+            }),
           hasLogins: () => !!desktopLogins(),
           files: (run) => openFinderFiles(process.env, run),
           written: process.platform === "darwin" ? () => watchWrittenFiles() : undefined,
@@ -1780,6 +1787,7 @@ async function startDaemon(
     visionLane,
     camera,
     cameraCapable: cameraEnabledByEnv,
+    pictureSettings: new PictureSettingsStore(dirname(ledgerPath), openAiApiKey),
     pairedOwnerFiles: {
       directory: dirname(ledgerPath),
       modelPaths: [

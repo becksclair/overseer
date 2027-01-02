@@ -435,7 +435,7 @@ const unfocusedInput =
 export function createSkyDesktop(
   env: NodeJS.ProcessEnv,
   ownHome = env.HOME ?? homedir(),
-  logins?: SavedLogins,
+  { browser, logins }: { browser?: string | undefined; logins?: SavedLogins | undefined } = {},
 ): SkyDesktop | undefined {
   const { path: client, home, isInstalled } = skyCuaClient(env, ownHome);
   if (!isInstalled) return;
@@ -457,6 +457,7 @@ export function createSkyDesktop(
     {
       // Only a Mac has one menu bar outside the windows.
       menus: process.platform === "darwin",
+      browser,
       logins,
     },
   );
@@ -467,8 +468,14 @@ export function skyDesktop(
   {
     settleAgainMs = SETTLE_AGAIN_MS,
     menus = true,
+    browser,
     logins,
-  }: { settleAgainMs?: number; menus?: boolean; logins?: SavedLogins | undefined } = {},
+  }: {
+    settleAgainMs?: number;
+    menus?: boolean;
+    browser?: string | undefined;
+    logins?: SavedLogins | undefined;
+  } = {},
 ): SkyDesktop {
   const session = randomUUID().slice(0, 8);
   const ended = new AbortController();
@@ -1327,9 +1334,15 @@ export function skyDesktop(
   }
 
   return {
-    tools: skyDesktopTools.filter(
-      ({ name }) => (menus || !isMenuTool(name)) && (logins || name !== "desktop_fill_login"),
-    ),
+    tools: skyDesktopTools
+      .filter(
+        ({ name }) => (menus || !isMenuTool(name)) && (logins || name !== "desktop_fill_login"),
+      )
+      .map((tool) =>
+        browser && tool.name === "desktop_list_windows"
+          ? Object.assign({}, tool, { description: `${tool.description} ${webBrowser(browser)}` })
+          : tool,
+      ),
     invoke(name, args, { signal, isCurrent, input, onCause }) {
       const call = parseSkyDesktopCall(name, args);
       if (!call) return Promise.resolve(refused("InvalidArguments"));
@@ -2844,6 +2857,9 @@ function describe({ pid, windowId, appId, app, title, focused, hidden, display }
     display,
   };
 }
+
+const webBrowser = (id: string) =>
+  `For websites use ${id}, the default browser of this computer, even if another one is in front or looks alike. If it has several profiles, use the owner's personal one. Use another browser or profile only when the owner means that one.`;
 
 /** Windows that accompany another result, with a count of those that do not fit. */
 function attached(windows: SkyWindow[]) {
