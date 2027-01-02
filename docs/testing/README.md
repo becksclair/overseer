@@ -2,6 +2,18 @@
 
 `bun run check` runs formatting, lint, types and every offline test. CI runs the same suite on six balanced runners, plus the changed tests on a [slow machine](#the-speed-of-the-machine-decides-nothing), the task dispatch model, the compiled offline start and the Pi transport check. Live calls run by hand. They need real accounts, paid minutes and usually a Mac.
 
+## Scripted memory
+
+For invented chat or call turns use an isolated development daemon with a fresh ledger. Pair any test device with that daemon. Use the local fake service for offline tests. When testing persistence against Collective, set the six `OVERSEER_HINDSIGHT_DEV_*` settings for the development peer `kate-dev`. A script sent as ordinary owner chat in the installed app is indistinguishable from their own words.
+
+To seed a single invented statement directly, supply the session persona (Kate, Marta or Renata), the speaker role (user or assistant) and the text on standard input.
+
+```sh
+printf '%s' 'The invented studio opens on Thursday.' | bun --no-env-file scripts/seed-test-memory.ts Marta user
+```
+
+This checks both grants and prints a document ID after a confirmed write. For a full write, restart and recall, use `bun --no-env-file scripts/probe-hindsight.ts --development`. Neither command needs an owner session.
+
 ## Live conversations
 
 Start each of these in rehearsal and finish it live, as [the voice skill](../../.agents/skills/verify-overseer-voice/SKILL.md#rehearse-then-go-live) describes. Each row is a real call through GPT-Live or a real device. Keep every scenario separately runnable by the ID shown, with its own stimuli, checks and time limit. An offline test, recording or mock can support one of these, never replace it. Follow the listening rule in [AGENTS.md](../../AGENTS.md) before accepting a result.
@@ -160,7 +172,7 @@ Pick scenes with `--scene`, repeat them with `--runs`, and read a finished folde
 
 `bun scripts/second-try-eval.ts` counts what is let through when she hands work over again after a stop: what is still wanted, because the stop was read out of a wish for a moment, and what was called off, some of it in soft words. What is let through counts only if it starts that work again and nothing else. Starting what was called off is the serious mistake.
 
-`bun scripts/changes-kept-eval.ts` does the same for a correction of something that is saved for the owner, such as a standing rule: how often one is taken for talk, and how often talk about it is taken for one. It also counts promises of hers with nothing behind them that go unnoticed, and changes to a standing rule that are wrongly traced to the owner's own words, or wrongly not. Run it after any change to one of those three questions.
+`bun scripts/changes-kept-eval.ts` does the same for a correction of something that is saved for the owner, such as a standing rule: how often one is taken for talk, and how often talk about it is taken for one. It also counts promises of hers with nothing behind them that go unnoticed. Run it after any change to one of those two questions.
 
 `bun scripts/stands-eval.ts` asks the real judge about invented calls on which the owner wants to know how something stands, in English, Spanish and Italian. It counts how often work starts for what the list of requests says already, with that list and without it, and how often the list keeps work from starting that they need: something out in the world, a detail, a check, or something new in the same breath. Losing such work is the serious mistake. It also prints how much later work starts because of that question. The question was worded on the `tuning` cases and its limit set with the `held` ones, so its quality shows on `fresh` (`--group`). Once wording has been changed after a look at those, they are no longer fresh, and new ones are needed. A run of everything costs about 10 cents, and `--limit` caps what may be noted for the `OVERSEER_VOICE_PURPOSE`. Run it after any change to that question or to how the list is written.
 

@@ -2,27 +2,35 @@ import { createHash } from "node:crypto";
 import { PictureStudio, pictureTools, type PictureReport } from "./picture-studio.ts";
 import { newestOwnerSession } from "./owner-sessions.ts";
 import { cardRefusals } from "./card-reasons.ts";
+import { Refused } from "./closed-places.ts";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { deviceCalendar, type DeviceCalendar } from "./device-calendar.ts";
 import {
   chosenBrain,
   formatCallCost,
+  areNamed,
   joinSources,
+  type SourceKind,
   type Sources,
   learnedSkillChangeSchema,
+  type StandingInstruction,
   standingInstructionChangeSchema,
   workerProfileSettingsSchema,
   pictureChangeSchema,
 } from "@overseer/protocol";
 import type { RingAgain } from "./after-call-turn.ts";
 import { ringVenueAgain } from "./ring-venue-again-tool.ts";
-import { bindStandingTools, type RuleWord, standingTools } from "./standing-instructions.ts";
+import {
+  bindStandingTools,
+  changesByHand,
+  type RuleWord,
+  standingTools,
+} from "./standing-instructions.ts";
 import { PUBLIC_WEB_TOOL_NAMES, WebAddresses } from "./public-web-verify.ts";
 import { isCoordinates } from "./phone-places.ts";
 import { voicePlaces, resolveArea, voicePlaceChoices } from "./voice-places.ts";
 import { showInConversation, type ShowFilesResult } from "./show-files.ts";
-import { Refused } from "./closed-places.ts";
-import { runOnPhone, runOnPhoneTool, type PhoneCommand } from "./phone-commands.ts";
+import { runOnPhoneTool, type PhoneCommand } from "./phone-commands.ts";
 import { lookAtPhoneScreen, type PhoneScreenAnswer } from "./phone-screen.ts";
 import {
   assistantSceneRequest,
@@ -181,6 +189,7 @@ import {
   saveAppointment,
   type PhoneAppointments,
 } from "./phone-appointments.ts";
+import { phoneThings, reminderThings } from "./owners-things.ts";
 import { markedIfGiven } from "./voice-note.ts";
 import { calendarDays, phoneReadNames, phoneUpdate, type PhoneReadings } from "./phone-readings.ts";
 import { contactsUpdate, phoneContactsTool, type PhoneContacts } from "./phone-contacts.ts";
@@ -311,7 +320,6 @@ import {
 import { WatchRulesBroker } from "./watch-rules.ts";
 import {
   type PurchaseJudge,
-  type RuleChangeJudge,
   TOOL_INTENT_LIMITS,
   type ToolIntentJudge,
 } from "@overseer/provider-openai";
@@ -319,7 +327,6 @@ import {
   brainSubagentToolNames,
   REQUEST_OVER,
   SEND_INPUT_TOOL_NAME,
-  LIST_PLUGINS_TOOL_NAME,
   SPAWN_AGENT_TOOL_NAME,
   type BrainSubagentCoordinator,
 } from "./brain-subagents.ts";
@@ -546,7 +553,13 @@ import {
   parseSessionChannel,
   type SessionChannel,
 } from "./session-channel.ts";
-import { areOnly, OWNERS_OWN, pluginSources, recordSources } from "./source-labels.ts";
+import {
+  areOnly,
+  OWNERS_OWN,
+  OWNERS_RECORDS,
+  pluginSources,
+  recordSources,
+} from "./source-labels.ts";
 import {
   bindPhoneCallTools,
   type PhoneCallControlAdapter,
@@ -573,8 +586,8 @@ import {
   silentOwnerRule,
   UnjudgedToolError,
 } from "./silent-owner-cards.ts";
-import { ContextPointerStore, withoutCredentials } from "./context-pointers.ts";
-import { readConversation, type RequestWords, talkThrough } from "./said-elsewhere.ts";
+import { ContextPointerStore } from "./context-pointers.ts";
+import { type RequestWords, talkThrough } from "./said-elsewhere.ts";
 import {
   askedReminderTool,
   type SavedReminder,
@@ -755,24 +768,12 @@ const COMES_WITH_REQUEST: ReadonlySet<string> = new Set([
   "batch",
   "standing-instructions",
 ]);
-/** Tools that only tell of the owner's own setup, or that they did their job. */
-const RECEIPTS: ReadonlySet<string> = new Set([LIST_PLUGINS_TOOL_NAME, "open_link", "open_map"]);
 /** How the app says that it can change the calendar. One from before could not change every event. */
 const CHANGES_EVENTS: ReadonlySet<string | null> = new Set(["any", "later"]);
-/** `later` is what other requests get of it. */
-const notTheirRule = (later: string) =>
-  `Nothing was changed. Standing instructions change only by the owner's own words, and a check of the conversation did not find this change in them. It may be what others say, or what the owner has taken back since. The check can be wrong. Until a change is saved, every later request, also on a call or another device, is given the ${later} Save exactly what the owner's words ask for, or ask them.`;
-const NOT_THEIR_RULE = notTheirRule("rules as they are, and none of what was said here.");
-/** Their words are kept with the rule. See `readRefusedWords`. */
-const NOT_THEIR_CHANGE = notTheirRule(
-  "rule as it is. What the owner said for this request can stand beside it there, to be weighed each time, and that settles nothing.",
-);
-const RULE_NOT_CHECKED =
-  "Standing instructions require a direct owner request in a trusted conversation. This request has read words of others, and it could not be checked what the owner asked for themselves. Tell them that it is not saved yet.";
-const RULE_REQUEST_NOT_SHOWN =
-  "Nothing was changed. This request has read words of others, and the owner's own words for it can be shown to nobody else, so it could not be checked that they want this change themselves. Tell them that it is not saved. They can ask for just this change in a request of its own, or make it in Settings.";
+/** What says nothing of where a request came from. */
+const COMES_WITH_CALL: ReadonlySet<SourceKind> = new Set([...OWNERS_RECORDS, "location"]);
 const RULE_SET_BY_HAND =
-  "Nothing was changed. The owner set this standing instruction by hand in Settings, and it could not be checked that they asked for this change after that. Tell them that it still says what they set there.";
+  "Nothing was changed. The owner set this standing instruction by hand in Settings after they had asked for this. Tell them that it still says what they set there.";
 function isUntrustedToolResult(value: unknown): value is { kind: "untrusted"; source: string } {
   return (
     value !== null &&
@@ -1078,8 +1079,6 @@ export type ControlServiceOptions = {
   procedureDiscovery?: ReturnType<typeof procedureDiscovery>;
   /** The computer that the daemon runs on, where its desktop can be used. */
   ownComputer?: (sessionId: string, lane: OperatorLane) => OwnComputer | undefined;
-  /** Whether the owner's own words call for a change to a standing rule. */
-  judgeRuleChange?: RuleChangeJudge;
   judgePurchase?: PurchaseJudge;
   /** Holds a message that the owner is said to have asked for against their own words. */
   judgeAskedMessage?: ToolIntentJudge;
@@ -6287,7 +6286,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
       }
       if (url.pathname === "/v1/settings/standing-instructions") {
         const store = ledger.standingInstructions;
-        if (request.method === "GET") return privateJson({ instructions: store.list() });
+        const forApp = (rules: StandingInstruction[]) =>
+          url.searchParams.get("sources") === "1" ? store.withSources(rules) : rules;
+        if (request.method === "GET") return privateJson({ instructions: forApp(store.list()) });
         if (request.method !== "PUT")
           return errorResponse("method_not_allowed", "Use GET or PUT", 405);
         let change;
@@ -6304,7 +6305,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
         }
         const result = store.change(change, "owner");
         if (!result.conflict) standingChanged();
-        return privateJson(result);
+        return privateJson({ ...result, instructions: forApp(result.instructions) });
       }
       if (url.pathname === "/v1/settings/learned-skills") {
         const workspace = options.procedureDiscovery?.workspace;
@@ -9359,6 +9360,28 @@ export function createControlService(options: ControlServiceOptions = {}) {
       heldByAsker(expected) && hasOwnersBrain(expected.sessionId),
     checkingNow: () => objectiveWakes?.checkingNow() ?? [],
     checkingObjective: (id: string) => objectiveWakes?.isChecking(id) ?? false,
+    /**
+     * What she keeps right of the owner's in work that runs by itself, such as a check of a goal. It
+     * deletes nothing. The owner decides that in the chat.
+     * Nobody asks from a phone there, so it is the one that they were on last.
+     */
+    ownersThings(
+      { sessionId, isCurrent }: { sessionId: string; isCurrent: () => boolean },
+      saveFiles?: (input: SaveToPhone, signal?: AbortSignal) => Promise<unknown>,
+    ) {
+      const asker = { sessionId, onLine: true, reachesPhone: true, isActive: isCurrent };
+      return combineOperatorToolBindings([
+        phoneThings(isCurrent, {
+          saveFiles,
+          commands: options.phoneFiles?.runsCommands()
+            ? (signal) => commandsFor({ ...asker, ...(signal && { signal }) })
+            : undefined,
+          appointments: options.phoneAppointments,
+          deletes: false,
+        }),
+        reminderThings(isCurrent, reminders, `request:goal:${crypto.randomUUID()}`),
+      ]);
+    },
     bindOperatorTools(
       bound: DaemonToolScope,
       trigger: DaemonToolTrigger,
@@ -9704,21 +9727,14 @@ export function createControlService(options: ControlServiceOptions = {}) {
       /** Also after another desktop app took over: what waits on a card, and what comes of it. */
       const reachesItsEnd = () => requestLives() || jobRuns();
       const cardsLive = () => (requestLives() && ownerTrusted()) || jobRuns();
-      let turnTainted = false;
-      let hasReceipt = false;
       /** Where what the request had read came from. */
       const readFrom = new Set<string>();
       /** Whether it had read something before it got these tools, as after a restart. */
       let hasReadBefore: boolean | undefined;
-      const isTainted = () => turnTainted || hasReceipt;
       let readSources: Sources = [];
       const drawnOn = () => joinSources([readSources, bindOptions?.givenSources?.() ?? []]);
       /** Whether it was given what an app on their phone says of itself. No label tells of that. */
       let hasReadApp = false;
-      const noteRead = (tool: string) => {
-        if (RECEIPTS.has(tool)) hasReceipt = true;
-        else turnTainted = true;
-      };
       const unlocked =
         (initialPhoneContext?.authState === "owner_unlocked" && !lookup && !ephemeralReplay) ||
         lineJobAfterHangUp();
@@ -9740,87 +9756,6 @@ export function createControlService(options: ControlServiceOptions = {}) {
        */
       const mayQuoteOthers = () =>
         hasReadBefore === true || hasReadApp || !areOnly(drawnOn(), OWNERS_OWN);
-      const readOutside = ({
-        untrustedSources = [],
-      }: Parameters<OperatorToolBinding["invoke"]>[2]) =>
-        isTainted() ||
-        untrustedSources.some(
-          (source) => source !== "transcript" && source !== "standing-instructions",
-        );
-      /** What decides on a change to a rule. `state` changes with it, but not with what she says. */
-      const readRules = (id: unknown) => {
-        const { byHand } = ledger.standingInstructions;
-        const rules = ledger.standingInstructions.list();
-        const rule = rules.find((one) => one.id === id);
-        // Of a saved rule it counts whether the owner themselves made it say what it says now.
-        const setByHand =
-          rule && byHand.findLast((change) => change.id === id && change.at === rule.updatedAt);
-        const changes = rule ? byHand.filter((change) => change === setByHand) : byHand;
-        const { lines: dialogue, shows } = readConversation(ledger.database, sessionId, changes);
-        // That stays true if all that is shown is newer, or nothing is.
-        if (setByHand && !dialogue.some(({ role }) => role === "settings"))
-          dialogue.unshift({ role: "settings", action: setByHand.action });
-        const byOwner = dialogue.filter(({ role }) => role !== "assistant");
-        const isShown = shows(expected.taskId, bindOptions?.said?.());
-        const state = JSON.stringify([rules, byOwner, isShown]);
-        return { rule, setByHand, dialogue, byOwner, isShown, state };
-      };
-      /** Whether the owner had asked for this, or for some of it, before that time. */
-      const isAskedBefore = (at: string) => {
-        const accepted = ledger.taskDispatchForCommand(dispatchId)?.createdAt;
-        const promised = bindOptions?.promisedAt?.();
-        return (
-          (accepted !== undefined && accepted < at) ||
-          (promised !== undefined && promised < Date.parse(at))
-        );
-      };
-      /**
-       * Why this change must not be made, if so. A request that has read words of others may carry
-       * out what they ask for, and the owner can quote them too. So what the owner said themselves
-       * decides, and not what else was read: after that a rule changes only if the judge was given
-       * their words for this very request. Where nothing was read and nobody can tell, the request is
-       * all there is, and it counts.
-       */
-      const refusedRuleChange = async (
-        tool: string,
-        args: unknown,
-        call: Parameters<OperatorToolBinding["invoke"]>[2],
-      ): Promise<string | undefined> => {
-        if (tool === "list_standing_instructions") return;
-        const { id, text } = (args ?? {}) as { id?: unknown; text?: unknown };
-        const after = typeof text === "string" ? withoutCredentials(text) : undefined;
-        for (;;) {
-          const { rule, setByHand, dialogue, byOwner, isShown, state } = readRules(id);
-          const hasReadOutside = readOutside(call);
-          // Nothing is written for one that is not there, or that says this already.
-          if (tool !== "add_standing_instruction" && (!rule || rule.text === text)) return;
-          // If their newest words are not shown, those may be the request, or have come after it.
-          const isInSight =
-            byOwner.findLast(({ role }) => role !== "settings")?.role === "user" ||
-            (byOwner.some(({ role }) => role === "user") && isShown);
-          // No judge can read the request, but its time tells that what they set since counts.
-          if (!isInSight && setByHand && isAskedBefore(setByHand.at)) return RULE_SET_BY_HAND;
-          // The change can come from what it read, and what is shown can only tell of other requests.
-          if (hasReadOutside && !isShown) return RULE_REQUEST_NOT_SHOWN;
-          if (!isInSight) return;
-          const isWanted = await options.judgeRuleChange?.(
-            { dialogue, before: rule && withoutCredentials(rule.text), after },
-            call.signal,
-          );
-          if (call.signal?.aborted) return RULE_NOT_CHECKED;
-          // The owner can have said something else meanwhile, also on another device.
-          if (readRules(id).state !== state || readOutside(call) !== hasReadOutside) continue;
-          if (isWanted) return;
-          if (isWanted === false) {
-            if (!rule) return NOT_THEIR_RULE;
-            ledger.standingInstructions.refuse(rule.id, requestWords());
-            return NOT_THEIR_CHANGE;
-          }
-          // Without a verdict nothing goes over what they set by hand.
-          if (setByHand) return RULE_SET_BY_HAND;
-          return hasReadOutside ? RULE_NOT_CHECKED : undefined;
-        }
-      };
       const runStandingTool = bindStandingTools(ledger.standingInstructions, standingChanged, () =>
         clockIn(ownerClock.timeZone),
       );
@@ -9839,6 +9774,28 @@ export function createControlService(options: ControlServiceOptions = {}) {
           ...turns,
           ...passedOn,
         ];
+      };
+      /**
+       * Whether this would change or delete a rule that the owner has set in Settings since they asked
+       * for it, as on a call that lost its line. What they set last stands.
+       */
+      const isSetSince = (args: unknown, words: readonly RuleWord[]) => {
+        const { id, text } = (args ?? {}) as { id?: unknown; text?: unknown };
+        const rule = ledger.standingInstructions.list().find((one) => one.id === id);
+        if (!rule || rule.text === text) return false;
+        const at = rule.updatedAt;
+        if (!changesByHand(ledger.database).some((one) => one.id === id && one.at === at))
+          return false;
+        const promised = bindOptions?.promisedAt?.();
+        if (promised !== undefined && promised < Date.parse(at)) return true;
+        const asked = [
+          ledger.taskDispatchForCommand(dispatchId)?.createdAt,
+          ...words.map(({ eventId }) => {
+            const word = ledger.findSessionEventById(eventId);
+            return word && ledger.eventTime(word.sessionId, word.sequence);
+          }),
+        ].filter((time) => time !== undefined);
+        return asked.length > 0 && asked.every((time) => time < at);
       };
       // The verified owner can ask for the same work by phone. Device actions still belong
       // to the app that asked, never the device that carries the public line.
@@ -9871,7 +9828,13 @@ export function createControlService(options: ControlServiceOptions = {}) {
               reason:
                 "Standing instructions require a direct owner request in a trusted conversation.",
             };
-          return runStandingTool(name, args, words);
+          // What a call starts with of the owner's own records comes with every request.
+          const given = bindOptions?.givenSources?.() ?? [];
+          const sources = joinSources([
+            readSources,
+            areNamed(given) ? given.filter(({ kind }) => !COMES_WITH_CALL.has(kind)) : given,
+          ]);
+          return runStandingTool(name, args, words, { sessionId, sources });
         },
       };
       const denied = REQUEST_OVER;
@@ -9931,7 +9894,6 @@ export function createControlService(options: ControlServiceOptions = {}) {
             JSON.stringify([sessionId, expected.threadGeneration]),
           );
           if (!active()) return denied;
-          noteRead(name);
           const { candidates, accepts, apps } = result.structuredContent as PhoneResult;
           hasReadApp ||= [candidates, accepts, apps].some((told) => !!told?.length);
           const source =
@@ -10339,7 +10301,16 @@ export function createControlService(options: ControlServiceOptions = {}) {
       const finishesPhotos =
         ownerRequest && (phoneCamera || (isPrivate && options.phoneFiles?.isThere() === true));
       const runsOnPhone = ownerRequest && isPrivate && options.phoneFiles?.runsCommands() === true;
-      const appointments = ownerRequest && isPrivate ? options.phoneAppointments : undefined;
+      const ownersPhone = phoneThings(jobContinues, {
+        saveFiles:
+          savesToPhone &&
+          ((input, signal) =>
+            savesToPhone({ sessionId, taskId: expected.taskId, onLine: unlocked }, input, signal)),
+        commands: runsOnPhone
+          ? (signal) => commandsFor({ ...askerFor(signal), isActive: jobContinues })
+          : undefined,
+        appointments: ownerRequest && isPrivate ? options.phoneAppointments : undefined,
+      });
       const lookAtScreen =
         ownerRequest && isPrivate ? options.lookAtPhoneScreen?.(sessionId) : undefined;
       const sceneHost = ownerVisuals
@@ -10829,9 +10800,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             tools: phoneCamera ? callCameraTools : [],
           })?.tools ?? []),
           ...(finishesPhotos ? [finishPhotoTool] : []),
-          ...(savesToPhone ? [saveToPhone] : []),
-          ...(runsOnPhone ? [runOnPhoneTool] : []),
-          ...(appointments ? [appointments.saveTool(), removeAppointment] : []),
+          ...ownersPhone.tools,
           ...(lookAtScreen ? [lookAtPhoneScreen] : []),
           ...(memory?.tools ?? []),
           ...ownerTools.flatMap((group) => group?.tools ?? []),
@@ -10859,12 +10828,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
           const rule = isSilent || isApprovedOwn(name, args) ? ruleOf(name) : "free";
           if (rule === "refused") return { kind: "denied", reason: NEEDS_OWNERS_WORDS };
           const asks = rule === "card" || rule === "destroys";
-          // Before a card, because a change that is refused in any case is not worth a question.
-          if (standing.tools.some((tool) => tool.name === name)) {
-            const reason = await refusedRuleChange(name, args, call);
-            if (reason) return { kind: "denied", reason };
-            if (call.signal?.aborted || !runs()) return denied;
-          }
+          if (standing.tools.some((tool) => tool.name === name) && isSetSince(args, words))
+            return { kind: "denied", reason: RULE_SET_BY_HAND };
           if (asks) {
             const reason = await refusedOnCard(approve, {
               tool: name,
@@ -10895,12 +10860,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
           if (callReminders?.tools.some((tool) => tool.name === name)) {
             if (!jobContinues()) return denied;
             const result = await callReminders.invoke(name, args, call);
-            if (isUntrustedToolResult(result)) turnTainted = true;
             return result;
           }
           if (objectives && name === objectiveTool.name) {
             if (unlocked ? !stillUnlocked() && !jobRuns() : !jobContinues()) return denied;
-            turnTainted = true;
             return objectives.invoke(
               args,
               joinSources([drawnOn(), call.sources ?? []]),
@@ -10933,7 +10896,6 @@ export function createControlService(options: ControlServiceOptions = {}) {
             if (!jobContinues()) return denied;
             const result = await reader.invoke(name, args, call);
             if (call.signal?.aborted || !jobContinues()) return denied;
-            if (isUntrustedToolResult(result)) turnTainted = true;
             return result;
           }
           if (studio && pictureTools.some((tool) => tool.name === name)) {
@@ -10987,51 +10949,14 @@ export function createControlService(options: ControlServiceOptions = {}) {
               taskId: expected.taskId,
             });
           }
-          if (savesToPhone && name === saveToPhone.name) {
-            const input = saveToPhone.inputSchema.safeParse(args);
-            if (!input.success) return { kind: "denied", reason: z.prettifyError(input.error) };
-            if (!jobContinues()) return denied;
-            const { taskId } = expected;
-            return savesToPhone({ sessionId, taskId, onLine: unlocked }, input.data, call.signal);
-          }
-          if (runsOnPhone && name === runOnPhoneTool.name) {
-            const input = runOnPhoneTool.inputSchema.safeParse(args);
-            if (!input.success) return { kind: "denied", reason: z.prettifyError(input.error) };
-            if (!jobContinues()) return denied;
-            const asker = { ...askerFor(call.signal), isActive: jobContinues };
-            try {
-              const data = await runOnPhone(input.data, commandsFor(asker));
-              if (call.signal?.aborted || !jobContinues()) return denied;
-              turnTainted = true;
-              return { kind: "untrusted", source: "phone_command", data };
-            } catch (error) {
-              if (error instanceof Refused) return { kind: "denied", reason: error.message };
-              throw error;
-            }
-          }
-          if (appointments && name === saveAppointment.name) {
-            const input = saveAppointment.inputSchema.safeParse(args);
-            if (!input.success) return { kind: "denied", reason: z.prettifyError(input.error) };
-            if (!jobContinues()) return denied;
-            const result = await appointments.save(input.data, call.signal);
-            if (isUntrustedToolResult(result)) turnTainted = true;
-            return result;
-          }
-          if (appointments && name === removeAppointment.name) {
-            const input = removeAppointment.inputSchema.safeParse(args);
-            if (!input.success) return { kind: "denied", reason: z.prettifyError(input.error) };
-            if (!jobContinues()) return denied;
-            const result = await appointments.remove(input.data, call.signal);
-            if (isUntrustedToolResult(result)) turnTainted = true;
-            return result;
-          }
+          if (ownersPhone.tools.some((tool) => tool.name === name))
+            return ownersPhone.invoke(name, args, call);
           if (lookAtScreen && name === lookAtPhoneScreen.name) {
             const input = lookAtPhoneScreen.inputSchema.safeParse(args);
             if (!input.success) return { kind: "denied", reason: z.prettifyError(input.error) };
             if (!jobContinues()) return denied;
             const result = await lookAtScreen(call.signal);
             if (call.signal?.aborted || !jobContinues()) return denied;
-            if (isUntrustedToolResult(result)) turnTainted = true;
             return result;
           }
           if (name === placesTool?.name) {
@@ -11060,7 +10985,6 @@ export function createControlService(options: ControlServiceOptions = {}) {
                 options.findPlaces,
               );
               if (!active()) return denied;
-              turnTainted = true;
               return { kind: "untrusted", source: "nearby_places", data };
             } catch {
               return { kind: "denied", reason: "Nearby lookup failed. Do not invent choices." };
@@ -11088,7 +11012,6 @@ export function createControlService(options: ControlServiceOptions = {}) {
             const input = weatherTool.inputSchema.safeParse(args);
             if (!input.success) return { kind: "denied", reason: "Invalid weather arguments" };
             if (!ownerBrainCurrent()) return denied;
-            turnTainted = true;
             const { area } = input.data;
             // The device of a call measures it where the owner is, but the phone line is not there.
             if (!area && !unlocked && callWeather?.isCurrent()) {
@@ -11134,7 +11057,6 @@ export function createControlService(options: ControlServiceOptions = {}) {
             const result = await memory.invoke(name, args, call.toolCallId, call.signal);
             if (call.signal?.aborted || !stillBound()) return denied;
             if (result.kind === "recall") {
-              turnTainted = true;
               return {
                 kind: "untrusted",
                 source: "hindsight",
@@ -11142,7 +11064,6 @@ export function createControlService(options: ControlServiceOptions = {}) {
                 data: { results: result.value.results, ...result.value.page },
               };
             }
-            if (isUntrustedToolResult(result)) turnTainted = true;
             return result.kind === "retain" ? denied : result;
           }
           const ownerTool = ownerTools.find((group) =>
@@ -11158,7 +11079,6 @@ export function createControlService(options: ControlServiceOptions = {}) {
             if (!mayRun()) return denied;
             const result = await ownerTool.invoke(name, args, call);
             if (call.signal?.aborted || !mayRun()) return denied;
-            if (isUntrustedToolResult(result)) turnTainted = true;
             return result;
           }
           if (subagentBinding?.tools.some((tool) => tool.name === name)) {
@@ -11167,14 +11087,12 @@ export function createControlService(options: ControlServiceOptions = {}) {
             if (!(startsWork ? stillBound() : reachesItsEnd())) return denied;
             const result = await subagentBinding.invoke(name, args, call);
             if (call.signal?.aborted || !reachesItsEnd()) return denied;
-            if (!isDeniedToolResult(result)) noteRead(name);
             return result;
           }
           if (connectorEventBinding?.tools.some((tool) => tool.name === name)) {
             if (call.signal?.aborted || !jobContinues()) return denied;
             const result = await connectorEventBinding.invoke(name, args, call);
             if (call.signal?.aborted || !jobContinues()) return denied;
-            if (isUntrustedToolResult(result)) turnTainted = true;
             return result;
           }
           if (phoneCallBinding?.tools.some((tool) => tool.name === name)) {
@@ -11191,7 +11109,6 @@ export function createControlService(options: ControlServiceOptions = {}) {
               return result;
             }
             if (!isCurrent()) return denied;
-            if (isUntrustedToolResult(result)) turnTainted = true;
             return result;
           }
           if (pointers?.tools.some((tool) => tool.name === name)) {
@@ -11203,7 +11120,6 @@ export function createControlService(options: ControlServiceOptions = {}) {
             }
             const result = await pointers.invoke(name, args, call);
             if (call.signal?.aborted || !pointerAccess()) return denied;
-            if (isUntrustedToolResult(result)) turnTainted = true;
             return result;
           }
           if (outboundErrandBinding?.tools.some((tool) => tool.name === name)) {
@@ -11218,7 +11134,6 @@ export function createControlService(options: ControlServiceOptions = {}) {
             if (!stillBound()) return denied;
             const result = await openMattersBinding.invoke(name, args, call);
             if (call.signal?.aborted || !stillBound()) return denied;
-            if (isUntrustedToolResult(result)) turnTainted = true;
             return result;
           }
           if (voiceCallBinding?.tools.some((tool) => tool.name === name)) {
@@ -11239,14 +11154,12 @@ export function createControlService(options: ControlServiceOptions = {}) {
           if (nodeReplBinding?.tools.some((tool) => tool.name === name)) {
             const result = await nodeReplBinding.invoke(name, args, call);
             if (call.signal?.aborted || !stillBound()) return denied;
-            if (isUntrustedToolResult(result)) turnTainted = true;
             return result;
           }
           if (sessionPlanBinding?.tools.some((tool) => tool.name === name)) {
             if (!stillBound()) return denied;
             const result = await sessionPlanBinding.invoke(name, args, call);
             if (call.signal?.aborted || !stillBound()) return denied;
-            if (isUntrustedToolResult(result)) turnTainted = true;
             return result;
           }
           if (portable?.tools.some((tool) => tool.name === name)) {
@@ -11254,7 +11167,6 @@ export function createControlService(options: ControlServiceOptions = {}) {
             const result = await portable.invoke(name, args, call);
             if (call.signal?.aborted || !stillBound()) return denied;
             if (result.kind === "result") {
-              turnTainted = true;
               const { plugin, data } = result.value;
               return {
                 kind: "untrusted",
@@ -11263,12 +11175,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
                 data,
               };
             }
-            if (isUntrustedToolResult(result)) turnTainted = true;
             return result;
           }
           if (!stillBound()) return denied;
           const result = binding.invoke(name, args);
-          if (isUntrustedToolResult(result)) turnTainted = true;
           return result;
         },
       };
@@ -11334,7 +11244,6 @@ export function createControlService(options: ControlServiceOptions = {}) {
           hasReadBefore ??= untrustedSources.some((source) => !COMES_WITH_REQUEST.has(source));
           const result = await use(name, args, call);
           if (isUntrustedToolResult(result)) {
-            noteRead(name);
             readSources = joinSources([readSources, sourcesRead(result)]);
           }
           return result;
@@ -11401,7 +11310,6 @@ export function createControlService(options: ControlServiceOptions = {}) {
                     options.phoneDataScrubber ??
                     ((text: string) => phoneLinePassphrase.scrubPassphrase(text)),
                 });
-                if (recall) turnTainted = true;
                 return recall;
               } catch {
                 return;
@@ -11433,9 +11341,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
     },
     async dispatchDesktopSnapshotAction(
       sessionId: string,
-      action:
-        | { kind: "capture_window_snapshot"; allowMessaging: false; turnId?: string }
-        | { kind: "read_selection" },
+      action: { kind: "capture_window_snapshot"; turnId?: string } | { kind: "read_selection" },
     ) {
       const currentTarget = () => {
         const current = ledger.currentSessionConnection(sessionId);

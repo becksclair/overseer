@@ -7,7 +7,6 @@ import { z } from "zod";
 import {
   DEFAULT_BROWSER_DESKTOP_BUNDLES,
   DEFAULT_DENIED_DESKTOP_BUNDLES,
-  DEFAULT_MESSAGING_DESKTOP_BUNDLES,
   DEFAULT_SYSTEM_CHROME_DESKTOP_BUNDLES,
   linuxDesktopAppIdCandidates,
   matchesDesktopBundle,
@@ -111,7 +110,6 @@ export function macWindowObservation(
 
 const LINUX_OWN_APPS = OVERSEER_DESKTOP_BUNDLES;
 const LINUX_DENIED_BUNDLES = DEFAULT_DENIED_DESKTOP_BUNDLES;
-const LINUX_MESSAGING_BUNDLES = DEFAULT_MESSAGING_DESKTOP_BUNDLES;
 const LINUX_BROWSER_BUNDLES = DEFAULT_BROWSER_DESKTOP_BUNDLES;
 const LINUX_SYSTEM_CHROME_BUNDLES = DEFAULT_SYSTEM_CHROME_DESKTOP_BUNDLES;
 const LINUX_SYSTEM_CHROME_OWNERS = new Set([
@@ -402,8 +400,7 @@ export function linuxWindowObservation(
             matchesBundle(candidate, LINUX_OWN_APPS) ||
             matchesBundle(candidate, LINUX_SYSTEM_CHROME_BUNDLES) ||
             matchesBundle(candidate, LINUX_DENIED_BUNDLES) ||
-            matchesBundle(candidate, extraDeniedBundles) ||
-            matchesBundle(candidate, LINUX_MESSAGING_BUNDLES),
+            matchesBundle(candidate, extraDeniedBundles),
         ) ||
         LINUX_SYSTEM_CHROME_OWNERS.has(ownerName)
       ) {

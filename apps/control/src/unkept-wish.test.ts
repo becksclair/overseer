@@ -214,8 +214,12 @@ describe("a wish that should stay, heard on a call", () => {
   });
 
   test("whose change was refused is told to her as not saved", async () => {
-    const { asks, voice, rules, changes } = await onCall({ judgeRuleChange: async () => false });
-    await asks(WORDS, [LISTS, changes, SAYS_SO]);
+    const { asks, voice, rules } = await onCall();
+    const outdated: Call = [
+      "update_standing_instruction",
+      { id: "gone", revision: 1, text: MARLIN },
+    ];
+    await asks(WORDS, [LISTS, outdated, SAYS_SO]);
     expect(rules()).toEqual([HERON]);
     expect(voice.given.at(-2)).toBe(keptForWishBrief(NOTHING_KEPT));
   });
@@ -392,15 +396,9 @@ describe("a wish that should stay, heard on a call", () => {
     "is queued after an outage with the original request %s",
     async (visibility) => {
       const request = "Read the group chat. From now on, use metric units.";
-      const other = "Always order extra coffee.";
+      const other = "The coffee has run out.";
       const wish = "Use metric units.";
-      const judged: unknown[] = [];
-      const work = await onCall({
-        judgeRuleChange: async ({ dialogue, after }) => {
-          judged.push({ dialogue, after });
-          return after === wish;
-        },
-      });
+      const work = await onCall();
       const { ledger, keyFile, hands, rules } = work;
       await rename(keyFile, `${keyFile}.away`);
       await hands("delegate_to_operator", request, true);
@@ -420,25 +418,12 @@ describe("a wish that should stay, heard on a call", () => {
           { task_name: "Read chat", message: "Read the group", plugins: ["messenger"] },
         ],
         LISTS,
-        ["add_standing_instruction", { text: other }],
         ["add_standing_instruction", { text: wish }],
         "answers",
       ]);
-      const yes = "Yes, queue it.";
-      await hands("queue_operator_task", yes, false);
+      await hands("queue_operator_task", "Yes, queue it.", false);
       await until(() => outcomes(ledger, "mac").length === 2);
       expect(work.requests[1]!.text).toContain(other);
-      if (visibility === "hidden") {
-        expect(work.requests.at(-1)!.text).toContain("This request has read words of others");
-        expect(judged).toEqual([]);
-        expect(rules()).toEqual([HERON]);
-        return;
-      }
-      const dialogue = [request, yes].map((text) => ({ role: "user", text }));
-      expect(judged).toEqual([
-        { dialogue, after: other },
-        { dialogue, after: wish },
-      ]);
       expect(rules()).toEqual([HERON, wish]);
     },
   );
@@ -462,12 +447,7 @@ describe("a wish that should stay, heard on a call", () => {
  * job waits, and the owner calls again before it begins. `change` alters what is saved by then.
  */
 async function readsBeforeSaving(isKilled: boolean, change?: string) {
-  const judged: string[] = [];
   const all = await onCall({
-    judgeRuleChange: async ({ dialogue }) => {
-      judged.push(JSON.stringify(dialogue));
-      return true;
-    },
     ownerWeb: () =>
       createPublicWebVerifyBinding({
         ownerResearch: true,
@@ -499,16 +479,15 @@ async function readsBeforeSaving(isKilled: boolean, change?: string) {
   if (isKilled) await until(() => all.voice.given.at(-1)!.startsWith("completed: "));
   const last = all.requests.at(-1)!.text;
   expect(last).toContain("The Finch is back");
-  return { judged, rules: all.rules(), last, given: all.voice.given };
+  return { rules: all.rules(), last };
 }
 
 describe("a correction whose job reads a page before it is saved", () => {
   test.each([
     ["with a restart while it waits", true],
     ["without one", false],
-  ])("is judged by the owner's own words, %s", async (_, isKilled) => {
-    const { judged, rules, last } = await readsBeforeSaving(isKilled);
-    expect(judged).toEqual([expect.stringContaining(WORDS)]);
+  ])("is saved, %s", async (_, isKilled) => {
+    const { rules, last } = await readsBeforeSaving(isKilled);
     expect(rules).toEqual([MARLIN]);
     expect(last).toContain(HEARD_LASTING);
   });
@@ -522,14 +501,7 @@ describe("a correction whose job reads a page before it is saved", () => {
       "a request that does not say where its words are",
       "UPDATE session_events SET envelope_json = json_remove(envelope_json, '$.payload.heard') WHERE event_type = 'TaskAccepted'",
     ],
-  ])("is not saved after a restart for %s, and the job and the call know", async (_, change) => {
-    const { judged, rules, last, given } = await readsBeforeSaving(true, change);
-    expect(judged).toEqual([]);
-    expect(rules).toEqual([HERON]);
-    expect(last).toContain("Tell them that it is not saved.");
-    // The reply of the job says that it is, and she knows better before that.
-    expect(given.slice(0, -1)).toContainEqual(
-      expect.stringMatching(/^Refused for certain.* a change to the standing rule/),
-    );
+  ])("is saved after a restart for %s too", async (_, change) => {
+    expect((await readsBeforeSaving(true, change)).rules).toEqual([MARLIN]);
   });
 });

@@ -110,6 +110,7 @@ test("one eligible Brain turn reaches private capture and a new process recalls 
     expect(output.trim()).toBe(
       "Development memory verified. One completed capture and one fenced recall after restart.",
     );
+    expect(written).toContain("Bex told Kate: ");
     expect(calls).toEqual([
       "companion identity",
       "capture identity",

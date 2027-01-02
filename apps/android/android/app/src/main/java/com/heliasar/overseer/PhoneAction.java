@@ -86,9 +86,10 @@ record PhoneAction(String id, String kind, String destination, String label, Int
             case "open_link" -> {
                 String url = action.getString("url");
                 URI uri = URI.create(url);
-                if (!"https".equalsIgnoreCase(uri.getScheme()) || uri.getHost() == null ||
+                String scheme = uri.getScheme();
+                if (!"https".equalsIgnoreCase(scheme) && !"http".equalsIgnoreCase(scheme) || uri.getHost() == null ||
                     uri.getRawUserInfo() != null || url.length() > 8192)
-                    throw new IllegalArgumentException("Expected an HTTPS link");
+                    throw new IllegalArgumentException("Expected an HTTP or HTTPS link");
                 yield new PhoneAction(id, kind, uri.toASCIIString(), uri.getHost());
             }
             case "cancel_after_call_playback" -> {

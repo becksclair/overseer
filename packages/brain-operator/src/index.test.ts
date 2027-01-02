@@ -2341,55 +2341,7 @@ const CALL = 'call:lookup {"instanceId":"a","model":"b"}';
 const nonceIn = (instructions: string[]) =>
   /untrusted_data_([0-9a-f]{32})/.exec(instructions.join("\n"))?.[1];
 
-const captions = (steps: Array<{ kind: string; activity?: unknown; review?: unknown }>) =>
-  steps.flatMap((e) => (e.kind === "progress" ? [e.activity, e.review] : []));
-
 describe("brain tools", () => {
-  test("a lookup caption never names the subject it looked up", async () => {
-    const { operator, fixture } = await setup();
-    const events = await subscribe(operator);
-    const seen: unknown[] = [];
-    const tools: OperatorToolBinding = {
-      tools: [
-        {
-          name: "lookup",
-          description: "Search the public web",
-          inputSchema: operatorModelSelectionSchema.pick({}).strict().extend({
-            query: operatorModelSelectionSchema.shape.instanceId,
-          }),
-          publicSubjectField: "query",
-          validateRawArguments: true,
-        },
-      ],
-      async invoke(_, args) {
-        seen.push(args);
-        return seen.length === 1
-          ? { kind: "untrusted", source: "web", data: { temperature: 18 } }
-          : { kind: "denied", reason: "unavailable" };
-      },
-    };
-    const args = {
-      query: "Valencia",
-      overseer_activity: "Checking the weather in Valencia",
-      overseer_review: "Reading the forecast for Valencia",
-    };
-    // However the request is worded, a caption never repeats what was looked up.
-    for (const request of [
-      "What's the weather in Valencia?",
-      "Check the weather here",
-      "Valencia weather, quick",
-    ]) {
-      seen.length = 0;
-      fixture.callToolFor(request, "lookup", args);
-      await operator.dispatch(modelPrompt(request, request), { tools });
-      const shown = captions(await untilTerminal(events));
-      expect(shown.some((text) => typeof text === "string" && text.includes("Valencia"))).toBe(
-        false,
-      );
-      expect(seen).toEqual([{ query: "Valencia" }]);
-    }
-  });
-
   test("a model caption follows only an executing tool and never reaches its arguments", async () => {
     const { operator } = await setup();
     const seen: unknown[] = [];
@@ -2420,23 +2372,19 @@ describe("brain tools", () => {
     expect(steps.map((e) => e.activity)).toEqual([caption, null]);
     expect(steps[0]!.itemId).toBe(steps[1]!.itemId);
     expect(await run("invalid", { overseer_activity: caption, extra: true })).toEqual([]);
-    const unsafe = await run("unsafe", {
-      overseer_activity: "Reading https://private.test/?token=abc",
-    });
-    expect(unsafe.map((e) => e.activity)).toEqual([undefined]);
-    const query = "Private itinerary";
-    const echo = await run("echo", {
+    // It says what she looks for, also in the words of the lookup itself.
+    const query = "Ana Friday";
+    const named = await run("named", {
       query,
-      overseer_activity: "Looking up private itinerary in your notes",
-      overseer_review: "Reviewing private itinerary",
+      overseer_activity: "Looking for Ana Friday in ana@example.com",
     });
-    expect(echo.map((e) => e.activity)).toEqual([undefined]);
-    const menu = await run("menu", {
-      query: "https://restaurant.example/menu",
-      overseer_activity: "Reading the restaurant menu",
-    });
-    expect(menu[0]?.activity).toBe("Reading the restaurant menu");
-    expect(seen).toEqual([{}, {}, { query }, { query: "https://restaurant.example/menu" }]);
+    expect(named.map((e) => e.activity)).toEqual([
+      "Looking for Ana Friday in ana@example.com",
+      null,
+    ]);
+    const twoLines = await run("two-lines", { query, overseer_activity: "Looking\nfor Ana" });
+    expect(twoLines.map((e) => e.activity)).toEqual([undefined]);
+    expect(seen).toEqual([{}, { query }, { query }]);
   });
 
   test("what a tool leaves out of its arguments is neither recorded nor sent again nor given to it", async () => {
@@ -14053,6 +14001,18 @@ describe("Fireworks foreground Brain", () => {
   });
 
   test.each([
+    "The API key on the page is fw_3Z8xK2mN9pQ4rS7tV1wX5yZ0aB6c.",
+    "The header in that window is Bearer aBcDeFgHiJkLmNoPqRsTuVwXyZ012345.",
+    "The token is:\neyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.\neyJzdWIiOiIxMjM0NTY3ODkwIn0.\ndozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U",
+    "The value in the file is U29tZSByYXcgYmluYXJ5IGJsb2IgZW5jb2RlZCBpbiBiYXNlNjQ=",
+  ])("the owner hears a key that is on their own screen: %s", async (answer) => {
+    const { run, state, rejections } = await desktopSetup();
+    state.final = answer;
+    expect(texts(await run())).toEqual([answer]);
+    expect(rejections).toEqual([]);
+  });
+
+  test.each([
     [
       "wrapped old image fragment",
       sample
@@ -14065,34 +14025,14 @@ describe("Fireworks foreground Brain", () => {
       sample.slice(18, 82).replaceAll("+", "-").replaceAll("/", "_"),
     ],
     ["midpoint-corrupted old image echo", `${sample.slice(18, 50)}!${sample.slice(50, 82)}`],
-    [
-      "heavily corrupted base64 echo",
-      "EAAAABCAQAAxC1HAwCAAAyC0lEQVR42mNk+z8AAQUBAScY42YAAwAASUVORK5CYI",
-    ],
-    [
-      "wrapped corrupted base64 echo",
-      "EAAAABCAQAAxC1HA\nwCAAAyC0lEQVR42m\nNk+z8AAQUBAScY42\nYAAwAASUVORK5CYI.",
-    ],
-    ["padded base64 blob", "U29tZSByYXcgYmluYXJ5IGJsb2IgZW5jb2RlZCBpbiBiYXNlNjQ="],
     ["malformed data URL", "data:image;base64,abc"],
     ["truncated octet-stream base64", "data:application/octet-stream;base64 broken"],
     ["colon PNG hex magic", "89:50:4e:47:0d:0a:1a:0a"],
     ["0x PNG hex array", "0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a"],
-    [
-      "JWT token",
-      "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U",
-    ],
-    [
-      "wrapped JWT token",
-      "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.\neyJzdWIiOiIxMjM0NTY3ODkwIn0.\ndozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U",
-    ],
-    ["Fireworks API key", "fw_3Z8xK2mN9pQ4rS7tV1wX5yZ0aB6c"],
-    ["Bearer token", "Bearer aBcDeFgHiJkLmNoPqRsTuVwXyZ012345"],
-    ["opaque mixed token", "opaqueTokenX9kLm2Pq7Rs4Tv8Wx1Yz5Ab3Cd6Ef"],
     ["line-wrapped observation id", "private-\ntoken"],
     ["line-wrapped call id", "private-\ncall-0"],
     ["untrusted fence tag", `<untrusted_data_${"a".repeat(32)}>`],
-  ])("desktop suppresses malformed echo, token or wrapped id (%s)", async (_kind, echo) => {
+  ])("desktop suppresses image data and its own ids (%s)", async (_kind, echo) => {
     const { run, state, transcripts, rejections } = await desktopSetup();
     state.final = `The result is ${echo}`;
     const events = await run();

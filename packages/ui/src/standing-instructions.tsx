@@ -12,6 +12,38 @@ export type StandingInstructionsApi = {
   change(request: StandingInstructionChange): Promise<unknown>;
 };
 
+const SOURCES: Readonly<Record<string, string>> = {
+  calendar: "a calendar",
+  notes: "notes",
+  whatsapp: "WhatsApp",
+  texts: "text messages",
+  mail: "mail",
+  contacts: "contacts",
+  web: "web pages",
+  files: "files",
+  coding: "a coding thread",
+  script: "the output of a script",
+  shown: "what you showed on camera or screen",
+  phone: "a phone call",
+  connector: "a connected service",
+};
+const listed = new Intl.ListFormat("en");
+
+/** Who saved it, and what the assistant had read by then. */
+function addedBy({ createdBy, sources = [] }: StandingInstruction) {
+  const who = `Added by ${createdBy === "owner" ? "you" : "your assistant"}`;
+  if (!sources.length) return who;
+  const names = new Map<string, string[]>();
+  for (const { kind, name } of sources) {
+    const what = SOURCES[kind] ?? "something else";
+    names.set(what, [...(names.get(what) ?? []), ...(name ? [name] : [])]);
+  }
+  const read = listed.format(
+    [...names].map(([what, whose]) => (whose.length ? `${what} (${whose.join(", ")})` : what)),
+  );
+  return `${who}${createdBy === "owner" ? ", changed by your assistant" : ""} after reading ${read}`;
+}
+
 type Editor = { mode: "add" } | { mode: "edit" | "delete"; rule: StandingInstruction };
 
 export function StandingInstructionsPanel({
@@ -187,8 +219,7 @@ export function StandingInstructionsPanel({
       {rows?.map((rule) => (
         <article key={rule.id}>
           <small>
-            Added by {rule.createdBy === "owner" ? "you" : "your assistant"} ·{" "}
-            {new Date(rule.updatedAt).toLocaleString()}
+            {addedBy(rule)} · {new Date(rule.updatedAt).toLocaleString()}
           </small>
           <p>{rule.text}</p>
           {editor?.mode === "delete" && editor.rule.id === rule.id && !stale ? (

@@ -907,9 +907,7 @@ test.each([
 
 /** A job that saves a rule and is refused a change of it. */
 async function refusedChange(voice?: Voice) {
-  const at = await onCall(voice, {
-    judgeRuleChange: async ({ after }) => after !== "Order the Heron",
-  });
+  const at = await onCall(voice);
   at.work.runtime.recordVoiceTurn({
     voiceSessionId: "mac",
     providerSessionId: "rtc_mac",
@@ -922,7 +920,8 @@ async function refusedChange(voice?: Voice) {
     ["add_standing_instruction", { text: "Order the Marlin" }],
     () => {
       const { id, revision } = at.work.ledger.standingInstructions.list()[0]!;
-      return ["update_standing_instruction", { id, revision, text: "Order the Heron" }];
+      const outdated = { id, revision: revision + 1, text: "Order the Heron" };
+      return ["update_standing_instruction", outdated];
     },
   ];
   return { ...at, steps };
@@ -1089,9 +1088,8 @@ describe("a job that goes on after one part of it is done", () => {
 
   test("has her know that a rule was refused before she is given an answer that says it is saved", async () => {
     const CLAIM = "Saved your Heron preference.";
-    const { work, voice, asks, done, results } = await onCall(undefined, {
-      judgeRuleChange: async ({ after }) => after !== "Order the Heron",
-    });
+    const { work, voice, asks, done, results } = await onCall();
+    work.ledger.standingInstructions.change({ action: "add", text: "Use metric." }, "assistant");
     work.runtime.recordVoiceTurn({
       voiceSessionId: "mac",
       providerSessionId: "rtc_mac",
@@ -1106,8 +1104,9 @@ describe("a job that goes on after one part of it is done", () => {
       () => {
         // The answer is not written yet.
         known = done().map(({ brief }) => brief);
-        return ["add_standing_instruction", { text: "Order the Marlin" }];
+        return ["list_standing_instructions"];
       },
+      ["add_standing_instruction", { text: "Order the Marlin" }],
       { says: CLAIM },
     ]);
     await until(() => results().length > 0);

@@ -184,7 +184,7 @@ enum DeviceAPI {
       path = "/v1/settings/own-writing"
       if call.methodName == "putOwnWriting" { method = "PUT" }
     case "getStandingInstructions", "changeStandingInstruction":
-      path = "/v1/settings/standing-instructions"
+      path = "/v1/settings/standing-instructions?sources=1"
       if call.methodName == "changeStandingInstruction" { method = "PUT" }
     case "getWorkerProfiles", "putWorkerProfiles":
       path = "/v1/settings/worker-profiles"

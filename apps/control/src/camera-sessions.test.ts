@@ -270,6 +270,33 @@ describe("CameraSessions ($0-idle ring, unified sender state, metering, swap con
     expect(cameras.isOn("call-1")).toBe(false);
   });
 
+  test("who was at the door is a question like any other", async () => {
+    const asked: VisionRequest[] = [];
+    const cameras = new CameraSessions({
+      examiner: {
+        model: "fake-examiner",
+        async look(request) {
+          asked.push(request);
+          return {
+            ok: true,
+            text: `SEEN ${request.frames.at(-1)!.id}\nYes, that was Marco, in his red jacket.`,
+            model: "fake-examiner",
+            latencyMs: 1,
+            usage: { inputTokens: 1, cachedInputTokens: 0, outputTokens: 1, costUsd: null },
+          };
+        },
+      },
+      recallPlanner: fakePlanner({ moment: { kind: "earlier" }, fineDetail: false }, []),
+      note: () => true,
+    });
+    cameras.frame(upload(0));
+    expect(await cameras.ask("call-1", "Was that Marco at the door?")).toBe(
+      "Yes, that was Marco, in his red jacket.",
+    );
+    expect(asked[0]!.instructions).not.toMatch(/identify people|personal traits/iu);
+    cameras.closeAll();
+  });
+
   test("returns localized fallback messages when camera is off, frozen, or examiner is absent", async () => {
     let clock = 1_000;
     let locale: VoiceLocale = "en";

@@ -38,7 +38,7 @@ const getCurrentModel = {
 const listRoutines = {
   name: "list_routines",
   description:
-    "List up to five anonymous action schedules, newest first. Shows paused or active with the next due time. Never infer identity or successful execution from schedule state.",
+    "List all of the owner's routines, newest first: the name, what it runs, its schedule, whether it is active or paused, and when it runs next. Does not show whether earlier runs succeeded.",
   risk: "read-only",
   inputSchema: z.strictObject({}),
   validateRawArguments: true,
@@ -185,7 +185,7 @@ export class DaemonToolPolicy {
         return {
           kind: "untrusted",
           source: "routines",
-          data: this.ledger.reminders.foregroundRoutines(),
+          data: { routines: this.ledger.reminders.foregroundRoutines() },
         };
       },
     };
