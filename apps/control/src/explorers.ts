@@ -58,6 +58,7 @@ type Turn = {
   judged?: boolean;
   tell?: (finding: Finding) => void;
   heard?: Set<string>;
+  search?: Search;
   reopened?: Set<string>;
   tracking?: Map<Search, number>;
   waiting?: { reads: Map<string, string>; ready: () => void };
@@ -135,7 +136,10 @@ function brief(
       }
       const { id } = fact;
       received?.add(id);
-      if (known.has(id) || (known.has("part:" + id) && !recipient?.reopened?.has(id))) continue;
+      if (known.has(id)) continue;
+      // An excerpt stays put until this turn explicitly reopens or rereads it.
+      if (known.has("part:" + id) && search !== recipient?.search && !recipient?.reopened?.has(id))
+        continue;
       delivered = false;
       if (eventId && eventId === recipient?.eventId) fact.seenByEvent = true;
       if (findings.has(id)) continue;
@@ -154,7 +158,11 @@ function brief(
       // An excerpt is delivered once. Only the planner can ask for its full record.
       const shared: Evidence[] = [];
       for (const fact of facts) {
-        if ((fact.name && dayReads.has(fact.name)) || recipient?.reopened?.has(fact.id)) {
+        if (
+          (fact.name && dayReads.has(fact.name)) ||
+          recipient?.reopened?.has(fact.id) ||
+          known.has("part:" + fact.id)
+        ) {
           text.push(fact.text);
           reported.push(fact.id);
         } else shared.push(fact);
@@ -185,7 +193,7 @@ function brief(
   if (!text.length) return;
   return {
     text:
-      "These are your reads. Use them as you would your own lookups. Act only on what belongs to this turn, accounting for what is already saved or pending. Ignore unrelated hits. Use completed reads for the dates covered. Empty lists mean no matches there. Check conflicts and search only gaps, without reciting the checks.\n" +
+      "These are your reads. Use them as you would your own lookups. Act only on what belongs to this turn, accounting for what is already saved or pending. Ignore unrelated hits. Use completed reads for the dates covered. An incomplete search leaves the rest unknown, even when it found nothing. Empty lists from complete reads mean no matches there. Check conflicts and search only gaps, without reciting the checks.\n" +
       fence(nonce ?? crypto.randomUUID().replaceAll("-", ""), "explorers", text),
     sources: asCarried(joinSources(sources)),
     ...(told && { told: { findings: reported } }),
@@ -366,6 +374,7 @@ export class Explorers {
       results: [],
       done: false,
     };
+    turn.search = active;
     state.searches.push(active);
     turn.tracking?.set(active, 0);
     const current = () => !signal.aborted && turn.current();

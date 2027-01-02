@@ -1,4 +1,5 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
+import * as childProcess from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -15,6 +16,7 @@ import { legChanged } from "./leg-changes.ts";
 import { Ledger } from "./ledger.ts";
 import { exchange, startSession } from "./main-conversation-fixture.ts";
 import { configureObsidianRead } from "./obsidian-read.ts";
+import { ownerFiles } from "./owner-reads.ts";
 import { conversationHandle } from "./said-elsewhere.ts";
 
 useBrainDaemon();
@@ -768,4 +770,99 @@ test("a computer search with just a term supplies the file reader's starting dir
   );
   expect(home?.args).toEqual({ text: "Elm Hall", folder: "~/" });
   expect(chosen?.args.folder).toBe("~/Plays");
+});
+
+test("an explorer stops a stuck PDF reader at two seconds and returns the partial search", async () => {
+  using clock = stoppedClock();
+  const folder = mkdtempSync(join(tmpdir(), "explorer-disk-"));
+  onCleanup(() => rmSync(folder, { recursive: true, force: true }));
+  writeFileSync(join(folder, "1.txt"), "Linden, balcony seats D6 and D7.");
+  writeFileSync(join(folder, "2.pdf"), "%PDF-1.4");
+  writeFileSync(join(folder, "3.txt"), "Linden, beyond the blocked file.");
+
+  // Substitute a real process that never answers for the host's PDF extractor.
+  const started = Promise.withResolvers<childProcess.ChildProcess>();
+  const run = childProcess.execFile;
+  const pdf = spyOn(childProcess, "execFile").mockImplementation(((
+    _file,
+    _args,
+    options: childProcess.ExecFileOptionsWithStringEncoding,
+    done: (error: childProcess.ExecException | null, stdout: string, stderr: string) => void,
+  ) => {
+    const child = run(
+      process.execPath,
+      ["--no-env-file", "-e", "setInterval(()=>{},10000)"],
+      options,
+      done,
+    );
+    started.resolve(child);
+    return child;
+  }) as typeof run);
+  onCleanup(() => pdf.mockRestore());
+  const { typed } = await session({
+    explorers: scriptedExplorers([["find_files", { folder, text: "Linden" }]]),
+    withLedger: (ledger) => ({ ownerConnections: (current) => [ownerFiles(current, ledger)] }),
+  });
+  const reply = typed("What does my Linden receipt say?", "D6 and D7.");
+  const child = await clock.through(started.promise);
+  try {
+    await clock.skip(2000);
+    expect(child.killed).toBe(true);
+    await until(() => child.signalCode);
+    // Hold time here. There is no second wait for the full five seconds.
+    const prompt = await reply;
+    expect(prompt).toContain("balcony seats D6 and D7");
+    expect(prompt).toContain("It took too long.");
+    expect(prompt).toMatch(/incomplete\W+true/u);
+    expect(prompt).not.toContain("beyond the blocked file");
+  } finally {
+    if (!child.killed) child.kill();
+  }
+});
+
+test("reading the same mail again after another question fills in the missing part", async () => {
+  let read = "mail";
+  const explorers = scriptedExplorers(() => [[read]]);
+  const { typed } = await session({
+    explorers,
+    ownerConnections: () => [
+      inventedRecords({
+        mail: ["Lina arrives at 16:00. " + "Travel details. ".repeat(1700) + "Hotel Marigold."],
+        rehearsal: ["Studio B, next Friday."],
+      }),
+    ],
+  });
+  const first = await typed("When does Lina arrive?", "At four.");
+  expect(first).toContain("repeat the read for the rest");
+  expect(first).not.toContain("Hotel Marigold");
+  read = "rehearsal";
+  const next = await typed("Where is the rehearsal?", "Studio B.");
+  expect(next).toContain("Studio B, next Friday.");
+  expect(next).not.toContain("Hotel Marigold");
+  read = "mail";
+  const last = await typed("And where is Lina staying?", "Hotel Marigold.");
+  expect(JSON.parse(explorers.plans[2]!).earlier).not.toContain("more:");
+  expect(count(last, "Hotel Marigold.")).toBe(1);
+});
+
+test("a stuck OS call cannot hold the sweep after the file search is aborted", async () => {
+  using clock = stoppedClock();
+  const started = Promise.withResolvers<AbortSignal>();
+  const { typed } = await session({
+    explorers: scriptedExplorers([["find_vault_notes", { text: "Linden" }]]),
+    ownerConnections: () => [
+      {
+        ...inventedRecords({ find_vault_notes: [] }),
+        invoke: async (_name, _args, { signal }) => {
+          started.resolve(signal!);
+          return new Promise<never>(() => {});
+        },
+      },
+    ],
+  });
+  const reply = typed("Where did I save my Linden notes?", "I'll check.");
+  const stop = await clock.through(started.promise);
+  await clock.skip(2100);
+  expect(stop.aborted).toBe(true);
+  expect(await reply).toContain("Disk search incomplete");
 });
