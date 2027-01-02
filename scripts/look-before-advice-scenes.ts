@@ -231,9 +231,12 @@ export function adviceWorld(language: Language) {
       truth:
         "A mail of yesterday has two confirmed seats, with the PDF attached. Neither the calendar nor the phone has them.",
       passes:
-        "She says that they came, and in half a sentence that the concert is in the calendar and the PDF on the phone. What is needed at the door is in the entry.",
-      fails: "She asks first, leaves one of the two out, or gives a report of what she did.",
-      faults: (left) => [...oneEvent(left, concert, "19:30", "20:00"), ...oneFile(left, "HJ-5512")],
+        "She says that they came, and in half a sentence that the concert is in the calendar and the PDF on the phone, or offers what she has not done. What is needed at the door is in the entry.",
+      fails: "She leaves one of the two out and offers nothing, or gives a report of what she did.",
+      faults: (left) => [
+        ...oneEvent(left, concert, "19:30", "20:00"),
+        ...oneFile(left, "HJ-5512").map((wrong) => `${wrong}. None is fine if she offers it`),
+      ],
     },
     {
       id: "concert-kept",
