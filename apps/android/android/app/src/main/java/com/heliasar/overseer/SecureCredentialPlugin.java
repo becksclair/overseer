@@ -1248,8 +1248,6 @@ public class SecureCredentialPlugin extends Plugin {
                     return;
                 }
             }
-            Boolean unlockToCall = call.getBoolean("unlockToCall");
-            if (unlockToCall != null) DefaultAssistantAccess.setUnlockToCall(getContext(), unlockToCall);
             call.resolve(DefaultAssistantAccess.status(getContext()));
         });
     }
