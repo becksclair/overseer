@@ -2093,6 +2093,8 @@ const idPattern = /^[A-Za-z0-9_-]{1,256}$/;
 const RECONNECT_WINDOW_MS = 120_000;
 /** Less than this is a sound of listening, such as "mhm", or the edge of a turn. It hides no word. */
 const SPOKEN_OVER_MS = 500;
+/** People who are being arranged for a photo hesitate, and do something, before they speak. */
+const FRAMING_PAUSE_MS = 2_000;
 /** For another connection. It has no times, since each connection counts them from its own start. */
 const cloneDialogueTurn = (entry: DialogueTurn, isSpokenOver: boolean): DialogueTurn => {
   const copy: DialogueTurn = { role: entry.role, text: entry.text };
@@ -12192,6 +12194,40 @@ export class OpenAiLiveGateway {
     )
       return false;
     return this.append(call, "thinking", undefined, clip(text, 600, ""), SHOWN, true);
+  }
+
+  /** Tell the voice model, silently, how people stand for a photo that is being set up. */
+  noteFraming(voiceSessionId: string, text: string): boolean {
+    const call = this.framingCall(voiceSessionId);
+    return !!call && this.append(call, "thinking", undefined, text, SHOWN, true);
+  }
+
+  /** Let the voice model direct them, in a pause in which nobody was speaking. Else nothing is sent. */
+  cueFraming(voiceSessionId: string, text: string): boolean {
+    const call = this.framingCall(voiceSessionId);
+    if (!call) return false;
+    const quietSince = Math.max(
+      call.lastWordsAt ?? call.lastTranscriptAt,
+      call.outputPlayoutUntil ?? 0,
+    );
+    const isPause =
+      this.isSilent(call) &&
+      !call.quiet.away &&
+      !this.isLeaving(call) &&
+      Date.now() - quietSince >= FRAMING_PAUSE_MS;
+    return isPause && this.append(call, "commentary", undefined, text, SHOWN, true);
+  }
+
+  private framingCall(voiceSessionId: string) {
+    const call = this.calls.get(voiceSessionId);
+    return call &&
+      !call.closed &&
+      call.camera === "on" &&
+      !call.standby &&
+      !call.analysis &&
+      !call.privateExit
+      ? call
+      : undefined;
   }
 
   /**

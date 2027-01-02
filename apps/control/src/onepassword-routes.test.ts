@@ -25,6 +25,7 @@ function mockSdk(): OnePasswordSdkLike {
             async list() {
               return [];
             },
+            get: async () => ({ fields: [] }),
           },
           secrets: {
             async resolve() {
@@ -46,6 +47,7 @@ function mockSdk(): OnePasswordSdkLike {
           async list() {
             return [];
           },
+          get: async () => ({ fields: [] }),
         },
         secrets: {
           async resolve() {

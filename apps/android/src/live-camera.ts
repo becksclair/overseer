@@ -15,6 +15,8 @@ export type LiveCameraState = {
   cameraId?: string;
   facing: CameraFacing;
   recordingTrace?: boolean;
+  /** Set if it was no tap here: the assistant turned it on for something the owner asked. */
+  startedBy?: "assistant";
   reason?: string;
   error?: string;
 };
@@ -328,7 +330,13 @@ export function createLiveCameraControls(
       applyState(next);
       return;
     }
-    if (suppressed || (!active && !starting && pendingStopReason !== undefined)) {
+    if (next.startedBy === "assistant") {
+      // An earlier stop was about an earlier camera.
+      operationToken++;
+      pendingStopReason = undefined;
+      suppressed = false;
+      captureSession = options.activeSession();
+    } else if (suppressed || (!active && !starting && pendingStopReason !== undefined)) {
       void native.stop({ reason: pendingStopReason ?? "cancelled" }).catch(() => {});
       return;
     }

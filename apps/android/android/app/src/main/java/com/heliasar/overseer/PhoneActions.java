@@ -78,7 +78,12 @@ final class PhoneActions {
         locality.clear();
     }
 
-    void run(String sessionId, String voiceCallId, PhoneAction action, BooleanSupplier current, Consumer<JSObject> reply) {
+    void run(String sessionId, String voiceCallId, int connectionEpoch, PhoneAction action, BooleanSupplier current,
+            Consumer<JSObject> reply) {
+        if (LiveCameraPlugin.handles(action) && canOpenActivity()) {
+            LiveCameraPlugin.photo(sessionId, connectionEpoch, action, current, reply);
+            return;
+        }
         if (PhoneApps.handles(action)) {
             PhoneApps.of(activity).run(sessionId, voiceCallId, action, current, reply);
             return;

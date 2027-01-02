@@ -2,6 +2,7 @@ import type { ServerWebSocket } from "bun";
 import { z } from "zod";
 import { PHONE_COMMAND_SETUP, type PhoneCommandSetup } from "./phone-commands.ts";
 import { isCoordinates } from "./phone-places.ts";
+import { isPhotoKind, photoAnswer } from "./photo-wire.ts";
 import {
   isIntentCandidateId,
   shortText,
@@ -93,6 +94,11 @@ const isSetup = (value: unknown): value is PhoneCommandSetup =>
 
 /** What a phone answered, as far as it can be true for this kind of action. */
 export function phoneResult(value: unknown, kind: PhoneAction["kind"]): PhoneResult {
+  if (isPhotoKind(kind)) {
+    const { data } = photoAnswer.safeParse(value);
+    if (!data) return uncertain();
+    return data.status === "unavailable" ? data : { status: "photography", photo: data };
+  }
   if (value && typeof value === "object" && "status" in value) {
     const result = value as PhoneResult;
     if (
@@ -206,6 +212,28 @@ export function phoneResult(value: unknown, kind: PhoneAction["kind"]): PhoneRes
   return uncertain();
 }
 
+/** How long a device may take before nobody waits for its answer any more. */
+function patienceMs(action: PhoneAction) {
+  switch (action.kind) {
+    case "location":
+    case "local_context":
+      return 40_000;
+    case "capture_window_snapshot":
+      return 25_000;
+    case "run_command":
+      return (action.seconds + 20) * 1_000;
+    case "use_camera":
+      // Android can ask the owner for the camera first.
+      return 45_000;
+    case "take_photo":
+      return (action.waitSeconds + action.settleSeconds + action.countdownSeconds + 60) * 1_000;
+    case "finish_photo":
+      return 40_000;
+    default:
+      return 10_000;
+  }
+}
+
 /** Commands are delivered once, only to the current device socket. They never enter replay. */
 export class PhoneActions {
   readonly #pending = new Map<string, Pending>();
@@ -223,16 +251,7 @@ export class PhoneActions {
         this.#pending.delete(requestId);
         resolve(result);
       };
-      const timeout = setTimeout(
-        () => finish(uncertain()),
-        action.kind === "location" || action.kind === "local_context"
-          ? 40_000
-          : action.kind === "capture_window_snapshot"
-            ? 25_000
-            : action.kind === "run_command"
-              ? (action.seconds + 20) * 1_000
-              : 10_000,
-      );
+      const timeout = setTimeout(() => finish(uncertain()), patienceMs(action));
       this.#pending.set(requestId, { socket, sessionId, epoch, kind: action.kind, finish });
       try {
         if (

@@ -20,16 +20,19 @@ import java.util.UUID;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
 import okhttp3.OkHttpClient;
 import okhttp3.Request;
 import okhttp3.Response;
 import org.json.JSONObject;
 
 /**
- * Explicit opt-in live camera plugin for Android voice calls.
+ * Live camera plugin for Android voice calls.
  *
- * Strict privacy lifecycle:
- * - Off by default; starts ONLY from an explicit tap during an active foreground voice call.
+ * Lifecycle:
+ * - Off by default; starts from a tap, or when the assistant needs it for what the owner asked,
+ *   during an active foreground voice call.
  * - Requires visible on-screen preview overlay and ongoing camera foreground notification.
  * - Auto-stops immediately on call end, screen lock, app backgrounding, overlay detachment,
  *   notification stop action, or server 409/403.
@@ -56,7 +59,70 @@ public final class LiveCameraPlugin extends Plugin {
     private LiveCameraSession activeSession;
     private LiveCameraOverlay activeOverlay;
     private PluginCall pendingPermissionStart;
-    private PluginCall pendingReadyStart;
+    private Ready pendingReadyStart;
+
+    /** Who waits for a camera that is being opened. */
+    private interface Ready {
+        void ready(JSObject state);
+        void refused(String message, String code);
+    }
+
+    private final PhotoBooth.Camera photoCamera = new PhotoBooth.Camera() {
+        @Override public void on(String sessionId, int epoch, String facing, BooleanSupplier wanted,
+                Consumer<String> done) {
+            turnOn(sessionId, epoch, facing, wanted, done);
+        }
+        @Override public void off() { stopInternal("assistant", true); }
+        @Override public LiveCameraSession session() { return activeSession; }
+        @Override public LiveCameraOverlay overlay() { return activeOverlay; }
+        @Override public void lensChanged() { showLens(); }
+    };
+    private PhotoBooth booth;
+
+    /** What the camera does while the app is in front. */
+    static boolean handles(PhoneAction action) {
+        return PhotoRequest.USE.equals(action.kind()) || PhotoRequest.TAKE.equals(action.kind());
+    }
+
+    /** Takes back a photo that is still to come, also one that waits for the permission. */
+    static boolean stopPhoto() {
+        return current != null && current.booth != null && current.booth.stop();
+    }
+
+    /** For an app in front. Runs on the main thread. */
+    static void photo(String sessionId, int epoch, PhoneAction action, BooleanSupplier isCurrent, Consumer<JSObject> reply) {
+        LiveCameraPlugin plugin = current;
+        if (plugin == null) {
+            reply.accept(PhoneActions.unavailable("The camera is not available in this app."));
+            return;
+        }
+        if (plugin.booth == null) plugin.booth = new PhotoBooth(plugin.getContext(), plugin.photoCamera);
+        plugin.booth.run(sessionId, epoch, action, isCurrent, reply);
+    }
+
+    private void turnOn(String sessionId, int epoch, String facing, BooleanSupplier wanted, Consumer<String> done) {
+        // A camera that is already opening belongs to a tap a moment ago.
+        if (activeSession != null && activeSession.sessionId().equals(sessionId) && pendingReadyStart == null) {
+            done.accept(null);
+            return;
+        }
+        if (!CallAudioPlugin.protectsVoice()) {
+            done.accept("The camera works only in a voice call on this phone.");
+            return;
+        }
+        if (getContext().checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+            ((MainActivity) getActivity()).requestCamera(granted -> {
+                if (!wanted.getAsBoolean()) return;
+                if (granted) turnOn(sessionId, epoch, facing, wanted, done);
+                else done.accept("The owner has not allowed Overseer to use the camera.");
+            });
+            return;
+        }
+        startCapture(sessionId, epoch, facing == null ? "environment" : facing, false, true, new Ready() {
+            @Override public void ready(JSObject state) { done.accept(null); }
+            @Override public void refused(String message, String code) { done.accept(message); }
+        });
+    }
 
     @Override public void load() {
         current = this;
@@ -65,11 +131,13 @@ public final class LiveCameraPlugin extends Plugin {
     static void stopFromSystem(String reason) {
         LiveCameraPlugin plugin = current;
         if (plugin == null) return;
-        if (Looper.myLooper() == Looper.getMainLooper()) {
+        Runnable stop = () -> {
+            // A request can wait for the permission before there is any camera to stop.
+            if (plugin.booth != null) plugin.booth.cameraStopped(reason);
             plugin.stopInternal(reason, true, null);
-        } else {
-            plugin.main.post(() -> plugin.stopInternal(reason, true, null));
-        }
+        };
+        if (Looper.myLooper() == Looper.getMainLooper()) stop.run();
+        else plugin.main.post(stop);
     }
 
     @PluginMethod public void availability(PluginCall call) {
@@ -128,7 +196,7 @@ public final class LiveCameraPlugin extends Plugin {
                 requestPermissionForAlias("camera", call, "cameraPermissionResult");
                 return;
             }
-            startCapture(call, sessionId, epoch);
+            startFromTap(call, sessionId, epoch);
         });
     }
 
@@ -147,27 +215,33 @@ public final class LiveCameraPlugin extends Plugin {
                 target.reject("Active voice session is required", "INVALID_ARGUMENT");
                 return;
             }
-            startCapture(target, sessionId, epoch);
+            startFromTap(target, sessionId, epoch);
         });
     }
 
-    private void startCapture(PluginCall call, String sessionId, int epoch) {
+    private void startFromTap(PluginCall call, String sessionId, int epoch) {
+        startCapture(sessionId, epoch, "user".equals(call.getString("facing")) ? "user" : "environment",
+            Boolean.TRUE.equals(call.getBoolean("recordTrace", false)), false, new Ready() {
+                @Override public void ready(JSObject state) { call.resolve(state); }
+                @Override public void refused(String message, String code) { call.reject(message, code); }
+            });
+    }
+
+    private void startCapture(String sessionId, int epoch, String facing, boolean recordTrace, boolean byAssistant, Ready call) {
         if (!isForegroundUnlocked() || !CallAudioPlugin.protectsVoice()) {
-            call.reject("Return to the active voice call to start the camera", "NOT_FOREGROUND");
+            call.refused("Return to the active voice call to start the camera", "NOT_FOREGROUND");
             return;
         }
         SecureCredentialPlugin.DeviceConfig device;
         try {
             device = SecureCredentialPlugin.config(getContext());
         } catch (Exception error) {
-            call.reject("Enroll this device first", "NOT_ENROLLED");
+            call.refused("Enroll this device first", "NOT_ENROLLED");
             return;
         }
 
         stopInternal("restarting", true);
 
-        String facing = "user".equals(call.getString("facing")) ? "user" : "environment";
-        boolean recordTrace = Boolean.TRUE.equals(call.getBoolean("recordTrace", false));
         String cameraId = UUID.randomUUID().toString();
 
         LiveCameraOverlay overlay = LiveCameraOverlay.attach(
@@ -186,7 +260,7 @@ public final class LiveCameraPlugin extends Plugin {
             }
         );
         if (overlay == null) {
-            call.reject("Unable to display live camera indicator", "INDICATOR_UNAVAILABLE");
+            call.refused("Unable to display live camera indicator", "INDICATOR_UNAVAILABLE");
             return;
         }
         overlay.setFacing(facing, recordTrace);
@@ -195,7 +269,7 @@ public final class LiveCameraPlugin extends Plugin {
             CallAudioPlugin.setCameraActive(true);
         } catch (RuntimeException error) {
             overlay.detach();
-            call.reject("Unable to start camera foreground indicator", "FOREGROUND_SERVICE_DENIED");
+            call.refused("Unable to start camera foreground indicator", "FOREGROUND_SERVICE_DENIED");
             return;
         }
 
@@ -219,10 +293,10 @@ public final class LiveCameraPlugin extends Plugin {
                 @Override public void onError(String message) {
                     main.post(() -> {
                         if (activeSession == null || !cameraId.equals(activeSession.cameraId())) return;
-                        PluginCall pending = pendingReadyStart;
+                        Ready pending = pendingReadyStart;
                         pendingReadyStart = null;
                         if (pending != null) {
-                            pending.reject(message != null ? message : "Unable to open camera", "CAMERA_ERROR");
+                            pending.refused(message != null ? message : "Unable to open camera", "CAMERA_ERROR");
                         }
                         stopInternal("error", true, message);
                     });
@@ -250,14 +324,16 @@ public final class LiveCameraPlugin extends Plugin {
         pendingReadyStart = call;
         session.start(() -> {
             if (activeSession != session) return;
-            PluginCall pending = pendingReadyStart;
+            Ready pending = pendingReadyStart;
             pendingReadyStart = null;
             if (activeOverlay != null) {
                 activeOverlay.setFacing(session.facing(), session.isRecordingTrace());
             }
             JSObject state = statePayload(true, session, null);
+            // The page ends a camera that it did not start, unless it hears who did.
+            if (byAssistant) state.put("startedBy", "assistant");
             notifyListeners("state", state);
-            if (pending != null) pending.resolve(state);
+            if (pending != null) pending.ready(state);
         });
     }
 
@@ -467,6 +543,11 @@ public final class LiveCameraPlugin extends Plugin {
         if (activeSession == null) return;
         String next = "user".equals(activeSession.facing()) ? "environment" : "user";
         activeSession.switchFacing(next);
+        showLens();
+    }
+
+    private void showLens() {
+        if (activeSession == null) return;
         if (activeOverlay != null) {
             activeOverlay.setFacing(activeSession.facing(), activeSession.isRecordingTrace());
         }
@@ -485,10 +566,10 @@ public final class LiveCameraPlugin extends Plugin {
                 pendingPerm.reject("Camera stopped before permission completed (" + reason + ")", "CANCELLED");
             }
         }
-        PluginCall pending = pendingReadyStart;
+        Ready pending = pendingReadyStart;
         pendingReadyStart = null;
         if (pending != null) {
-            pending.reject("Camera stopped before starting (" + reason + ")", "CANCELLED");
+            pending.refused("Camera stopped before starting (" + reason + ")", "CANCELLED");
         }
         LiveCameraSession ending = activeSession;
         LiveCameraOverlay overlay = activeOverlay;
@@ -510,6 +591,7 @@ public final class LiveCameraPlugin extends Plugin {
         }
         if (ending == null) return null;
         if (!"restarting".equals(reason)) {
+            if (booth != null) booth.cameraStopped(reason == null ? "" : reason);
             JSObject event = new JSObject();
             event.put("active", false);
             event.put("facing", lastFacing);
