@@ -1,5 +1,11 @@
 import type { HeldTask } from "./chat-events.ts";
 
+function status({ isEnding, progress, uploading }: HeldTask) {
+  if (isEnding) return "Cancelling";
+  if (uploading) return progress ? "Uploading " + progress : "Uploading";
+  return progress || "Waiting";
+}
+
 /**
  * Lists the messages that wait their turn, each with a button that takes it back. Stop cannot do
  * that while something else is running.
@@ -9,12 +15,14 @@ export function createWaitingMessages(
   cancel: (taskId: string) => Promise<unknown>,
 ) {
   let shown = "";
-
-  function row({ taskId, title, isEnding, isLosingFiles, unstoredFiles }: HeldTask) {
+  const labels = new Map<string, HTMLElement>();
+  function row(task: HeldTask) {
+    const { taskId, title, uploading, isEnding, isLosingFiles, unstoredFiles } = task;
     const item = document.createElement("li");
     const label = document.createElement("span");
     label.className = "waiting-messages__label";
-    label.textContent = isEnding ? "Cancelling" : "Waiting";
+    label.textContent = status(task);
+    labels.set(taskId, label);
     const text = document.createElement("bdi");
     text.className = "waiting-messages__text";
     text.textContent = title;
@@ -30,7 +38,13 @@ export function createWaitingMessages(
         button.disabled = false;
       });
     });
-    item.append(label, text, button);
+    if (uploading && uploading !== title) {
+      item.className = "waiting-messages__upload";
+      const file = document.createElement("bdi");
+      file.className = "waiting-messages__file";
+      file.textContent = file.title = uploading;
+      item.append(text, label, file, button);
+    } else item.append(label, text, button);
     if (isLosingFiles) {
       const note = document.createElement("span");
       note.className = "waiting-messages__note";
@@ -45,14 +59,24 @@ export function createWaitingMessages(
   return (held: readonly HeldTask[]) => {
     // Typing redraws the composer often. The same rows stay, with their focus.
     const next = JSON.stringify(
-      held.map(({ taskId, isEnding, isLosingFiles, unstoredFiles }) => [
+      held.map(({ taskId, title, uploading, isEnding, isLosingFiles, unstoredFiles }) => [
         taskId,
+        title,
+        uploading,
         isEnding === true,
         isLosingFiles === true,
         unstoredFiles,
       ]),
     );
-    if (next === shown) return;
+    if (next === shown) {
+      // Changing progress must leave the Cancel button in place, even while it is pressed.
+      for (const task of held) {
+        const label = labels.get(task.taskId)!;
+        if (label.textContent !== status(task)) label.textContent = status(task);
+      }
+      return;
+    }
+    labels.clear();
     shown = next;
     list.replaceChildren(...held.map(row));
     list.hidden = !held.length;

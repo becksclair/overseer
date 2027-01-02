@@ -69,7 +69,10 @@ async function fixture(seconds: number, sound = false) {
     ledger: join(root, "ledger.sqlite"),
     current: () => true,
     phone: async (_named, path) => writeFile(path, bytes),
-    upload: async () => ({ filename: "film", mime: "video/mp4", bytes }),
+    upload: async () => ({
+      path: file,
+      sha256: new Bun.CryptoHasher("sha256").update(bytes).digest("hex"),
+    }),
     pool: {
       listTools: async () => [
         { name: "download", inputSchema: {}, annotations: { readOnlyHint: true } },

@@ -64,7 +64,7 @@ describe("Android T3 Chat theme", () => {
     const fieldCss = await Bun.file(new URL("./call-shell.css", import.meta.url)).text();
     const ambientCss = await Bun.file(new URL("./ambient-app.css", import.meta.url)).text();
     const source = await Bun.file(new URL("./main.ts", import.meta.url)).text();
-    expect(source).toContain('mountComposerAttachments(taskForm, $("#app"),');
+    expect(source).toMatch(/mountComposerAttachments\(\s*taskForm,\s*\$\("#app"\),/);
     expect(ambientCss).toMatch(/body\s*\{[^}]*height: 100dvh;/);
     expect(ambientCss).toContain("padding: var(--titlebar-height) 0 env(safe-area-inset-bottom)");
     expect(fieldCss).toContain("--drawer-closed-height: var(--grip-height);");

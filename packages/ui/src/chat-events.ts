@@ -21,6 +21,9 @@ export function operatorTask(event: EventEnvelope): string | undefined {
 
 /** A request that waits, and how it begins. */
 export type HeldTask = {
+  /** The particular file whose progress is shown. */
+  uploading?: string;
+  progress?: string;
   taskId: string;
   title: string;
   /** It is being cancelled. */

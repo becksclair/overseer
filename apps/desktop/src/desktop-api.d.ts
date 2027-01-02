@@ -323,7 +323,6 @@ interface Window {
     attachments: {
       pick(request: {
         existingCount: number;
-        existingSizeBytes: number;
       }): Promise<{ available: true } | { available: false; reason: string }>;
       /** Uploads a file again that was picked before, over the connection of now. */
       upload(uploadId: string): Promise<PickedFile>;

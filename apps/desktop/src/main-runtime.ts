@@ -183,7 +183,7 @@ type ControlHttpResult =
   | { available: false; reason: string; status?: number; code?: unknown; body?: unknown };
 
 type ControlHttpInit = Omit<RequestInit, "body"> & {
-  body?: RequestInit["body"] | ReturnType<typeof createReadStream>;
+  body?: RequestInit["body"] | AsyncIterable<Uint8Array>;
   duplex?: "half";
 };
 
@@ -2307,17 +2307,37 @@ ipcMain.handle("open-chat-link", (event, value) => {
 
 const pickedFiles = createPickedFiles({
   connection: (windowId) => controlSockets.get(windowId)?.identity,
-  upload: (windowId, { sessionId, connectionEpoch }, filePath) =>
-    controlHttpRequest(`/v1/sessions/${encodeURIComponent(sessionId)}/attachments`, {
-      method: "POST",
-      headers: attachmentUploadHeaders({
-        clientId: controlSockets.get(windowId)!.clientId,
-        connectionEpoch,
-        filename: path.basename(filePath),
-      }),
-      body: createReadStream(filePath),
-      duplex: "half",
-    }),
+  async upload(windowId, { sessionId, connectionEpoch }, filePath, size, progress) {
+    const controller = new AbortController();
+    const idle = setTimeout(() => controller.abort(), 120_000);
+    const signal = controller.signal;
+    async function* contents() {
+      const file = createReadStream(filePath, { signal });
+      for await (const bytes of file) {
+        idle.refresh();
+        progress(file.bytesRead);
+        yield bytes;
+      }
+    }
+    try {
+      return await controlHttpRequest(`/v1/sessions/${encodeURIComponent(sessionId)}/attachments`, {
+        method: "POST",
+        headers: {
+          ...attachmentUploadHeaders({
+            clientId: controlSockets.get(windowId)!.clientId,
+            connectionEpoch,
+            filename: path.basename(filePath),
+          }),
+          "Content-Length": String(size),
+        },
+        body: contents(),
+        signal,
+        duplex: "half",
+      });
+    } finally {
+      clearTimeout(idle);
+    }
+  },
 });
 ipcMain.handle("attachments-pick", async (event, request) => {
   const record = controlSockets.get(event.sender.id);
@@ -2325,9 +2345,7 @@ ipcMain.handle("attachments-pick", async (event, request) => {
     !record?.identity ||
     !request ||
     !Number.isInteger(request.existingCount) ||
-    request.existingCount < 0 ||
-    !Number.isInteger(request.existingSizeBytes) ||
-    request.existingSizeBytes < 0
+    request.existingCount < 0
   )
     return { available: false, reason: "Control session is not ready" };
   const parentWindow = BrowserWindow.fromWebContents(event.sender);
@@ -2350,7 +2368,7 @@ ipcMain.handle("attachments-pick", async (event, request) => {
       size: details.size,
       isFile: details.isFile(),
     })),
-    { count: request.existingCount, sizeBytes: request.existingSizeBytes },
+    { count: request.existingCount },
   );
   if (selectionError) return { available: false, reason: selectionError };
 
@@ -2359,7 +2377,8 @@ ipcMain.handle("attachments-pick", async (event, request) => {
     if (!event.sender.isDestroyed()) event.sender.send("attachment-upload-update", file);
   };
   picked.forEach(publish);
-  for (const { uploadId } of picked) publish(await pickedFiles.upload(event.sender.id, uploadId));
+  for (const { uploadId } of picked)
+    publish(await pickedFiles.upload(event.sender.id, uploadId, publish));
   return { available: true };
 });
 /** A file that the owner picked before, which the window knows by its ID. */

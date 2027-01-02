@@ -2919,7 +2919,7 @@ function renderAttachments() {
     name.textContent = item.filename;
     const state = document.createElement("span");
     state.className = "attachment-chip__state";
-    state.textContent = FILE_STATES[item.state];
+    state.textContent = item.percent === undefined ? FILE_STATES[item.state] : item.percent + "%";
     const remove = document.createElement("button");
     remove.type = "button";
     remove.className = "attachment-chip__remove";
@@ -5148,7 +5148,6 @@ addAttachmentButton.addEventListener("click", async () => {
   void window.overseer.attachments
     .pick({
       existingCount: ready.length,
-      existingSizeBytes: ready.reduce((total, { sizeBytes = 0 }) => total + sizeBytes, 0),
     })
     .then((result) => {
       if (!result.available) throw new Error(result.reason);

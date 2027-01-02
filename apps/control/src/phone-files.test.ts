@@ -117,7 +117,19 @@ function phones(
     (id) => line !== undefined && id === red,
     push ?? wake,
     wakes,
-    finishes,
+    (expire) => {
+      let timer = finishes();
+      timer.addEventListener("abort", expire);
+      const stop = () => timer.removeEventListener("abort", expire);
+      return {
+        stop,
+        progress() {
+          stop();
+          timer = finishes();
+          timer.addEventListener("abort", expire);
+        },
+      };
+    },
   );
   reader.accept(blue, shares());
   reader.accept(red, shares());
@@ -692,7 +704,6 @@ async function served() {
         await woken?.();
       },
       never,
-      never,
     );
     return {
       phoneFiles,
@@ -987,4 +998,46 @@ test("a phone that gives up on a command may still have started it", async () =>
       uncertain: true,
     });
   }
+});
+
+test("each part of a phone video renews the time for the rest, until a part stops coming", async () => {
+  const timers: AbortController[] = [];
+  const f = phones(undefined, {
+    finishes: () => {
+      const next = new AbortController();
+      timers.push(next);
+      return next.signal;
+    },
+  });
+  const dir = mkdtempSync(join(tmpdir(), "phone-progress-"));
+  cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+  const entry = file(7, "clip.mp4", { type: "video/mp4", bytes: 3 });
+  const destination = join(dir, "clip");
+  const saved = f.reader
+    .saveForWatch(phoneFileReference(f.blue, entry), destination, new AbortController().signal)
+    .catch((error: Error) => error.message);
+  const id = f.asked[0]!.query.id;
+  let stream!: ReadableStreamDefaultController<Uint8Array>;
+  const upload = f.reader.download(
+    f.blue,
+    id,
+    { file: entry, shown: "whole", mime: entry.type },
+    new Request("http://phone.test", {
+      method: "PUT",
+      body: new ReadableStream({
+        start(c) {
+          stream = c;
+        },
+      }),
+    }),
+  );
+  stream.enqueue(Uint8Array.of(1));
+  await until(() => Bun.file(destination).size === 1);
+  timers[0]!.abort();
+  stream.enqueue(Uint8Array.of(2));
+  await until(() => Bun.file(destination).size === 2 || !f.reader.awaits(f.blue, id));
+  expect(f.reader.awaits(f.blue, id)).toBe(true);
+  timers.at(-1)!.abort();
+  expect(await saved).toContain("did not finish");
+  expect(await upload).toBe(false);
 });

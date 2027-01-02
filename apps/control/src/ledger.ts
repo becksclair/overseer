@@ -47,7 +47,6 @@ import {
   LATE_OUTCOME_LIMITS,
   LATE_OUTCOME_POLICY_VERSION,
   MAX_ATTACHMENT_BYTES,
-  MAX_ATTACHMENT_TOTAL_BYTES,
   OWNER_PERSONA_FOR,
   TASK_STEER_TRANSCRIPT_TAIL_LIMITS,
   VOICE_UPDATE_LIMITS,
@@ -808,6 +807,9 @@ export type TaskDispatch = {
   /** Which of her threads does it. */
   lane: OperatorLane;
   ingestionPolicy: CommandEnvelope["ingestionPolicy"];
+  /** Later questions may reach the conversation before the attachment they refer to. */
+  uploading?: Extract<CommandEnvelope, { type: "TaskSteer" }>["payload"]["uploading"];
+  followedBy?: string[];
   /** A snapshot handoff, with the separate untrusted diagnosis if supplied. */
   snapshotDiagnosis?: string;
   /** Events of connected apps started it, and not the owner. */
@@ -1961,6 +1963,16 @@ export class Ledger {
         this.database.exec("PRAGMA user_version = 100");
       });
     if (version < 101) this.database.exec("PRAGMA user_version = 101");
+    if (version < 102)
+      this.transaction(() => {
+        this.rebuildAttachments(MAX_ATTACHMENT_BYTES);
+        // Replacing the table also replaces its deletion trigger.
+        this.database.exec(`
+          CREATE TRIGGER attachment_removed AFTER DELETE ON attachments
+            BEGIN INSERT OR IGNORE INTO removed_attachments (id) VALUES (OLD.id); END;
+          PRAGMA user_version = 102;
+        `);
+      });
   }
 
   /** Returns false if the move failed. The ledger then keeps the version it had before. */
@@ -2079,29 +2091,34 @@ export class Ledger {
     });
   }
 
-  private migrateChatAssets(): void {
-    this.transaction(() => {
-      // Broaden the SQLite MIME constraint while preserving pending upload and dispatch identity.
-      const allowedMime = attachmentMimeSchema.options.map((mime) => `'${mime}'`).join(",");
-      this.database.exec(`
-        CREATE TABLE attachments_v28 (
+  private rebuildAttachments(maxBytes: number): void {
+    const allowedMime = attachmentMimeSchema.options.map((mime) => `'${mime}'`).join(",");
+    this.database.exec(`
+        CREATE TABLE attachments_new (
           id TEXT PRIMARY KEY,
           session_id TEXT NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE,
           owner_id TEXT NOT NULL, connection_epoch INTEGER NOT NULL CHECK (connection_epoch > 0),
           filename TEXT NOT NULL, mime TEXT NOT NULL CHECK (mime IN (${allowedMime})),
-          size_bytes INTEGER NOT NULL CHECK (size_bytes >= 0 AND size_bytes <= 10485760),
+          size_bytes INTEGER NOT NULL CHECK (size_bytes >= 0 AND size_bytes <= ${maxBytes}),
           sha256 TEXT NOT NULL CHECK (length(sha256) = 64), created_at INTEGER NOT NULL,
           bound_command_id TEXT, ordinal INTEGER CHECK (ordinal IS NULL OR (ordinal >= 0 AND ordinal < 5)),
           terminal_at INTEGER,
           CHECK ((bound_command_id IS NULL AND ordinal IS NULL) OR (bound_command_id IS NOT NULL AND ordinal IS NOT NULL))
         ) STRICT;
-        INSERT INTO attachments_v28 SELECT * FROM attachments;
+        INSERT INTO attachments_new SELECT * FROM attachments;
         DROP TABLE attachments;
-        ALTER TABLE attachments_v28 RENAME TO attachments;
+        ALTER TABLE attachments_new RENAME TO attachments;
         CREATE UNIQUE INDEX attachment_command_order ON attachments(bound_command_id, ordinal) WHERE bound_command_id IS NOT NULL;
         CREATE INDEX attachment_session ON attachments(session_id);
         CREATE INDEX attachment_expiry ON attachments(bound_command_id, created_at);
+    `);
+  }
 
+  private migrateChatAssets(): void {
+    this.transaction(() => {
+      // Broaden the SQLite MIME constraint while preserving pending upload and dispatch identity.
+      this.rebuildAttachments(10485760);
+      this.database.exec(`
         CREATE TABLE IF NOT EXISTS display_assets (
           session_id TEXT NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE,
           id TEXT NOT NULL, mime TEXT NOT NULL, content BLOB NOT NULL,
@@ -5688,8 +5705,6 @@ export class Ledger {
         throw new Error("Attachment is missing, unauthorized, stale, or already submitted");
       return row;
     });
-    if (rows.reduce((total, row) => total + row.size_bytes, 0) > MAX_ATTACHMENT_TOTAL_BYTES)
-      throw new Error("Task attachments exceed 20 MiB");
     rows.forEach((row, ordinal) =>
       this.database
         .query("UPDATE attachments SET bound_command_id = ?, ordinal = ? WHERE id = ?")
@@ -5701,7 +5716,9 @@ export class Ledger {
         id: mapped.id,
         filename: mapped.filename,
         mime: mapped.mime,
-        sizeBytes: mapped.sizeBytes,
+        // The released Mac and iPad reject an entire history page above this field's
+        // old maximum. The spool and every read use the actual length in attachments.
+        sizeBytes: Math.min(mapped.sizeBytes, 10 * 1024 * 1024),
         sha256: mapped.sha256,
       };
     });
@@ -8950,6 +8967,8 @@ export class Ledger {
           needsOwner: number;
           snapshotDiagnosis: string | null;
           wake: string | null;
+          uploading: string | null;
+          followedBy: string | null;
           lookup: TaskDispatch["requiredLookup"] | null;
         },
         [string]
@@ -8958,6 +8977,8 @@ export class Ledger {
                json_extract(envelope_json, '$.needsOwnerConnection') IS 1 AS needsOwner,
                envelope_json ->> '$.snapshotDiagnosis' AS snapshotDiagnosis,
                envelope_json -> '$.wake' AS wake,
+               envelope_json -> '$.payload.uploading' AS uploading,
+               envelope_json -> '$.payload.followedBy' AS followedBy,
                CASE WHEN json_extract(envelope_json, '$.requiresContactSelection') IS 1 THEN 'contact'
                     WHEN json_extract(envelope_json, '$.requiresDriveSelection') IS 1 THEN 'drive'
                     WHEN json_extract(envelope_json, '$.requiresWindowSelection') IS 1 THEN 'window'
@@ -8981,6 +9002,10 @@ export class Ledger {
       ...(receipt?.lookup && { requiredLookup: receipt.lookup }),
       ...(receipt?.snapshotDiagnosis != null && { snapshotDiagnosis: receipt.snapshotDiagnosis }),
       ...(receipt?.wake && { wake: JSON.parse(receipt.wake) as Wake }),
+      ...(receipt?.uploading && {
+        uploading: JSON.parse(receipt.uploading) as TaskDispatch["uploading"],
+      }),
+      ...(receipt?.followedBy && { followedBy: JSON.parse(receipt.followedBy) as string[] }),
       ...(transcriptTail ? { transcriptTail } : {}),
       ...(picked?.afterHiddenQuestion && { afterHiddenQuestion: true }),
       state: row.state,

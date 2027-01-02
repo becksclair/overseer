@@ -266,7 +266,11 @@ import {
 import { isKeptOutTask } from "./said-reads.ts";
 import { isTaskKeptOut, isWithheldFromMemory, mayUsePrivateMemory } from "./private-memory.ts";
 import { ProblemReports, ReportRequestError, type LaunchReport } from "./problem-reports.ts";
-import { AttachmentStore, UnsupportedAttachmentError } from "./attachments.ts";
+import {
+  AttachmentSpaceError,
+  AttachmentStore,
+  UnsupportedAttachmentError,
+} from "./attachments.ts";
 import { AndroidScreenCapture } from "./android-screen.ts";
 import { parseFramePose, type FramePose, type OwnerFaceBox } from "@overseer/camera-vision";
 import { summarizeFramePose } from "./analysis-spatial-trace.ts";
@@ -429,7 +433,7 @@ import {
   phoneLineSettingsUpdateSchema,
   phonesForCallsUpdateSchema,
   problemReportRequestSchema,
-  MAX_ATTACHMENT_TOTAL_BYTES,
+  MAX_REPORT_IMAGE_BYTES,
   draftMessageSchema,
   connectorEventsRefreshRequestSchema,
   connectorEventSubscriptionCreateRequestSchema,
@@ -1418,6 +1422,7 @@ async function readBoundedRequestBody(request: Request, maxBytes: number): Promi
 async function readBoundedRequestBytes(
   request: Request,
   maxBytes: number,
+  progress?: () => void,
 ): Promise<Uint8Array<ArrayBuffer>> {
   const declaredLength = request.headers.get("content-length");
   if (declaredLength !== null && Number(declaredLength) > maxBytes) {
@@ -1434,6 +1439,7 @@ async function readBoundedRequestBytes(
       if (done) break;
       if (!value) continue;
       total += value.byteLength;
+      if (value.byteLength) progress?.();
       if (total > maxBytes) {
         try {
           await reader.cancel("Request body is too large");
@@ -4150,6 +4156,42 @@ export function createControlService(options: ControlServiceOptions = {}) {
           return errorResponse("not_found", "Asset not found", 404);
         }
       }
+      const transfer = url.pathname.match(
+        /^\/v1\/android\/devices\/self\/uploads\/([a-z0-9-]+)$/i,
+      )?.[1];
+      if (transfer && authenticated.kind === "device") {
+        const owner = "android:" + authenticated.deviceId;
+        try {
+          if (request.method === "DELETE") {
+            await attachments.dropParts(owner, transfer);
+            return json({ ok: true });
+          }
+          if (request.method === "GET")
+            return json({ offset: await attachments.partSize(owner, transfer) });
+          if (request.method === "PUT") {
+            bunServer.timeout(request, 120);
+            const offset = Number(request.headers.get("x-upload-offset"));
+            return json({
+              offset: await attachments.appendPart(
+                owner,
+                transfer,
+                offset,
+                request.body,
+                Math.max(
+                  Number(request.headers.get("x-upload-length")),
+                  offset + Number(request.headers.get("content-length")),
+                ),
+              ),
+            });
+          }
+        } catch (error) {
+          return requestFailure(
+            error,
+            "invalid_request",
+            error instanceof AttachmentSpaceError ? 507 : 409,
+          );
+        }
+      }
       const attachmentMatch = url.pathname.match(
         /^\/v1\/sessions\/([^/]+)\/attachments(?:\/([^/]+))?$/,
       );
@@ -4200,19 +4242,35 @@ export function createControlService(options: ControlServiceOptions = {}) {
           // on that same control socket, so a dropped socket still goes quiet immediately.
           const heartbeat = request.headers.get("x-upload-heartbeat") === "1";
           let nextReceipt = 0;
+          const staged = request.headers.get("x-transfer-id");
+          const filename = request.headers.has("x-filename-encoded")
+            ? decodeURIComponent(request.headers.get("x-filename-encoded")!)
+            : (request.headers.get("x-filename") ?? "attachment");
+          if (staged && authenticated.kind === "device") {
+            const meta = await attachments.fromParts({
+              sessionId,
+              ownerId: clientId,
+              epoch,
+              filename,
+              transfer: staged,
+              expectedHash: request.headers.get("x-file-sha256") ?? "",
+            });
+            return json({ attachment: meta }, 201);
+          }
           const meta = await attachments.upload({
             sessionId,
             ownerId: clientId,
             epoch,
             body: request.body,
+            ...(request.headers.has("content-length") && {
+              contentLength: Number(request.headers.get("content-length")),
+            }),
             onProgress: () => {
               if (!heartbeat || performance.now() < nextReceipt) return;
               nextReceipt = performance.now() + 2000;
               liveSocket()?.send(JSON.stringify({ type: "control.alive" }));
             },
-            filename: request.headers.has("x-filename-encoded")
-              ? decodeURIComponent(request.headers.get("x-filename-encoded")!)
-              : (request.headers.get("x-filename") ?? "attachment"),
+            filename,
             assertLive: () => {
               if (!liveSocket())
                 throw new Error("Attachment fence is no longer an active client connection");
@@ -4220,7 +4278,12 @@ export function createControlService(options: ControlServiceOptions = {}) {
           });
           return json({ attachment: meta }, 201);
         } catch (error) {
-          const status = error instanceof UnsupportedAttachmentError ? 415 : 400;
+          const status =
+            error instanceof AttachmentSpaceError
+              ? 507
+              : error instanceof UnsupportedAttachmentError
+                ? 415
+                : 400;
           return requestFailure(error, "invalid_request", status);
         }
       }
@@ -5678,6 +5741,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             phoneFiles.fail(deviceId, { id: part });
             return errorResponse("invalid_request", "Invalid file", 400);
           }
+          bunServer.timeout(request, 120);
           const download = phoneFiles.download(deviceId, part, about, request);
           if (download)
             return (await download)
@@ -5685,7 +5749,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
               : errorResponse("invalid_request", "File transfer failed", 400);
           let bytes;
           try {
-            bytes = await readBoundedRequestBytes(request, MAX_FILE_BYTES);
+            bytes = await readBoundedRequestBytes(request, MAX_FILE_BYTES, () =>
+              phoneFiles.progress(deviceId, part),
+            );
           } catch (error) {
             if (!(error instanceof RequestBodyTooLarge)) throw error;
             phoneFiles.fail(deviceId, { id: part }, "tooLarge");
@@ -6964,7 +7030,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
         try {
           const body = await readBoundedRequestBody(
             request,
-            4 * Math.ceil(MAX_ATTACHMENT_TOTAL_BYTES / 3) + 128 * 1024,
+            4 * Math.ceil(MAX_REPORT_IMAGE_BYTES / 3) + 128 * 1024,
           );
           const parsed = problemReportRequestSchema.safeParse(JSON.parse(body));
           if (!parsed.success) return errorResponse("invalid_request", "Invalid problem report.");

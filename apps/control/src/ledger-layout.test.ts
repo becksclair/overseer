@@ -18,7 +18,8 @@ import { NOTHING_TO_ADD } from "./voice-note.ts";
 
 useBrainDaemon();
 
-const layoutFile = Bun.file(new URL(`ledger-layouts/${SCHEMA_VERSION}.sql`, import.meta.url));
+const layoutFile = (version: number) =>
+  Bun.file(new URL(`ledger-layouts/${version}.sql`, import.meta.url));
 
 const columnsOf = (database: Database, table: string) =>
   database
@@ -38,9 +39,9 @@ const layoutOf = (database: Database) =>
   );
 
 /** A ledger with the released layout, and what every new one begins with. */
-async function releasedLedger() {
+async function releasedLedger(version: number) {
   using released = new Database(":memory:");
-  released.exec(await layoutFile.text());
+  released.exec(await layoutFile(version).text());
   const ledger = new Ledger(":memory:");
   const tables = released
     .query<{ name: string }, []>(
@@ -60,40 +61,46 @@ async function releasedLedger() {
       insert.run(...(row as string[]));
   }
   ledger.close();
-  released.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
+  released.exec(`PRAGMA user_version = ${version}`);
   return released.serialize();
 }
 
-test("a ledger of the released layout gets all that a new one has", async () => {
-  if (!(await layoutFile.exists()))
-    throw new Error("Keep the layout of the new schema: bun scripts/save-ledger-layout.ts");
-  const directory = mkdtempSync(join(tmpdir(), "ledger-layout-"));
-  onCleanup(() => rm(directory, { recursive: true }));
-  const path = join(directory, "ledger.sqlite");
-  writeFileSync(path, await releasedLedger());
-  const [upgraded, fresh] = [new Ledger(path), new Ledger(":memory:")];
-  onCleanup(() => [upgraded, fresh].forEach((ledger) => ledger.close()));
-  expect(layoutOf(upgraded.database)).toEqual(layoutOf(fresh.database));
-});
+test.each([101, SCHEMA_VERSION])(
+  "a ledger of layout %i gets all that a new one has",
+  async (version) => {
+    if (!(await layoutFile(version).exists()))
+      throw new Error("Keep the layout of the new schema: bun scripts/save-ledger-layout.ts");
+    const directory = mkdtempSync(join(tmpdir(), "ledger-layout-"));
+    onCleanup(() => rm(directory, { recursive: true }));
+    const path = join(directory, "ledger.sqlite");
+    writeFileSync(path, await releasedLedger(version));
+    const [upgraded, fresh] = [new Ledger(path), new Ledger(":memory:")];
+    onCleanup(() => [upgraded, fresh].forEach((ledger) => ledger.close()));
+    expect(layoutOf(upgraded.database)).toEqual(layoutOf(fresh.database));
+  },
+);
 
-test("on a ledger of the released layout she answers what is typed, a call and an event", async () => {
-  using clock = stoppedClock();
-  let database!: Database;
-  const query = (sql: string) => database.query(sql);
-  const { work, connect, typed, onCall, subscribe, deliver, settle } = await owner(clock, {
-    withLedger(ledger) {
-      ({ database } = ledger);
-      return { phoneFiles: new PhoneFiles({ query } as Database) };
-    },
-  });
-  const released = await releasedLedger();
-  await clock.through(work.kill(released, () => void ({ database } = work.ledger)));
-  await clock.through(connect());
-  enrollPhone(work.ledger, crypto.randomUUID());
+test.each([101, SCHEMA_VERSION])(
+  "on layout %i she answers what is typed, a call and an event",
+  async (version) => {
+    using clock = stoppedClock();
+    let database!: Database;
+    const query = (sql: string) => database.query(sql);
+    const { work, connect, typed, onCall, subscribe, deliver, settle } = await owner(clock, {
+      withLedger(ledger) {
+        ({ database } = ledger);
+        return { phoneFiles: new PhoneFiles({ query } as Database) };
+      },
+    });
+    const released = await releasedLedger(version);
+    await clock.through(work.kill(released, () => void ({ database } = work.ledger)));
+    await clock.through(connect());
+    enrollPhone(work.ledger, crypto.randomUUID());
 
-  expect(await clock.through(typed("Are you there?", "I am."))).toContain("Are you there?");
-  expect(await clock.through(onCall("Water the ferns", "Done."))).toContain("Water the ferns");
-  work.follow([{ says: NOTHING_TO_ADD }]);
-  await deliver(subscribe(), "one", { mailbox: "kate" });
-  await settle(1);
-});
+    expect(await clock.through(typed("Are you there?", "I am."))).toContain("Are you there?");
+    expect(await clock.through(onCall("Water the ferns", "Done."))).toContain("Water the ferns");
+    work.follow([{ says: NOTHING_TO_ADD }]);
+    await deliver(subscribe(), "one", { mailbox: "kate" });
+    await settle(1);
+  },
+);
