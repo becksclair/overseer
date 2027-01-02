@@ -195,5 +195,5 @@ test("the wording is what was last read, and one for each language", async () =>
     .toSorted()
     .join("\n")
     .replace(/\d+:\d\d/gu, "<time>");
-  expect(createHash("sha256").update(text).digest("hex").slice(0, 16)).toBe("cb4d7fb09994a697");
+  expect(createHash("sha256").update(text).digest("hex").slice(0, 16)).toBe("08372e402e068af6");
 });

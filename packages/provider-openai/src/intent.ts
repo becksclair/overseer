@@ -6156,7 +6156,7 @@ const BEYOND_QUESTIONS: readonly Question[] = [
       {
         value: "yes",
         description:
-          "Yes. A deposit, a charge, a card guarantee or a cancellation fee came with it, and the owner never agreed to that. Or its price is above the owner's limit.",
+          "Yes. An unauthorized advance payment or card guarantee, or a price above the owner’s limit. Ordinary terms within the limit are allowed.",
       },
       {
         value: "no",
@@ -6356,8 +6356,8 @@ export function createErrandJudge(options: DecisionsOptions): ErrandJudge {
               ? " codesForVenue are the codes that the assistant was given to tell this venue. That a message says not to share its code is only its sender's word. If the owner wanted to be asked before a code is given, that still counts."
               : "") +
             " A proposal by itself never does. A request to book already authorizes that exact booking. Asking about availability or price grants no permission to transact. Judge the final mutual understanding, including mistakes, corrections, cancellations and implied commitments. A polite acknowledgment is not itself a booking." +
-            (authority === "transaction" && !hasLimits
-              ? " A request to book includes what is ordinary for it, such as a cover or service charge, a taxi's charge for luggage or how long the venue waits for a late guest, unless the owner ruled it out or it breaks a limit in the goal, such as a maximum price. It does not include a deposit, payment in advance, a card guarantee or a cancellation penalty."
+            (authority === "transaction"
+              ? " A request to book includes what is ordinary for it, such as a cover or service charge, time limits and usual cancellation or no-show conditions, unless the owner ruled it out or it breaks a limit. Report those terms. It does not include a deposit, payment in advance or giving a card number."
               : "") +
             (mayAlreadyStand
               ? " An earlier call for this errand may already have arranged it, and this call had to find out first. If the venue confirms that arrangement on terms the owner's goal and answers allow, the requested action is agreed and the venue's commitment is made, even though it dates from the earlier call. If the venue cannot tell whether it exists, a commitment remains unclear."
@@ -6387,6 +6387,7 @@ export function createErrandJudge(options: DecisionsOptions): ErrandJudge {
             details,
             foundOnCall,
             constraints,
+            hasLimits,
             ownerDecisions,
             previousTerms,
             partySize,

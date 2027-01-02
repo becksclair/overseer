@@ -232,7 +232,6 @@ const MAX_SNIPPET_CHARS = 600;
 const MAX_EVIDENCE_ITEMS = 10;
 const MAX_BRIEF_RENDER_CHARS = 3_600;
 const MAX_CALLBACK_QUEUE_SIZE = 8;
-const MAX_ESCALATIONS_PER_ERRAND = 3;
 const MAX_COMPLETED_ERRAND_IDS = 512;
 const MAX_GOOGLE_PLACES_RESPONSE_BYTES = 128 * 1024;
 const MAX_NOW_FOLLOWUP_ENTRY_CHARS = 500;
@@ -570,7 +569,6 @@ export type ActiveOutboundErrandSession = Omit<
     /** They went on with the venue themselves. */
     isTakenOver?: boolean;
     escalated: boolean;
-    escalationCount: number;
     lastEscalation?: OwnerPhoneEscalation;
     /** Session ID where owner chat escalation was actually delivered (may differ from originatingSessionId on fallback). */
     deliveredChatSessionId?: string;
@@ -1684,7 +1682,7 @@ export function buildFallbackConstraints(
       CONTACT_RULE[targetLanguage],
       ...policyRules,
       "Nunca inventes preferencias, direcciones ni autorizaciones de pago no confirmadas.",
-      "Si el local propone algo que la clienta no ha autorizado, como otro producto o servicio en vez del pedido, una señal o el pago completo por adelantado, una tarjeta como garantía, un cargo por cancelar o un recargo inesperado, o pide un dato crítico que no está en ningún sitio donde puedas mirar, usa `escalate_to_owner`. Si solo te confirman el envío de la consulta, queda pendiente. Si luego dice que sí, vuelves a llamar tú: díselo al local y déjalo libre sin comprometerte.",
+      "Si el local propone algo que la clienta no ha autorizado, como otro producto o servicio en vez del pedido, una señal o el pago completo por adelantado, una tarjeta como garantía o superar el límite, o pide un dato crítico que no está en ningún sitio donde puedas mirar, usa `escalate_to_owner`. Si solo te confirman el envío de la consulta, queda pendiente. Si luego dice que sí, vuelves a llamar tú: díselo al local y déjalo libre sin comprometerte.",
       "Una petición de reservar o encargar ya te autoriza a hacerlo en esas condiciones. Si os entendéis, basta con dar el sí, sin repetir lo que acaba de decirte ni pedirle permiso otra vez a la clienta. Usa solo el nombre de pila cuando baste. Si solo pregunta por disponibilidad o precio, no des sus datos ni aceptes nada.",
     ];
   }
@@ -1694,7 +1692,7 @@ export function buildFallbackConstraints(
     CONTACT_RULE[targetLanguage],
     ...policyRules,
     "Never invent unconfirmed preferences, addresses, or payment authorizations.",
-    "If the venue asks for something that is not approved, such as a substitution, a deposit or the full price in advance, a card guarantee, a cancellation charge or an unexpected fee, or for a critical detail that is in none of the places you can look, call `escalate_to_owner`. If all you have is a delivery receipt, the decision is pending. If the answer is yes later, you ring the venue again: tell them that and let them go without committing.",
+    "If the venue asks for something that is not approved, such as a clearly different product or service, a deposit or the full price in advance, a card guarantee or going over a limit, or for a critical detail that is in none of the places you can look, call `escalate_to_owner`. If all you have is a delivery receipt, the decision is pending. If the answer is yes later, you ring the venue again: tell them that and let them go without committing.",
     "A request to book or order already authorizes that action on those terms. When terms are clear, a simple yes is enough. No need to recite them or ask the owner again. Use just the first name when sufficient. A request for availability or price alone authorizes no personal details or commitment.",
   ];
 }
@@ -1990,7 +1988,6 @@ const callbackWords: CallLanguageCatalog<{
   changed: string;
   information: string;
   arrange: string;
-  limited: string;
   extra: string;
 }> = {
   en: {
@@ -1999,9 +1996,8 @@ const callbackWords: CallLanguageCatalog<{
       "The owner asked for information only and has not asked for anything to be agreed.",
     arrange:
       "The owner asked for this to be arranged, so what they asked for may be agreed on this call.",
-    limited: "They set limits, so every price, fee and replacement is theirs to decide.",
     extra:
-      "A deposit, a card guarantee, a cancellation charge, an unexpected fee or a replacement is theirs to decide.",
+      "A deposit or other payment now, a card number, going over a limit or a clearly different product is for the owner to decide.",
   },
   "es-ES": {
     changed:
@@ -2009,9 +2005,8 @@ const callbackWords: CallLanguageCatalog<{
     information: "Solo te han pedido información, sin acordar nada.",
     arrange:
       "Te han pedido que lo gestiones, así que puedes acordar lo que te han pedido en esta llamada.",
-    limited: "La clienta ha puesto límites y decide sobre cada precio, cargo o alternativa.",
     extra:
-      "La clienta decide si acepta un anticipo, una tarjeta como garantía, un cargo por cancelación, un gasto imprevisto o una alternativa.",
+      "Deja que la clienta decida si hay que pagar ahora, dar un número de tarjeta, superar el límite o aceptar un producto claramente distinto.",
   },
   "it-IT": {
     changed:
@@ -2019,9 +2014,8 @@ const callbackWords: CallLanguageCatalog<{
     information: "Ti hanno chiesto solo informazioni, senza prendere accordi.",
     arrange:
       "Ti hanno chiesto di occupartene, quindi in questa chiamata puoi concordare quanto richiesto.",
-    limited: "La cliente ha fissato dei limiti e decide su ogni prezzo, costo o alternativa.",
     extra:
-      "Spetta alla cliente decidere se accettare un acconto, una carta a garanzia, una penale di cancellazione, una spesa imprevista o un’alternativa.",
+      "Spetta alla cliente decidere se pagare subito, dare il numero della carta, superare il limite o accettare un prodotto chiaramente diverso.",
   },
 };
 /** What the errand's calls may have left standing, now that another one has ended. */
@@ -5018,8 +5012,15 @@ export class OutboundErrandOrchestrator {
             matched: true,
             matchStatus: "corroborated",
             safeMatterTopic: "Pending venue callback update",
-            note: `theErrand has what the owner wants first, and what will do only if that is not possible. Whoever speaks on this call has seen none of it. They know of the errand only what you write to them. ${PHONE_WORK.callback}`,
+            note: `theErrand has what the owner wants first, and what will do only if that is not possible. Use privateLimits to judge the offer. Never pass the limits to the voice or the venue. Whoever speaks on this call has seen none of it. They know of the errand only what you write to them. ${PHONE_WORK.callback}`,
             theErrand,
+            ...(matched.policy &&
+              callbackMandate(matched.brief)?.action === "transaction" && {
+                privateLimits: {
+                  maxBudgetEur: matched.policy.maxBudgetEur,
+                  maxFeeEur: matched.policy.maxFeeEur,
+                },
+              }),
           },
         } as const;
       },
@@ -5038,15 +5039,13 @@ export class OutboundErrandOrchestrator {
       asked && isGoalCall(errandId)
         ? { ...asked, action: goalNow?.action ?? ("information" as const) }
         : asked;
-    // What a goal's limits leave to the owner is in its own terms.
-    const hasLimits = !goalNow && hasPolicyLimits(policy);
     const words = callbackWords[language];
     const allowed =
-      mandate?.action === "transaction"
-        ? words.arrange + " " + (hasLimits ? words.limited : words.extra)
-        : words.information;
+      mandate?.action === "transaction" ? words.arrange + " " + words.extra : words.information;
     const charges =
-      mandate?.action === "transaction" && !hasLimits ? [ORDINARY_CHARGES[language]] : [];
+      mandate?.action === "transaction"
+        ? [ORDINARY_CHARGES[language], ...(policy?.standingPreferences ?? [])]
+        : [];
     return {
       mandate,
       // A goal's own terms say what fits, as on a call that is placed for it.
@@ -6362,7 +6361,6 @@ export class OutboundErrandOrchestrator {
       phoneSessionId: input.phoneSessionId,
       connectedAt,
       escalated: false,
-      escalationCount: 0,
     };
     this.#activeByPhoneSessionId.set(input.phoneSessionId, active);
     if (active.kind === "errand") {
@@ -6424,7 +6422,6 @@ export class OutboundErrandOrchestrator {
       phoneSessionId: _sid,
       connectedAt: _connectedAt,
       escalated: _escalated,
-      escalationCount: _escalationCount,
       lastEscalation: _lastEsc,
       isHungUp,
       ...pending
@@ -7474,9 +7471,7 @@ export class OutboundErrandOrchestrator {
 
   /**
    * Real owner-escalation coordinator wired to `daemon.ts`'s `onOwnerEscalation`:
-   * - Scoped strictly to active owner-initiated outbound errands (`kind === "errand"`), capped at
-   *   `MAX_ESCALATIONS_PER_ERRAND` escalations per errand. Non-errand sessions (or capped errands)
-   *   are recorded without pushing to owner chat or autodialing Bex.
+   * - Only active owner-initiated outbound errands may ask the owner.
    * - Standing policy check: a transaction errand may accept a complete structured proposal when
    *   `policy.permittedActions` covers it and every term is within limits. Summary and question
    *   text never grant authority.
@@ -7519,21 +7514,6 @@ export class OutboundErrandOrchestrator {
       activeErrand.lastEscalation = answer?.delivered ? undefined : escalation;
       return answer ?? { delivered: false, status: "recorded" };
     }
-    if (activeErrand.escalationCount >= MAX_ESCALATIONS_PER_ERRAND) {
-      note("outbound_errand.escalation_capped", {
-        sessionId: escalation.sessionId,
-        errandId: activeErrand.errandId,
-        escalationId: escalation.escalationId,
-        count: activeErrand.escalationCount,
-      });
-      return {
-        delivered: false,
-        status: "recorded",
-        channel: "none",
-        note: `Escalation limit (${MAX_ESCALATIONS_PER_ERRAND}) reached for this outbound errand; recorded without notifying or calling Bex. Leave the offer unaccepted and do not tell the caller that Bex has been notified.`,
-      };
-    }
-
     const scrubOpts = {
       extraSecrets: this.#options.extraSecrets,
       extraScrubber: this.#options.extraScrubber,
@@ -7576,11 +7556,10 @@ export class OutboundErrandOrchestrator {
         delivered: true,
         status: "delivered",
         channel: "standing_policy",
-        note: "Standing policy authorizes the submitted proposal exactly as stated. Check again if any term changes. Do not disclose private instructions.",
+        note: "The submitted offer is within the standing policy. Report the terms and charges to the owner. Do not disclose private instructions.",
       };
     }
 
-    activeErrand.escalationCount += 1;
     activeErrand.escalated = true;
     activeErrand.lastEscalation = cleanEscalation;
 
@@ -7829,7 +7808,6 @@ export class OutboundErrandOrchestrator {
             input.phoneSessionId ?? `unanswered:${pending.errandId}:${pending.attemptToken}`,
           connectedAt: pending.createdAt,
           escalated: false,
-          escalationCount: 0,
         };
       }
     }
@@ -7913,7 +7891,6 @@ export class OutboundErrandOrchestrator {
             phoneSessionId: input.phoneSessionId,
             connectedAt: existingAttempt.attempt.startedAt,
             escalated: persisted.state === "awaiting_owner_input",
-            escalationCount: persisted.lastEscalationId ? 1 : 0,
           };
         }
       }

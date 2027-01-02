@@ -4992,7 +4992,7 @@ describe("Wave 4A security and correctness regressions", () => {
     expect(resolvedControl.placeCalls).toEqual([KEBAB_NUMBER]);
   });
 
-  test("live owner escalation is scoped strictly to active outbound errands, caps at 3 per errand, and tags external-call provenance", async () => {
+  test("live owner escalation is scoped strictly to active outbound errands, delivers the fourth decision, and tags external-call provenance", async () => {
     const control = new FakePhoneLineControl();
     const chats: OwnerChatDeliveryInput[] = [];
     const orchestrator = createOrchestrator({
@@ -5073,7 +5073,7 @@ describe("Wave 4A security and correctness regressions", () => {
     expect(chats).toHaveLength(0);
     expect(control.placeCalls).toEqual([]);
 
-    // 3. Active owner-initiated outbound errand -> up to 3 escalations delivered with external-call tag; 4th is capped.
+    // 3. Active owner-initiated outbound errand -> all questions are delivered.
     activateErrandForEscalation(orchestrator, "phone-errand-cap");
     for (let i = 1; i <= 3; i += 1) {
       const ok = await orchestrator.handleOwnerEscalation(
@@ -5101,18 +5101,17 @@ describe("Wave 4A security and correctness regressions", () => {
         escalationId: "esc-errand-4",
         sessionId: "phone-errand-cap",
         summary: "Fourth question",
-        question: "Spam again?",
+        question: "Do you want the repair collected on Friday?",
         urgency: "high",
       }),
     );
     expect(fourth).toMatchObject({
-      delivered: false,
-      status: "recorded",
-      channel: "none",
+      delivered: true,
+      channel: "overseer_owner_chat",
+      isPending: true,
     });
-    expect(fourth.isPending).toBeUndefined();
-    expect(fourth.note).toContain("Escalation limit (3) reached");
-    expect(chats).toHaveLength(3);
+    expect(chats).toHaveLength(4);
+    expect(chats[3]!.text).toContain("repair collected on Friday");
     expect(control.placeCalls).toEqual([]);
   });
 
