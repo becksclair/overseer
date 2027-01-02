@@ -5,6 +5,8 @@ description: Retouch portraits, couples or groups, choose different edits per pe
 
 Read settings.retouchStyle from picture_settings first. Combine it with the current request. A lighter or stronger touch applies to this job. For a lasting change, update defaults.retouchStyle with the revised preference, keeping the parts that still apply.
 
+Use provider openai for portrait retouching even when the saved editing default is Google. If the owner chooses Google, use it and compare the result carefully. Say plainly if there is little visible change. Other edits and new pictures follow their saved defaults.
+
 For today's photos find camera originals by folder and capture time in the owner's time zone. See the batches guide for dates and groups. Start with the original reference. Use local adjustments for exposure, white balance, noise, straightening and crop. An unmasked redraw can change faces and lose resolution.
 
 Aim for a visible, believable portrait retouch. Tame flyaways and frizz, define the hair and bring out its shine while retaining colour, length and style. Soften wrinkles and fine lines noticeably, clear temporary blemishes and redness, even the skin and lift shadows under the eyes. Retain real skin texture, identifying marks, makeup, jewellery, expression, pose and the scene's lighting.

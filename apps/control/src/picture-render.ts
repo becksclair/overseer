@@ -24,7 +24,6 @@ import {
 
 export type PictureInput = Omit<Render, "images" | "mask" | "markup"> & {
   source?: Buffer;
-  local_mask_only?: boolean;
   sourceName?: string;
   references: Buffer[];
   mask?: Region | { faces: "all" | number[] };
@@ -67,8 +66,8 @@ export async function makePicture(
         ...input,
         images,
         background,
-        mask: input.local_mask_only ? undefined : masked?.mask,
-        markup: input.local_mask_only ? undefined : masked?.markup,
+        mask: masked?.mask,
+        markup: masked?.markup,
         size,
         aspect_ratio,
       },

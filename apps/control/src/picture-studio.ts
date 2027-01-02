@@ -59,12 +59,6 @@ const editing = z
       .describe("Destination phone name from find_phone_files when saving."),
     prompt: z.string().trim().min(1).optional().describe("Omit for local corrections only."),
     adjustments: corrections.optional(),
-    local_mask_only: z
-      .boolean()
-      .optional()
-      .describe(
-        "Send the intact context crop without a provider mask or outline. Still blend only the selected region.",
-      ),
     mask: z
       .union([
         fileReference,
@@ -117,7 +111,7 @@ export const pictureTools = [
   {
     name: "edit_pictures",
     description:
-      "Edit photos in the background. For portrait retouching read picture_settings with guide retouch first, including the saved retouchStyle. For today's photos find camera originals by folder and capture time in the owner's time zone with find_phone_files. Show every copy in chat. Save only if asked, using save_to_gallery. Otherwise mention they are unsaved and offer all or selected numbers. On calls keep talking while the job runs. Without a mask a model redraws the whole picture and can change faces or reduce resolution. Choose a face mask to retouch people. Use references for compositing. See picture_settings guides for portraits and batches.",
+      "Edit photos in the background. For portrait retouching read picture_settings with guide retouch first and use OpenAI unless the owner requested Google. For today's photos find camera originals by folder and capture time in the owner's time zone with find_phone_files. Show every copy in chat. Save only if asked, using save_to_gallery. Otherwise mention they are unsaved and offer all or selected numbers. On calls keep talking while the job runs. Without a mask a model redraws the whole picture and can change faces or reduce resolution. Choose a face mask to retouch people. Use references for compositing. See picture_settings guides for portraits and batches.",
     validateRawArguments: true,
     inputSchema: editing,
   },

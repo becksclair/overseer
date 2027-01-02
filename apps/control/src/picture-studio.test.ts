@@ -205,7 +205,7 @@ test("local adjustments and one-to-one face checks retain each person separately
   expect(ownerNumber(faces, [0, 1])).toBe(2);
   expect(ownerNumber(faces, [1, 1])).toBeNull();
   expect(ownerNumber(faces, [-1, 0])).toBeNull();
-  const intentional = { ...first, vector: new Float32Array([0.84, Math.sqrt(1 - 0.84 ** 2)]) };
+  const intentional = { ...first, vector: new Float32Array([0.79, Math.sqrt(1 - 0.79 ** 2)]) };
   expect(compareFaces(faces, { vectors: [intentional, second], faint: 0 }).warning).toBeUndefined();
   expect(compareFaces(faces, { ...faces, vectors: [second, first] }).warning).toBeUndefined();
   expect(compareFaces(faces, { ...faces, vectors: [first] }).warning).toContain("face");
@@ -901,13 +901,12 @@ for (const provider of ["google", "openai"] as const) {
           references: [],
           mask: { faces: [1] },
           models: [],
-          local_mask_only: provider === "google",
         },
         async (_, request) => {
           if (provider === "google")
             expect(
               JSON.parse(String(request.body)).input.map((v: { type: string }) => v.type),
-            ).toEqual(["image", "text"]);
+            ).toEqual(["image", "image", "text"]);
           else expect((request.body as FormData).has("markup")).toBe(true);
           return answer(provider, PNG.sync.write(patch));
         },
