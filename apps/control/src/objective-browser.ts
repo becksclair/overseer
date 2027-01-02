@@ -164,6 +164,22 @@ const result = z.strictObject({
     ),
 });
 const denied = (reason: string) => ({ kind: "denied", reason });
+/**
+ * Whether a field takes this part of a login, as the page itself has it. Anywhere else a password
+ * would stand there in plain text. Runs in the page right before it is filled in.
+ */
+const TAKES: Record<Exclude<LoginField, "username">, string> = {
+  password: `(field) => field.matches("input[type=password]")`,
+  one_time_code: `(field) =>
+    field.tagName === "INPUT" &&
+    ["text", "tel", "number", "password"].includes(field.type) &&
+    !field.closest("search, [role=search], [role=searchbox], [role=combobox]")`,
+};
+const wrongField = {
+  password:
+    "This field shows its text, so no password was filled in. Choose the password field. If the page shows the password in it, hide it there first.",
+  one_time_code: "This field does not take a code, so none was filled in. Choose the code field.",
+};
 class ActionFailed extends Error {
   constructor(
     message: string,
@@ -386,6 +402,7 @@ export function objectiveBrowser(
             /** What belongs in this field of the page at this address, or why nothing does. */
             const readSaved = async (
               target: string | number,
+              ref: string,
               url: string,
               field: LoginField,
               wanted: string | undefined,
@@ -402,7 +419,11 @@ export function objectiveBrowser(
               );
               if (!now?.url || URL.parse(now.url)?.origin !== URL.parse(url)?.origin)
                 return denied("The page changed. Read it again before you sign in.");
-              if (field !== "username") filled.add(read.value);
+              if (field === "username") return read;
+              const takes = await send("eval", { tab: target, ref, expression: TAKES[field] });
+              if (!z.object({ value: z.literal(true) }).safeParse(takes).success)
+                return denied(wrongField[field]);
+              filled.add(read.value);
               return read;
             };
             const openedPages = async (click: unknown) => {
@@ -537,7 +558,7 @@ export function objectiveBrowser(
               const url = tabs.find((row) => row.id === account)?.url;
               if (!url || !isAsRead(account, url))
                 return denied("Open or read the login page in the account tab with browser_page.");
-              const read = await readSaved(account, url, login, wanted);
+              const read = await readSaved(account, ref, url, login, wanted);
               if (!("value" in read)) return read;
               const at = { tab: account, ref };
               await send("fill", { ...at, value: read.value });
@@ -575,7 +596,7 @@ export function objectiveBrowser(
             }: z.output<typeof prepare>) => {
               let { value } = input;
               if (login) {
-                const read = await readSaved(target, url ?? "", login, wanted);
+                const read = await readSaved(target, ref, url ?? "", login, wanted);
                 if (!("value" in read)) return read;
                 value = read.value;
               }

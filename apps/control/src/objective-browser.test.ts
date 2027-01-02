@@ -61,6 +61,8 @@ function fixture(
     connected: boolean;
     loseAnswer: boolean;
     onFill: (args: Record<string, unknown>) => void;
+    /** What the page's own fields take. Any other is plain text, such as a search. */
+    fields: Record<string, "password" | "code">;
     logins: SavedLogins | undefined;
     navigating?: number;
     whenReady: () => void;
@@ -70,6 +72,7 @@ function fixture(
     connected: true,
     loseAnswer: false,
     onFill: () => {},
+    fields: { a4: "password", a5: "code" },
     logins: undefined,
     whenReady: () => {},
     async session<T>(
@@ -79,6 +82,10 @@ function fixture(
       return work(async (name, args) => {
         actions.push(name);
         if (name === "click" || name === "snapshot" || name === "select") targets.push(args.tab);
+        if (name === "eval") {
+          const wanted = String(args.expression).includes("type=password") ? "password" : "code";
+          return { value: bridge.fields[String(args.ref)] === wanted };
+        }
         if (name === "fill") {
           fills.push(args);
           bridge.onFill(args);
@@ -1753,4 +1760,32 @@ test("a chat stop leaves the unverified paid table and payment to one goal repor
       reservationNotice: expect.stringContaining("without repeating"),
     },
   });
+});
+
+test("a saved password goes only into a password field, and a code only where one fits", async () => {
+  const { bridge, initial, allow, run, fills } = fixture();
+  bridge.logins = {
+    ...logins,
+    read: async (_login, field) => (field === "one_time_code" ? "481516" : values[field]),
+  };
+  const search = "a9";
+  const inCheckout = run(await allow());
+  await inCheckout("browser_page", { tab: "checkout", url });
+  const reading = run(initial);
+  await reading("browser_page", { tab: "account", url });
+
+  for (const login of ["password", "one_time_code"])
+    for (const ref of [search, login === "password" ? "a5" : "a4"]) {
+      expect(await inCheckout("prepare_purchase", { ref, login })).toMatchObject({
+        kind: "denied",
+      });
+      expect(await reading("sign_in", { ref, login, submit: true, named: true })).toMatchObject({
+        kind: "denied",
+      });
+    }
+  expect(fills).toEqual([]);
+
+  await inCheckout("prepare_purchase", { ref: "a4", login: "password" });
+  await inCheckout("prepare_purchase", { ref: "a5", login: "one_time_code" });
+  expect(fills).toMatchObject([{ value: values.password }, { value: "481516" }]);
 });
