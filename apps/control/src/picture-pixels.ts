@@ -224,6 +224,59 @@ async function centerPatch(edit: Buffer, width: number, height: number) {
   return centered.data;
 }
 
+// Average the grain along the seam, then smoothly extend just the RGB difference
+// across a coarse grid. No pixels inside the edit contribute to the correction.
+function borderColours(width: number, height: number) {
+  const pitch = Math.max(2, Math.ceil(Math.max(width, height) / 100));
+  const stride = Math.ceil(width / pitch) + 1;
+  const length = stride * (Math.ceil(height / pitch) + 1);
+  const counts = new Uint32Array(length);
+  const channels = Array.from({ length: 3 }, () => new Float64Array(length));
+
+  function sample(i: number, source: Buffer, patch: Buffer) {
+    const cell =
+      Math.round((i % width) / pitch) + stride * Math.round(Math.floor(i / width) / pitch);
+    counts[cell]!++;
+    for (let k = 0; k < 3; k++) channels[k]![cell]! += source[4 * i + k]! - patch[4 * i + k]!;
+  }
+
+  function extend() {
+    const total = counts.reduce((a, b) => a + b, 0);
+    if (!total) return;
+    for (const channel of channels) {
+      const mean = channel.reduce((a, b) => a + b, 0) / total;
+      // A redrawn object crossing the seam is a poor colour reference. Limit outliers
+      // to three mean absolute deviations before propagating them into the face.
+      const spread =
+        (3 * channel.reduce((sum, value, i) => sum + Math.abs(value - mean * counts[i]!), 0)) /
+        total;
+      for (let i = 0; i < length; i++) {
+        const value = counts[i] ? channel[i]! / counts[i]! : mean;
+        channel[i] = Math.max(mean - spread, Math.min(mean + spread, value));
+      }
+      // Solve Laplace's equation with fixed border samples. Stop well below one colour level.
+      let change;
+      do {
+        change = 0;
+        for (let i = 0; i < length; i++) {
+          if (counts[i]) continue;
+          const old = channel[i]!;
+          const next =
+            ((i % stride ? channel[i - 1]! : old) +
+              ((i + 1) % stride ? channel[i + 1]! : old) +
+              (channel[i - stride] ?? old) +
+              (channel[i + stride] ?? old)) /
+            4;
+          const delta = 1.8 * (next - old);
+          channel[i] = old + delta;
+          change = Math.max(change, Math.abs(delta));
+        }
+      } while (change > 0.005);
+    }
+  }
+  return { sample, extend, channels, pitch, stride };
+}
+
 /** Feather inward only. Estimate the provider's RGB shift in a narrow ring just outside the seam. */
 export async function blend(original: Buffer, edit: Buffer, region: PNG) {
   const source = PNG.sync.read(original);
@@ -242,8 +295,7 @@ export async function blend(original: Buffer, edit: Buffer, region: PNG) {
         1 + Math.min(i % width ? distance[i - 1]! : radius, distance[i - width] ?? radius),
       );
     }
-  const shift = [0, 0, 0];
-  let samples = 0;
+  const border = borderColours(width, height);
   for (let i = distance.length - 1; i >= 0; i--) {
     if (distance[i]) {
       distance[i] = Math.min(
@@ -257,17 +309,26 @@ export async function blend(original: Buffer, edit: Buffer, region: PNG) {
       ((i + 1) % width && distance[i + 1])
     ) {
       if (patch[4 * i + 3] !== 255) continue;
-      samples++;
-      for (let k = 0; k < 3; k++) shift[k]! += data[4 * i + k]! - patch[4 * i + k]!;
+      border.sample(i, data, patch);
     }
   }
+  border.extend();
+  const { pitch, stride, channels } = border;
   for (let i = 0; i < distance.length; i++)
     if (distance[i]) {
+      const x = (i % width) / pitch,
+        y = Math.floor(i / width) / pitch;
+      const cell = Math.floor(y) * stride + Math.floor(x);
+      const dx = x - Math.floor(x),
+        dy = y - Math.floor(y);
       const f = distance[i]! / radius,
         weight = f * f * (3 - 2 * f);
       for (let k = 0; k < 3; k++) {
-        const p = 4 * i + k,
-          offset = shift[k]! / Math.max(1, samples);
+        const p = 4 * i + k;
+        const c = channels[k]!;
+        const top = c[cell]! * (1 - dx) + c[cell + 1]! * dx;
+        const bottom = c[cell + stride]! * (1 - dx) + c[cell + stride + 1]! * dx;
+        const offset = top * (1 - dy) + bottom * dy;
         data[p] = byte(data[p]! * (1 - weight) + (patch[p]! + offset) * weight);
       }
     }

@@ -830,3 +830,37 @@ test("a uniform patch that erases a detected face fails before saving", async ()
   ).rejects.toThrow("face");
   expect(await Bun.file(path).exists()).toBe(false);
 });
+
+test("a dark grainy wall matches along every side while the retouched centre stays lighter", async () => {
+  const size = 600;
+  const wall = PNG.sync.read(png(size, size));
+  const redraw = PNG.sync.read(png(size, size));
+  const inside = (x: number, y: number) => (x - size / 2) ** 2 + (y - size / 2) ** 2 < 64 ** 2;
+  for (let y = 0; y < size; y++)
+    for (let x = 0; x < size; x++) {
+      const grain = ((x * 17 + y * 23 + x * y) % 11) - 5;
+      const value = 40 + Math.floor(x / 20) + Math.floor(y / 30) + grain;
+      for (let k = 0; k < 3; k++) {
+        const p = 4 * (y * size + x) + k;
+        wall.data[p] = value;
+        const tint = Math.round((k === 0 ? y - 300 : x - 300) / (k === 1 ? 17 : 9));
+        redraw.data[p] = value + tint + (inside(x, y) ? 25 : 0);
+      }
+    }
+  const source = PNG.sync.write(wall);
+  const { region } = await maskedInput(source, mask, false);
+  const result = PNG.sync.read(await blend(source, PNG.sync.write(redraw), region));
+  let worst = 0;
+  let error = 0;
+  for (let y = 150; y < 450; y++)
+    for (let x = 150; x < 450; x++) {
+      for (let k = 0; k < 3; k++) {
+        const p = 4 * (y * size + x) + k;
+        const residual = Math.abs(result.data[p]! - wall.data[p]! - (inside(x, y) ? 25 : 0));
+        worst = Math.max(worst, residual);
+        error += residual;
+      }
+    }
+  expect(worst).toBeLessThanOrEqual(2);
+  expect(error / (300 * 300 * 3)).toBeLessThan(0.5);
+});
