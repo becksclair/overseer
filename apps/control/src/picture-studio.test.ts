@@ -80,14 +80,23 @@ for (const provider of ["openai", "google"] as const) {
       }
     },
   );
-  test(provider + " edits with two references and the provider's mask polarity", async () => {
+  test(provider + " guides edits on an intact crop with two references", async () => {
     const path = join(directory(), "out.png");
     const result = await makePicture(
-      { ...request, path, models: [], source: fixture, references: [fixture, fixture], mask },
+      {
+        ...request,
+        background: undefined,
+        path,
+        models: [],
+        source: fixture,
+        references: [fixture, fixture],
+        mask,
+      },
       async (url, init) => {
         let bytes: Buffer;
         if (google) {
-          const { input } = JSON.parse(String(init.body));
+          const { input, response_format } = JSON.parse(String(init.body));
+          expect(response_format.background).toBe("opaque");
           expect(input.map((item: { type: string }) => item.type)).toEqual([
             "image",
             "image",
@@ -102,11 +111,17 @@ for (const provider of ["openai", "google"] as const) {
           expect(url).toEndWith("/v1/images/edits");
           const body = init.body as FormData;
           expect(body.getAll("image[]")).toHaveLength(3);
-          bytes = Buffer.from(await (body.get("mask") as File).arrayBuffer());
+          expect(body.has("mask")).toBe(false);
+          expect(body.get("background")).toBe("opaque");
+          const original = Buffer.from(await (body.get("image[]") as File).arrayBuffer());
+          expect(PNG.sync.read(original).data.equals(PNG.sync.read(fixture).data)).toBe(true);
+          expect(body.get("prompt")).toContain("outline");
+          bytes = Buffer.from(await (body.get("markup") as File).arrayBuffer());
         }
         const { data, width } = PNG.sync.read(bytes);
         expect(width).toBe(google ? 512 : 64);
-        expect(data[google ? 0 : 3]).toBe(google ? 0 : 255);
+        expect(data[google ? 0 : 3]).toBe(0);
+        if (!google) expect(data[4 * (width * 32 + 15) + 3]).toBeGreaterThan(0);
         expect(data[4 * ((width * width) / 2 + width / 2) + (google ? 0 : 3)]).toBe(
           google ? 255 : 0,
         );
@@ -158,7 +173,8 @@ test("a full-size blend preserves every outside pixel and matches the colour shi
   const { region, base } = await maskedInput(source, mask, true);
   expect((await new Bun.Image(base).metadata()).width).toBeLessThan(width);
   const small = PNG.sync.read(png(400, 300, 90));
-  for (let i = 120; i < 180; i++) small.data.fill(220, (400 * i + 150) * 4, (400 * i + 250) * 4);
+  for (let i = 120; i < 180; i++)
+    for (let x = 150; x < 250; x++) small.data.fill(220, (400 * i + x) * 4, (400 * i + x) * 4 + 3);
   const result = PNG.sync.read(await blend(source, PNG.sync.write(small), region));
   expect([result.width, result.height]).toEqual([width, height]);
   let different = 0;
@@ -437,6 +453,7 @@ test("a portrait edit keeps its shape and reports lost resolution even on automa
       models: [],
     },
     async (_, options) => {
+      expect((options.body as FormData).get("background")).toBe("opaque");
       asked = String((options.body as FormData).get("size"));
       return answer("openai", png(288, 512));
     },
@@ -570,10 +587,10 @@ test("selected faces are rendered separately, one full-size copy comes back", as
       patches.push(image.width);
       return answer("openai", PNG.sync.write(image));
     },
-    async (_source, _models, selected) => {
-      expect(selected).toEqual([1, 3]);
+    async () => {
       return [
         { left: 0.12, top: 0.1, width: 0.1, height: 0.1 },
+        { left: 0.5, top: 0.1, width: 0.1, height: 0.1 },
         { left: 0.8, top: 0.15, width: 0.05, height: 0.1 },
       ];
     },
@@ -748,4 +765,68 @@ test("face masks reach past the jaw, stop at photo edges and share the gap betwe
   expect(right.left).toBeCloseTo(0.52);
   expect(right.top).toBe(0);
   expect(right.left + right.width).toBeCloseTo(1);
+});
+
+test("an OpenAI transparent hole fails only that batch item and never reaches chat or disk", async () => {
+  const root = directory();
+  const source = join(root, "photo.png");
+  await Bun.write(source, fixture);
+  const hole = PNG.sync.read(fixture);
+  for (let y = 22; y < 42; y++)
+    for (let x = 22; x < 42; x++) hole.data[4 * (64 * y + x) + 3] = x % 5;
+  const assets: string[] = [];
+  const studio = new PictureStudio({
+    store: new PictureSettingsStore(root, "fixture"),
+    ledger: join(root, "ledger"),
+    models: [],
+    attachments: { root, submitted: async () => undefined },
+    current: () => true,
+    publish: (_, __, asset) => {
+      if (asset) assets.push(asset.id);
+    },
+    run: (input) =>
+      makePicture(input, async () =>
+        answer("openai", input.path.endsWith("-1.png") ? PNG.sync.write(hole) : fixture),
+      ),
+  });
+  const scope = { sessionId: "alpha", generation: 1, taskId: "one" };
+  const started = await studio.invoke(scope, "edit_pictures", {
+    files: [source, source],
+    mask,
+    prompt: "Repair",
+  });
+  if (!("job" in started)) throw new Error("Missing job");
+  const results = await until(async () => {
+    const state = await studio.invoke(scope, "picture_settings", { job: started.job });
+    return "results" in state && !state.running && state.results;
+  });
+  expect(results[0]).toMatchObject({ error: expect.stringContaining("transparent") });
+  const prefix = "picture-" + started.job + "-";
+  expect(assets).toEqual([prefix + "2"]);
+  expect(await Bun.file(picturePath(root, "alpha", prefix + "1")!).exists()).toBe(false);
+  expect(Buffer.from(await Bun.file(source).bytes()).equals(fixture)).toBe(true);
+});
+
+test("a uniform patch that erases a detected face fails before saving", async () => {
+  const path = join(directory(), "erased.png");
+  const face = PNG.sync.read(fixture);
+  for (let y = 28; y < 36; y++) for (let x = 28; x < 36; x++) face.data[(64 * y + x) * 4] = 180;
+  const source = PNG.sync.write(face);
+  await expect(
+    makePicture(
+      {
+        path,
+        provider: "openai",
+        key: "test",
+        models: [],
+        references: [],
+        prompt: "Retouch",
+        source,
+        mask: { faces: "all" },
+      },
+      async () => answer("openai", fixture),
+      async (bytes) => (PNG.sync.read(bytes).data[4 * (64 * 32 + 32)]! > 100 ? [mask] : []),
+    ),
+  ).rejects.toThrow("face");
+  expect(await Bun.file(path).exists()).toBe(false);
 });

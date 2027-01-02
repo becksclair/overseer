@@ -109,8 +109,10 @@ const patches = (w: number, h: number) => Math.ceil(w / 32) * Math.ceil(h / 32);
 // Only fit the provider copy. Keep the original for compositing and face comparison.
 // 12 million RGBA pixels fit OpenAI's 50 MB limit even with incompressible channels.
 export async function fitInput(original: Buffer, google = false, masked = false) {
-  if (!google && original.byteLength < 50_000_000) return original;
+  if (!google && !masked && original.byteLength < 50_000_000) return original;
   const { width, height } = await new Bun.Image(original).metadata();
+  // OpenAI limits the base and its markup to 16,777,216 pixels apiece.
+  if (!google && width * height <= 16_777_216 && original.byteLength < 50_000_000) return original;
   const scale = google
     ? Math.max(
         masked ? 512 / Math.min(width, height) : 0,
@@ -161,20 +163,42 @@ export async function maskedInput(
     region.data[i + 3] = 255;
   }
   if (!any) throw new Error("There are no editable pixels in this mask.");
-  const binary = PNG.sync.write(region);
   const base = await fitInput(original, google, true);
-  let fitted: Buffer = binary;
+  if (!google && base === original) return { region, base, markup: outline(region) };
+  let fitted: Buffer = PNG.sync.write(region);
   if (base !== original) {
     const target = await new Bun.Image(base).metadata();
-    fitted = await new Bun.Image(binary)
+    fitted = await new Bun.Image(fitted)
       .resize(target.width, target.height, { filter: "nearest" })
       .png()
       .buffer();
   }
   if (google) return { region, base, mask: fitted };
-  const alpha = PNG.sync.read(fitted);
-  for (let i = 0; i < alpha.data.length; i += 4) alpha.data[i + 3] = 255 - alpha.data[i]!;
-  return { region, base, mask: PNG.sync.write(alpha) };
+  return { region, base, markup: outline(PNG.sync.read(fitted)) };
+}
+
+// Draw on the protected side only. A whole-frame edit needs no location hint.
+function outline({ width, height, data }: PNG) {
+  const layer = new PNG({ width, height, fill: true });
+  const stroke = Math.max(1, Math.round(Math.min(width, height) / 300));
+  let marked = false;
+  for (let i = 0; i < data.length; i += 4) {
+    if (data[i]) continue;
+    const x = (i / 4) % width;
+    for (let d = 1; d <= stroke; d++) {
+      if (
+        (x >= d && data[i - d * 4]) ||
+        (x + d < width && data[i + d * 4]) ||
+        data[i - d * width * 4] ||
+        data[i + d * width * 4]
+      ) {
+        layer.data.writeUInt32BE(0xff00ffff, i); // Magenta, opaque.
+        marked = true;
+        break;
+      }
+    }
+  }
+  return marked ? PNG.sync.write(layer) : undefined;
 }
 
 // A provider may round the aspect ratio. Center-crop the excess instead of stretching faces.
@@ -209,6 +233,10 @@ export async function blend(original: Buffer, edit: Buffer, region: PNG) {
   const distance = new Uint8Array(width * height);
   for (let i = 0; i < distance.length; i++)
     if (region.data[i * 4]) {
+      if (patch[4 * i + 3] !== 255)
+        throw new Error(
+          "The provider returned transparent pixels in the edited area. The original is unchanged.",
+        );
       distance[i] = Math.min(
         radius,
         1 + Math.min(i % width ? distance[i - 1]! : radius, distance[i - width] ?? radius),
@@ -228,6 +256,7 @@ export async function blend(original: Buffer, edit: Buffer, region: PNG) {
       (i % width && distance[i - 1]) ||
       ((i + 1) % width && distance[i + 1])
     ) {
+      if (patch[4 * i + 3] !== 255) continue;
       samples++;
       for (let k = 0; k < 3; k++) shift[k]! += data[4 * i + k]! - patch[4 * i + k]!;
     }
@@ -236,9 +265,9 @@ export async function blend(original: Buffer, edit: Buffer, region: PNG) {
     if (distance[i]) {
       const f = distance[i]! / radius,
         weight = f * f * (3 - 2 * f);
-      for (let k = 0; k < 4; k++) {
+      for (let k = 0; k < 3; k++) {
         const p = 4 * i + k,
-          offset = (shift[k] ?? 0) / Math.max(1, samples);
+          offset = shift[k]! / Math.max(1, samples);
         data[p] = byte(data[p]! * (1 - weight) + (patch[p]! + offset) * weight);
       }
     }

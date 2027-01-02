@@ -1,6 +1,6 @@
 import { PNG } from "pngjs";
 import { z } from "zod";
-import { checkFaces, faceRegions } from "./picture-faces.ts";
+import { checkFaces, faceRegions, checkFaceRegions, selectFaceRegions } from "./picture-faces.ts";
 import { savePicture, saveGalleryCopy } from "./picture-files.ts";
 import { heicToJpeg, isHeic, jpegToHeic } from "./heic.ts";
 import { editedJpeg, samePhotoMetadata } from "./picture-photo.ts";
@@ -22,7 +22,7 @@ import {
   type Render,
 } from "./picture-provider.ts";
 
-export type PictureInput = Omit<Render, "images" | "mask"> & {
+export type PictureInput = Omit<Render, "images" | "mask" | "markup"> & {
   source?: Buffer;
   sourceName?: string;
   references: Buffer[];
@@ -42,6 +42,7 @@ export async function makePicture(
   const source = heic ? Buffer.from(await heicToJpeg(heic)) : input.source;
   const before = source && (await upright(source));
   const base = before && adjustments ? correct(before, adjustments) : before;
+  const background = mask ? "opaque" : (input.background ?? (source ? "opaque" : undefined));
   const google = provider === "google";
   const extras = await Promise.all(
     references.map(async (ref) => fitInput(await upright(ref), google)),
@@ -61,7 +62,15 @@ export async function makePicture(
           ? undefined
           : shape?.size;
     const rendered = await renderPicture(
-      { ...input, images, mask: masked?.mask, size, aspect_ratio },
+      {
+        ...input,
+        images,
+        background,
+        mask: masked?.mask,
+        markup: masked?.markup,
+        size,
+        aspect_ratio,
+      },
       new AbortController().signal,
       send,
     );
@@ -72,10 +81,15 @@ export async function makePicture(
     return masked ? blend(photo!, rendered, masked.region) : rendered;
   }
   let result: Buffer;
+  let faces: Awaited<ReturnType<typeof locate>> | undefined;
   if (!input.prompt) result = base!;
   else if (base && mask) {
     const photo = PNG.sync.read(base);
-    const regions = "faces" in mask ? await locate(base, models, mask.faces) : [mask];
+    let regions: Region[];
+    if ("faces" in mask) {
+      faces = await locate(base, models);
+      regions = selectFaceRegions(faces, mask.faces);
+    } else regions = [mask];
     for (const region of regions) {
       const crop = await editCrop(photo, region);
       const patch = PNG.sync.read(await render(crop.original, crop.mask));
@@ -83,7 +97,7 @@ export async function makePicture(
     }
     result = PNG.sync.write(photo);
   } else result = await render(base);
-  if (source && source[0] === 255 && source[1] === 216 && input.background !== "transparent") {
+  if (source && source[0] === 255 && source[1] === 216 && background !== "transparent") {
     result = await editedJpeg(
       source,
       result,
@@ -92,8 +106,9 @@ export async function makePicture(
       heic,
     );
   }
+  if (faces) checkFaceRegions(faces, await locate(result, models));
   const dimensions = await savePicture(path, result, input.sourceName);
-  if (heic && input.background !== "transparent") {
+  if (heic && background !== "transparent") {
     try {
       const encoded = await jpegToHeic(result);
       const decoded = Buffer.from(await heicToJpeg(encoded));

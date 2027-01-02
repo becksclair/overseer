@@ -98,21 +98,42 @@ export async function checkFaces(before: Buffer, after: Buffer, paths: string[])
   }
 }
 
-export async function faceRegions(bytes: Buffer, paths: string[], which: "all" | number[]) {
+export async function faceRegions(bytes: Buffer, paths: string[]) {
   const { find } = await (detector ??= models(paths));
   const { faces } = await find(bytes);
   const ordered = faces.map((f) => f.faceBox).toSorted((a, b) => a.xMin - b.xMin);
+  return ordered.map((face) => paddedFace(face, ordered));
+}
+
+type FaceRegion = ReturnType<typeof paddedFace>;
+
+export function selectFaceRegions(ordered: FaceRegion[], which: "all" | number[]) {
   if (!ordered.length) throw new Error("No faces found for this edit. Try a rectangle or a mask.");
-  const selected =
-    which === "all"
-      ? ordered
-      : [...new Set(which)].map((index) => {
-          const face = ordered[index - 1];
-          if (!face)
-            throw new Error("Only " + ordered.length + " faces found, counting from the left.");
-          return face;
-        });
-  return selected.map((face) => paddedFace(face, ordered));
+  return which === "all"
+    ? ordered
+    : [...new Set(which)].map((index) => {
+        const face = ordered[index - 1];
+        if (!face)
+          throw new Error("Only " + ordered.length + " faces found, counting from the left.");
+        return face;
+      });
+}
+
+// A changed face can be intentional. A missing face is a failed regional edit,
+// even when SFace isn't installed or another face appeared elsewhere.
+export function checkFaceRegions(before: FaceRegion[], after: FaceRegion[]) {
+  const missing = before.some(
+    ({ left, top, width, height }) =>
+      !after.some((face) => {
+        const x = face.left + face.width / 2,
+          y = face.top + face.height / 2;
+        return x >= left && x <= left + width && y >= top && y <= top + height;
+      }),
+  );
+  if (missing || after.length < before.length)
+    throw new Error(
+      "A face could no longer be detected after the edit. The original is unchanged.",
+    );
 }
 
 // Put the seam beyond the jaw. Split the gap to the nearest neighbour, including an

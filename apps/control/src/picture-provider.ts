@@ -41,6 +41,7 @@ export type Render = z.infer<typeof renderSchema> & {
   key: string;
   images: Buffer[];
   mask?: Buffer;
+  markup?: Buffer;
 };
 type FetchPicture = (url: string, options: RequestInit & { timeout: false }) => Promise<Response>;
 
@@ -65,12 +66,15 @@ function openAI({
   prompt,
   key,
   images,
-  mask,
+  markup,
   background,
 }: Render) {
   const fields = {
     model: model ?? pictureModels.openai,
-    prompt,
+    prompt: markup
+      ? "Edit the area indicated by the magenta outline in the markup on image 1. Return the whole image with the same framing and no outline.\n" +
+        prompt
+      : prompt,
     quality,
     complexity,
     size: openAISize(size, aspect_ratio),
@@ -87,7 +91,7 @@ function openAI({
   const body = new FormData();
   for (const [name, value] of Object.entries(fields)) if (value) body.set(name, value);
   images.forEach((bytes, i) => body.append("image[]", png(bytes), i + ".png"));
-  if (mask) body.set("mask", png(mask), "mask.png");
+  if (markup) body.set("markup", png(markup), "markup.png");
   return { url: "https://api.openai.com/v1/images/edits", headers, body };
 }
 
@@ -136,7 +140,7 @@ function google({
         mime_type: "image/png",
         image_size: size && size !== "auto" ? size : mask ? "2K" : undefined,
         aspect_ratio,
-        background: background === "transparent" ? background : undefined,
+        background,
       },
     }),
   };
