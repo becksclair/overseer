@@ -10,7 +10,12 @@ const handlers = z.array(
 );
 
 /** A Mac lists only what differs from its own choice, which is Safari. */
-export function macBrowser(json: string) {
+export async function macBrowser(list: Promise<string>) {
+  const json = await list.catch((error: { code?: unknown }) => {
+    // plutil's answer when nothing at all was ever chosen: there is no list, or no file for it.
+    if (error.code === 1) return "[]";
+    throw error;
+  });
   const web = handlers.parse(JSON.parse(json)).find((h) => h.LSHandlerURLScheme === "https");
   return web?.LSHandlerRoleAll ?? "com.apple.Safari";
 }
@@ -30,7 +35,7 @@ export async function readDefaultBrowser(platform: NodeJS.Platform = process.pla
     return (await run("xdg-settings", ["get", "default-web-browser"])).replace(/\.desktop$/u, "");
   const services = "Library/Preferences/com.apple.LaunchServices";
   const file = join(home, services, "com.apple.launchservices.secure.plist");
-  return macBrowser(await run("plutil", ["-extract", "LSHandlers", "json", "-o", "-", file]));
+  return macBrowser(run("plutil", ["-extract", "LSHandlers", "json", "-o", "-", file]));
 }
 
 /** Each call gives the browser known so far and looks again, so a new choice counts soon after. */
