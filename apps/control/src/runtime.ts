@@ -9989,8 +9989,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         if (accepted) sendHeld(claimed).catch((error: unknown) => options.onError?.(error));
       }
     } catch (error) {
-      // Otherwise the next start settles it, as after a crash.
-      if (isSent || closing || !isActive(claimed)) throw error;
+      // Otherwise the next start settles it, as after a crash. With a result, only saving that failed.
+      if (result || isSent || closing || !isActive(claimed)) throw error;
       // It ends with its failure, and holds up nothing that comes after it.
       note("dispatch.failed", { task: claimed.commandId, error });
       options.onError?.(error);
