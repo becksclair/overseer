@@ -12376,6 +12376,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         moveCards(sessionId);
       },
       showFiles,
+      showPicture: (asked, { name, mime, bytes }, signal) =>
+        display(asked, [{ name, mime, base64: Buffer.from(bytes).toString("base64") }], signal),
       ...(options.phoneFiles && { saveToPhone }),
       lookAtPhoneScreen(sessionId) {
         if (callWithScreen(sessionId) === undefined) return;
@@ -16161,15 +16163,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     names: readonly string[],
     signal?: AbortSignal,
   ): Promise<ShowFilesResult> {
-    // The phone line has no screen and is no part of the chat, where the files go instead.
-    const sessionId = asked.onLine ? ownerSession() : asked.sessionId;
-    const over = notShown("This conversation cannot show files now. Do not claim it was shown.");
-    if (!sessionId) return over;
-    const current = () =>
-      !signal?.aborted && canPeekContext(sessionId)
-        ? runningTask(asked.sessionId, asked.taskId)
-        : undefined;
-    if (!current()) return over;
+    const { sessionId, current } = screenFor(asked, signal);
+    if (!sessionId || !current()) return CANNOT_SHOW;
     const handed = await handFiles(
       names,
       { ledger: ledger.database.filename },
@@ -16178,22 +16173,48 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       options.phoneFiles?.forTheScreen,
     );
     if ("refused" in handed) return notShown(handed.refused);
-    const threadId = ledger.operatorBinding(asked.sessionId, current()?.lane)?.opencodeSessionId;
-    if (!threadId) return over;
     const unknown = handed.files.find(
       ({ base64, name }) => !mediaMime(Buffer.from(base64.slice(0, 64), "base64"), name),
     );
     if (unknown)
       return notShown(`"${unknown.name}" is not a picture, video or sound that the app can show.`);
+    return display(asked, handed.files, signal);
+  }
+
+  const CANNOT_SHOW = notShown(
+    "This conversation cannot show files now. Do not claim it was shown.",
+  );
+
+  /** The phone line has no screen and is no part of the chat, where the files go instead. */
+  function screenFor(
+    asked: { sessionId: string; taskId: string; onLine: boolean },
+    signal?: AbortSignal,
+  ) {
+    const sessionId = asked.onLine ? ownerSession() : asked.sessionId;
+    const current = () =>
+      sessionId && !signal?.aborted && canPeekContext(sessionId)
+        ? runningTask(asked.sessionId, asked.taskId)
+        : undefined;
+    return { sessionId, current };
+  }
+
+  async function display(
+    asked: { sessionId: string; taskId: string; onLine: boolean },
+    files: readonly { name: string; mime: string; base64: string }[],
+    signal?: AbortSignal,
+  ): Promise<ShowFilesResult> {
+    const { sessionId, current } = screenFor(asked, signal);
+    const threadId = ledger.operatorBinding(asked.sessionId, current()?.lane)?.opencodeSessionId;
+    if (!sessionId || !threadId) return CANNOT_SHOW;
     const assets: DisplayAsset[] = [];
-    for (const { name: title, mime, base64 } of handed.files) {
+    for (const { name: title, mime, base64 } of files) {
       const source = { type: "bytes" as const, title, mime, base64 };
       const input = { sessionId, threadSession: asked.sessionId, threadId, source };
       assets.push(await service.attachments.importDisplayAsset(input));
     }
     const task = current();
-    if (!task) return over;
-    const display = {
+    if (!task) return CANNOT_SHOW;
+    const shownNow = {
       eventId: `shown:${crypto.randomUUID()}`,
       source: "operator",
       ingestionPolicy: "exclude",
@@ -16202,9 +16223,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       payload: { text: "", assets },
     } as const;
     const publish = () => {
-      if (!asked.onLine) return append(task, display).sequence;
+      if (!asked.onLine) return append(task, shownNow).sequence;
       const { connectionEpoch } = ledger.currentSessionConnection(sessionId)!;
-      const event = ledger.appendEvent(sessionId, connectionEpoch, display);
+      const event = ledger.appendEvent(sessionId, connectionEpoch, shownNow);
       service.publish(event);
       return event.sequence;
     };

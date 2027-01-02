@@ -43,7 +43,7 @@ const CARDS = {
   draftCards: 1,
   conversationCards: 1,
 };
-const PHONE = { ...CARDS, phoneActions: 1, intentActions: 1 };
+const PHONE = { ...CARDS, phoneActions: 1, intentActions: 1, photoActions: 1 };
 const COMPUTER = { ...CARDS, desktopMapActions: 1 };
 
 type Work = Awaited<ReturnType<typeof startTypedWork>>;
@@ -377,6 +377,7 @@ const ARGUMENTS: Record<string, Arguments> = {
   picture_settings: {},
   show_in_conversation: { files: ["overseer-file:none"] },
   open_phone_file: { file: "phone-file:00000000-0000-4000-8000-000000000000/1/AAAAAAAAAAAA" },
+  finish_photo: { photo: "phone-file:00000000-0000-4000-8000-000000000000/1/AAAAAAAAAAAA" },
   watch_video: { file: "overseer-file:none" },
   save_to_phone: { files: ["overseer-file:none"] },
   run_on_phone: { script: "date" },
@@ -481,6 +482,7 @@ const NOTHING_TO_FIND: Record<string, string> = {
   stop_request: "refused: Nothing was done. There is no such request",
   create_picture: "refused: Add the Google Gemini API key",
   show_in_conversation: 'refused: "overseer-file:none" could not be handed over.',
+  finish_photo: "refused: The phone could not.",
   save_to_phone: 'refused: Nothing was saved. "overseer-file:none" could not be handed over.',
 };
 
@@ -536,6 +538,8 @@ test("every tool works on every surface of the owner, or says why where it is bo
     "look_at_phone_screen", // A private call must have a shared screen.
     "read_call_calendar", // What the app shares of its calendar for its own call.
     "send_dtmf",
+    "take_photo", // The camera of the phone that the call is on.
+    "use_phone_camera",
   ]);
 });
 
@@ -600,6 +604,7 @@ const DESK = [
   "op_resolve_secret",
 ];
 const CALL = ["ask_owner", "end_voice_call", "nearby_places"];
+const CAMERA = ["finish_photo", "take_photo", "use_phone_camera"];
 
 test.each([
   ["typed", { app: "phone" }, [...TYPED, ...ON_PHONE]],
@@ -609,7 +614,7 @@ test.each([
     { app: "computer", isHost: true },
     [...TYPED, ...DESK, ...ON_COMPUTER, "find_procedures", "read_procedure", "use_computer"],
   ],
-  ["call", { app: "phone" }, [...CALL, ...ON_PHONE]],
+  ["call", { app: "phone" }, [...CALL, ...ON_PHONE, ...CAMERA]],
   ["call", { app: "computer" }, [...CALL, ...ON_COMPUTER]],
   ["call", { app: "computer", isHost: true }, [...CALL, ...ON_COMPUTER, "use_computer"]],
   // An app that never said that it can open anything is asked for nothing.

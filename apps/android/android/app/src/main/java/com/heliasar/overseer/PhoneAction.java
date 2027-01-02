@@ -12,13 +12,13 @@ import org.json.JSONObject;
 
 /** Device operations accepted from the authenticated control channel. */
 record PhoneAction(String id, String kind, String destination, String label, IntentRequest intentRequest,
-        PhoneCommands.Command command) {
+        PhoneCommands.Command command, PhotoRequest photo) {
     private PhoneAction(String id, String kind, String destination, String label) {
         this(id, kind, destination, label, null);
     }
 
     PhoneAction(String id, String kind, String destination, String label, IntentRequest intentRequest) {
-        this(id, kind, destination, label, intentRequest, null);
+        this(id, kind, destination, label, intentRequest, null, null);
     }
 
     /** Either an action that was discovered before, or one in Android's own terms. */
@@ -99,7 +99,9 @@ record PhoneAction(String id, String kind, String destination, String label, Int
             case "find_intents", "run_intent" ->
                 new PhoneAction(id, kind, null, null, IntentRequest.parse(kind, action));
             case PhoneCommands.KIND ->
-                new PhoneAction(id, kind, null, null, null, PhoneCommands.Command.parse(action));
+                new PhoneAction(id, kind, null, null, null, PhoneCommands.Command.parse(action), null);
+            case PhotoRequest.USE, PhotoRequest.TAKE, PhotoRequest.STOP, PhotoRequest.FINISH ->
+                new PhoneAction(id, kind, null, null, null, null, PhotoRequest.parse(action));
             case "walk_to" -> {
                 if (!(action.get("latitude") instanceof Number latitude) ||
                     !(action.get("longitude") instanceof Number longitude))

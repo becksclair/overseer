@@ -414,6 +414,23 @@ test("stop while starting cancels native startup and suppresses stale native act
   expect(indicator.hidden).toBe(true);
 });
 
+test("a camera that the assistant turned on stays on, also after an earlier one was stopped", async () => {
+  const { controls, toggleButton, emitState, stops } = setup();
+  await controls.syncAvailability();
+  await click(toggleButton);
+  await controls.onDisconnected();
+  expect(stops).toEqual(["disconnected"]);
+
+  emitState({ active: true, facing: "environment", cameraId: "hers", startedBy: "assistant" });
+  await tick();
+  expect(stops).toEqual(["disconnected"]);
+  expect(controls.currentState()).toMatchObject({ active: true, cameraId: "hers" });
+  // It is a camera like any other from here on.
+  emitState({ active: true, facing: "user", cameraId: "hers" });
+  await controls.stop("user");
+  expect(stops).toEqual(["disconnected", "user"]);
+});
+
 test("native inactive state invalidates an in-flight flipFacing call", async () => {
   let resolveFlip!: (state: LiveCameraState) => void;
   const { controls, toggleButton, indicator, flipButton, emitState } = setup({

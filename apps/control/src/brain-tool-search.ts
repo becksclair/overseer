@@ -25,6 +25,7 @@ import { requestTools } from "./request-tools.ts";
 import { saveReminderTool } from "./voice-reminders.ts";
 import { nodeReplToolNames } from "./node-repl-worker.ts";
 import { runOnPhoneTool } from "./phone-commands.ts";
+import { phonePhotoTools } from "./phone-photos.ts";
 import { lookAtPhoneScreen } from "./phone-screen.ts";
 import { showInConversation } from "./show-files.ts";
 
@@ -78,6 +79,8 @@ export const DEFAULT_CORE_BRAIN_TOOLS: ReadonlySet<string> = new Set([
   // Nothing else says that she can use the computer, or run anything on the phone.
   useComputerTool.name,
   runOnPhoneTool.name,
+  // People stand and wait for these.
+  ...phonePhotoTools.map((tool) => tool.name),
   ...requestTools.map((tool) => tool.name),
   askOwnerTool.name,
   ...PUBLIC_WEB_TOOL_NAMES,

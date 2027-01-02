@@ -625,12 +625,24 @@ final class PhoneMedia {
             saved = ContentUris.parseId(download(app, ask, computer));
             preferences(app).edit().putLong(key, saved).commit();
         }
-        // Its own file is there for the app whatever the owner shares.
-        try (Cursor row = query(app, FileColumns._ID + "=?", "" + saved)) {
-            if (!row.moveToFirst()) throw new Failed("notSaved");
-            JSONObject answer = new JSONObject().put("kind", "saved").put("file", describe(row));
-            return same < 0 ? answer : answer.put("wasThere", true);
+        JSONObject file = own(app, saved);
+        if (file == null) throw new Failed("notSaved");
+        JSONObject answer = new JSONObject().put("kind", "saved").put("file", file);
+        return same < 0 ? answer : answer.put("wasThere", true);
+    }
+
+    /** Its own file is there for the app whatever the owner shares. */
+    private static JSONObject own(Context app, long id) throws JSONException {
+        try (Cursor row = query(app, FileColumns._ID + "=?", "" + id)) {
+            return row.moveToFirst() ? describe(row) : null;
         }
+    }
+
+    /** A file that this app just saved, as the computer knows files of the phone. */
+    static JSONObject saved(Context app, Uri file) throws IOException, JSONException {
+        JSONObject saved = own(app, ContentUris.parseId(file));
+        if (saved == null) throw new IOException("The phone did not keep the file");
+        return saved;
     }
 
     /**

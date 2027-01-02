@@ -46,6 +46,7 @@ public final class AssistantVoiceControlTest {
         assertEquals(1, start.getInt("callLocality"));
         assertEquals(1, start.getInt("phoneActions"));
         assertEquals(1, start.getInt("intentActions"));
+        assertEquals(1, start.getInt("photoActions"));
     }
 
     @Test public void aCallGivenBackByThePageResumesWhereThePageStopped() throws Exception {
