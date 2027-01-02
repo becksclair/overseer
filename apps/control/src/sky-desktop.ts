@@ -346,7 +346,7 @@ const reasons: Record<string, string> = {
   ApplicationUnsupported:
     "This app has no window of its own to open, for example a terminal program.",
   ApplicationAmbiguous:
-    "This app may be open already: an open window could be its own or a similar app's. Nothing was started. Look at the open windows.",
+    "Nothing was started, because more than one app could be meant. An open window may already be the right one, so look at the open windows.",
   ApplicationLaunchFailed: "The system could not start this app.",
   ApplicationLaunchUncertain:
     "The system did not confirm the start in time. The app may still open, so look at the open windows before opening it again.",
