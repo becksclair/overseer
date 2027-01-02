@@ -35,7 +35,6 @@ import {
   scorePointerRelationshipBoost,
   scoreRecentTurnsAgainstPointer,
   scrubOwnerPointerText,
-  scrubPointerText,
   sliceUtf16Safe,
   takeEntriesWithinBytes,
   tokenizePointerSearchText,
@@ -366,7 +365,7 @@ function effectiveTrustOf(pointer: ContextPointer): ContextPointerTrust {
 }
 
 /**
- * Scrubs passphrases, OTPs, secrets, and fence-breaking delimiters, then wraps untrusted
+ * Scrubs known secrets and fence-breaking delimiters, then wraps untrusted
  * pointer excerpts in a per-call random 32-hex nonce fence.
  */
 export function fenceUntrustedPointerExcerpt(
@@ -382,7 +381,7 @@ export function fenceUntrustedPointerExcerpt(
   if (!/^[0-9a-f]{32}$/.test(nonce)) {
     throw new Error("Untrusted pointer fence nonce must be 32 lowercase hex characters");
   }
-  const scrubbed = scrubPointerText(rawText, {
+  const scrubbed = scrubOwnerPointerText(rawText, {
     extraSecrets: options.extraSecrets,
     maxChars: options.maxChars,
     preserveNewlines: true,
@@ -846,7 +845,7 @@ function findQuotes(
     if (current && from !== leg && callOf(database, sessionId, from) === callId) {
       isIncomplete ||= row.text !== current.userTurns[--recent];
       isAnyHidden ||= isLaterHidden;
-      const text = scrubPointerText(row.text);
+      const text = scrubOwnerPointerText(row.text);
       sinceChars += text.length;
       sinceThen.push({
         createdAt: (next = createdAt),
@@ -858,7 +857,7 @@ function findQuotes(
       continue;
     }
     if (from !== leg) break;
-    const text = scrubPointerText(row.text);
+    const text = scrubOwnerPointerText(row.text);
     const words = new Set(tokenizePointerSearchText(text));
     if (!topic.some((token) => words.has(token))) break;
     if (query.filter((token) => words.has(token)).length < 2) break;
@@ -1849,7 +1848,7 @@ export function sourcesOfPointer(
  * - Cross-`threadGeneration` read-only subagent peek within the same owner session.
  * - Re-warming `last_touched_at` on every `peek_context` hit.
  * - `owner_memory` peeks preserve Hindsight capture (`preserveCapture: true, privateContext: false`).
- * - `untrusted_external` and `fenced_phone_caller` peeks scrub passphrases/OTPs/secrets, wrap
+ * - `untrusted_external` and `fenced_phone_caller` peeks scrub known secrets, wrap
  *   excerpts in a per-call random nonce fence, and return `preserveCapture: false, privateContext: true`.
  */
 export function createContextPointerToolBinding(
@@ -2080,10 +2079,7 @@ export function createContextPointerToolBinding(
         const touched = options.store.touchPointer(pointer.pointerId, nowMs) ?? pointer;
 
         // Secrets go first, so that no cut can leave half of one, and the length is the final one.
-        const scrub = isUntrustedPointerTrust(effectiveTrust)
-          ? scrubPointerText
-          : scrubOwnerPointerText;
-        const text = scrub(opened.text, { extraSecrets, preserveNewlines: true });
+        const text = scrubOwnerPointerText(opened.text, { extraSecrets, preserveNewlines: true });
         const cut: { excerpt: string; truncated: boolean; range?: ExcerptRange } =
           pointer.kind === "archived_session" || from !== undefined
             ? cutPassage(text, { from, focus, maxChars })
@@ -2094,13 +2090,16 @@ export function createContextPointerToolBinding(
         };
 
         if (isUntrustedPointerTrust(effectiveTrust)) {
-          const safeTitle = scrubPointerText(touched.title, { extraSecrets, maxChars: 120 });
-          const safeSummary = scrubPointerText(touched.summary, { extraSecrets, maxChars: 420 });
+          const safeTitle = scrubOwnerPointerText(touched.title, { extraSecrets, maxChars: 120 });
+          const safeSummary = scrubOwnerPointerText(touched.summary, {
+            extraSecrets,
+            maxChars: 420,
+          });
           const safeOpenLoops = touched.openLoops
-            .map((loop) => scrubPointerText(loop, { extraSecrets, maxChars: 160 }))
+            .map((loop) => scrubOwnerPointerText(loop, { extraSecrets, maxChars: 160 }))
             .filter(Boolean);
           const safeTopics = touched.topics
-            .map((topic) => scrubPointerText(topic, { extraSecrets, maxChars: 48 }))
+            .map((topic) => scrubOwnerPointerText(topic, { extraSecrets, maxChars: 48 }))
             .filter(Boolean);
           const fenced = fenceUntrustedPointerExcerpt(cut.excerpt, {
             trust: effectiveTrust as "untrusted_external" | "fenced_phone_caller",
@@ -2220,19 +2219,19 @@ export function createContextPointerToolBinding(
               trust,
               score: match.score,
               matchedFields: match.matchedFields,
-              title: scrubPointerText(match.pointer.title, { extraSecrets, maxChars: 120 }),
+              title: scrubOwnerPointerText(match.pointer.title, { extraSecrets, maxChars: 120 }),
               summary: fencedSummary.fenced,
               fenceNonce: fencedSummary.nonce,
               openLoops: match.pointer.openLoops
-                .map((loop) => scrubPointerText(loop, { extraSecrets, maxChars: 140 }))
+                .map((loop) => scrubOwnerPointerText(loop, { extraSecrets, maxChars: 140 }))
                 .filter(Boolean),
               ...(endedAfterCall.length > 0 && {
                 endedAfterCall: endedAfterCall.map((work) =>
-                  scrubPointerText(work, { extraSecrets }),
+                  scrubOwnerPointerText(work, { extraSecrets }),
                 ),
               }),
               topics: match.pointer.topics
-                .map((topic) => scrubPointerText(topic, { extraSecrets, maxChars: 48 }))
+                .map((topic) => scrubOwnerPointerText(topic, { extraSecrets, maxChars: 48 }))
                 .filter(Boolean),
               lastTouchedAt: match.pointer.lastTouchedAt,
             });

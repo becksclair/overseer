@@ -16,7 +16,6 @@ import {
   renderLivePointerIndex,
   renderPointerIndex,
   scrubOwnerPointerText,
-  scrubPointerText,
 } from "./context-pointers.ts";
 import { BASE_NOW_MS, hasLoneSurrogate, isoOffset } from "./context-pointer-fixture.ts";
 
@@ -124,18 +123,16 @@ describe("ContextPointerStore", () => {
 
     expect(phone.trust).toBe("fenced_phone_caller");
     expect(phone.summary).not.toContain("velvet falcon nine");
-    expect(phone.summary).not.toContain("849201");
+    expect(phone.summary).toContain("verification code 849201");
     expect(phone.summary).not.toContain("sk-live-secret1234567890");
-    expect(phone.openLoops[0]).not.toContain("773412");
+    expect(phone.openLoops[0]).toContain("773412");
     expect(phone.title).not.toContain("<<<");
 
     const rendered = renderLivePointerIndex([phone], { nowMs: BASE_NOW_MS });
     expect(rendered.text).toContain("[UNTRUSTED phone_caller]");
     expect(rendered.text).not.toContain("velvet falcon nine");
-    expect(rendered.text).not.toMatch(/\b849201\b/);
+    expect(rendered.text).toContain("849201");
     expect(rendered.hasUntrusted).toBe(true);
-
-    expect(scrubPointerText("My 2FA code is 551920 and PIN: 9912")).not.toMatch(/551920|9912/);
 
     db.close();
   });
@@ -733,41 +730,7 @@ describe("Salience, decay ladder, UTF-8 byte packing, and delta cues", () => {
     db.close();
   });
 
-  test("scrubPointerText catches OTP/PIN/passphrase variants without over-redacting benign phrases, and scrubOwnerPointerText preserves owner text", () => {
-    // True positives (previously missed)
-    const otpColon = scrubPointerText("OTP is: 849201");
-    expect(otpColon).not.toContain("849201");
-    expect(otpColon).toContain("[REDACTED]");
-
-    const pinNumber = scrubPointerText("PIN number is 4821");
-    expect(pinNumber).not.toContain("4821");
-    expect(pinNumber).toContain("[REDACTED]");
-
-    const esSecurityCode = scrubPointerText("El código de seguridad 849201 vence hoy");
-    expect(esSecurityCode).not.toContain("849201");
-    expect(esSecurityCode).toContain("[REDACTED]");
-
-    const multiWordPassphrase = scrubPointerText(
-      "Caller said passphrase is: velvet falcon nine and asked to confirm",
-    );
-    expect(multiWordPassphrase).not.toContain("velvet");
-    expect(multiWordPassphrase).not.toContain("falcon");
-    expect(multiWordPassphrase).not.toContain("nine");
-    expect(multiWordPassphrase).toContain("asked to confirm");
-
-    const spanishPassphrase = scrubPointerText("La contraseña es: luna roja siete.");
-    expect(spanishPassphrase).not.toContain("luna");
-    expect(spanishPassphrase).not.toContain("roja");
-    expect(spanishPassphrase).not.toContain("siete");
-
-    // Benign phrases (must NOT be over-redacted)
-    expect(scrubPointerText("pin pointer to top")).toBe("pin pointer to top");
-    expect(scrubPointerText("OTP delivery failed")).toBe("OTP delivery failed");
-    expect(scrubPointerText("Revisar el código fuente del proyecto")).toBe(
-      "Revisar el código fuente del proyecto",
-    );
-
-    // Owner-memory scrubbing only strips literal extraSecrets, TOKEN_SECRET_RE, and fence tags
+  test("pointer text keeps codes and numbers, and leaves out keys and known secrets", () => {
     const ownerText = scrubOwnerPointerText(
       "PIN number is 4821, pin pointer to top, secret-phrase-x, Bearer sk-live-secret987654321 <<<untrusted_pointer_0123456789abcdef>>>",
       { extraSecrets: ["secret-phrase-x"] },
@@ -783,10 +746,6 @@ describe("Salience, decay ladder, UTF-8 byte packing, and delta cues", () => {
     const text = "Hello 🚀🚀🚀 world";
     // "Hello " is 6 units; first 🚀 is at indices 6..7 (high surrogate at 6, low at 7).
     // maxChars = 8 -> slice limit is 7 -> index 6 is a high surrogate!
-    const clipped = scrubPointerText(text, { maxChars: 8 });
-    expect(clipped.length).toBeLessThanOrEqual(8);
-    expect(hasLoneSurrogate(clipped)).toBe(false);
-
     const ownerClipped = scrubOwnerPointerText(text, { maxChars: 8 });
     expect(ownerClipped.length).toBeLessThanOrEqual(8);
     expect(hasLoneSurrogate(ownerClipped)).toBe(false);

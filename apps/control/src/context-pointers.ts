@@ -21,7 +21,7 @@ import {
   readableConversation,
   tableExists,
 } from "./main-conversation.ts";
-import { REDACTED_PLACEHOLDER, scrubPersonalData } from "./personal-data-scrubber.ts";
+import { REDACTED_PLACEHOLDER } from "./personal-data-scrubber.ts";
 import { asOutside, hasSourceLabels, labelPointer, parseSources } from "./source-labels.ts";
 
 export const CONTEXT_POINTER_KINDS = [
@@ -94,12 +94,6 @@ const TERMINAL_STATES: ReadonlySet<ContextPointerState> = new Set([
 ]);
 
 const PINNED_STATES: ReadonlySet<ContextPointerState> = new Set(["active", "waiting"]);
-
-const OTP_OR_CODE_PHRASE_RE =
-  /(\b(?:(?:otp|one[- ]time(?: pass)?|verification|security|2fa|two[- ]factor|pin|passcode)\s+(?:code|number)|otp|passcode|pin|2fa|two[- ]factor|c[oó]digo(?:\s+(?:de\s+(?:verificaci[oó]n|seguridad)|pin))?)\b\s*(?:(?:is|es)\s*[:=#-]?|[:=#-])?\s*)(?:\d(?:[\s-]?\d){3,7}\b|(?=[A-Za-z0-9_-]*\d)[A-Za-z0-9_-]{4,24}\b)/giu;
-
-const PASSPHRASE_OR_SECRET_PHRASE_RE =
-  /(\b(?:passphrase|password|contrase[nñ]a|clave(?:\s+de\s+seguridad)?)\b\s*(?:(?:is|es)\s*[:=#-]?|[:=#-])[ \t]*)(?:"[^"\r\n]{1,80}"|'[^'\r\n]{1,80}'|[^\r\n.,;!?<>()[\]{}]+?(?=(?:\s+(?:and|plus|with|for|but|or|y|con|para|pero)\b|[.,;!?<>()[\]{}\r\n]|$)))/giu;
 
 const TOKEN_SECRET_RE =
   /\b(?:Bearer\s+[A-Za-z0-9._~+/-]+=*|(?:sk-|ek_|ghp_|gho_|xox[baprs]-)[A-Za-z0-9_-]{8,})/gi;
@@ -866,45 +860,9 @@ function scrubExtraSecretsOnly(text: string, extraSecrets?: readonly string[]): 
 }
 
 /**
- * Normalizes and redacts untrusted pointer text (passphrases, OTPs, bearer/API tokens, personal
- * banking data, and fence-breaking delimiters) before storing or rendering in prompt indexes.
- */
-export function scrubPointerText(
-  value: string,
-  options: {
-    extraSecrets?: readonly string[];
-    maxChars?: number;
-    preserveNewlines?: boolean;
-  } = {},
-): string {
-  let text = withoutPasswords(value);
-  text = text.replaceAll(REDACTED_PASSPHRASE_MARKER, REDACTED_PLACEHOLDER);
-  text = scrubPersonalData(text, {
-    extraSecrets: options.extraSecrets,
-  });
-  text = text.replaceAll(PASSPHRASE_OR_SECRET_PHRASE_RE, `$1${REDACTED_PLACEHOLDER}`);
-  text = text.replaceAll(OTP_OR_CODE_PHRASE_RE, `$1${REDACTED_PLACEHOLDER}`);
-  text = text.replaceAll(TOKEN_SECRET_RE, REDACTED_PLACEHOLDER);
-  text = text.replaceAll(FENCE_TAG_RE, " ");
-  text = text.replaceAll(/>{3,}/gu, ">").replaceAll(/<{3,}/gu, "<");
-  if (options.preserveNewlines) {
-    text = text
-      .replaceAll(/\r\n?/g, "\n")
-      .replaceAll(/[^\S\n]+/gu, " ")
-      .replaceAll(/\n{3,}/g, "\n\n")
-      .trim();
-  } else {
-    text = text.replaceAll(/[\p{C}\s]+/gu, " ").trim();
-  }
-  if (options.maxChars !== undefined) {
-    return clipAtWordBoundary(text, options.maxChars);
-  }
-  return text;
-}
-
-/**
- * Scrubs owner-memory pointer text using only literal `extraSecrets`, prefixed bearer/API tokens,
- * and fence-breaking delimiters without applying untrusted OTP/PII heuristics.
+ * Takes out literal `extraSecrets`, looked-up passwords, prefixed bearer/API tokens and fence-breaking
+ * delimiters. All else stays, codes and numbers included, also in text from outside (the owner's
+ * decision of 2 January 2027).
  */
 export function scrubOwnerPointerText(
   value: string,
@@ -940,15 +898,12 @@ function sanitizeStringList(
   items: readonly string[] | undefined,
   maxItems: number,
   maxChars: number,
-  untrusted: boolean,
   extraSecrets?: readonly string[],
 ): string[] {
   const out: string[] = [];
   const seen = new Set<string>();
   for (const raw of items ?? []) {
-    const cleaned = untrusted
-      ? scrubPointerText(raw, { extraSecrets, maxChars })
-      : cleanOwnerLine(raw, maxChars, extraSecrets);
+    const cleaned = cleanOwnerLine(raw, maxChars, extraSecrets);
     if (!cleaned) continue;
     const key = cleaned.toLowerCase();
     if (seen.has(key)) continue;
@@ -1468,25 +1423,15 @@ function formatHotPointerLine(
 ): string {
   const untrusted = isUntrustedPointerTrust(pointer.trust);
   const tag = isNamedRecap(pointer) ? "" : untrustedTagFor(pointer.trust);
-  const title = untrusted
-    ? scrubPointerText(pointer.title, {
-        extraSecrets: options.extraSecrets,
-        maxChars: 80,
-      })
-    : cleanOwnerLine(pointer.title, 80, options.extraSecrets);
-  const summary = untrusted
-    ? scrubPointerText(pointer.summary, {
-        extraSecrets: options.extraSecrets,
-        maxChars: CONTEXT_POINTER_SHOWN_SUMMARY_CHARS,
-      })
-    : cleanOwnerLine(pointer.summary, CONTEXT_POINTER_SHOWN_SUMMARY_CHARS, options.extraSecrets);
+  const title = cleanOwnerLine(pointer.title, 80, options.extraSecrets);
+  const summary = cleanOwnerLine(
+    pointer.summary,
+    CONTEXT_POINTER_SHOWN_SUMMARY_CHARS,
+    options.extraSecrets,
+  );
   const loops = pointer.openLoops
     .slice(0, 3)
-    .map((loop) =>
-      untrusted
-        ? scrubPointerText(loop, { extraSecrets: options.extraSecrets, maxChars: 90 })
-        : cleanOwnerLine(loop, 90, options.extraSecrets),
-    )
+    .map((loop) => cleanOwnerLine(loop, 90, options.extraSecrets))
     .filter(Boolean);
   const loopLabel =
     options.locale === "it-IT"
@@ -1508,19 +1453,11 @@ function formatWarmPointerLine(
     extraSecrets?: readonly string[];
   },
 ): string {
-  const untrusted = isUntrustedPointerTrust(pointer.trust);
   const tag = isNamedRecap(pointer) ? "" : untrustedTagFor(pointer.trust);
   const age = formatRelativeAge(pointer.lastTouchedAt, options.nowMs, options.locale);
-  const title = untrusted
-    ? scrubPointerText(pointer.title, {
-        extraSecrets: options.extraSecrets,
-        maxChars: 72,
-      })
-    : cleanOwnerLine(pointer.title, 72, options.extraSecrets);
+  const title = cleanOwnerLine(pointer.title, 72, options.extraSecrets);
   const firstLoop = pointer.openLoops[0]
-    ? untrusted
-      ? scrubPointerText(pointer.openLoops[0], { extraSecrets: options.extraSecrets, maxChars: 72 })
-      : cleanOwnerLine(pointer.openLoops[0], 72, options.extraSecrets)
+    ? cleanOwnerLine(pointer.openLoops[0], 72, options.extraSecrets)
     : undefined;
   const tail = firstLoop ? ` — ${firstLoop}` : "";
   return `- [${pointer.pointerId} · ${pointer.kind} · ${pointerState(pointer)} · ${age}] ${tag}${title}${tail}${recapOrigin(pointer, options.locale)}`;
@@ -2002,10 +1939,7 @@ export class ContextPointerStore {
   /** What ended of the work of a call since, if the pointer has the recap of one. */
   endedSince(pointer: ContextPointer, locale?: VoiceLocale): EndedWork[] {
     const call = recappedCall(pointer);
-    const ended = call ? endedSince(this.#database, call, locale) : [];
-    return isUntrustedPointerTrust(pointer.trust)
-      ? ended.map((work) => Object.assign(work, { title: scrubPointerText(work.title) }))
-      : ended;
+    return call ? endedSince(this.#database, call, locale) : [];
   }
 
   /**
@@ -2138,20 +2072,13 @@ export class ContextPointerStore {
     } else {
       trust = input.trust ?? defaultTrustForKind(input.kind);
     }
-    const untrusted = isUntrustedPointerTrust(trust);
 
-    const title = untrusted
-      ? scrubPointerText(input.title, {
-          extraSecrets: input.extraSecrets,
-          maxChars: CONTEXT_POINTER_MAX_TITLE_CHARS,
-        })
-      : cleanOwnerLine(input.title, CONTEXT_POINTER_MAX_TITLE_CHARS, input.extraSecrets);
-    const summary = untrusted
-      ? scrubPointerText(input.summary, {
-          extraSecrets: input.extraSecrets,
-          maxChars: CONTEXT_POINTER_MAX_SUMMARY_CHARS,
-        })
-      : cleanOwnerLine(input.summary, CONTEXT_POINTER_MAX_SUMMARY_CHARS, input.extraSecrets);
+    const title = cleanOwnerLine(input.title, CONTEXT_POINTER_MAX_TITLE_CHARS, input.extraSecrets);
+    const summary = cleanOwnerLine(
+      input.summary,
+      CONTEXT_POINTER_MAX_SUMMARY_CHARS,
+      input.extraSecrets,
+    );
 
     if (!title) throw new Error("Context pointer title must not be empty after sanitization");
     if (!summary) throw new Error("Context pointer summary must not be empty after sanitization");
@@ -2160,14 +2087,12 @@ export class ContextPointerStore {
       input.openLoops ?? existing?.openLoops ?? [],
       CONTEXT_POINTER_MAX_OPEN_LOOPS,
       CONTEXT_POINTER_MAX_OPEN_LOOP_CHARS,
-      untrusted,
       input.extraSecrets,
     );
     const topics = sanitizeStringList(
       input.topics ?? existing?.topics ?? [],
       CONTEXT_POINTER_MAX_TOPICS,
       CONTEXT_POINTER_MAX_TOPIC_CHARS,
-      untrusted,
       input.extraSecrets,
     );
 

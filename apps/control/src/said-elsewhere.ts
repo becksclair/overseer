@@ -17,11 +17,9 @@ import { readCleared } from "./call-limits.ts";
 import {
   ContextPointerStore,
   isNamedRecap,
-  isUntrustedPointerTrust,
   pointerSources,
   recapOrigin,
   scrubOwnerPointerText,
-  scrubPointerText,
   type ContextPointer,
   withoutCredentials,
 } from "./context-pointers.ts";
@@ -350,7 +348,7 @@ function reasonOf(database: Database, sessionId: string, failure: Failure) {
   const sources = wasSent(failure) ? recordedSources(database, sessionId, failure.taskId) : [];
   return areNamed(sources)
     ? {
-        text: `The chat gave the owner this reason: ${JSON.stringify(scrubPointerText(failure.message))}`,
+        text: `The chat gave the owner this reason: ${JSON.stringify(scrubOwnerPointerText(failure.message))}`,
         sources,
       }
     : { text: "The chat gave the owner a reason, which is not repeated here.", sources: [] };
@@ -862,10 +860,8 @@ const readLegs = (database: Database, conversationId: string): Leg[] =>
     `)
     .all(conversationId);
 
-const wordsOf = ({ trust, summary }: ContextPointer, endedAfterCall: readonly EndedWork[]) =>
-  (isUntrustedPointerTrust(trust) ? scrubPointerText : scrubOwnerPointerText)(
-    summary + endedSentence(endedAfterCall),
-  );
+const wordsOf = ({ summary }: ContextPointer, endedAfterCall: readonly EndedWork[]) =>
+  scrubOwnerPointerText(summary + endedSentence(endedAfterCall));
 
 /** The recaps of the calls in a stretch of time, newest first, with one more than are told. */
 function recapsIn(database: Database, readerId: string, { from, to }: Stretch) {

@@ -5,9 +5,10 @@ import {
   CONTEXT_POINTER_MAX_SUMMARY_CHARS,
   CONTEXT_POINTER_MAX_TITLE_CHARS,
   ContextPointerStore,
-  scrubPointerText,
+  scrubOwnerPointerText,
 } from "./context-pointers.ts";
 import { releaseCalls } from "./call-records.ts";
+import { REDACTED_PLACEHOLDER } from "./personal-data-scrubber.ts";
 import { endedSentence, type CallEpisodeSummary } from "./call-episodes.ts";
 import { endedSince } from "./ended-work.ts";
 import { readSharedMessages, type SharedMessage } from "./conversation-history.ts";
@@ -105,7 +106,7 @@ export function readArchivedText(database: Database, sessionId: string): string 
   for (const message of messages)
     if (message.isHidden) message.text = REPLY_NOT_SHOWN;
     else if (message.laterWordsNotShown) message.text += ` ${LATER_WORDS_NOT_SHOWN}`;
-  return scrubPointerText(
+  return scrubOwnerPointerText(
     passages({ recaps, messages })
       .map(({ label, text }) => `${label}: ${text}`)
       .join("\n"),
@@ -207,6 +208,23 @@ export function releaseWithheldLegs(database: Database): void {
   }
 }
 
+/**
+ * Earlier versions also took codes, account numbers and the like out of what they stored of an older
+ * conversation. Since the owner's decision of 2 January 2027 it is stored whole, so those are written
+ * again. One with an access key has the same mark and comes out as it was. Belongs in a transaction.
+ */
+export function restoreArchivedWords(database: Database): void {
+  if (!hasMainConversation(database)) return;
+  for (const { sessionId } of database
+    .query<{ sessionId: string }, [string]>(`
+      SELECT found.session_id AS sessionId FROM archived_transcripts found
+      JOIN conversation_legs leg ON leg.session_id = found.session_id AND leg.withheld = 0
+      WHERE archived_transcripts MATCH ?
+    `)
+    .all(`"${REDACTED_PLACEHOLDER}"`))
+    writeArchive(database, sessionId);
+}
+
 /** All that the archive shares, as one text. */
 const readSearchText = (database: Database, sessionId: string) =>
   database
@@ -216,7 +234,7 @@ const readSearchText = (database: Database, sessionId: string) =>
 const writeSearchText = (database: Database, sessionId: string, archive: Archive) =>
   database.query("INSERT INTO archived_transcripts (session_id, text) VALUES (?, ?)").run(
     sessionId,
-    scrubPointerText(
+    scrubOwnerPointerText(
       passages(archive)
         .map(({ text }) => text)
         .join("\n"),

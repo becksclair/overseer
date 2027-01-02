@@ -153,6 +153,7 @@ import { HIDDEN_QUESTION, TOOL_INTENT_LIMITS } from "@overseer/provider-openai";
 import { createCallTold, recordWorkTold, withdrawFromCalls } from "./call-reads.ts";
 import {
   releaseWithheldLegs,
+  restoreArchivedWords,
   restoreArchiveSearch,
   rewriteClearedArchives,
   rewriteKeptOutArchives,
@@ -1348,7 +1349,10 @@ export class Ledger {
     this.phoneErrands.requestOf = (item) => this.requests.ofItem(item);
     this.standingInstructions = new StandingInstructionStore(this.database);
     this.assertPersonaRevisions();
-    this.transaction(() => releaseWithheldLegs(this.database));
+    this.transaction(() => {
+      releaseWithheldLegs(this.database);
+      restoreArchivedWords(this.database);
+    });
     // Last, so a start that is refused leaves the ledger as it was.
     this.#endLog = useLog(this.database, path);
   }
