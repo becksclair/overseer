@@ -2343,6 +2343,11 @@ const commandPayloadSchemas = {
        * and takes each request only once.
        */
       repeats: z.string().min(1).optional(),
+      // A slow transfer can reach chat after messages the owner sent later.
+      uploading: z
+        .array(z.object({ taskId: z.string(), files: z.array(z.string()), progress: z.string() }))
+        .optional(),
+      followedBy: z.array(z.string()).optional(),
       attachmentIds: z
         .array(z.string().min(1))
         .max(MAX_ATTACHMENT_FILES)

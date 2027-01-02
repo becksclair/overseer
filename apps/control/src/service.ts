@@ -4167,14 +4167,23 @@ export function createControlService(options: ControlServiceOptions = {}) {
             bunServer.timeout(request, 120);
             const offset = Number(request.headers.get("x-upload-offset"));
             return json({
-              offset: await attachments.appendPart(owner, transfer, offset, request.body),
+              offset: await attachments.appendPart(
+                owner,
+                transfer,
+                offset,
+                request.body,
+                Math.max(
+                  Number(request.headers.get("x-upload-length")),
+                  offset + Number(request.headers.get("content-length")),
+                ),
+              ),
             });
           }
         } catch (error) {
           return requestFailure(
             error,
             "invalid_request",
-            (error as NodeJS.ErrnoException).code === "ENOSPC" ? 507 : 409,
+            error instanceof AttachmentSpaceError ? 507 : 409,
           );
         }
       }

@@ -608,7 +608,24 @@ test("a request whose file cannot be read any more says so to the app", async ()
   expect(requests).toEqual([]);
 });
 
-test("the phone finishes an upload with no chat connection and submits it once on the new one", async () => {
+test("the question and the film each have the order in which the owner sent them", async () => {
+  const app = await startTypedWork();
+  const owner = await app.owner("question");
+  const [question] = await owner.say("ask", "What do you make of it?", [], [], {
+    uploading: [{ taskId: "task-film", files: ["bench.mp4"], progress: "45%" }],
+  });
+  expect(question?.text).toContain("bench.mp4");
+  expect(question?.text).toContain("45%");
+  const id = await owner.upload("bench.mp4", "0000ftypisom");
+  const [film] = await owner.say("film", "Look here", [id], [], { followedBy: ["task-ask"] });
+  expect(film?.text?.split("These are previous messages for context only. ").at(1)).toContain(
+    "What do you make of it?",
+  );
+  expect(app.ledger.typedRequest("task-ask")?.text).toBe("What do you make of it?");
+  expect(app.ledger.typedRequest("task-film")?.text).toBe("Look here");
+});
+
+async function stagePhoneFilm() {
   const app = await startTypedWork((ledger) => {
     enrollPhone(ledger, PHONE);
     return {};
@@ -618,6 +635,34 @@ test("the phone finishes an upload with no chat connection and submits it once o
   const transfer = crypto.randomUUID() + "-0";
   const path = base + "/v1/android/devices/self/uploads/" + transfer;
   const headers = { "x-client-id": "android:" + PHONE };
+  async function submit(sha256: string) {
+    const owner = await app.owner("film", PHONE);
+    const response = await fetch(base + "/v1/sessions/film/attachments", {
+      method: "POST",
+      headers: {
+        ...headers,
+        "x-transfer-id": transfer,
+        "x-file-sha256": sha256,
+        "x-filename": "film.mp4",
+        "x-connection-epoch": String(owner.socket.epoch),
+      },
+    });
+    expect(response.status).toBe(201);
+    const { attachment } = (await response.json()) as { attachment: { id: string } };
+    const [request] = await owner.say("movie", "Watch this", [attachment.id], []);
+    expect(request?.text).toContain("overseer-file:" + attachment.id);
+    expect((await fetch(path, { method: "DELETE", headers })).ok).toBeTrue();
+    const file = await app.runtime.videoUpload("film", attachment.id);
+    expect(
+      app.ledger.replay("film", 0).events.filter((e) => e.type === "TaskAccepted"),
+    ).toHaveLength(1);
+    return Bun.file(file!.path);
+  }
+  return { first, base, transfer, path, headers, submit };
+}
+
+test("the phone finishes an upload with no chat connection and submits it once on the new one", async () => {
+  const { first, path, headers, submit } = await stagePhoneFilm();
   const part = async (offset: number, body: string) => {
     const response = await fetch(path, {
       method: "PUT",
@@ -631,26 +676,123 @@ test("the phone finishes an upload with no chat connection and submits it once o
   first.socket.close();
   expect(await (await fetch(path, { headers })).json()).toEqual({ offset: prefix.length });
   await part(prefix.length, "film");
-  const owner = await app.owner("film", PHONE);
   const sha256 = new Bun.CryptoHasher("sha256").update(prefix + "film").digest("hex");
-  const response = await fetch(base + "/v1/sessions/film/attachments", {
-    method: "POST",
-    headers: {
-      ...headers,
-      "x-transfer-id": transfer,
-      "x-file-sha256": sha256,
-      "x-filename": "film.mp4",
-      "x-connection-epoch": String(owner.socket.epoch),
+  const file = await submit(sha256);
+  expect(await file.text()).toBe(prefix + "film");
+});
+
+test("the daemon refuses an oversize film before its first part and replaces a stalled upload", async () => {
+  const { path, headers } = await stagePhoneFilm();
+  const sendPart = (offset: number, total: number) =>
+    fetch(path, {
+      method: "PUT",
+      headers: { ...headers, "x-upload-offset": String(offset), "x-upload-length": String(total) },
+      body: "end",
+    });
+  const position = async () =>
+    ((await (await fetch(path, { headers })).json()) as { offset: number }).offset;
+  expect((await sendPart(0, Number.MAX_SAFE_INTEGER)).status).toBe(507);
+  expect(await position()).toBe(0);
+  const target = new URL(path);
+  const prefix = "x".repeat(65536);
+  const stalled = await Bun.connect({
+    hostname: target.hostname,
+    port: Number(target.port),
+    socket: {
+      open(socket) {
+        socket.write(
+          [
+            "PUT " + target.pathname + " HTTP/1.1",
+            "Host: " + target.host,
+            "X-Client-Id: " + headers["x-client-id"],
+            "X-Upload-Offset: 0",
+            "Content-Length: 8388608",
+            "",
+            prefix,
+          ].join("\r\n"),
+        );
+      },
+      data() {},
     },
   });
-  expect(response.status).toBe(201);
-  const { attachment } = (await response.json()) as { attachment: { id: string } };
-  const [request] = await owner.say("movie", "Watch this", [attachment.id], []);
-  expect(request?.text).toContain("overseer-file:" + attachment.id);
-  expect((await fetch(path, { method: "DELETE", headers })).ok).toBeTrue();
-  const file = await app.runtime.videoUpload("film", attachment.id);
-  expect(await Bun.file(file!.path).text()).toBe(prefix + "film");
-  expect(app.ledger.replay("film", 0).events.filter((e) => e.type === "TaskAccepted")).toHaveLength(
-    1,
-  );
+  try {
+    await until(async () => (await position()) === prefix.length);
+    expect((await sendPart(prefix.length, prefix.length + 3)).status).toBe(200);
+    expect(await position()).toBe(prefix.length + 3);
+  } finally {
+    stalled.end();
+  }
 });
+
+// Install both debug APKs on a disposable emulator and set OVERSEER_TEST_UPLOAD_EMULATOR to its serial.
+const emulator = process.env.OVERSEER_TEST_UPLOAD_EMULATOR;
+test.skipIf(!emulator)(
+  "the phone sends one 320 MiB film with the screen off after part one",
+  async () => {
+    if (!emulator?.startsWith("emulator-")) throw new Error("Use a disposable emulator");
+    const { first, base, transfer, headers, submit } = await stagePhoneFilm();
+    const asleep = Promise.withResolvers<void>();
+    let parts = 0;
+    const drops = [2, 5, 8];
+    let lastDrop = 0;
+    const delays: number[] = [];
+    const proxy = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      maxRequestBodySize: 100_000_000,
+      async fetch(req) {
+        const path = new URL(req.url).pathname;
+        if (path === "/asleep") {
+          first.socket.close();
+          asleep.resolve();
+          return new Response("OK");
+        }
+        if (req.method === "PUT") {
+          if (parts > 0) await asleep.promise;
+          if (lastDrop) {
+            delays.push(Math.round(performance.now() - lastDrop));
+            console.info("Upload resumed after", delays.at(-1), "ms");
+            lastDrop = 0;
+          }
+          if (parts === drops[0]) {
+            drops.shift();
+            lastDrop = performance.now();
+            // The connection closes before the next part can be sent in full.
+            return new Response(null, { status: 503, headers: { connection: "close" } });
+          }
+          parts++;
+        }
+        return fetch(base + path, {
+          method: req.method,
+          headers: {
+            ...headers,
+            "x-upload-offset": req.headers.get("x-upload-offset") ?? "0",
+            "x-upload-length": req.headers.get("x-upload-length") ?? "",
+          },
+          body: req.body,
+        });
+      },
+    });
+    try {
+      // SHA-256 of the fixture header, zero padding and last byte (42).
+      const hash = "665d6add9435ebd7dfbf7704d25a3ab35f87e9a6b46993af00e88eee51df569b";
+      const runner = "com.heliasar.overseer.dev.test/androidx.test.runner.AndroidJUnitRunner";
+      const args = Object.entries({
+        class: "com.heliasar.overseer.ScreenOffUploadTest",
+        transfer,
+        phone: PHONE,
+        uploadPort: String(proxy.port),
+        sha256: hash,
+      }).flatMap(([key, value]) => ["-e", key, value]);
+      const output =
+        await Bun.$`adb -s ${emulator} shell am instrument -w ${args} ${runner}`.text();
+      expect(output).toContain("OK (1 test)");
+      expect(delays).toHaveLength(3);
+      expect(parts).toBe(40);
+      expect((await submit(hash)).size).toBe(320 * 1024 * 1024);
+    } finally {
+      proxy.stop(true);
+    }
+  },
+  300_000,
+);

@@ -1130,7 +1130,7 @@ test.each([true, false])(
       new Texts(),
       false,
       (_message, signal, progress) => {
-        progress("film.mp4 45%");
+        progress("45%", true);
         signal.addEventListener("abort", () => {
           stopped = true;
         });
@@ -1139,9 +1139,14 @@ test.each([true, false])(
     );
     await start();
     const { taskId } = outbox.add("Watch this", [new File(["uri"], "film.mp4")]);
-    outbox.add("Another question", []);
+    const question = outbox.add("Another question", []);
+    await Bun.sleep(4_000);
+    expect(phone.sent).toEqual([]);
     await until(() => phone.arrived.length === 1);
     expect(phone.arrived).toEqual(["Another question"]);
+    expect(phone.sent[0]?.payload.uploading).toEqual([
+      { taskId, files: ["film.mp4"], progress: "45%" },
+    ]);
     expect(outbox.waiting()[0]?.progress).toContain("45%");
     if (cancel) {
       expect(await outbox.cancel(taskId)).toBe(true);
@@ -1152,5 +1157,24 @@ test.each([true, false])(
     expect(phone.arrived).toEqual(
       cancel ? ["Another question"] : ["Another question", "Watch this + film.mp4"],
     );
+    if (!cancel) expect(phone.sent[1]?.payload.followedBy).toEqual([question.taskId]);
   },
 );
+
+test.each([
+  ["quote.pdf", "Sum this up", "And keep it short", true],
+  ["wall.jpg", "Look here", "Is this mould?", false],
+] as const)("a small %s keeps its place", async (name, caption, question, offline) => {
+  const { outbox, start, phone } = setup(memory(), new Texts(), false, async () => {
+    if (offline) await Bun.sleep(6_000);
+  });
+  await start();
+  if (offline) phone.isConnected = false;
+  else outbox.add("One moment", []);
+  outbox.add(caption, [new File(["x"], name)]);
+  outbox.add(question, []);
+  phone.isConnected = true;
+  await outbox.flush();
+  await until(() => outbox.isEmpty());
+  expect(phone.arrived.slice(-2)).toEqual([caption + " + " + name, question]);
+});

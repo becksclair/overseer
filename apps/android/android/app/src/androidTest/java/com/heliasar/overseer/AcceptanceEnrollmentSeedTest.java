@@ -113,7 +113,7 @@ public class AcceptanceEnrollmentSeedTest {
         store(origin, deviceId, enrollment.displayName(), credential);
     }
 
-    private static void store(
+    static void store(
         String origin,
         String deviceId,
         String displayName,

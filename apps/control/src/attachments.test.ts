@@ -1021,3 +1021,64 @@ test("a message resumes on a different connection overnight, only from its own p
     ledger.close();
   }
 });
+
+test("an oversized film is refused on part one and the partial file goes on a full disk", async () => {
+  const { store, ledger } = setup();
+  const id = randomUUID();
+  const owner = "android:phone";
+  try {
+    await expect(
+      store.appendPart(owner, id, 0, body(Buffer.from("first")), Number.MAX_SAFE_INTEGER),
+    ).rejects.toThrow("disk space");
+    expect(await store.partSize(owner, id)).toBe(0);
+    await store.appendPart(owner, id, 0, body(Buffer.from("first")));
+    const full = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        controller.error(Object.assign(new Error("full"), { code: "ENOSPC" }));
+      },
+    });
+    await expect(store.appendPart(owner, id, 5, full)).rejects.toThrow("disk space");
+    expect(readdirSync(store.root)).toEqual([]);
+  } finally {
+    await store.close();
+    ledger.close();
+  }
+});
+
+// Run only in a private mount namespace with TMPDIR on a 150 MiB tmpfs.
+test.skipIf(!process.env.OVERSEER_TEST_SMALL_DISK)(
+  "a 150 MiB disk keeps room for chat",
+  async () => {
+    const { store, ledger } = setup();
+    const id = randomUUID();
+    const owner = "android:phone";
+    try {
+      const { statfs } = await import("node:fs/promises");
+      const { bsize, blocks } = await statfs(tmpdir());
+      expect(bsize * blocks).toBe(150 * 1024 * 1024);
+      const part = Buffer.alloc(8 * 1024 * 1024);
+      await expect(store.appendPart(owner, id, 0, body(part), 148 * 1024 * 1024)).rejects.toThrow(
+        "disk space",
+      );
+      expect(await store.partSize(owner, id)).toBe(0);
+      // A second writer consumes what was free when the upload began.
+      await store.appendPart(owner, id, 0, body(part), part.length * 2);
+      const filler = join(store.root, "other");
+      const { bavail } = await statfs(store.root);
+      writeFileSync(filler, Buffer.alloc((bavail - 16) * bsize));
+      await expect(
+        store.appendPart(owner, id, part.length, body(part), part.length * 2),
+      ).rejects.toThrow("disk space");
+      expect(await store.partSize(owner, id)).toBe(0);
+      ledger.database.run("CREATE TABLE probe (v TEXT)");
+      for (let n = 0; n < 100; n++)
+        ledger.database.run("INSERT INTO probe VALUES (randomblob(4096))");
+      expect(ledger.database.query("SELECT COUNT(*) AS writes FROM probe").get()).toEqual({
+        writes: 100,
+      });
+    } finally {
+      await store.close();
+      ledger.close();
+    }
+  },
+);

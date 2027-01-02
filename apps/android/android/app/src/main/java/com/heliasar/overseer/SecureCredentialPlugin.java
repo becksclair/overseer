@@ -133,6 +133,9 @@ public class SecureCredentialPlugin extends Plugin {
         static final OkHttpClient UPLOAD = REQUEST.newBuilder()
             .socketFactory(new UploadSocketFactory())
             .readTimeout(2, TimeUnit.MINUTES).writeTimeout(2, TimeUnit.MINUTES).build();
+        // Each read or write can stall, but a slow part can still take as long as it needs.
+        static final OkHttpClient PARTS = UPLOAD.newBuilder()
+            .readTimeout(10, TimeUnit.SECONDS).writeTimeout(10, TimeUnit.SECONDS).build();
         static final OkHttpClient CATALOG = REQUEST.newBuilder().retryOnConnectionFailure(true).build();
         static final OkHttpClient ASSETS = CATALOG.newBuilder().addInterceptor(chatImages).build();
         static final OkHttpClient REPORT = REQUEST.newBuilder().readTimeout(2, TimeUnit.MINUTES).build();
@@ -199,6 +202,7 @@ public class SecureCredentialPlugin extends Plugin {
                 if (changed && heartbeat != null) heartbeat.activity();
                 scheduleResume(true);
             }
+            if (changed) ChatUploadWorker.wake(true);
             if (!BuildConfig.DEBUG && changed) ReleaseUpdateWorker.wake(getContext());
         }
         @Override public void onLost(@NonNull Network network) {
@@ -1460,6 +1464,7 @@ public class SecureCredentialPlugin extends Plugin {
 
     @Override protected void handleOnResume() {
         super.handleOnResume();
+        ChatUploadWorker.wake(false);
         PluginCall call = messagesAfterSettings;
         messagesAfterSettings = null;
         if (call != null) requestMessages(call);

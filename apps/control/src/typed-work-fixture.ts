@@ -30,7 +30,7 @@ import { command, task } from "./brain-driver-fixture.ts";
 import { makeFakeBrainFactory } from "./brain-subagents-fixture.ts";
 import { BrainSubagentCoordinator } from "./brain-subagents.ts";
 import { cardLanguage } from "./card-language.ts";
-import type { Ledger } from "./ledger.ts";
+import type { Ledger, TaskDispatch } from "./ledger.ts";
 import { installMessenger } from "./messenger-plugin-fixture.ts";
 import { changeRequestTool } from "./request-tools.ts";
 import type { OperatorRuntimeOptions } from "./runtime.ts";
@@ -458,11 +458,18 @@ export async function startTypedWork(
         return ((await response.json()) as { attachment: { id: string } }).attachment.id;
       },
       /** Sends the owner's words while the model follows `calls`, and returns its requests. */
-      async say(id: string, words: string, uploads: string[], calls: Step[]) {
+      async say(
+        id: string,
+        words: string,
+        uploads: string[],
+        calls: Step[],
+        order?: Pick<TaskDispatch, "uploading" | "followedBy">,
+      ) {
         const asked = requests.length;
         script = calls;
         isForWords = true;
         const input = task(sessionId, socket.epoch, id, words);
+        Object.assign(input.payload, order);
         input.payload.attachmentIds.push(...uploads);
         socket.send(from(input));
         // An earlier request, which a new daemon has taken up again, can end before this one.

@@ -104,7 +104,17 @@ export class AttachmentStore {
 
   // A phone can finish the bytes while the chat socket is closed. Only the ordinary
   // authenticated message submission binds them to a session and a connection.
-  private writing = new Set<string>();
+  private writing = new Map<
+    string,
+    { reader: ReadableStreamDefaultReader<Uint8Array>; done: Promise<void> }
+  >();
+
+  private async checkSpace(bytes: number) {
+    // Leave room for chat and the SQLite write-ahead log even when this film would just fit.
+    const disk = await statfs(this.root);
+    if (bytes + 16 * 1024 * 1024 > disk.bavail * disk.bsize)
+      throw new AttachmentSpaceError("Not enough disk space for this attachment");
+  }
 
   private part(owner: string, transfer: string) {
     return join(this.root, ".part-" + sha256(Buffer.from(JSON.stringify([owner, transfer]))));
@@ -121,21 +131,50 @@ export class AttachmentStore {
     transfer: string,
     offset: number,
     body: ReadableStream<Uint8Array> | null,
+    total?: number,
   ) {
     await this.ready();
     const path = this.part(owner, transfer);
-    if (!body || this.writing.has(path)) throw new Error("Upload is busy");
-    this.writing.add(path);
+    if (!body) throw new Error("Missing upload part");
+    // A mobile connection can disappear without closing. Stop its read, then let its
+    // last write finish before checking the byte position of the replacement.
+    const previous = this.writing.get(path);
+    if (previous) {
+      void previous.reader.cancel().catch(() => {});
+      await previous.done;
+      if (this.writing.has(path)) throw new Error("Upload is busy");
+    }
+    const reader = body.getReader();
+    const closed = Promise.withResolvers<void>();
+    this.writing.set(path, { reader, done: closed.promise });
     try {
       if (await statIfPresent(path + ".done")) throw new Error("Upload is complete");
       await using handle = await open(path, "a", 0o600);
       const start = (await handle.stat()).size;
       if (start !== offset) throw new Error("Resume from the current offset");
-      for await (const bytes of body) await handle.writeFile(bytes);
+      await this.checkSpace(Math.max(0, (total ?? 0) - start));
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        await handle.writeFile(value);
+      }
       await handle.sync();
       return (await handle.stat()).size;
+    } catch (error) {
+      if (
+        error instanceof AttachmentSpaceError ||
+        (error as NodeJS.ErrnoException).code === "ENOSPC"
+      ) {
+        await rm(path, { force: true });
+        throw new AttachmentSpaceError("Not enough disk space for this attachment", {
+          cause: error,
+        });
+      }
+      throw error;
     } finally {
+      reader.releaseLock();
       this.writing.delete(path);
+      closed.resolve();
     }
   }
 
@@ -176,11 +215,7 @@ export class AttachmentStore {
   }): Promise<AttachmentMetadata> {
     await this.ready();
     if (!input.body) throw new Error("Attachment body is required");
-    if (input.contentLength && !input.sealed) {
-      const disk = await statfs(this.root);
-      if (input.contentLength > disk.bavail * disk.bsize)
-        throw new AttachmentSpaceError("Not enough disk space for this attachment");
-    }
+    if (input.contentLength && !input.sealed) await this.checkSpace(input.contentLength);
     const id = randomUUID();
     const temporaryPath = join(this.root, `${TEMPORARY_PREFIX}${id}`);
     const temporaryHeic = join(this.root, `${TEMPORARY_PREFIX}${randomUUID()}`);

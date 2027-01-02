@@ -4262,7 +4262,7 @@ const staged = new Map<string, string>();
 async function stageFiles(
   { commandId, files }: UnsentMessage,
   signal: AbortSignal,
-  progress: (value: string) => void,
+  progress: (value: string, multipleParts?: boolean) => void,
 ) {
   for (const [index, file] of files.entries()) {
     if (file.type !== ANDROID_URI) continue;
@@ -4299,6 +4299,8 @@ async function stageFiles(
             total && total > 0
               ? Math.floor((sent * 100) / total) + "%"
               : (sent / 1048576).toFixed(1) + " MiB",
+            // Unknown picker lengths prove a second part only after the first.
+            total && total > 0 ? total > 8 * 1024 * 1024 : sent >= 8 * 1024 * 1024,
           );
       } catch (error) {
         if ((error as { code?: string }).code !== "TRANSPORT_ERROR")

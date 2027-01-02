@@ -807,6 +807,9 @@ export type TaskDispatch = {
   /** Which of her threads does it. */
   lane: OperatorLane;
   ingestionPolicy: CommandEnvelope["ingestionPolicy"];
+  /** Later questions may reach the conversation before the attachment they refer to. */
+  uploading?: Extract<CommandEnvelope, { type: "TaskSteer" }>["payload"]["uploading"];
+  followedBy?: string[];
   /** A snapshot handoff, with the separate untrusted diagnosis if supplied. */
   snapshotDiagnosis?: string;
   /** Events of connected apps started it, and not the owner. */
@@ -8964,6 +8967,8 @@ export class Ledger {
           needsOwner: number;
           snapshotDiagnosis: string | null;
           wake: string | null;
+          uploading: string | null;
+          followedBy: string | null;
           lookup: TaskDispatch["requiredLookup"] | null;
         },
         [string]
@@ -8972,6 +8977,8 @@ export class Ledger {
                json_extract(envelope_json, '$.needsOwnerConnection') IS 1 AS needsOwner,
                envelope_json ->> '$.snapshotDiagnosis' AS snapshotDiagnosis,
                envelope_json -> '$.wake' AS wake,
+               envelope_json -> '$.payload.uploading' AS uploading,
+               envelope_json -> '$.payload.followedBy' AS followedBy,
                CASE WHEN json_extract(envelope_json, '$.requiresContactSelection') IS 1 THEN 'contact'
                     WHEN json_extract(envelope_json, '$.requiresDriveSelection') IS 1 THEN 'drive'
                     WHEN json_extract(envelope_json, '$.requiresWindowSelection') IS 1 THEN 'window'
@@ -8995,6 +9002,10 @@ export class Ledger {
       ...(receipt?.lookup && { requiredLookup: receipt.lookup }),
       ...(receipt?.snapshotDiagnosis != null && { snapshotDiagnosis: receipt.snapshotDiagnosis }),
       ...(receipt?.wake && { wake: JSON.parse(receipt.wake) as Wake }),
+      ...(receipt?.uploading && {
+        uploading: JSON.parse(receipt.uploading) as TaskDispatch["uploading"],
+      }),
+      ...(receipt?.followedBy && { followedBy: JSON.parse(receipt.followedBy) as string[] }),
       ...(transcriptTail ? { transcriptTail } : {}),
       ...(picked?.afterHiddenQuestion && { afterHiddenQuestion: true }),
       state: row.state,
