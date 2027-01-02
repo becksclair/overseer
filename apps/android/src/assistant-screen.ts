@@ -1,4 +1,4 @@
-/** Only capture metadata crosses the renderer. Native takes the text on the authenticated socket. */
+/** Only capture metadata crosses the renderer. Native sends the snapshot on the authenticated socket. */
 export type AssistantScreenStatus = {
   enabled: boolean;
   available: boolean;
@@ -7,6 +7,7 @@ export type AssistantScreenStatus = {
   captureId?: string;
   appName?: string;
   capturedAt?: number;
+  protectedWindow?: boolean;
 };
 
 export type ScreenCall = { sessionId: string; connectionEpoch: number; voiceCallId: string };
@@ -14,6 +15,7 @@ export type ScreenControl = ScreenCall & {
   type: "android.screen.offer" | "android.screen.clear" | "android.screen.result";
   captureId: string;
   requestId?: string;
+  picture?: boolean;
 };
 
 function sameCall(a?: ScreenCall, b?: ScreenCall) {
@@ -106,6 +108,7 @@ export class AssistantScreenShare {
       captureId: capture.id,
       type: "android.screen.result",
       requestId: message.requestId,
+      ...(message.picture === true && { picture: true }),
     });
   }
 

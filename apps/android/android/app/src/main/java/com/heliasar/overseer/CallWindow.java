@@ -108,7 +108,7 @@ final class CallWindow {
         Bundle args = new Bundle();
         args.putBoolean(PRESSED, true);
         args.putString(CALL, AssistantVoice.runningCall());
-        return show(args, VoiceInteractionSession.SHOW_WITH_ASSIST);
+        return show(args, VoiceInteractionSession.SHOW_WITH_ASSIST | VoiceInteractionSession.SHOW_WITH_SCREENSHOT);
     }
 
     /** The app's connection to the call is there again. */

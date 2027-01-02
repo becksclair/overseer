@@ -974,7 +974,8 @@ export const EN_CONTROL_PROMPTS: ControlPrompts = {
     `Worth asking again in ${seconds < 120 ? `${seconds} s` : `about ${Math.ceil(seconds / 60)} minutes`}`,
   usableFrom: (time) => `It can be used again from ${time}`,
   visualUnavailable: "Visual inspection is unavailable right now.",
-  visualNoScreenText: "I couldn't read any text from that screen.",
+  visualNoScreenText:
+    "Android supplied no picture and I couldn't read any text. Android blanks protected windows.",
   visualDesktopRequired:
     "I need Sky CUA and a Brain model on this computer to look at your screen.",
   visualNoDesktopConnection: "There is no active desktop screen connection right now.",

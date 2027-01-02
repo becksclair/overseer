@@ -8019,7 +8019,13 @@ export function createControlService(options: ControlServiceOptions = {}) {
             } else if (data.androidScreen?.captureId === value.captureId) {
               if (value.type === "android.screen.clear") data.androidScreen?.finish();
               else if (value.type === "android.screen.result")
-                data.androidScreen?.receive(value.requestId, value.text, value.capturedAt);
+                data.androidScreen?.receive(
+                  value.requestId,
+                  value.text,
+                  value.capturedAt,
+                  value.jpeg,
+                  value.protectedWindow,
+                );
             }
             return;
           }

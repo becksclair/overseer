@@ -5737,7 +5737,12 @@ function argumentRefusal(content: AgentToolResult["content"]): string {
 }
 
 /** What gives back pictures for the model to see. Their bytes are no part of the text. */
-const WITH_PICTURES: ReadonlySet<string> = new Set(["node-repl", "phone_files", "portable-mcp"]);
+const WITH_PICTURES: ReadonlySet<string> = new Set([
+  "node-repl",
+  "phone_files",
+  "phone-screen",
+  "portable-mcp",
+]);
 
 type Picture = Extract<ToolResult["content"][number], { type: "image" }>;
 
@@ -5752,7 +5757,11 @@ const MAX_PICTURES = 50;
 /** A result as the thread keeps it. A picture is for the run that is under way, like an attachment. */
 function withoutPictures(message: AgentMessage): AgentMessage {
   // A phone screen may include passwords. Keep the tool receipt, never the raw screen in the thread.
-  if (message.role === "toolResult" && message.toolName === "look_at_phone_screen")
+  if (
+    message.role === "toolResult" &&
+    message.toolName === "look_at_phone_screen" &&
+    !message.isError
+  )
     return {
       ...message,
       content: [

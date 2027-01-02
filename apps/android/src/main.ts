@@ -3774,7 +3774,7 @@ async function refreshScreen() {
   $("#screen-chip").hidden = !sharedCapture;
   if (status.capturedAt)
     $("#screen-source").textContent = [
-      status.appName,
+      status.protectedWindow ? "Android hid protected content" : status.appName,
       new Date(status.capturedAt).toLocaleTimeString(),
     ].join(" · ");
 }

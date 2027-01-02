@@ -2844,7 +2844,7 @@ public class SecureCredentialPlugin extends Plugin {
                                 && value.optString("captureId").equals(screenCaptureId)
                                 && !value.optString("requestId").isEmpty() && assistantBinding() != null) {
                                 var result = assistantFrame("android.screen.result");
-                                if (!AssistantScreenPlugin.result(result, screenCaptureId, value.getString("requestId"))
+                                if (!AssistantScreenPlugin.result(result, screenCaptureId, value.getString("requestId"), value.optBoolean("picture"))
                                         || !socket.send(result.toString())) withdrawScreen();
                                 return;
                             }
@@ -3048,7 +3048,7 @@ public class SecureCredentialPlugin extends Plugin {
                 return;
             }
             try {
-                if (!AssistantScreenPlugin.result(frame, captureId, requestId)) {
+                if (!AssistantScreenPlugin.result(frame, captureId, requestId, call.getBoolean("picture", false))) {
                     call.resolve(new JSObject().put("sent", false));
                     return;
                 }

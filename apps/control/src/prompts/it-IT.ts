@@ -569,7 +569,8 @@ export const IT_CONTROL_PROMPTS: ControlPrompts = {
     `Puoi riprovare fra ${seconds < 120 ? `${seconds} s` : `circa ${Math.ceil(seconds / 60)} minuti`}`,
   usableFrom: (time) => `Di nuovo disponibile da ${time}`,
   visualUnavailable: "Al momento non posso esaminare le immagini.",
-  visualNoScreenText: "Non sono riuscita a leggere nessun testo su quella schermata.",
+  visualNoScreenText:
+    "Android non ha fornito immagini e non ho potuto leggere il testo. Android oscura le finestre protette.",
   visualDesktopRequired:
     "Per vedere il tuo schermo mi servono Sky CUA e un modello Brain su questo computer.",
   visualNoDesktopConnection:

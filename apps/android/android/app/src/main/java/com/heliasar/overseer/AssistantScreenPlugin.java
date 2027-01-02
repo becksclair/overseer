@@ -57,6 +57,11 @@ public final class AssistantScreenPlugin extends Plugin {
         if (state.clear(ticket)) changed();
     }
 
+    static void callEnded(String callId) {
+        String id = state.forCall(callId);
+        if (id != null) clearCapture(id);
+    }
+
     static void changed() {
         SecureCredentialPlugin.screenCaptureChanged();
         AssistantVoice.screenChanged();
@@ -66,11 +71,15 @@ public final class AssistantScreenPlugin extends Plugin {
         });
     }
 
-    static boolean result(org.json.JSONObject frame, String id, String requestId) throws org.json.JSONException {
+    static boolean result(org.json.JSONObject frame, String id, String requestId, boolean picture) throws org.json.JSONException {
         var meta = state.metadata();
-        String text = state.read(id);
-        if (meta == null || text == null || !meta.id().equals(id)) return false;
-        frame.put("requestId", requestId).put("text", text).put("capturedAt", meta.capturedAt());
+        var snapshot = state.read(id);
+        if (meta == null || snapshot == null || !meta.id().equals(id)) return false;
+        frame.put("requestId", requestId).put("text", snapshot.text()).put("capturedAt", meta.capturedAt());
+        if (picture) {
+            frame.put("jpeg", snapshot.jpeg());
+            frame.put("protectedWindow", snapshot.protectedWindow());
+        }
         return true;
     }
 
@@ -95,7 +104,7 @@ public final class AssistantScreenPlugin extends Plugin {
         var meta = state.metadata();
         if (meta != null) {
             result.put("captureId", meta.id()).put("appName", meta.appName())
-                .put("capturedAt", meta.capturedAt());
+                .put("capturedAt", meta.capturedAt()).put("protectedWindow", meta.protectedWindow());
         }
         call.resolve(result);
     }

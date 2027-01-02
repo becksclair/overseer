@@ -10,6 +10,8 @@ export class AndroidScreenCapture implements AndroidScreenOffer {
   #read?: { id: string; resolve: (text: string) => void };
   #text?: Promise<string>;
   capturedAt?: string;
+  jpeg?: string;
+  protectedWindow?: boolean;
 
   constructor(
     readonly sessionId: string,
@@ -26,7 +28,7 @@ export class AndroidScreenCapture implements AndroidScreenOffer {
         sessionId: this.sessionId,
         connectionEpoch: this.connectionEpoch,
         captureId: this.captureId,
-        ...(requestId ? { requestId } : {}),
+        ...(requestId ? { requestId, picture: true } : {}),
       }),
     );
   }
@@ -38,6 +40,7 @@ export class AndroidScreenCapture implements AndroidScreenOffer {
     this.#read?.resolve("");
     this.#read = undefined;
     this.#text = undefined;
+    this.jpeg = undefined;
     this.send("android.screen.consumed");
   }
 
@@ -54,10 +57,22 @@ export class AndroidScreenCapture implements AndroidScreenOffer {
     return result.promise;
   }
 
-  receive(requestId: unknown, text: unknown, capturedAt?: unknown) {
+  receive(
+    requestId: unknown,
+    text: unknown,
+    capturedAt?: unknown,
+    jpeg?: unknown,
+    protectedWindow?: unknown,
+  ) {
     if (!this.#read || this.#read.id !== requestId || this.signal.aborted) return;
     if (typeof capturedAt === "number" && Number.isFinite(new Date(capturedAt).getTime()))
       this.capturedAt = new Date(capturedAt).toISOString();
+    if (
+      typeof jpeg === "string" &&
+      Buffer.from(jpeg.slice(0, 4), "base64").equals(Buffer.from([0xff, 0xd8, 0xff]))
+    )
+      this.jpeg = jpeg;
+    this.protectedWindow = protectedWindow === true;
     this.#read.resolve(typeof text === "string" ? text : "");
     this.#read = undefined;
   }

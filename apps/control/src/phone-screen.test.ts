@@ -15,7 +15,12 @@ const TEXT = "Screen canary. Free cancellation until 16 January";
 const capturedAt = "2027-01-02T09:00:00.000Z";
 
 /** A call on the phone that shares its screen. Its first look at the words left the screen unread. */
-async function sharing({ persona, text = TEXT }: { persona?: string; text?: string } = {}) {
+async function sharing({
+  persona,
+  text = TEXT,
+  jpeg,
+  protectedWindow,
+}: { persona?: string; text?: string; jpeg?: string; protectedWindow?: boolean } = {}) {
   let mayAnswer: Promise<void> | undefined;
   const offered: unknown[] = [];
   const work = await startTypedWork({
@@ -37,10 +42,15 @@ async function sharing({ persona, text = TEXT }: { persona?: string; text?: stri
   const ids = { sessionId: "call", connectionEpoch: socket.epoch, captureId };
   const frame = (type: string, fields: object = {}) =>
     socket.send({ type: `android.screen.${type}`, ...ids, ...fields });
-  socket.listen(({ type, requestId }) => {
+  socket.listen(({ type, requestId, picture }) => {
     if (type === "android.screen.read")
       void Promise.resolve(mayAnswer).then(() =>
-        frame("result", { requestId, text, capturedAt: Date.parse(capturedAt) }),
+        frame("result", {
+          requestId,
+          text,
+          ...(picture === true && { jpeg, protectedWindow }),
+          capturedAt: Date.parse(capturedAt),
+        }),
       );
   });
   frame("offer");
@@ -155,7 +165,28 @@ test("the model sees the complete form and separate checkbox states as untrusted
   });
 });
 
-test("a screen without any text says so", async () => {
+test("a picture without text is available again, with its time and Android's protected window flag", async () => {
+  const jpeg = Buffer.from([255, 216, 255, 224, 255, 217]).toString("base64");
+  const call = await sharing({ text: "", jpeg, protectedWindow: true });
+  await call.atWork(async () => {
+    for (let i = 0; i < 2; i++) {
+      const answer = await call.look();
+      expect(answer).toMatchObject({
+        kind: "untrusted",
+        source: "phone-screen",
+        data: {
+          capturedAt,
+          lines: [],
+          protectedWindow: true,
+          images: [{ mimeType: "image/jpeg", data: jpeg }],
+        },
+      });
+    }
+    expect(call.reads()).toBe(1);
+  });
+});
+
+test("a screen without any text or picture says so", async () => {
   const call = await sharing({ text: "" });
   await call.atWork(async () => {
     expect(await call.look()).toMatchObject({

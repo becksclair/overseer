@@ -38,7 +38,13 @@ const session = (
   onCall?: () => void,
   source = "node-repl",
 ): OperatorToolBinding => ({
-  tools: [{ name: "js", description: "Run JavaScript", inputSchema: z.looseObject({}) }],
+  tools: [
+    {
+      name: source === "phone-screen" ? "look_at_phone_screen" : "js",
+      description: "Run JavaScript",
+      inputSchema: z.looseObject({}),
+    },
+  ],
   async invoke() {
     onCall?.();
     return {
@@ -155,7 +161,13 @@ async function brain(name: keyof typeof PROVIDERS, transcripts?: BrainTranscript
       const result = await operator.dispatch(
         {
           kind: "prompt",
-          text: callOnce(opensFirst ? "open_attachments" : "js"),
+          text: callOnce(
+            opensFirst
+              ? "open_attachments"
+              : source === "phone-screen"
+                ? "look_at_phone_screen"
+                : "js",
+          ),
           commandId: crypto.randomUUID(),
         },
         {
@@ -251,3 +263,27 @@ test.each(NAMES)("%s: a picture is not kept, and after a restart she is told so"
   expect(again.seen).toEqual([[], ["TkVX"]]);
   expect(again.last).toContain("The pictures of this result are not kept with it");
 });
+
+test.each(NAMES)(
+  "%s: phone screen text and picture reach the model but stay out of the saved tool receipt",
+  async (name) => {
+    const records: BrainTranscriptRecord[] = [];
+    const at = await brain(name, {
+      load: () => structuredClone(records),
+      commit: (_, record) => void records.push(structuredClone(record)),
+    });
+    const result = await at.draw([picture(PIXEL)], undefined, false, "phone-screen");
+    expect(result.seen.at(-1)?.[0] === PIXEL).toBeTrue();
+    expect(result.last).toContain("drawn");
+    // The Codex fixture echoes its input in its reply. Inspect the tool receipt itself.
+    const saved = JSON.stringify(
+      records.filter(
+        ({ kind, payload }) =>
+          kind === "message" && JSON.parse(payload).message?.role === "toolResult",
+      ),
+    );
+    expect(saved).toContain("Phone screen viewed");
+    expect(saved.includes(PIXEL)).toBeFalse();
+    expect(saved).not.toContain("drawn");
+  },
+);

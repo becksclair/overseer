@@ -13,20 +13,17 @@ import android.os.Looper;
 import android.service.voice.VoiceInteractionSession;
 
 final class OverseerVoiceInteractionSession extends VoiceInteractionSession {
-    private static final long CALLBACK_TIMEOUT_MS = 3_000;
     /** Long enough to read why there is no call. */
     private static final long LAST_WORDS_MS = 5_000;
     private final Handler main = new Handler(Looper.getMainLooper());
-    private final Runnable expire = () -> waiting = false;
     private AssistantPanel content;
     private AssistantScenes scenes;
     private boolean showing;
     private String ticket;
-    private boolean waiting;
+    private AssistantScreenCapture capture;
     private int shows;
     private boolean closing;
     private long shownAt;
-    private long capturedAt;
 
     OverseerVoiceInteractionSession(Context context) { super(context); }
 
@@ -55,7 +52,8 @@ final class OverseerVoiceInteractionSession extends VoiceInteractionSession {
         content.clearScreen.setVisibility(meta == null ? View.GONE : View.VISIBLE);
         if (meta != null) {
             var time = android.text.format.DateFormat.getTimeFormat(getContext()).format(new java.util.Date(meta.capturedAt()));
-            content.clearScreen.setText(meta.appName() + " · " + time + " · Clear shared screen");
+            String source = meta.protectedWindow() ? "Android hid protected content" : meta.appName();
+            content.clearScreen.setText(source + " · " + time + " · Clear shared screen");
             content.clearScreen.setOnClickListener(v -> AssistantScreenPlugin.clearCapture(meta.id()));
         }
         content.persona(CallPersona.load(getContext()), VoiceCallService.connectedAt(),
@@ -122,14 +120,15 @@ final class OverseerVoiceInteractionSession extends VoiceInteractionSession {
             return;
         }
 
-        boolean capture = unlock == null && ticket == null && ((flags & SHOW_WITH_ASSIST) != 0 || pressed)
-            && (Build.VERSION.SDK_INT < 37 || pressed || (flags & SHOW_WITH_ASSIST_STRUCTURE_SCREEN_CONTENT) != 0)
-            && (getUserDisabledShowContext() & SHOW_WITH_ASSIST) == 0
+        int disabled = getUserDisabledShowContext();
+        boolean text = ((flags & SHOW_WITH_ASSIST) != 0 || pressed)
+            && (Build.VERSION.SDK_INT < 37 || pressed || (flags & SHOW_WITH_ASSIST_STRUCTURE_SCREEN_CONTENT) != 0);
+        boolean picture = (flags & SHOW_WITH_SCREENSHOT) != 0 || pressed;
+        boolean share = unlock == null && ticket == null && (text || picture)
             && AssistantScreenPlugin.mayCapture(getContext());
-        ticket = AssistantScreenPlugin.begin(capture);
-        waiting = capture;
-        main.postDelayed(expire, CALLBACK_TIMEOUT_MS);
-        capturedAt = System.currentTimeMillis();
+        ticket = AssistantScreenPlugin.begin(share);
+        if (share) capture = new AssistantScreenCapture(ticket,
+            text && (disabled & SHOW_WITH_ASSIST) == 0, picture && (disabled & SHOW_WITH_SCREENSHOT) == 0);
         AssistantVoice.start(getContext(), ticket, status());
     }
 
@@ -179,15 +178,19 @@ final class OverseerVoiceInteractionSession extends VoiceInteractionSession {
     }
 
     @Override public void onHandleAssist(AssistState data) {
-        if (!waiting || !data.isFocused()) return;
-        waiting = false;
+        if (capture == null || !capture.reading() || !data.isFocused()) return;
         try {
             if (!AssistantScreenPlugin.state.expectsCapture(ticket)
                     || !AssistantScreenPlugin.mayCapture(getContext())
                     || (getUserDisabledShowContext() & SHOW_WITH_ASSIST) != 0) return;
             var structure = data.getAssistStructure();
             var component = structure == null ? null : structure.getActivityComponent();
-            if (component == null || getContext().getPackageName().equals(component.getPackageName())) return;
+            if (component != null && getContext().getPackageName().equals(component.getPackageName())) {
+                AssistantScreenPlugin.clearCapture(ticket);
+                return;
+            }
+            if (structure == null) return;
+            capture.protectedWindow = AssistantScreenCapture.blocked(structure);
             ArrayList<Rect> controls = new ArrayList<>();
             String value = AssistantScreenText.read(structure, data.getAssistContent(), controls);
             if (content != null && AssistantScreenPlugin.mayCapture(getContext())) {
@@ -195,7 +198,8 @@ final class OverseerVoiceInteractionSession extends VoiceInteractionSession {
                 content.avoid(controls, () -> showing && AssistantScreenPlugin.state.expectsCapture(invocation) && AssistantScreenPlugin.mayCapture(getContext())
                     && (getUserDisabledShowContext() & SHOW_WITH_ASSIST) == 0);
             }
-            if (value == null) return;
+            if (value != null) capture.text = value;
+            if (component == null) return;
             String source = component.getPackageName();
             PackageManager packages = getContext().getPackageManager();
             try {
@@ -204,17 +208,23 @@ final class OverseerVoiceInteractionSession extends VoiceInteractionSession {
             } catch (PackageManager.NameNotFoundException ignored) {
                 // Android package visibility can hide the source's display label.
             }
-            AssistantScreenPlugin.state.stage(ticket, source, value, capturedAt);
-            AssistantScreenPlugin.changed();
+            capture.source = source;
         } catch (RuntimeException malformedStructure) {
             // Assist data is optional. Never report exception details containing source app data.
         } finally {
-            main.removeCallbacks(expire);
+            capture.read();
         }
     }
 
+    @Override public void onHandleScreenshot(android.graphics.Bitmap screenshot) {
+        if (capture == null) return;
+        boolean allowed = AssistantScreenPlugin.mayCapture(getContext())
+            && (getUserDisabledShowContext() & SHOW_WITH_SCREENSHOT) == 0;
+        capture.picture(allowed ? screenshot : null);
+    }
+
     @Override public void onHide() {
-        showing = waiting = false;
+        showing = false;
         main.removeCallbacksAndMessages(null);
         if (scenes != null) scenes.hidden();
         scenes = null;

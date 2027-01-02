@@ -5665,7 +5665,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const text = await screen.read();
     if (signal?.aborted || voice.screen !== screen || !sharesScreen(call, voice))
       return NO_PHONE_SCREEN;
-    if (!text)
+    if (!text && !screen.jpeg && !screen.protectedWindow)
       return { kind: "denied", reason: controlPrompts(sessionLocale(call)).visualNoScreenText };
     const lines = text.split("\n").map((line) => {
       const [label, box] = line.split("\t");
@@ -5674,7 +5674,12 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     return {
       kind: "untrusted",
       source: "phone-screen",
-      data: { capturedAt: screen.capturedAt, lines },
+      data: {
+        capturedAt: screen.capturedAt,
+        lines: text ? lines : [],
+        ...(screen.jpeg && { images: [{ mimeType: "image/jpeg", data: screen.jpeg }] }),
+        ...(screen.protectedWindow && { protectedWindow: true }),
+      },
     };
   }
 

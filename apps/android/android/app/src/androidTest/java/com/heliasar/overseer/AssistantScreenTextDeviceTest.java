@@ -7,6 +7,9 @@ import static org.junit.Assume.assumeNoException;
 import android.app.Activity;
 import android.app.assist.AssistStructure;
 import android.content.Intent;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
+import android.graphics.Color;
 import android.graphics.Rect;
 import android.os.Bundle;
 import android.view.View;
@@ -37,6 +40,10 @@ import org.junit.runner.RunWith;
 @RunWith(AndroidJUnit4.class)
 public class AssistantScreenTextDeviceTest {
     private static String read(Function<Activity, View> screen) throws Exception {
+        return AssistantScreenText.read(structure(screen), null);
+    }
+
+    private static AssistStructure structure(Function<Activity, View> screen) throws Exception {
         Constructor<AssistStructure> android;
         try {
             android = AssistStructure.class.getDeclaredConstructor(Activity.class, boolean.class, int.class);
@@ -80,9 +87,80 @@ public class AssistantScreenTextDeviceTest {
             var complete = AssistStructure.class.getDeclaredMethod("waitForReady");
             complete.setAccessible(true);
             assertEquals(true, complete.invoke(structure[0]));
-            return AssistantScreenText.read(structure[0], null);
+            return structure[0];
         } finally {
             runner.runOnMainSync(activity::finish);
+        }
+    }
+
+    @Test public void androidMarksProtectedWindows() throws Exception {
+        var secure = structure(activity -> {
+            activity.getWindow().addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE);
+            return text(activity, "Cannot be shared");
+        });
+        assertTrue(AssistantScreenCapture.blocked(secure));
+        assertEquals(null, AssistantScreenText.read(secure, null));
+    }
+
+    @Test public void missingPictureKeepsTextAndEndingADetachedCallClearsIt() {
+        var runner = InstrumentationRegistry.getInstrumentation();
+        var state = AssistantScreenPlugin.state;
+        String id = state.begin(true, 1);
+        try {
+            assertTrue(state.claimLaunch(id, 2));
+            assertTrue(state.accept(id, "call"));
+            runner.runOnMainSync(() -> {
+                var capture = new AssistantScreenCapture(id, true, true);
+                capture.text = "Dialog";
+                capture.protectedWindow = true;
+                capture.read();
+                capture.picture(null);
+            });
+            assertTrue(state.metadata().protectedWindow());
+            AssistantScreenPlugin.callEnded("other");
+            assertEquals("Dialog", state.read(id).text());
+            AssistantScreenPlugin.callEnded("call");
+            assertEquals(null, state.read(id));
+        } finally {
+            state.clear(id);
+        }
+    }
+
+    @Test public void eitherCallbackCanComeFirstAndOnlyANewDaemonGetsThePicture() throws Exception {
+        var runner = InstrumentationRegistry.getInstrumentation();
+        var state = AssistantScreenPlugin.state;
+        for (boolean first : new boolean[] { true, false }) {
+            String id = state.begin(true, 1);
+            try {
+                assertTrue(state.claimLaunch(id, 2));
+                assertTrue(state.accept(id, "call"));
+                Bitmap screen = Bitmap.createBitmap(1080, 2400, Bitmap.Config.ARGB_8888);
+                screen.eraseColor(Color.BLUE);
+                runner.runOnMainSync(() -> {
+                    var capture = new AssistantScreenCapture(id, true, true);
+                    if (first) capture.picture(screen);
+                    capture.text = "Booking";
+                    capture.read();
+                    if (!first) capture.picture(screen);
+                });
+                long until = android.os.SystemClock.elapsedRealtime() + 5000;
+                while (state.metadata() == null && android.os.SystemClock.elapsedRealtime() < until)
+                    Thread.sleep(10);
+                var older = new org.json.JSONObject();
+                assertTrue(AssistantScreenPlugin.result(older, id, "read", false));
+                assertEquals("Booking", older.getString("text"));
+                assertTrue(!older.has("jpeg"));
+                var frame = new org.json.JSONObject();
+                assertTrue(AssistantScreenPlugin.result(frame, id, "read", true));
+                assertEquals(state.metadata().capturedAt(), frame.getLong("capturedAt"));
+                byte[] jpeg = android.util.Base64.decode(frame.getString("jpeg"), android.util.Base64.DEFAULT);
+                var decoded = BitmapFactory.decodeByteArray(jpeg, 0, jpeg.length);
+                assertEquals(screen.getWidth(), decoded.getWidth());
+                assertEquals(screen.getHeight(), decoded.getHeight());
+                assertTrue(Color.blue(decoded.getPixel(10, 10)) > 250);
+            } finally {
+                state.clear(id);
+            }
         }
     }
 

@@ -610,6 +610,8 @@ export type LiveCallStateSnapshot = {
 
 export type AndroidScreenOffer = {
   capturedAt?: string;
+  jpeg?: string;
+  protectedWindow?: boolean;
   connectionEpoch: number;
   signal: AbortSignal;
   read(): Promise<string>;

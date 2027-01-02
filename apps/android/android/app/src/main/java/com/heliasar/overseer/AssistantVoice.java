@@ -360,6 +360,7 @@ final class AssistantVoice {
     }
 
     static void warmEnded(String id) {
+        AssistantScreenPlugin.callEnded(id);
         ReusedCall ended = reused;
         if (ended == null || !ended.id().equals(id)) return;
         reused = null;
@@ -611,7 +612,7 @@ final class AssistantVoice {
                 String request = frame.getString("requestId");
                 if (request.isBlank()) return;
                 JSONObject result = screenFrame("android.screen.result", captureId);
-                if (!AssistantScreenPlugin.result(result, captureId, request) || !control.send(result))
+                if (!AssistantScreenPlugin.result(result, captureId, request, frame.optBoolean("picture")) || !control.send(result))
                     clearScreenOffer();
             }
         }
@@ -733,6 +734,7 @@ final class AssistantVoice {
         boolean connected = live != null;
         live = null;
         clearScreenOffer();
+        AssistantScreenPlugin.callEnded(callId);
         stopLocalWork();
         if (peer != null) {
             try { peer.close(reason); }

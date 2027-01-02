@@ -4,7 +4,7 @@ import java.util.UUID;
 
 /** The launch ticket expires quickly. The screen belongs to the call, including a change of window or socket. */
 final class AssistantScreenState {
-    record Metadata(String id, String appName, long capturedAt) {}
+    record Metadata(String id, String appName, long capturedAt, boolean protectedWindow) {}
 
     private String launch;
     private long startedAt;
@@ -12,7 +12,8 @@ final class AssistantScreenState {
     private String id;
     private String call;
     private Metadata metadata;
-    private String text;
+    record Snapshot(String text, String jpeg, boolean protectedWindow) {}
+    private Snapshot snapshot;
 
     synchronized String begin(boolean capture, long now) {
         launch = UUID.randomUUID().toString();
@@ -46,10 +47,10 @@ final class AssistantScreenState {
         return call != null && call.equals(callId) ? id : null;
     }
 
-    synchronized void stage(String ticket, String source, String value, long capturedAt) {
+    synchronized void stage(String ticket, String source, Snapshot value, long capturedAt) {
         if (expectsCapture(ticket) && metadata == null) {
-            metadata = new Metadata(id, source, capturedAt);
-            text = value;
+            metadata = new Metadata(id, source, capturedAt, value.protectedWindow());
+            snapshot = value;
         }
     }
 
@@ -57,13 +58,14 @@ final class AssistantScreenState {
         return call == null ? null : metadata;
     }
 
-    synchronized String read(String ticket) {
-        return call != null && expectsCapture(ticket) ? text : null;
+    synchronized Snapshot read(String ticket) {
+        return call != null && expectsCapture(ticket) ? snapshot : null;
     }
 
     synchronized boolean clear(String ticket) {
         if (id == null || (ticket != null && !ticket.equals(id))) return false;
-        id = call = text = null;
+        id = call = null;
+        snapshot = null;
         metadata = null;
         return true;
     }
