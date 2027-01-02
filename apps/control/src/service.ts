@@ -251,12 +251,12 @@ import {
   actionToJudge,
   judgedDispatch,
   sourceLabels,
-  needsNameCheck,
   ownerGaveFullName,
   statementKey,
   type AskedCheck,
   type JobAsked,
   earlierToJudge,
+  fullNames,
   sentToJudge,
   type EarlierSaid,
   askAboutDraft,
@@ -10243,8 +10243,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
           const said = readTalk(words, after);
           const { talk, isDraft } = talkOfDraft(said, proposed);
           const isNamedIn = (texts: string[]) =>
-            !needsNameCheck(proposed.to) ||
-            texts.some((text) => ownerGaveFullName(proposed.to, text));
+            fullNames(proposed).every((name) =>
+              texts.some((text) => ownerGaveFullName(name, text)),
+            );
           const ownWords = earlier.flatMap(({ by, text }) => (by === "owner" ? text : []));
           const questions: AskedQuestion[] = [];
           if (!proposed.accepted_draft && isNamedIn([...ownWords, words.instruction]))
@@ -10272,7 +10273,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
           // Without the full name of a recipient nothing is asked, and a card comes in any case.
           const asksOf = (stated: StatedMessage) =>
             questionsAbout(stated, words, readEarlier()).questions;
-          for (const question of messages.flatMap(asksOf)) {
+          // What the draft has beside the words of one person is known only once it is there.
+          const known = messages.filter((one) => !one.also_to && !one.files && !one.answers);
+          for (const question of known.flatMap(asksOf)) {
             const key = JSON.stringify([words.revision, question]);
             if (begun.has(key)) continue;
             const answer = judge(question, new AbortController().signal);
@@ -10282,11 +10285,16 @@ export function createControlService(options: ControlServiceOptions = {}) {
             answer.catch(() => {});
           }
         };
-        const doubt: AskedCheck["doubt"] = async (proposed, signal, after, before = []) => {
+        const doubt: AskedCheck["doubt"] = async (proposed, signal, doneAt, before = []) => {
           const isAction = "action" in proposed;
           const stated = isAction ? proposed.action : proposed;
           const isStated = isAction || messages.length > 0;
-          const namesInFull = !isAction && needsNameCheck(proposed.to);
+          // Of a stated message the check is told all that went to them, and what was said since.
+          const isAgain = isStated && !isAction && doneAt !== undefined;
+          if (isAgain && !wordsToJudge(doneAt)) return DOUBTS.thisToo;
+          const after = isAgain ? undefined : doneAt;
+          const namesInFull = !isAction && fullNames(proposed).length > 0;
+          const hasMore = isAction ? proposed.needsCheck : proposed.beside;
           const readSent = () =>
             sentToJudge(
               before,
@@ -10325,12 +10333,12 @@ export function createControlService(options: ControlServiceOptions = {}) {
             /** Kate said this before she had the words of anyone else, and it is the first of its kind. */
             const isFirst =
               isStated &&
-              after === undefined &&
+              doneAt === undefined &&
               !before.length &&
               !attempt &&
               !hasAdded &&
               !namesInFull &&
-              !(isAction && proposed.needsCheck) &&
+              !hasMore &&
               (isAction ? proposed.nth : 0) < (clean.get(statementKey(stated)) ?? 0);
             if (isFirst && isAction) return stillCurrent;
             earlier = readEarlier();
@@ -10389,7 +10397,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             if (isFirst || !isStated || after !== undefined) return DOUBTS.ownWords;
             if (namesInFull) return DOUBTS.fullName;
             if (before.length) return DOUBTS.thisToo;
-            if (isAction && proposed.needsCheck) return DOUBTS.lookedUp;
+            if (hasMore) return isAction ? DOUBTS.lookedUp : DOUBTS.ownWords;
             return DOUBTS.readOthers;
           }
           return changed;

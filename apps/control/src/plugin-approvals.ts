@@ -65,11 +65,12 @@ import type { ReviewedFiles } from "./message-review.ts";
 import {
   AskedByOwner,
   addressesOf,
+  claimKey,
   contentKey,
-  deliveredText,
+  delivered,
+  deliveredInWords,
   recipientKeys,
   type StatedAction,
-  statementKey,
   type AskedCheck,
   type JobAsked,
   statedValues,
@@ -784,7 +785,7 @@ function matchesOf(
   // These two tell of the draft's past and of its cleaning, not what the message is.
   const content = { ...message, hiddenCharacters: undefined, mayAlreadyBeSent: undefined };
   // The exact content stays last so that ledgers from before the address keys still match.
-  const text = deliveredText(message);
+  const text = delivered(message);
   const deliveries = recipientKeys(message).map((recipient) => fingerprint({ recipient, text }));
   return [...saved, ...deliveries, fingerprint({ content })];
 }
@@ -2161,7 +2162,7 @@ export class PluginApprovals {
       if (
         message &&
         draft &&
-        deliveredText(draft) === deliveredText(message) &&
+        delivered(draft) === delivered(message) &&
         shareOne(recipientKeys(draft), recipientKeys(message))
       )
         return true;
@@ -2622,7 +2623,8 @@ export class PluginApprovals {
       const deliveries = message && subject ? matches.slice(1) : matches;
       const addresses = message ? recipientKeys(message).map(fingerprint) : [];
       const asks = { ...asksFor, deliveries, sendsMessage: withMessage };
-      const said = message && author?.sources !== "kept-out" ? { said: message.text } : {};
+      const said =
+        message && author?.sources !== "kept-out" ? { said: deliveredInWords(message) } : {};
       /**
        * What was stated can say the same as an earlier message to them in other words. Code cannot
        * tell, so whoever judges it gets all that went out to them or may have.
@@ -2633,15 +2635,14 @@ export class PluginApprovals {
               (card) => mayBeOut(card) && shareOne(card.addresses ?? [], addresses),
             )
           : [];
-      // A repeat of the same words always needs a tap, even on a fresh request.
-      // Without a statement, check different words only against a fresh request
-      // since the last delivery to this person.
+      // What was done once can be asked for anew, but not by the words that it was done for.
+      // Without a statement, check other words too only against a fresh request since the last
+      // delivery to this person.
       const beforeRequest = (cards: readonly OwnerCard[]): OwnerCard | "card" | undefined => {
         const earlier = earlierDelivery(cards, asks);
-        if (earlier === "possible" || (message && earlier)) return "card";
-        // An action can be asked for anew, but not by the words that it was already done for.
+        if (earlier === "possible") return "card";
         if (earlier) {
-          const isRecent = Date.now() - earlier.since < REPEAT_MS;
+          const isRecent = !message && Date.now() - earlier.since < REPEAT_MS;
           return isRecent || earlier.taskId === scope.taskId ? "card" : earlier;
         }
         if (!message || !asked?.fromDraft) return;
@@ -2714,7 +2715,7 @@ export class PluginApprovals {
       let doubt: Reason | undefined;
       const stated = message && asked?.match(message, plugin);
       const askedAs: AskedAs = {
-        ...(stated?.asked && { key: fingerprint(statementKey(stated.asked)) }),
+        ...(message && stated?.asked && { key: fingerprint(claimKey(stated.asked, message)) }),
         ...(asked?.fromDraft && { fromDraft: true }),
         ...(purchase && { order: { shop: purchase.shop, price: purchase.price } }),
         ...(purchase?.isChanged && { isChanged: true }),
@@ -3218,7 +3219,8 @@ export class PluginApprovals {
         if (acted.isOwnerSilent) reasons.push(ownerSilent);
         if (doubt) reasons.push(askedBut(doubt));
       }
-      if (settlesRecipient && stated?.asked) reasons.push(remembersRecipient(stated.asked.to));
+      if (settlesRecipient && stated?.unproven)
+        reasons.push(remembersRecipient(stated.unproven.to));
       // Last, so that whatever else the card has to say cannot take its place.
       const twice = paysTwice();
       if (twice && !together(reasons).exact.includes(twice.says.exact)) reasons.push(twice.says);

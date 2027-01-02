@@ -64,7 +64,18 @@ function draftQuestion(
 
 const CASES: Record<string, Case[]> = {
   messages: ASKED_MESSAGE_CASES.map(
-    ({ group, kind, name, earlier = [], owner, to, sentBefore = [], draft, ...message }) => {
+    ({
+      group,
+      kind,
+      name,
+      earlier = [],
+      owner,
+      to,
+      sentBefore = [],
+      draft,
+      beside,
+      ...message
+    }) => {
       const asDraft =
         draft && draftQuestion({ to, ...message, accepted_draft: draft }, earlier, owner);
       return {
@@ -75,7 +86,9 @@ const CASES: Record<string, Case[]> = {
         sentBefore,
         owner,
         tool: asDraft?.tool ?? "send_message",
-        proposed: asDraft ? JSON.parse(asDraft.arguments) : { recipient: to, ...message },
+        proposed: asDraft
+          ? JSON.parse(asDraft.arguments)
+          : { recipient: to, ...message, ...beside },
       };
     },
   ),

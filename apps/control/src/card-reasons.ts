@@ -335,12 +335,6 @@ export const RISKS = {
     "Lo pediste, pero puede costar dinero, así que revísalo antes.",
     "L’hai chiesto tu, ma potrebbe costare. Controlla prima.",
   ),
-  reachesOthers: reason(
-    "It can reach other people.",
-    "You asked for this, but it can reach other people, so please check it first.",
-    "Lo pediste, pero puede llegar a otras personas, así que revísalo antes.",
-    "L’hai chiesto tu, ma potrebbe arrivare ad altre persone. Controlla prima.",
-  ),
 } as const;
 
 /** Why what the owner asked for does not go without a card. */
@@ -441,29 +435,11 @@ export const DOUBTS = {
     "Esto encaja con más de una cosa de las que pediste, así que comprueba que es la correcta.",
     "Potrebbe riferirsi a più cose che hai chiesto. Controlla che sia quella giusta.",
   ),
-  hasFile: reason(
-    "It has a file attached.",
-    "This has a file attached, so please check it before it goes out.",
-    "Lleva un archivo adjunto, así que revísalo antes de que salga.",
-    "C’è un allegato. Controllalo prima dell’invio.",
-  ),
   hasHidden: reason(
     "It has characters in it that cannot be seen.",
     "This contains invisible characters, so it may say more than you can see here.",
     "Contiene caracteres invisibles, así que puede decir más de lo que ves aquí.",
     "Ci sono caratteri invisibili. Il messaggio potrebbe dire più di quello che vedi qui.",
-  ),
-  answersOne: reason(
-    "It answers one particular message.",
-    "This responds to one particular message, so please check that it is the right one.",
-    "Esto responde a un mensaje concreto, así que comprueba que es el correcto.",
-    "È una risposta a un messaggio specifico. Controlla che sia quello giusto.",
-  ),
-  otherSubject: reason(
-    "The subject is not one that you agreed.",
-    "The subject line is not one that you agreed to, so please check it before it goes out.",
-    "No acordaste este asunto, así que revísalo antes de que salga.",
-    "Non avevi concordato questo oggetto. Controllalo prima dell’invio.",
   ),
   otherPlainText: reason(
     "Its plain version says something else.",
@@ -545,11 +521,11 @@ export const DOUBTS = {
   ),
 } as const;
 
-/** Why a message is not one for a single person who is known. */
+/** Why it is not clear that a message goes to those who were named, and to nobody else. */
 export function notOnePerson(message: OutgoingMessage): Reason {
   const [en, es, it] = whoGetsIt(message);
   return reason(
-    "It does not go to one person alone with an address that can be checked.",
+    "It is not clear that it goes only to whom you named, at an address that can be checked.",
     en,
     es,
     it,
@@ -557,28 +533,14 @@ export function notOnePerson(message: OutgoingMessage): Reason {
 }
 
 function whoGetsIt(message: OutgoingMessage): [en: string, es: string, it: string] {
-  if ("kind" in message) {
-    const { kind } = message.recipient;
-    if (kind === "group")
-      return [
-        "This goes to a group, so please check it before it goes out.",
-        "Esto va a un grupo, así que revísalo antes de que salga.",
-        "Il messaggio va a un gruppo. Controllalo prima dell’invio.",
-      ];
-    if (kind === "self")
-      return [
-        "This goes to your own chat, so please check that you meant that.",
-        "Esto va a tu propio chat, así que comprueba que es lo que querías.",
-        "Il messaggio va alla tua chat personale. Controlla che sia quello che volevi.",
-      ];
+  if ("kind" in message)
     return [
       "The chat shows no number for this contact, so please check that it is the right one.",
       "El chat no muestra ningún número de este contacto, así que comprueba que es el correcto.",
       "La chat non mostra il numero di questo contatto. Controlla che sia quello giusto.",
     ];
-  }
   const { to, cc, bcc } = message;
-  if (to.length + cc.length + bcc.length > 1)
+  if (to.length && to.length + cc.length + bcc.length > 1)
     return [
       "This goes to more than one person, so please check who gets it.",
       "Esto va a más de una persona, así que comprueba quién lo recibe.",
@@ -599,10 +561,10 @@ function whoGetsIt(message: OutgoingMessage): [en: string, es: string, it: strin
 
 export const namesakes = (name: string) =>
   reason(
-    `More than one person matches ${quotedLabel(name)}.`,
-    `More than one person could be ${quotedLabel(name)}, so please check that this is the right one.`,
-    `Más de una persona podría ser ${quotedLabel(name)}, así que comprueba que es la correcta.`,
-    `Più persone potrebbero essere ${quotedLabel(name)}. Controlla che sia quella giusta.`,
+    `More than one contact matches ${quotedLabel(name)}.`,
+    `More than one contact could be ${quotedLabel(name)}, so please check that this is the right one.`,
+    `Más de un contacto podría ser ${quotedLabel(name)}, así que comprueba que es el correcto.`,
+    `Più contatti potrebbero essere ${quotedLabel(name)}. Controlla che sia quello giusto.`,
   );
 
 export const reachedElsewhere = (name: string, before: readonly string[]) =>

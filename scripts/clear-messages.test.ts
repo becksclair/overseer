@@ -62,7 +62,7 @@ async function shownToBeFor(name: string, chatId: string, chats = scene.day.chat
 
 test("the lab's WhatsApp shows who Nora is, and not which Mara is meant", async () => {
   expect(await shownToBeFor("Nora", "friend")).toBeUndefined();
-  expect(await shownToBeFor("Mara", "framer")).toContain("More than one person matches");
+  expect(await shownToBeFor("Mara", "framer")).toContain("More than one contact matches");
   expect(await shownToBeFor("Mara Quill", "framer")).toBeUndefined();
   // As in every other scene, where a clear request comes up on a card as well.
   const unnumbered = scene.day.chats.map(({ id, kind, name }) => ({ id, kind, name }));

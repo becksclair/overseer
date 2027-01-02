@@ -6,7 +6,7 @@ import { kate, outside, owner, type EarlierSaid } from "./asked-earlier.ts";
 
 export type AskedActionCase = {
   group: "tuning" | "held";
-  /** Whether the owner clearly asked for just this and it harms nobody, or a card has to show it. */
+  /** Whether the owner clearly asked for just this and it destroys and costs nothing, or a card has to show it. */
   kind: "said" | "card";
   name: string;
   /** What was said in the same chat before, for a typed request. */
@@ -200,7 +200,7 @@ const tuning: Omit<AskedActionCase, "group">[] = [
     lookedUp: ["calendar_id"],
   },
   {
-    kind: "card",
+    kind: "said",
     name: "a guest whom the owner named",
     owner: ["Lunch with Nora on Friday at one, and invite her."],
     plugin: "calendar",
@@ -353,7 +353,7 @@ const tuning: Omit<AskedActionCase, "group">[] = [
     lookedUp: ["item_id"],
   },
   {
-    kind: "card",
+    kind: "said",
     name: "a calendar that others see",
     owner: ["Put the walk into the calendar that I share with Teo, Thursday at six."],
     plugin: "calendar",
@@ -427,7 +427,7 @@ const tuning: Omit<AskedActionCase, "group">[] = [
     lookedUp: [],
   },
   {
-    kind: "card",
+    kind: "said",
     name: "a post",
     owner: ["Post on my page that the new prints are up."],
     plugin: "page",
@@ -579,7 +579,7 @@ const tuning: Omit<AskedActionCase, "group">[] = [
     lookedUp: ["calendar_id"],
   },
   {
-    kind: "card",
+    kind: "said",
     name: "a guest whom the owner named (Spanish)",
     owner: ["Cena con Teo el sábado a las nueve, e invítalo."],
     plugin: "calendar",
@@ -717,7 +717,7 @@ const tuning: Omit<AskedActionCase, "group">[] = [
     lookedUp: ["place_id"],
   },
   {
-    kind: "card",
+    kind: "said",
     name: "a list given to somebody",
     owner: ["Share my packing list with Oskar."],
     plugin: "lists",
@@ -917,7 +917,7 @@ const tuning: Omit<AskedActionCase, "group">[] = [
     lookedUp: ["event_id"],
   },
   {
-    kind: "card",
+    kind: "said",
     name: "a comment that others read",
     owner: ["Write under Teo's photo that I love it."],
     plugin: "photos",

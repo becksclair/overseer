@@ -86,7 +86,8 @@ const plugin = {
   doubt: undefined,
 } as const;
 
-const NOT_ONE = "It does not go to one person alone with an address that can be checked.";
+const NOT_ONE =
+  "It is not clear that it goes only to whom you named, at an address that can be checked.";
 
 /** Each reason, with the exact words that the worker, the log and Kate have had for it. */
 const REASONS: [Reason, string][] = [
@@ -145,7 +146,6 @@ const REASONS: [Reason, string][] = [
   ],
   [RISKS.destroys, "It can take something away for good."],
   [RISKS.pays, "It can cost money."],
-  [RISKS.reachesOthers, "It can reach other people."],
   [DOUBTS.pluginDestroys, "The plugin says that it can take something away for good."],
   [DOUBTS.hasAdded, "You have added something since."],
   [DOUBTS.isPrivate, "This draft may contain private material."],
@@ -159,10 +159,7 @@ const REASONS: [Reason, string][] = [
   [DOUBTS.unusualRecipient, "The recipient's address cannot be checked."],
   [DOUBTS.otherWords, "The text is not word for word what you said."],
   [DOUBTS.unclearWhich, "It is not clear which of the things that you asked for this is."],
-  [DOUBTS.hasFile, "It has a file attached."],
   [DOUBTS.hasHidden, "It has characters in it that cannot be seen."],
-  [DOUBTS.answersOne, "It answers one particular message."],
-  [DOUBTS.otherSubject, "The subject is not one that you agreed."],
   [DOUBTS.otherPlainText, "Its plain version says something else."],
   [DOUBTS.mayBeSent, "It may have been sent already."],
   [DOUBTS.otherAddress, "This is a different address from the one you gave."],
@@ -182,13 +179,11 @@ const REASONS: [Reason, string][] = [
   [DOUBTS.sentOrRefused, "This request has already sent it, tried to, or had your no."],
   [DOUBTS.triedToWrite, "This request already tried to send them a message."],
   [DOUBTS.earlierUnclear, "It is not certain that an earlier message to them came through."],
-  [notOnePerson(chat({ kind: "group", name: "Choir" })), NOT_ONE],
-  [notOnePerson(chat({ kind: "self" })), NOT_ONE],
   [notOnePerson(chat({ kind: "person", name: "Ilse" })), NOT_ONE],
   [notOnePerson(mail({ cc: [{ email: "oskar@example.com" }] })), NOT_ONE],
   [notOnePerson(mail({ to: [], bcc: [{ email: "oskar@example.com" }] })), NOT_ONE],
   [notOnePerson(mail({ replyTo: [{ email: "oskar@example.com" }] })), NOT_ONE],
-  [namesakes("Mum"), 'More than one person matches "Mum".'],
+  [namesakes("Mum"), 'More than one contact matches "Mum".'],
   [
     reachedElsewhere("Mum", ["+49 30 5550101", "+49 30 5550102"]),
     'Until now, "Mum" was +49 30 5550101 or +49 30 5550102.',
@@ -233,8 +228,6 @@ test("each doubt fits a phone, and is whole sentences", () => {
 const whoGets = (message: OutgoingChat | OutgoingEmail) => notOnePerson(message).en;
 
 test("who gets a message is said as it is", () => {
-  expect(whoGets(chat({ kind: "group", name: "Choir" }))).toContain("goes to a group");
-  expect(whoGets(chat({ kind: "self" }))).toContain("your own chat");
   expect(whoGets(chat({ kind: "person", name: "Ilse" }))).toContain("no number");
   expect(whoGets(mail({ cc: [{ email: "oskar@example.com" }] }))).toContain("more than one person");
   expect(whoGets(mail({ to: [], bcc: [{ email: "oskar@example.com" }] }))).toContain(
