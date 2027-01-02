@@ -142,16 +142,13 @@ function withoutRepeats(events: readonly WakeEvent[]) {
   return [...found.values()];
 }
 
-const EVENTS = "Events, oldest first:\n";
-/** The events of such a turn as JSON. */
-export const eventsIn = ({ text }: Pick<Wake, "text">) => text.slice(EVENTS.length);
 export function describeWake(events: readonly WakeEvent[], app: string): Wake {
   const chats = events.flatMap(({ messages = [] }) =>
     messages.map(({ chat }) => chat.replace(/^WhatsApp · /, "")),
   );
   const names = chats.length ? chats : events.map(({ title, event }) => title ?? event);
   return {
-    text: `${EVENTS}${JSON.stringify(withoutRepeats(events), null, 1)}`,
+    text: `Events, oldest first:\n${JSON.stringify(withoutRepeats(events), null, 1)}`,
     sources: [
       ...new Set(
         events.map(({ plugin }) => (plugin === whatsappServer.plugin ? "whatsapp" : "connector")),

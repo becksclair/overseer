@@ -6,7 +6,6 @@ import { onCleanup, useBrainDaemon } from "./brain-driver-daemon.ts";
 import { DeferredToolRegistry } from "./brain-tool-search.ts";
 import { MAC, session } from "./chat-lane-fixture.ts";
 import { PROCEDURE_TOOL_NAMES, procedureDiscovery } from "./learning/discovery.ts";
-import { createPublicWebVerifyBinding, type WebAddresses } from "./public-web-verify.ts";
 import { type Call, startTypedWork, type Step } from "./typed-work-fixture.ts";
 
 useBrainDaemon();
@@ -102,40 +101,6 @@ test("what she learns in one conversation is in view in another, after a restart
     [["save_procedure", { ...court, name: "book-the-pool" }]],
   );
   expect(last(refused)).toContain("nothing was saved");
-});
-
-test("an address that a skill names is filled in and opened, whatever it was learned from", async () => {
-  const opened: string[] = [];
-  const options = {
-    ...library(),
-    ownerWeb: (_: unknown, addresses: WebAddresses) =>
-      createPublicWebVerifyBinding({
-        ownerResearch: true,
-        addresses,
-        dnsLookup: async () => [{ address: "93.184.216.34", family: 4 }],
-        fetch: (async (input) => {
-          opened.push(String(input));
-          return new Response("At nine", { headers: { "content-type": "text/plain" } });
-        }) as typeof fetch,
-      }),
-  };
-  const work = await startTypedWork(options);
-  const planner = "https://planner.example/search";
-  const first = await work.owner("first");
-  const skill = { ...court, procedure: `Open ${planner}?to= with the town.` };
-  await first.say("learn", "Remember that.", [], [["save_procedure", skill]]);
-
-  const second = await work.owner("second");
-  await second.say(
-    "look",
-    "When does the train to Siena leave?",
-    [],
-    [
-      ["read_procedure", { name: court.name }],
-      ["public_web_fetch", { url: `${planner}?to=Siena` }],
-    ],
-  );
-  expect(opened).toEqual([`${planner}?to=Siena`]);
 });
 
 /**

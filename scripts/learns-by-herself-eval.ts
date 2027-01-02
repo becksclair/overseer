@@ -21,7 +21,7 @@ import {
 import { brainChatPrompt, chatModelFromEnvironment } from "../apps/control/src/operator-drivers.ts";
 import {
   createPublicWebVerifyBinding,
-  type WebAddresses,
+  WebAddresses,
 } from "../apps/control/src/public-web-verify.ts";
 import { BrainOperatorManager } from "../packages/brain-operator/src/index.ts";
 import {
@@ -99,10 +99,10 @@ function answer(address: string, journeys: string[]): Response {
   });
 }
 
-const publicWeb = (addresses: WebAddresses, journeys: string[]) =>
+const publicWeb = (journeys: string[]) =>
   createPublicWebVerifyBinding({
     ownerResearch: true,
-    addresses,
+    addresses: new WebAddresses(),
     searchBackend: async () => ({
       backend: "stand-in",
       results: [
@@ -143,7 +143,7 @@ export async function askBoth(
       {
         procedureDiscovery: skills,
         deferredTools: new DeferredToolRegistry(),
-        ownerWeb: (_, addresses) => publicWeb(addresses, journeys),
+        ownerWeb: () => publicWeb(journeys),
         showLearned: (_, title, isCorrection) =>
           void learned.push(`${isCorrection ? "Corrected" : "Learned"}: ${title}`),
       },
