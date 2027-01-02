@@ -9403,6 +9403,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
               sessionId: claimed.sessionId,
               lane: claimed.lane,
               words: wake?.text ?? claimed.instruction,
+              eventId: wake ? claimed.commandId : undefined,
               sources: background?.sources ?? [],
               current: () => !closing && !claimed.cancelledBy && ownerMayRead(),
               usageCall: taskUsageCall(claimed),
@@ -9978,7 +9979,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                     noteAdded(claimed, late);
                     // Automatic reads inform the answer without counting as tools this
                     // request used. An event sees only its own prompt, even on a busy thread.
-                    return joinLate(late, exploration?.read(wake ? undefined : told, nonce));
+                    return joinLate(late, exploration?.read(told, nonce));
                   },
                 }),
                 ...(currentTrustTier === "owner" &&

@@ -33,6 +33,7 @@ type Turn = {
   sessionId: string;
   lane: OperatorLane;
   words: string;
+  eventId?: string;
   sources: Sources;
   current: () => boolean;
   usageCall?: OperatorDispatchContext["usageCall"];
@@ -55,6 +56,8 @@ Give short facts in the language of the conversation, with source, date and usef
 
 type Search = {
   words: string;
+  eventId?: string;
+  seenByEvent?: boolean;
   started: string;
   // Until a reader finishes, its part holds what it has opened so far.
   parts: Finding[][];
@@ -72,6 +75,7 @@ type Conversation = {
 
 function brief(
   state: Conversation,
+  recipient?: Turn,
   told?: readonly unknown[],
   nonce?: string,
 ): LateBackground | undefined {
@@ -82,15 +86,25 @@ function brief(
         : [],
     ),
   );
-  // Only a later admission can confirm which facts survived in this thread. An
-  // isolated event has no such record and must leave the evidence for other turns.
   const latest = state.searches.findLast((search) => search.done);
   const findings = new Set<string>();
   const sources: Sources[] = [];
   const text: string[] = [];
   const retained: Search[] = [];
   for (const search of state.searches) {
-    const { started, parts, done } = search;
+    const { started, parts, done, eventId } = search;
+    // An event has just one prompt. Keep its finished evidence for immediate
+    // reuse, but carry only late arrivals beyond that, to the next regular turn.
+    if (done && eventId) {
+      if (eventId === recipient?.eventId) search.seenByEvent = true;
+      else if (search !== latest) {
+        if (search.seenByEvent) continue;
+        if (!recipient || recipient.eventId) {
+          retained.push(search);
+          continue;
+        }
+      }
+    }
     let delivered = true;
     const facts: string[] = [];
     for (const fact of parts.flat()) {
@@ -169,7 +183,9 @@ export class Explorers {
     };
     this.#conversations.set(id, state);
     const read = (told?: readonly unknown[], nonce?: string) =>
-      !state.stop.signal.aborted && turn.current() ? brief(state, told, nonce) : undefined;
+      !state.stop.signal.aborted && turn.current()
+        ? brief(state, turn, turn.eventId ? undefined : told, nonce)
+        : undefined;
     if (reuse) return { read };
 
     const began = Date.now();
@@ -240,7 +256,13 @@ export class Explorers {
     const tools = this.#tools(turn, signal);
     const earlier = brief(state);
     const { lines, sources } = readConversation(this.ledger.database, sessionId);
-    const active: Search = { words, started: new Date().toISOString(), parts: [], done: false };
+    const active: Search = {
+      words,
+      eventId: turn.eventId,
+      started: new Date().toISOString(),
+      parts: [],
+      done: false,
+    };
     state.searches.push(active);
     const background = JSON.stringify({
       lines,

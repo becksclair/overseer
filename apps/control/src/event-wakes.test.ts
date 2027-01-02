@@ -1137,6 +1137,66 @@ test.each(["before", "after"])(
   },
 );
 
+test("a night of mail leaves only the latest finished lookup for the morning", async () => {
+  using clock = stoppedClock();
+  let look = true;
+  const explorers = scriptedExplorers(
+    async (tools, index) => {
+      await tools.invoke("read_open_matters", {}, { toolCallId: crypto.randomUUID() });
+      return `Parcel reference PX-${index}.`;
+    },
+    () => look,
+  );
+  const { work, typed, subscribe, deliver, settle } = await owner(clock, { explorers });
+  const mailbox = subscribe();
+  for (let i = 1; i <= 20; i++) {
+    work.follow([NOTHING]);
+    await deliver(mailbox, `parcel-${i}`, { mailbox: "kate" });
+    await settle(i);
+  }
+  expect(count(work.requests.at(-1)!.text, "Parcel reference")).toBe(2);
+  look = false;
+  const morning = await clock.through(typed("Good morning", "Morning!"));
+  expect(count(explorers.asked.at(-1)!, "Parcel reference")).toBe(2);
+  expect(count(morning, "Parcel reference")).toBe(2);
+  expect(morning).toContain("PX-40.");
+});
+
+test("late mail findings skip later events and reach the next conversation once", async () => {
+  using clock = stoppedClock();
+  const delayed = Promise.withResolvers<void>();
+  let look = true;
+  const explorers = scriptedExplorers(
+    async (tools, index) => {
+      if (index <= 2) await delayed.promise;
+      await tools.invoke("read_open_matters", {}, { toolCallId: crypto.randomUUID() });
+      return index <= 2 ? "Late pickup code RZ-118." : `Parcel reference PX-${index}.`;
+    },
+    () => look,
+  );
+  const { work, typed, subscribe, deliver, settle } = await owner(clock, { explorers });
+  const mailbox = subscribe();
+  work.follow([NOTHING]);
+  await deliver(mailbox, "pickup", { mailbox: "kate" });
+  await clock.pass(BURST);
+  await clock.until(() => explorers.runs === 2);
+  await clock.skip(6000);
+  await settle(1);
+  delayed.resolve();
+  for (const i of [2, 3]) {
+    work.follow([NOTHING]);
+    await deliver(mailbox, `parcel-${i}`, { mailbox: "kate" });
+    await settle(i);
+    expect(work.requests.at(-1)!.text).not.toContain("RZ-118");
+  }
+  expect(explorers.asked.at(-1)).not.toContain("RZ-118");
+  look = false;
+  for (const words of ["What's the pickup code?", "And the address?"]) {
+    const prompt = await clock.through(typed(words, "Here it is."));
+    expect(count(prompt, "RZ-118")).toBe(1);
+  }
+});
+
 test("an isolated event prompt does not mark its findings as seen by later call work", async () => {
   using clock = stoppedClock();
   let look = true;
