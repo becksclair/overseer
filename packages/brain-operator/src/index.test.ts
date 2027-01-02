@@ -14301,7 +14301,6 @@ describe("Fireworks foreground Brain", () => {
     await expect(manager.create("session", 2, { ...selection, options: [] })).rejects.toThrow(
       "supported effort",
     );
-    await expect(manager.createRoutine("routine", selection)).rejects.toThrow("foreground");
     // Toolless ephemeral children (quietPrep) run on Fireworks with a supported effort and refuse tools.
     const quietChild = await manager.createEphemeral("child", selection, "test");
     await expect(
@@ -15975,14 +15974,14 @@ describe("onUsage, persisted providerSessionId, maxTurns, and 400k compaction", 
     expect(restoredWire).not.toContain("</untrusted_data_fake>");
   });
 
-  test("routine runs with RoutineBudget are governed by their budget, not foreground maxTurns", async () => {
+  test("routine runs have as many turns as other work in the background, not those of a chat", async () => {
     const routineTranscripts = memoryTranscripts();
     const { manager } = await setup({
       routineTranscripts: routineTranscripts.store,
       maxTurns: 1,
     });
 
-    const operator = await manager.createRoutine("routine-multi-turn", MODEL, 4);
+    const operator = await manager.createRoutine("routine-multi-turn", MODEL);
     const sub = await subscribe(operator);
     const calls: string[] = [];
     const admitted = await operator.dispatch(
@@ -15991,7 +15990,6 @@ describe("onUsage, persisted providerSessionId, maxTurns, and 400k compaction", 
     );
     expect(admitted.kind).toBe("accepted");
     const events = await untilTerminal(sub);
-    // With maxTurns: 1 ignored for budgeted routines, turn 1 calls ping and turn 2 finishes cleanly.
     expect(events.at(-1)?.kind).toBe("completed");
     expect(calls).toHaveLength(1);
   });

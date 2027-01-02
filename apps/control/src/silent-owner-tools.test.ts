@@ -126,9 +126,6 @@ async function everything(from: From) {
           afterCall: { ownerHolds: () => true, jobRuns: () => jobActive },
         }),
         ...(from === "voice call" && { askOwner: () => true }),
-        ...(from === "computer" && {
-          previousTask: { isCorrectable: noted("correct", true) },
-        }),
         ...((from === "computer" || line) && {
           objectives: new ObjectiveTool(
             service.ledger,
@@ -350,7 +347,6 @@ test("an unlocked owner can reach the tools of chat and its selected lookups", a
   ]);
   expect([...chat].filter((name) => !line.includes(name)).toSorted()).toEqual([
     // The line has no preceding typed dispatch in the owner's desktop session.
-    "mark_owner_correction",
   ]);
   expect(line.length).toBe(new Set(line).size);
   for (const name of [

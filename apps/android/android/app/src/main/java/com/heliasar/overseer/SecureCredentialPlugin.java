@@ -641,7 +641,10 @@ public class SecureCredentialPlugin extends Plugin {
         if (body == null) request.method(method, null);
         else request.method(method, RequestBody.create(body.toString(), Clients.JSON));
         try (Response response = client.newCall(request.build()).execute()) {
-            if (!response.isSuccessful()) throw new HttpStatusException(response.code());
+            // Settings shows the service's launch failure, including how to fix it.
+            boolean checkError = path.equals("/v1/settings/memory-check")
+                && (response.code() == 502 || response.code() == 503);
+            if (!response.isSuccessful() && !checkError) throw new HttpStatusException(response.code());
             ResponseBody responseBodyValue = response.body();
             String responseBody = responseBodyValue == null
                 ? "{}"
@@ -2142,6 +2145,16 @@ public class SecureCredentialPlugin extends Plugin {
 
     @PluginMethod public void putPictures(PluginCall call) {
         runHttp(call, "/v1/settings/pictures", "PUT", call.getData());
+    }
+
+    @PluginMethod public void memoryCheck(PluginCall call) {
+        String path = "/v1/settings/memory-check";
+        if (call.getString("requestId") == null) {
+            runHttp(call, path, "GET", null);
+            return;
+        }
+        runHttp(call, Clients.REPORT.dispatcher().executorService(), device ->
+            executeRequest(Clients.REPORT, device, path, "POST", call.getData(), null));
     }
 
     @PluginMethod public void getOwnWriting(PluginCall call) {

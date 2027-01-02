@@ -31,6 +31,7 @@ import projectPackage from "../../../package.json";
 import { note, protectText } from "./diagnostic-note.ts";
 import { registerRuntimeSecret } from "./diagnostic-sanitize.ts";
 import { loadOnePasswordSdk } from "./onepassword-sdk-loader.ts";
+import type { LoginField, SavedLogin, SavedLogins } from "./saved-logins.ts";
 
 export const OP_LIST_ITEMS_TOOL_NAME = "op_list_items";
 export const OP_RESOLVE_SECRET_TOOL_NAME = "op_resolve_secret";
@@ -86,7 +87,17 @@ export type OnePasswordItemSummary = {
   category: string;
   vaultId: string;
   tags?: string[];
-  websites?: Array<{ url: string; label?: string }>;
+  websites?: Array<{ url: string; label?: string; autofillBehavior?: string }>;
+};
+
+/** The parts of a whole item that a login is filled in from. */
+export type OnePasswordItem = {
+  fields: Array<{
+    id: string;
+    fieldType: string;
+    value: string;
+    details?: { type: string; content?: unknown };
+  }>;
 };
 
 export type OnePasswordSdkClientLike = {
@@ -98,6 +109,7 @@ export type OnePasswordSdkClientLike = {
   };
   items: {
     list(vaultId: string): Promise<OnePasswordItemSummary[]>;
+    get(vaultId: string, itemId: string): Promise<OnePasswordItem>;
   };
 };
 
@@ -1142,6 +1154,76 @@ export class OnePasswordSecretPlane {
     );
   }
 
+  /** Every allowlisted vault that this computer can read, with how. */
+  #readableVaults(config: PersistedOnePasswordConfig) {
+    const targets: Array<{ vault: string; mode: OnePasswordAuthMode }> = [];
+    const saInspection = inspectServiceAccountTokenFile(
+      config.serviceAccountTokenPath,
+      this.#platform,
+    );
+    if (saInspection.ok) {
+      for (const vault of config.allowedServiceAccountVaults) {
+        targets.push({ vault, mode: "service_account" });
+      }
+    }
+    if (this.#platform === "darwin" && config.desktopAccountName) {
+      const seen = new Set(targets.map((entry) => entry.vault));
+      for (const vault of config.allowedDesktopVaults) {
+        if (!seen.has(vault)) targets.push({ vault, mode: "desktop_app" });
+      }
+    }
+    if (targets.length === 0) {
+      throw new OnePasswordError(
+        "vault_denied",
+        "No allowlisted 1Password vaults are configured and available.",
+      );
+    }
+    return targets;
+  }
+
+  #client(mode: OnePasswordAuthMode) {
+    return mode === "service_account" ? this.#getServiceAccountClient() : this.#getDesktopClient();
+  }
+
+  /**
+   * The logins to fill in on web pages, from the allowlisted vaults. A value goes from here straight
+   * into the page. No tool returns it, so the conversation stays in memory.
+   */
+  savedLogins(): SavedLogins {
+    const places = new WeakMap<SavedLogin, { vaultId: string; mode: OnePasswordAuthMode }>();
+    return {
+      list: async () => {
+        const config = await this.loadConfig();
+        if (!config.enabled) {
+          throw new OnePasswordError("disabled", "1Password secret plane is disabled.");
+        }
+        const perVault = await Promise.all(
+          this.#readableVaults(config).map(async ({ vault: wanted, mode }) => {
+            const client = await this.#client(mode);
+            const vault = (await client.vaults.list()).find(
+              ({ id, title }) => title === wanted || id === wanted,
+            );
+            if (!vault) return [];
+            return (await client.items.list(vault.id)).map(({ id, title, websites = [] }) => {
+              const login: SavedLogin = { id, title, vault: vault.title, websites };
+              places.set(login, { vaultId: vault.id, mode });
+              return login;
+            });
+          }),
+        );
+        return perVault.flat();
+      },
+      read: async (login, field) => {
+        const place = places.get(login);
+        if (!place) return;
+        const client = await this.#client(place.mode);
+        const value = loginValue(await client.items.get(place.vaultId, login.id), field);
+        if (value && field !== "username") this.#protectSecret(value);
+        return value;
+      },
+    };
+  }
+
   /** Path 2 — Metadata-only item listing across allowlisted vaults (never returns secret values). */
   async listAllowlistedItems(
     options: {
@@ -1158,34 +1240,10 @@ export class OnePasswordSecretPlane {
       throw new OnePasswordError("disabled", "1Password secret plane is disabled.");
     }
 
-    const targets: Array<{ vault: string; mode: OnePasswordAuthMode }> = [];
-    if (options.vault) {
-      const vault = options.vault.trim();
-      targets.push({ vault, mode: this.#routeForegroundVault(config, vault) });
-    } else {
-      const saInspection = inspectServiceAccountTokenFile(
-        config.serviceAccountTokenPath,
-        this.#platform,
-      );
-      if (saInspection.ok) {
-        for (const vault of config.allowedServiceAccountVaults) {
-          targets.push({ vault, mode: "service_account" });
-        }
-      }
-      if (this.#platform === "darwin" && config.desktopAccountName) {
-        const seen = new Set(targets.map((entry) => entry.vault));
-        for (const vault of config.allowedDesktopVaults) {
-          if (!seen.has(vault)) targets.push({ vault, mode: "desktop_app" });
-        }
-      }
-    }
-
-    if (targets.length === 0) {
-      throw new OnePasswordError(
-        "vault_denied",
-        "No allowlisted 1Password vaults are configured and available.",
-      );
-    }
+    const vault = options.vault?.trim();
+    const targets = vault
+      ? [{ vault, mode: this.#routeForegroundVault(config, vault) }]
+      : this.#readableVaults(config);
 
     const normalizedQuery = options.query?.trim().toLowerCase();
     const vaultsByMode = new Map<OnePasswordAuthMode, OnePasswordVaultSummary[]>();
@@ -1460,6 +1518,14 @@ export class OnePasswordSecretPlane {
   close(): void {
     this.#serviceAccountClient = undefined;
     this.#desktopClient = undefined;
+  }
+}
+
+function loginValue({ fields }: OnePasswordItem, field: LoginField) {
+  if (field !== "one_time_code") return fields.find(({ id }) => id === field)?.value || undefined;
+  for (const { fieldType, details } of fields) {
+    const code = (details?.content as { code?: unknown } | undefined)?.code;
+    if (fieldType === "Totp" && typeof code === "string" && code) return code;
   }
 }
 

@@ -9,6 +9,7 @@ import type { TimeUntil } from "../device-calendar.ts";
 import type { MotionActivity } from "../device-tools.ts";
 import type { LocalClock } from "../owner-clock.ts";
 import type { DoneThing, KeptForWish, SavedThing } from "../done-so-far.ts";
+import type { LearnedChanges } from "../learning/review.ts";
 import type { CardPart, MessageOnCard } from "../message-on-card.ts";
 import type {
   ApprovedSender,
@@ -26,6 +27,21 @@ export type HoursFrom =
   | "browser, not places"
   | "web";
 
+/** Each kind of change under its word, and nothing for a kind that there is none of. */
+export const changesInLine = (
+  words: Record<keyof LearnedChanges, string>,
+  { learned, corrected, setAside, broughtBack }: LearnedChanges,
+) =>
+  [
+    [words.learned, learned] as const,
+    [words.corrected, corrected] as const,
+    [words.setAside, setAside] as const,
+    [words.broughtBack, broughtBack] as const,
+  ]
+    .filter(([, titles]) => titles.length)
+    .map(([word, titles]) => `${word}: ${titles.join(", ")}`)
+    .join(" · ");
+
 export interface ControlPrompts {
   readonly noDeviceBrain: string;
   readonly noDeviceOther: string;
@@ -40,6 +56,8 @@ export interface ControlPrompts {
   readonly wristDictation: string;
   /** The line the owner sees when she saved or corrected how something is done. */
   readonly learned: (title: string, isCorrection: boolean) => string;
+  /** What she changed when she looked back at her work, in one line. */
+  readonly reviewed: (changes: LearnedChanges) => string;
   readonly localClock: (clock: LocalClock) => string;
   /** When the zone's offset last changed and next changes, for converting times on the other side. */
   readonly clockChanges: (clock: LocalClock) => string;
@@ -510,6 +528,16 @@ export const EN_CONTROL_PROMPTS: ControlPrompts = {
   wristDictation:
     "They dictated this message on their watch and want to get something done quickly. They’re reading on a small round screen. Give the task your usual care. In your own voice, lead with what matters and keep the written reply short unless they ask for detail. Say what failed, what’s uncertain or what you need to ask.",
   learned: (title, isCorrection) => `${isCorrection ? "Corrected" : "Learned"}: ${title}`,
+  reviewed: (changes) =>
+    changesInLine(
+      {
+        learned: "Learned",
+        corrected: "Corrected",
+        setAside: "Set aside",
+        broughtBack: "Brought back",
+      },
+      changes,
+    ),
   wristDelivery:
     " The caller is speaking through their watch. Make the spoken answer useful by ear. Lead with the takeaway for practical requests and follow their lead on detail and conversation. When an image or other visual helps, put it in the shared chat and give the useful gist aloud. Say it is there once delivery is confirmed.",
   localClock: ({ formatted, zone, offset }) =>

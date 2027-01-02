@@ -1564,6 +1564,21 @@ function createWindow() {
         })
       : { available: false, reason: notFromDesktopCamera },
   );
+  window.webContents.ipc.handle("settings-memory-check", (event, body) =>
+    fromDesktopPage(event)
+      ? controlHttpRequest(
+          "/v1/settings/memory-check",
+          body
+            ? {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify(body),
+                signal: AbortSignal.timeout(120_000),
+              }
+            : {},
+        )
+      : { available: false, reason: "Open the chat settings from the desktop window." },
+  );
   window.webContents.ipc.handle("settings-own-writing-get", (event) =>
     fromDesktopPage(event)
       ? controlHttpRequest("/v1/settings/own-writing")

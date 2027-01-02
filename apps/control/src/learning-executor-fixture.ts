@@ -7,7 +7,7 @@ import { BRAIN_PROVIDER } from "@overseer/brain-operator";
 import type { OperatorContract } from "@overseer/operator-contract";
 import type { Ledger } from "./ledger.ts";
 import { learningExecutor } from "./learning-executor.ts";
-import { learningRoutineTools } from "./learning/routine-tools.ts";
+import type { LearnedChanges } from "./learning/review.ts";
 import { brainFromEnvironment } from "./operator-drivers.ts";
 import type { RoutineTandems } from "./routine-runs.ts";
 import type { RoutineOwner } from "./routine-transcripts.ts";
@@ -23,60 +23,63 @@ export type LearningPaths = {
   baseUrl: string;
 };
 
-/**
- * One completed T3 task the learning review may serve, recorded through the ledger's own command
- * and task paths. Returns its source ref.
- */
-export function seedEvidence(ledger: Ledger): string {
-  const previousDriver = ledger.operatorDriver;
-  ledger.operatorDriver = "t3";
-  let epoch: number;
-  try {
-    epoch = startBoundSession(ledger, "voice-1", "openai", "desktop", {
+/** One completed request of the owner's, recorded through the ledger's own command and task paths. */
+export function seedWork(
+  ledger: Ledger,
+  id = "c1",
+  instruction = "Resume playback on the kitchen speaker",
+) {
+  const connectionEpoch =
+    ledger.currentSessionConnection("voice-1")?.connectionEpoch ??
+    startBoundSession(ledger, "voice-1", "openai", "desktop", {
       voiceSessionId: "voice-1",
       threadGeneration: 1,
       contextEpoch: 1,
-      opencodeSessionId: "t3-thread",
-      directory: "t3-project",
-      agent: "t3",
-      providerId: "codex",
+      opencodeSessionId: "voice-1/1",
+      directory: "brain",
+      agent: "brain",
+      providerId: BRAIN_PROVIDER,
       modelId: "gpt-5.6-terra",
       variant: "[]",
     });
-  } finally {
-    ledger.operatorDriver = previousDriver;
-  }
   ledger.commitCommand({
     protocolVersion: 1,
     sessionId: "voice-1",
     provider: "openai",
-    connectionEpoch: epoch,
-    eventId: "event-c1",
-    commandId: "c1",
+    connectionEpoch,
+    eventId: `event-${id}`,
+    commandId: id,
     source: "desktop",
     ingestionPolicy: "eligible",
     createdAt: new Date().toISOString(),
-    taskId: "task-c1",
+    taskId: `task-${id}`,
     type: "TaskSteer",
-    payload: { instruction: "Resume playback on the kitchen speaker" },
+    payload: { instruction },
   });
-  return ledger.appendTaskEvent("c1", {
-    eventId: "t3:run-1:completed:completed",
-    source: "operator",
-    ingestionPolicy: "eligible",
-    type: "TaskCompleted",
-    payload: { summary: "Playback resumed after reselecting the speaker" },
-  }).eventId;
+  ledger.claimTaskDispatch(id);
+  ledger.transitionTaskDispatch(id, "dispatching", "active");
+  ledger.appendTaskEvent(
+    id,
+    {
+      eventId: `completed-${id}`,
+      source: "operator",
+      ingestionPolicy: "eligible",
+      type: "TaskCompleted",
+      payload: { summary: "Playback resumed after reselecting the speaker" },
+    },
+    "completed",
+  );
 }
 
 /** A learning routine with one claimed run, as the clock leaves it. Returns the run ID. */
-export function scheduleLearning(ledger: Ledger, limit = 12, tandems?: RoutineTandems): string {
+export function scheduleLearning(ledger: Ledger, tandems?: RoutineTandems): string {
   ledger.reminders.createRoutine(
     {
       title: "Daily learning review",
       cron: "0 8 * * *",
       timezone: "UTC",
-      action: { executor: "learning", input: { limit } },
+      // The live routine still has the limit of the review before this one.
+      action: { executor: "learning", input: { limit: 12 } },
     },
     LEARNING_NOW - 2 * 60 * 60_000,
   );
@@ -86,16 +89,18 @@ export function scheduleLearning(ledger: Ledger, limit = 12, tandems?: RoutineTa
     .get()!.run_id;
 }
 
-type ReviewTurn = {
+export type ReviewTurn = {
   calls?: { name: string; args?: object }[];
   text?: string;
-  usage?: object | null;
+  usage?: object;
 };
 
+export type ReviewStep = (
+  input: Record<string, unknown>[],
+) => ReviewTurn | undefined | Promise<ReviewTurn>;
+
 /** Script a Codex conversation or choose each step from Pi's actual tool results. */
-export function reviewProvider(
-  turns: ReviewTurn[] | ((input: Record<string, unknown>[]) => ReviewTurn | undefined),
-) {
+export function reviewProvider(turns: ReviewTurn[] | ReviewStep) {
   const requests: { model: string; max_output_tokens?: number }[] = [];
   const server = Bun.serve({
     hostname: "127.0.0.1",
@@ -106,7 +111,7 @@ export function reviewProvider(
         request.headers.get("content-encoding") === "zstd" ? Bun.zstdDecompressSync(body) : body;
       const bodyJson = JSON.parse(new TextDecoder().decode(bytes));
       const id = requests.push(bodyJson);
-      const turn = typeof turns === "function" ? turns(bodyJson.input ?? []) : turns[id - 1];
+      const turn = typeof turns === "function" ? await turns(bodyJson.input ?? []) : turns[id - 1];
       if (!turn) return new Response("Unexpected continuation", { status: 400 });
       const events: object[] = [{ type: "response.created", response: { id: `resp_${id}` } }];
       const items: object[] = (turn.calls ?? []).map(({ name, args }, i) => ({
@@ -146,21 +151,20 @@ export function reviewProvider(
   };
 }
 
-/**
- * The daemon's learning executor over the brain fixture. The fixture model makes one tool call
- * per prompt, so with `serveFirst` a skill write is preceded by the evidence read it settles.
- */
+/** The daemon's learning executor over the brain fixture. */
 export function learningParts(
   ledger: Ledger,
   paths: LearningPaths,
   owner: RoutineOwner,
   options: {
+    /** Sent instead of the review's own prompt, for a fixture model that does what it says. */
     prompt?: string;
-    serveFirst?: boolean;
     /** Awaited before each tool call, so a test can hold an admitted run in flight. */
     beforeTool?: () => Promise<void>;
-    transcripts?: Pick<Ledger["routineTranscripts"], "records">;
+    afterTool?: (name: string) => void;
+    records?: Ledger["routineTranscripts"]["records"];
     onOperator?: (operator: OperatorContract) => void;
+    onChanged?: (changes: LearnedChanges) => void;
   } = {},
 ) {
   const brain = brainFromEnvironment(
@@ -168,50 +172,43 @@ export function learningParts(
     ledger.brainTranscripts.transcripts,
     ledger.routineTranscripts.transcripts,
   );
-  const routine = learningRoutineTools({
-    ledgerPath: paths.ledger,
-    statePath: paths.state,
-    workspace: paths.workspace,
-  });
-  const { serveFirst, beforeTool } = options;
-  const tools: typeof routine =
-    serveFirst || beforeTool
-      ? {
-          bind(run) {
-            const binding = routine.bind(run);
-            return {
-              ...binding,
-              async invoke(name, args, call) {
-                await beforeTool?.();
-                if (serveFirst && name === "learning_write_skill")
-                  await binding.invoke("learning_next_evidence", {}, call);
-                return binding.invoke(name, args, call);
-              },
-            };
-          },
-        }
-      : routine;
+  const { prompt, beforeTool, afterTool, onChanged } = options;
+  const { transcripts } = ledger.routineTranscripts;
   const learning = learningExecutor({
     brain: {
       catalog: () => brain.manager.catalog(),
-      async createRoutine(runId, model, maxToolCalls, routineCompletionFailure) {
-        const operator = await brain.manager.createRoutine(
-          runId,
-          model,
-          maxToolCalls,
-          routineCompletionFailure,
-        );
+      async createRoutine(runId, model) {
+        const operator = await brain.manager.createRoutine(runId, model);
+        const dispatch = operator.dispatch.bind(operator);
+        operator.dispatch = (action, { tools, ...rest } = {}) =>
+          dispatch(prompt && action.kind === "prompt" ? { ...action, text: prompt } : action, {
+            ...rest,
+            ...(tools && {
+              tools: {
+                tools: tools.tools,
+                async invoke(name, args, call) {
+                  await beforeTool?.();
+                  const result = await tools.invoke(name, args, call);
+                  afterTool?.(name);
+                  return result;
+                },
+              },
+            }),
+          });
         options.onOperator?.(operator);
         return operator;
       },
       discard: (operator) => brain.manager.discard(operator),
     },
     model: { instanceId: BRAIN_PROVIDER, model: brain.model, options: [] },
-    tools,
+    paths: { workspace: paths.workspace, statePath: paths.state },
     database: ledger.database,
-    transcripts: options.transcripts ?? ledger.routineTranscripts,
+    transcripts: {
+      transcripts,
+      records: options.records ?? ((runId) => ledger.routineTranscripts.records(runId)),
+    },
     owner,
-    ...(options.prompt && { prompt: options.prompt }),
+    ...(onChanged && { onChanged }),
   });
   return { manager: brain.manager, executor: learning };
 }

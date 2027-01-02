@@ -68,7 +68,33 @@ export type CodeModeDiscoveryNamespace = DiscoveryNamespace;
 export type CodeModeDiscoveryCatalog = DiscoveryCatalog;
 export type CodeModeDiscoveryGlobal = DiscoveryGlobal;
 
-export const CODEMODE_TOOL_DESCRIPTION = CODEMODE_DESCRIPTION;
+export const CODEMODE_TOOL_DESCRIPTION = `${CODEMODE_DESCRIPTION}
+To wait, \`await sleep(ms)\`. \`setTimeout\` and \`clearTimeout\` work too. What a script waits counts toward its \`timeout_ms\`.`;
+
+/** The engine has no timers of its own, so the host keeps the time. */
+const sleepGlobal: CodeModeTool = {
+  name: "sleep",
+  execute: (ms, { signal }) =>
+    new Promise<void>((resolve) => {
+      const timer = setTimeout(resolve, Number(ms) || 0);
+      signal?.addEventListener("abort", () => clearTimeout(timer), { once: true });
+    }),
+};
+
+/** A function does not reach the host, so the script itself calls it. It stays on one line for the line numbers in errors. */
+const TIMERS =
+  "((sleep, open, last) => { globalThis.setTimeout = (run, ms, ...args) => { const id = ++last; open.add(id); void sleep(ms).then(() => open.delete(id) && run(...args)); return id; }; globalThis.clearTimeout = (id) => void open.delete(id); })(globalThis.sleep, new Set(), 0); ";
+
+function withTimers(source: string): string {
+  try {
+    const { code } = parseCodemodeSource(source);
+    const options = source.slice(0, source.length - code.length);
+    return options ? `${options}\n${TIMERS}${code.slice(1)}` : TIMERS + code;
+  } catch {
+    // The sandbox says what is wrong with it.
+    return source;
+  }
+}
 
 export interface CodeModeSandboxOptions {
   tools?: CodeModeTool[];
@@ -119,7 +145,7 @@ export function createCodeModeSandbox(options: CodeModeSandboxOptions = {}): Cod
 
   const sandbox = new CodemodeSandbox({
     tools: options.tools,
-    globals: options.globals,
+    globals: [sleepGlobal, ...(options.globals ?? [])],
     timeoutMs: options.timeoutMs ?? DEFAULT_CODEMODE_TIMEOUT_MS,
     memoryLimitBytes: options.memoryLimitBytes ?? DEFAULT_CODEMODE_MEMORY_LIMIT_BYTES,
     wasm: loadQuickJSWasm(quickjsWasmPath),
@@ -142,7 +168,8 @@ export function createCodeModeSandbox(options: CodeModeSandboxOptions = {}): Cod
   });
 
   return {
-    async execute(code, executeOptions) {
+    async execute(source, executeOptions) {
+      const code = withTimers(source);
       const deadline = performance.now() + WORKER_EXIT_WAIT_MS;
       const signal = executeOptions?.signal;
       const stop = signal ? AbortSignal.any([signal, closing.signal]) : closing.signal;
@@ -184,7 +211,10 @@ export function createCodeModeDiscoveryGlobals(
     name: globalName,
     spread: true,
     async execute(rawArgs, context) {
-      const args = Array.isArray(rawArgs) ? rawArgs : [rawArgs];
+      let args = Array.isArray(rawArgs) ? rawArgs : [rawArgs];
+      // `api` takes its search as one object, so scripts ask `searchTools` in the same way.
+      if (globalName === "searchTools" && typeof args[0]?.query === "string")
+        args = [args[0].query, args[0]];
       let catalog = await getCatalog();
       if (onBeforeDiscover) {
         await onBeforeDiscover(globalName, args, catalog, context);

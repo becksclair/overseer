@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { PictureStudio, pictureTools, type PictureReport } from "./picture-studio.ts";
 import { newestOwnerSession } from "./owner-sessions.ts";
 import { cardRefusals } from "./card-reasons.ts";
@@ -206,10 +207,9 @@ import {
   ReminderNotFoundError,
 } from "./reminders.ts";
 import {
-  LEARNING_CUTOVER_RUNBOOK,
   LEARNING_EXECUTOR,
   LEARNING_ROUTINE_TITLE,
-  learningRoutineAction,
+  LEARNING_ROUTINE_ACTION,
 } from "./learning-routine.ts";
 import { objectiveTool, type ObjectiveTool } from "./objective-tool.ts";
 import { ObjectiveWakes, type ObjectiveRunner } from "./objective-wakes.ts";
@@ -268,6 +268,7 @@ import {
 } from "./owner-asked.ts";
 import { isKeptOutTask } from "./said-reads.ts";
 import { isTaskKeptOut, isWithheldFromMemory, mayUsePrivateMemory } from "./private-memory.ts";
+import { MemoryChecks, memoryCheckTool, checkRequest } from "./memory-checks.ts";
 import { ProblemReports, ReportRequestError, type LaunchReport } from "./problem-reports.ts";
 import {
   AttachmentSpaceError,
@@ -368,8 +369,6 @@ import {
 } from "./daemon-tool-policy.ts";
 import { currentWeather } from "./current-weather.ts";
 import type { callWeatherData, fetchLocalWeather } from "./local-weather.ts";
-import { bindBrainEvidence } from "./learning/brain-evidence.ts";
-import { bindBrainLearningTools, type PreviousTask } from "./learning/brain-learning-tools.ts";
 import {
   changeProcedureToolName,
   findProceduresToolName,
@@ -2710,10 +2709,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
    * Whether the session is the owner's own and the Brain has it, on any of their devices. A public
    * persona has this only in the desktop app.
    */
-  const hasOwnersBrain = (sessionId: string, publicOnlyHere = false) =>
+  const hasOwnersBrain = (sessionId: string) =>
     isOwnersSession(sessionId) &&
     ledger.operatorGeneration(sessionId)?.driver === "brain" &&
-    (mayUsePrivateMemory(ledger, sessionId, false) || hasDesktop(sessionId, publicOnlyHere));
+    (mayUsePrivateMemory(ledger, sessionId, false) || hasDesktop(sessionId, false));
   function ownsCompanion(data: SocketData): boolean {
     return data.sessionChannel !== "phone_call" && ownsControlSession(data);
   }
@@ -3853,6 +3852,18 @@ export function createControlService(options: ControlServiceOptions = {}) {
     }
   };
 
+  const memoryChecks =
+    options.launchProblemReport &&
+    options.pointerInspector &&
+    new MemoryChecks({
+      ledger,
+      launch: options.launchProblemReport,
+      inspector: options.pointerInspector,
+      workspace: options.procedureDiscovery?.workspace,
+      publish,
+      alert: (sessionId, key) => cardAlerts.result(sessionId, key),
+      onError: options.onError,
+    });
   const pictures =
     options.pictureSettings &&
     new PictureStudio({
@@ -5218,14 +5229,12 @@ export function createControlService(options: ControlServiceOptions = {}) {
             const { cron, timezone } = stringFields(body, ["cron", "timezone"]);
             if (cron === undefined || timezone === undefined)
               throw new Error("cron and timezone are required");
-            const action = learningRoutineAction(body.limit);
             if (step === "preview")
               return json({
                 preview: {
                   routine,
-                  action,
+                  action: LEARNING_ROUTINE_ACTION,
                   slots: reminders.upcomingSlots(cron, timezone, 3),
-                  runbook: LEARNING_CUTOVER_RUNBOOK,
                 },
               });
             const { clientRequestId } = stringFields(body, ["clientRequestId"]);
@@ -5234,7 +5243,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
               title: LEARNING_ROUTINE_TITLE,
               cron,
               timezone,
-              action,
+              action: LEARNING_ROUTINE_ACTION,
               clientRequestId,
             });
             return json(staged, staged.created ? 201 : 200);
@@ -5249,10 +5258,6 @@ export function createControlService(options: ControlServiceOptions = {}) {
               routine: reminders.pauseRoutine(routine.id, body.revision, body.acknowledgeRun),
             });
           }
-          if (body.quiesced !== true)
-            throw new Error(
-              "quiesced must be true: disable the old learning schedule and confirm no review is queued or running first",
-            );
           reminders.enableRoutine(routine.id, body.revision, undefined, true);
           return json({ routine: reminders.executorRoutine(LEARNING_EXECUTOR) });
         } catch (error) {
@@ -6164,6 +6169,20 @@ export function createControlService(options: ControlServiceOptions = {}) {
         const result = store.change(change, "owner");
         if (!result.conflict) standingChanged();
         return privateJson({ ...result, instructions: forApp(result.instructions) });
+      }
+      if (url.pathname === "/v1/settings/memory-check") {
+        if (!memoryChecks) return errorResponse("unavailable", "Memory checks need T3 Code", 503);
+        if (request.method === "GET") return privateJson(memoryChecks.status());
+        if (request.method !== "POST")
+          return errorResponse("method_not_allowed", "Use GET or POST", 405);
+        const input = checkRequest.safeParse(await request.json().catch(() => null));
+        if (!input.success) return errorResponse("invalid_request", "Invalid memory check", 400);
+        bunServer.timeout(request, 0);
+        try {
+          return privateJson(await memoryChecks.start(input.data.requestId, input.data.focus));
+        } catch (error) {
+          return errorResponse("unavailable", safeMessage(error), 502);
+        }
       }
       if (url.pathname === "/v1/settings/own-writing") {
         if (request.method === "GET") return privateJson(ledger.ownWriting());
@@ -9178,9 +9197,6 @@ export function createControlService(options: ControlServiceOptions = {}) {
     /** The owner still holds this dispatch, on the Brain and on any of their devices. */
     isOwnersRequest: (expected: DaemonToolScope) =>
       heldByAsker(expected) && hasOwnersBrain(expected.sessionId),
-    /** The same, and what it shows may become a procedure. */
-    mayLearnFrom: (expected: DaemonToolScope) =>
-      heldByAsker(expected) && hasOwnersBrain(expected.sessionId, true),
     checkingNow: () => objectiveWakes?.checkingNow() ?? [],
     checkingObjective: (id: string) => objectiveWakes?.isChecking(id) ?? false,
     /**
@@ -9240,8 +9256,6 @@ export function createControlService(options: ControlServiceOptions = {}) {
         ownRequest?: () => OwnRequest | undefined;
         /** For what the owner typed while they are on a call that a device shares its calendar with. */
         callCalendar?: CallCalendarRead | undefined;
-        /** Present only for an eligible typed owner dispatch. */
-        previousTask?: PreviousTask | undefined;
         /**
          * Present for a job the owner delegated on their own voice call. Hanging up ends the call,
          * not the job, so what needs neither the call nor a screen stays usable for it.
@@ -9842,6 +9856,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
         ? options.hindsight?.bind({
             scope: { sessionId, threadGeneration: expected.threadGeneration },
             trigger: "read-only",
+            commandId: dispatchId,
             // What is said on the phone line stays out of memory, as it is no leg.
             isCaptured: () =>
               ledger.conversation.has(sessionId) &&
@@ -9967,12 +9982,6 @@ export function createControlService(options: ControlServiceOptions = {}) {
                     ),
                 })
               : undefined,
-            procedures && !lookup && !ephemeralReplay && bindOptions?.previousTask
-              ? onlyThere(
-                  "It corrects the record of typed requests, and nothing from a call is in it.",
-                  bindBrainLearningTools(ownerBrainCurrent, bindOptions.previousTask),
-                )
-              : undefined,
             ...(!ephemeralReplay && options.onePassword?.hasForegroundToolsConfigured()
               ? [
                   createOnePasswordToolBinding(options.onePassword, {
@@ -10016,6 +10025,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           name === useComputerTool.name ||
           name === saveReminderTool.name ||
           reminderChangeTools.some((tool) => tool.name === name) ||
+          name === memoryCheckTool.name ||
           t3WatchTools.some((tool) => tool.name === name) ||
           personal?.tools.some((tool) => tool.name === name) ||
           name === fastmailReadToolName ||
@@ -10551,6 +10561,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
       const answeredDrafts = new RequestRecord<string>(progress);
       // Nor does a change.
       const changeTools = isOwnerAlone || unlocked ? reminderChangeTools : [];
+      const checks = (isOwnerAlone || unlocked) && memoryChecks;
       const threadWatches =
         (isOwnerAlone || unlocked) && options.t3Watcher
           ? bindT3WatchTools(options.t3Watcher, jobContinues, workOfTask(expected))
@@ -10606,6 +10617,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           ...(saveTool ? [saveTool] : []),
           ...changeTools,
           ...(callReminders?.tools ?? []),
+          ...(checks ? [memoryCheckTool] : []),
           ...(threadWatches?.tools ?? []),
           ...(requestChanges?.tools ?? []),
           ...(onlyThere("Work that the owner typed asks in the chat itself.", askOwner)?.tools ??
@@ -10699,6 +10711,15 @@ export function createControlService(options: ControlServiceOptions = {}) {
             return actions.invoke(name, args, call);
           if (standingTools.some((tool) => tool.name === name))
             return standing.invoke(name, args, call, words);
+          if (checks && name === memoryCheckTool.name) {
+            if (!jobContinues()) return denied;
+            const input = memoryCheckTool.inputSchema.safeParse(args);
+            if (!input.success) return { kind: "denied", reason: "Invalid memory check" };
+            const id = createHash("sha256")
+              .update(JSON.stringify([dispatchId, call.toolCallId]))
+              .digest("hex");
+            return checks.start(id, input.data.focus);
+          }
           const reader = [ownerWeb, threadWatches].find((group) =>
             group?.tools.some((tool) => tool.name === name),
           );
@@ -11050,13 +11071,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
       // to external_phone / owner_locked immediately denies all owner tools.
       const onThisLine = (tools: OperatorToolBinding) =>
         readPhoneContext ? externalPhoneToolPolicy.wrapBinding(tools, readPhoneContext) : tools;
-      // A selected lookup is personal, so nothing from its turn is evidence for a procedure.
-      const ownBinding =
-        procedures && !lookup
-          ? bindBrainEvidence(ledger.database, expected, registry, ownerBrainCurrent)
-          : registry;
-      const inScript = onThisLine({ tools: ownBinding.tools, invoke: noted(ownBinding.invoke) });
-      const finalBinding = sessionTools.wrap(ownBinding, (name, args, call, kept) => {
+      const inScript = onThisLine({ tools: registry.tools, invoke: noted(registry.invoke) });
+      const finalBinding = sessionTools.wrap(registry, (name, args, call, kept) => {
         readSources = joinSources([readSources, kept]);
         return inScript.invoke(name, args, call);
       });
@@ -11762,6 +11778,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
     async close() {
       if (closed) return;
       closed = true;
+      memoryChecks?.close();
       pictures?.close();
       liveVideoTelemetry.clear();
       const lastReadings = readings?.close();

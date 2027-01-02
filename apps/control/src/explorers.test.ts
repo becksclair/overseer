@@ -10,8 +10,9 @@ import { makeFakeBrainFactory } from "./brain-subagents-fixture.ts";
 import { count, MAC, session } from "./chat-lane-fixture.ts";
 import { connectedReads } from "./connected-reads.ts";
 import { inventedRecords, pairedReads, scriptedExplorers } from "./explorers-fixture.ts";
-import { sweepCatalog } from "./explorer-sweep.ts";
-import { Explorers } from "./explorers.ts";
+import { passage, streamSelections, sweepCatalog } from "./explorer-sweep.ts";
+import { Explorers, type ExplorerRoute } from "./explorers.ts";
+import { addDiagnosticSink, type DiagnosticFields } from "./diagnostic-note.ts";
 import { legChanged } from "./leg-changes.ts";
 import { Ledger } from "./ledger.ts";
 import { exchange, startSession } from "./main-conversation-fixture.ts";
@@ -865,4 +866,142 @@ test("a stuck OS call cannot hold the sweep after the file search is aborted", a
   await clock.skip(2100);
   expect(stop.aborted).toBe(true);
   expect(await reply).toContain("Disk search incomplete");
+});
+
+test("a complete planner selection starts before the next comma, including escaped JSON", () => {
+  const selected: unknown[] = [];
+  const write = streamSelections((row) => selected.push(row));
+  const first = [1, { query: 'pottery ], "class"' }];
+  for (const c of "[12," + JSON.stringify(first)) write(c);
+  expect(selected).toEqual([12, first]);
+  write(',"more:2"]');
+  expect(selected).toEqual([12, first, "more:2"]);
+});
+
+test("even a short explorer excerpt keeps the dated change with the old calendar answer", () => {
+  const context = "user 2026-09-10 10:02: moved to Thursday. assistant 10:03: updated.";
+  const body = JSON.stringify({
+    results: [
+      { entry: 1, later: [3], text: "Monday pottery " + "x".repeat(20000) },
+      { entry: 2, text: "unrelated" },
+      { entry: 3, text: context },
+    ],
+  });
+  const result = passage("memory", body, "Monday pottery", 80, "memory_recall");
+  expect(result).toContain("Monday pottery");
+  expect(result).toContain(context);
+  expect(result).not.toContain("unrelated");
+});
+
+test.each([true, false])(
+  "late evidence is summarized only when the next answer has not used it (%s)",
+  async (alreadySeen) => {
+    using clock = stoppedClock();
+    const release = Promise.withResolvers<void>();
+    const reads = pairedReads(async (i) => {
+      if (i === 2) await release.promise;
+      return i === 1 ? "stubs" : "new door. " + "long record ".repeat(1000);
+    });
+    const ledger = new Ledger(":memory:");
+    onCleanup(() => ledger.close());
+    startSession(ledger, MAC);
+    const explorers = new Explorers(
+      ledger,
+      reads.explorers,
+      () => reads.ownerConnections()[0]!,
+      (error) => {
+        throw error;
+      },
+    );
+    onCleanup(() => explorers.close());
+    const turn = explorers.start({
+      sessionId: MAC,
+      lane: "chat",
+      words: "Where?",
+      sources: [],
+      current: () => true,
+    });
+    await clock.over(turn.wait!);
+    expect(turn.read()?.text).toContain("stubs");
+    const offers: string[] = [];
+    release.resolve();
+    await clock.pass(1);
+    if (alreadySeen) {
+      const next = explorers.start(
+        { sessionId: MAC, lane: "chat", words: "And?", sources: [], current: () => true },
+        true,
+      );
+      expect(next.read()?.text).toContain("new door");
+    }
+    const done = turn.afterAnswer!(({ text }) => offers.push(text));
+    await clock.over(done);
+    if (alreadySeen) {
+      expect(offers).toHaveLength(0);
+      return;
+    }
+    expect(offers).toHaveLength(1);
+    expect(offers[0]).not.toContain("long record");
+    expect(offers[0]).toContain("new door");
+    expect(offers[0]).not.toContain("stubs");
+    expect(turn.update("nonce")).toBeUndefined();
+  },
+);
+
+test("selection timing measures the head start and the final plan does not run the read again", async () => {
+  const selected: DiagnosticFields[] = [];
+  const done: DiagnosticFields[] = [];
+  onCleanup(
+    addDiagnosticSink({
+      protect() {},
+      record(type, fields) {
+        if (type === "explorers.selected") selected.push(fields);
+        if (type === "explorers.planned") done.push(fields);
+      },
+    }),
+  );
+  let delta: ((s: string) => void) | undefined;
+  let reads = 0;
+  const plan = makeFakeBrainFactory(async () => {
+    delta?.('[["memory_recall",{}]');
+    await until(() => reads === 1);
+    return '[["memory_recall",{}]]';
+  });
+  const explorers: ExplorerRoute = scriptedExplorers([]);
+  explorers.brain = {
+    createEphemeral: (id, model, system, options) => {
+      delta = options?.onTextDelta;
+      return plan.createSubagent(id, model, system);
+    },
+    discard: plan.discard,
+  };
+  const { typed } = await session({
+    explorers,
+    ownerConnections: () => [
+      inventedRecords({
+        memory_recall: async () => {
+          reads++;
+          return "North gate";
+        },
+      }),
+    ],
+  });
+  expect(await typed("Which gate did we choose?", "North.")).toContain("North gate");
+  expect(reads).toBe(1);
+  expect(selected).toEqual([
+    expect.objectContaining({ tool: "memory_recall", via: "stream", plan: done[0]!.plan }),
+  ]);
+  expect(selected[0]!.ms as number).toBeLessThanOrEqual(done[0]!.ms as number);
+});
+
+test("the same context selection in a delta and the final reply has one handle", async () => {
+  using clock = stoppedClock();
+  const sweep = await sweepCatalog(
+    inventedRecords({ peek_context: ["notes"] }),
+    new AbortController().signal,
+    MAC,
+  );
+  const reply = '[["peek_context","ferry"]]';
+  const first = sweep.plan(reply)[0]!;
+  await clock.skip(230);
+  expect(sweep.plan(reply)[0]!.args).toEqual(first.args);
 });

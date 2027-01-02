@@ -56,6 +56,9 @@ enum DeviceAPI {
     guard let http = response as? HTTPURLResponse else {
       throw DeviceError("Invalid service response")
     }
+    if operation == "memoryCheck", http.statusCode == 502 || http.statusCode == 503 {
+      return (data, http)
+    }
     if http.statusCode == 409
       && (operation == "replaceSessionPlan" || operation == "patchSessionPlanItem" || operation == "objectives")
     {
@@ -171,6 +174,9 @@ enum DeviceAPI {
         "personaId": try call.required("personaId"),
         "voice": try call.required("voice"),
       ]
+    case "memoryCheck":
+      path = "/v1/settings/memory-check"
+      if call.getString("requestId") != nil { method = "POST" }
     case "getOwnWriting", "putOwnWriting":
       path = "/v1/settings/own-writing"
       if call.methodName == "putOwnWriting" { method = "PUT" }

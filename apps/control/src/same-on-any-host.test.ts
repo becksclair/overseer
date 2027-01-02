@@ -3,7 +3,8 @@
  * desktop app is connected. The daemon runtime and the definitions of the tools are the real ones,
  * and each surface is asked something, so these are the tools that the model really got.
  */
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
+import { OperatorDrivers } from "./operator-drivers.ts";
 import { stoppedClock } from "@overseer/test-support/clock";
 import { until } from "@overseer/test-support";
 import { consumeComputerObservation } from "@overseer/operator-contract";
@@ -484,6 +485,13 @@ const NOTHING_TO_FIND: Record<string, string> = {
 };
 
 test("every tool works on every surface of the owner, or says why where it is bound", async () => {
+  const launch = spyOn(OperatorDrivers.prototype, "launchProblemReport").mockResolvedValue({
+    threadId: "check",
+    link: "https://t3.example/threads/local/check",
+  });
+  onCleanup(() => {
+    launch.mockRestore();
+  });
   const surfaces = {
     "typed on another computer": await onSurface("typed", { app: "computer" }, tryAll),
     "typed on the daemon's computer": await onSurface(
@@ -526,7 +534,6 @@ test("every tool works on every surface of the owner, or says why where it is bo
     "end_phone_call",
     "end_voice_call",
     "look_at_phone_screen", // A private call must have a shared screen.
-    "mark_owner_correction", // Only a typed request is in the record that it corrects.
     "read_call_calendar", // What the app shares of its calendar for its own call.
     "send_dtmf",
   ]);
