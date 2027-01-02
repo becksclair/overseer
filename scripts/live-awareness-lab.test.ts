@@ -216,13 +216,14 @@ test("the lab searches the whole bank before the service limit, even on a second
   ];
   for (const size of [40, words.length]) {
     await using memory = await remembering(false, words.slice(-size));
-    const tools = memory.hindsight.bind({
-      scope: { sessionId: "call", threadGeneration: 1 },
-      trigger: "user",
-      isCurrent: () => true,
-      claimRetain: () => false,
-    });
     const recall = async (query: string) => {
+      // Each independent question starts with no results already shown.
+      const tools = memory.hindsight.bind({
+        scope: { sessionId: "call", threadGeneration: 1 },
+        trigger: "user",
+        isCurrent: () => true,
+        claimRetain: () => false,
+      });
       const result = await tools.invoke("memory_recall", { query });
       if (result.kind !== "recall") throw new Error("Missing recall");
       if (size === 40) expect(result.value.page).toBeUndefined();

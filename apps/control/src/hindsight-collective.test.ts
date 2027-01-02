@@ -1807,3 +1807,22 @@ describe("a reply with outside sources", () => {
     ]);
   });
 });
+
+test("repeat evidence follows distinct results and remains available", async () => {
+  using source = setup();
+  const { memory } = recallFixture(source, ["Blue", "Blue", "Yellow"]);
+  const bound = memory.bind(binding);
+  try {
+    const first = await bound.invoke("memory_recall", { query });
+    if (first.kind !== "recall") throw Error("missing recall");
+    expect(first.value.results.map((r) => r.text)).toEqual(["Blue", "Yellow"]);
+    const continuation = first.value.page?.continuation;
+    expect(continuation).toBeString();
+    expect(await bound.invoke("memory_recall", { query, continuation })).toMatchObject({
+      kind: "recall",
+      value: { results: [{ text: "Blue" }] },
+    });
+  } finally {
+    await memory.close();
+  }
+});
