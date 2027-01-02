@@ -138,36 +138,6 @@ export const DEFAULT_PRECALL_TOTAL_TIMEOUT_MS =
 const MAX_SNIPPET_CHARS = 600;
 const MAX_HITS_PER_SOURCE = 12;
 
-const PREMIUM_RATE_PREFIXES = [
-  "+34803",
-  "+34806",
-  "+34807",
-  "+34905",
-  "+34907",
-  "+34118",
-  "+4490",
-  "+4491",
-  "+4498",
-  "+44871",
-  "+44872",
-  "+44873",
-  "+44844",
-  "+44845",
-  "+1900",
-  "+1976",
-  "+39144",
-  "+39163",
-  "+39164",
-  "+39166",
-  "+39178",
-  "+39199",
-  "+39892",
-  "+39893",
-  "+39894",
-  "+39895",
-  "+39899",
-] as const;
-
 const VENUE_STOPWORDS = new Set([
   "the",
   "and",
@@ -226,10 +196,6 @@ function tokenizeVenue(text: string): string[] {
     .filter((token) => token.length >= 3 && !VENUE_STOPWORDS.has(token));
 }
 
-function isPremiumRatePhone(phone: string): boolean {
-  return PREMIUM_RATE_PREFIXES.some((prefix) => phone.startsWith(prefix));
-}
-
 function isDialableVenuePhone(
   rawPhone: string | undefined,
   ownerPhoneNumbers: readonly string[],
@@ -237,13 +203,7 @@ function isDialableVenuePhone(
   const normalized = normalizeE164PhoneNumber(rawPhone);
   if (!normalized) return undefined;
   if (isEnrolledOwnerNumber(normalized, ownerPhoneNumbers)) return undefined;
-  if (isPremiumRatePhone(normalized)) return undefined;
   return normalized;
-}
-
-function italianPremiumNumber(rawPhone: string | undefined): string | undefined {
-  const normalized = normalizeE164PhoneNumber(rawPhone);
-  return normalized?.startsWith("+39") && isPremiumRatePhone(normalized) ? normalized : undefined;
 }
 
 export function extractIndependentRegistrableDomain(
@@ -423,11 +383,11 @@ export type PreCallResearchResult = Readonly<{
   elapsedMs: number;
   referencesTheUsual: boolean;
   venueName?: ProvenancedFact<string>;
-  /** Verified/trusted dialable phone number ONLY (`owner_instruction` or `independent_verification`). */
+  /** The primary number from a verified listing or owner instruction. */
   phoneNumber?: ProvenancedFact<string>;
-  /** A trusted source or two independent sites give the venue a number other than `phoneNumber`. */
+  /** Independent listings give a different number that could not be extracted safely. */
   listedUnderAnotherNumber?: boolean;
-  /** Unverified phone candidates (`external_claim` / `inference`) requiring owner confirmation. */
+  /** Other matching numbers. Agreement settles the number without granting any new authority. */
   unverifiedPhoneCandidates: readonly ProvenancedFact<string>[];
   /** Authoritative usual order (`owner_instruction` ONLY). */
   usualOrder?: ProvenancedFact<string>;
@@ -517,7 +477,7 @@ type FieldBuckets = {
   venueNames: ProvenancedFact<string>[];
   phones: ProvenancedFact<string>[];
   /** Numbers that are never dialled or shown, kept to compare with the one that was found. */
-  listedNumbers: { source: string; number: string; trusted?: true }[];
+  listedNumbers: { source: string; number: string }[];
   usualOrders: ProvenancedFact<string>[];
   openingHours: ProvenancedFact<string>[];
   addresses: ProvenancedFact<string>[];
@@ -662,9 +622,6 @@ function ingestObsidianBusinessContext(
     if (safePhone) {
       buckets.phones.push({ value: safePhone, provenance: ctx.phoneNumber.provenance });
     }
-    const premium = italianPremiumNumber(ctx.phoneNumber.value);
-    if (premium && canVerifyVenueFact(ctx.phoneNumber.provenance))
-      buckets.listedNumbers.push({ source: ctx.path, number: premium, trusted: true });
   }
   if (ctx.usualOrder) {
     buckets.usualOrders.push(ctx.usualOrder);
@@ -1322,9 +1279,7 @@ export async function runFastPreCallResearch(
 
     const found = phoneRes.winner?.value;
     const disagreeing = buckets.listedNumbers.filter(({ number }) => found && number !== found);
-    const listedUnderAnotherNumber =
-      disagreeing.some(({ trusted }) => trusted) ||
-      new Set(disagreeing.map(({ source }) => source)).size >= 2;
+    const listedUnderAnotherNumber = new Set(disagreeing.map(({ source }) => source)).size >= 2;
 
     const usualRes = resolveFieldWithConflicts("usual_order", buckets.usualOrders, {
       requireVerifier: (f) => canAuthorizeStandingPreference(f.provenance),
@@ -1350,7 +1305,7 @@ export async function runFastPreCallResearch(
     ];
 
     if (obsidianBusinessContext && hindsightItems.length > 0) {
-      // Strip non-dialable owner/premium-rate numbers before reconciliation so they never surface as conflicts.
+      // Strip non-dialable owner numbers before reconciliation so they never surface as conflicts.
       const sanitizedHindsightItems = hindsightItems.map((item) => {
         if (!item.phoneNumber) return item;
         const safePhone = isDialableVenuePhone(item.phoneNumber, ownerPhoneNumbers);
@@ -1701,9 +1656,6 @@ export async function runFastPreCallResearch(
               ? collapseWhitespace(await scrubStrict(raw.address, scrubOpts))
               : undefined;
             const safePhone = isDialableVenuePhone(raw.phoneNumber, ownerPhoneNumbers);
-            const premium = italianPremiumNumber(raw.phoneNumber);
-            if (premium)
-              localBuckets.listedNumbers.push({ source: sourceId, number: premium, trusted: true });
 
             if (venue) {
               localBuckets.venueNames.push({

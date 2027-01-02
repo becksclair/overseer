@@ -27,6 +27,7 @@ import {
   FakeOperator,
   Inbox,
   managerFor,
+  localCallFixture,
   openAiCall,
   operatorFinish,
   operatorReply,
@@ -37,7 +38,7 @@ import { recordTaskSources } from "./conversation-archive.ts";
 import { linkWork } from "./main-conversation.ts";
 import { readBtwContextSnapshot } from "./btw-mode.ts";
 import { readSharedMessages } from "./conversation-history.ts";
-import { recordedSources, recordSources } from "./source-labels.ts";
+import { markOutsideRecaps, recordedSources, recordSources } from "./source-labels.ts";
 import { readArchivedText, writeArchive } from "./conversation-archive.ts";
 import type { WorkGraphSnapshot } from "./work-graph.ts";
 
@@ -423,6 +424,52 @@ test("the title of another call is never told again once that session takes it b
   const later = [backgrounds.slice(before), realtime.created.slice(created)];
   expect(JSON.stringify(later)).not.toMatch(/beekeeping|Climbing/u);
   expect(JSON.stringify(later)).not.toContain(old.pointerId);
+});
+
+test("Bex can continue a recorded call which knew her location", async () => {
+  const local = await localCallFixture(
+    { liveForksEnabled: true, backgroundChecksEnabled: false },
+    "brain",
+  );
+  try {
+    const started = await local.begin();
+    await started.located();
+    expect((await started.signal("POST")).ok).toBeTrue();
+    expect(local.gateway.created[0]!.persona.effectiveLiveInstructions).toContain("Test Borough");
+    await local.runtime.recordVoiceTurn({
+      ...call,
+      role: "user",
+      text: "How far to the garden?",
+      startMs: 1000,
+      sources: [],
+    });
+    await local.runtime.recordVoiceTurn({
+      ...call,
+      role: "assistant",
+      text: "Ten minutes on foot.",
+      startMs: 1500,
+      sources: [{ kind: "location" }],
+    });
+    await started.signal("DELETE");
+    const { onStored } = local.gateway.created.at(-1) as { onStored?: (id: string) => void };
+    onStored?.(local.gateway.providerSessionId);
+    expect(
+      local.ledger.database.query("SELECT provider_id FROM live_fork_checkpoints").all(),
+    ).toHaveLength(1);
+    markOutsideRecaps(local.ledger.database);
+    expect(local.ledger.contextPointers.getLatestCompletedEpisode("voice-1")).toMatchObject({
+      forkable: true,
+      sources: [{ kind: "location" }],
+    });
+    const next = await local.begin("resume");
+    expect((await next.signal("POST")).ok).toBeTrue();
+    expect(local.gateway.created.at(-1)).toMatchObject({
+      forkFrom: { providerSessionId: local.gateway.providerSessionId },
+    });
+    await next.signal("DELETE");
+  } finally {
+    await local.close();
+  }
 });
 
 test("a call that heard of another session, or had a Reset, is no start for a later one", async () => {

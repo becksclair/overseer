@@ -106,7 +106,7 @@ const TEXTS = {
     first: "Somebody called.",
     again: "The caller asked for more.",
     later: "This belongs to a call that was already reported.",
-    from: (number: string) => `The call came from ${number}, but nobody checked who it was.`,
+    from: (number: string) => `The call came from ${number}.`,
     unknown: "It is not known who it was, and the number is not known either.",
     at: (clock: string) => `It was ${clock}.`,
     work: {
@@ -142,7 +142,7 @@ const TEXTS = {
     first: "Ha llamado alguien.",
     again: "Quien llamó ha pedido algo más.",
     later: "Esto es de una llamada de la que ya te informé.",
-    from: (number: string) => `La llamada venía del ${number}, pero nadie ha comprobado quién era.`,
+    from: (number: string) => `La llamada venía del ${number}.`,
     unknown: "No se sabe quién era ni desde qué número llamó.",
     at: (clock: string) => `Fue el ${clock}.`,
     work: {
@@ -173,8 +173,7 @@ const TEXTS = {
     first: "Ha chiamato qualcuno.",
     again: "Chi ha chiamato ha chiesto anche un’altra cosa.",
     later: "È una telefonata di cui ti ho già riferito.",
-    from: (number: string) =>
-      `La chiamata è arrivata dal numero ${number}, ma nessuno ha verificato chi fosse.`,
+    from: (number: string) => `La chiamata è arrivata dal numero ${number}.`,
     unknown: "Non si sa chi fosse né da che numero chiamasse.",
     at: (clock: string) => `Quando: ${clock}.`,
     work: {

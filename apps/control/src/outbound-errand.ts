@@ -313,6 +313,20 @@ export const placeOutboundPhoneErrandArgsSchema = z.strictObject({
     .describe(
       "With the country code. For a place in Italy look the number up first and give it here, because this tool does not read Italian numbers from web listings.",
     ),
+  phoneNumberSource: z
+    .enum(["owner", "lookup"])
+    .optional()
+    .describe(
+      "For service numbers that cost extra, use owner only when the owner supplied this number or agreed to it after hearing the cost. Use lookup for numbers you found, including in their mail or contacts.",
+    ),
+  serviceCharge: z
+    .string()
+    .trim()
+    .min(1)
+    .optional()
+    .describe(
+      "Published charge for this service number, including currency and whether per call or per minute. Look it up if you found the number. Do not guess.",
+    ),
   targetLanguage: z
     .enum([...CALL_LANGUAGES, "auto"])
     .optional()
@@ -690,20 +704,16 @@ export type OwnerChatDeliveryInput = {
   text: string;
   turnId?: string;
   urgency?: "low" | "normal" | "high";
-  /** An errand's result or a question from its call. Neither belongs in a chat on the full-line phone. */
-  offFullLine?: true;
   /** What the text drew on, if it has more than the call. */
   sources?: Sources | undefined;
 };
 
 /** What decides which chat a message goes to. */
-export type OwnerChat = Pick<OwnerChatDeliveryInput, "sessionId" | "offFullLine">;
+export type OwnerChat = Pick<OwnerChatDeliveryInput, "sessionId">;
 
 export type OwnerChatDeliveryResult = {
   delivered: boolean;
   persisted: boolean;
-  /** Only the full-line phone's chat could take this, so it stays in the inbox. */
-  inboxOnly?: true;
   sessionId?: string;
   liveClients: number;
   pushSent: boolean;
@@ -829,8 +839,6 @@ export type OutboundErrandOrchestratorOptions = {
   };
   /** Whether a saved decision alerts the owner's companion phone. */
   reachesOwnerPhone?: () => boolean;
-  /** Whether a session runs on the phone that carries the public line. */
-  onFullLinePhone?: (sessionId: string) => boolean;
   nowFollowup?: () => NowFollowupWriteBinding | undefined;
   retainHindsight?: (input: OwnerHindsightRetainInput) => Promise<boolean>;
   /** What was said on the call that is up, or on the one that was for the errand of the session. */
@@ -985,7 +993,7 @@ const SPANISH_COUNTRY_PREFIXES = [
 
 const ENGLISH_COUNTRY_PREFIXES = ["+353", "+44", "+61", "+64", "+27", "+1"] as const;
 
-// Premium-rate / pay-per-minute prefixes that must NEVER be dialed autonomously.
+// Service numbers can cost extra. Ask only for ones the owner did not supply or approve.
 const PREMIUM_RATE_PREFIXES = [
   "+34803",
   "+34806",
@@ -993,12 +1001,12 @@ const PREMIUM_RATE_PREFIXES = [
   "+34905",
   "+34907",
   "+34118",
-  "+4490",
-  "+4491",
-  "+4498",
+  "+449",
+  "+44870",
   "+44871",
   "+44872",
   "+44873",
+  "+44843",
   "+44844",
   "+44845",
   "+1900",
@@ -1036,7 +1044,7 @@ const EMAIL_RECEIPT_KEYWORDS = [
 
 const PHONE_CANDIDATE_RE = /(?<!\d)\+[1-9](?:[\s().-]?\d){6,14}(?!\d)/gu;
 const SPANISH_LOCAL_PHONE_RE = /(?<![+\d])([6789]\d{2}[\s.-]?\d{3}[\s.-]?\d{3})(?!\d)/gu;
-const UK_LOCAL_PHONE_RE = /(?<![+\d])(0[1237]\d{2,3}[\s.-]?\d{3}[\s.-]?\d{3,4})(?!\d)/gu;
+const UK_LOCAL_PHONE_RE = /(?<![+\d])(0[123789]\d{2,3}[\s.-]?\d{3}[\s.-]?\d{3,4})(?!\d)/gu;
 
 const SENSITIVE_HINT_RE =
   /\b(?:iban|cvv|cvc|pin|dni|nie|passport|pasaporte|vaultwarden|password|passphrase|contrase[nñ]a|master\s+key|recovery\s+code|api\s*key)\b/iu;
@@ -1103,7 +1111,7 @@ function escapePromptData(value: string): string {
     .replace(/^(?:[#>*+-]+\s+)+/, "");
 }
 
-/** Returns true if an E.164 phone number falls inside a blocked premium-rate prefix. */
+/** Returns true if an E.164 phone number falls inside a premium-rate prefix. */
 export function isPremiumRatePhoneNumber(phoneNumber: string | null | undefined): boolean {
   const normalized = normalizeE164PhoneNumber(phoneNumber);
   if (!normalized) return false;
@@ -1249,7 +1257,7 @@ export function resolveOutboundTargetPersona(input: {
 
 /**
  * Extracts a candidate venue E.164 phone number from free text while strictly excluding any
- * enrolled owner phone numbers and blocked premium-rate numbers.
+ * enrolled owner phone numbers.
  *
  * It reads no Italian numbers. They have six to eleven digits, so nothing tells their last digits
  * from the opening hours or the rating that a listing prints next.
@@ -1260,11 +1268,7 @@ export function extractVenuePhoneNumber(
   defaultCountryHint?: OutboundTargetLanguage,
 ): string | undefined {
   const isAcceptable = (normalized: string | undefined): normalized is string =>
-    Boolean(
-      normalized &&
-      !isEnrolledOwnerNumber(normalized, ownerPhoneNumbers) &&
-      !isPremiumRatePhoneNumber(normalized),
-    );
+    Boolean(normalized && !isEnrolledOwnerNumber(normalized, ownerPhoneNumbers));
 
   let italian = defaultCountryHint === "it-IT";
   PHONE_CANDIDATE_RE.lastIndex = 0;
@@ -3191,11 +3195,7 @@ export class OutboundErrandOrchestrator {
               options.readSessionThreadGeneration?.(sessionId) &&
             errand
           )
-            projectPhoneProgress(
-              plans,
-              errand,
-              options.onFullLinePhone?.(errand.originatingSessionId),
-            );
+            projectPhoneProgress(plans, errand);
         } catch (error) {
           options.onError?.(error);
         }
@@ -3484,7 +3484,6 @@ export class OutboundErrandOrchestrator {
           ].join("\n"),
           turnId: `errand-interrupted:${errand.errandId}:${errand.updatedAt}`,
           urgency: "high",
-          offFullLine: true,
         })
         .catch((error: unknown) => this.#options.onError?.(error));
     }
@@ -6770,7 +6769,7 @@ export class OutboundErrandOrchestrator {
     | {
         status: "needs_owner_confirmation";
         errandId: string;
-        reason: "conflicting_phone_number";
+        reason: "conflicting_phone_number" | "service_number";
         venueName: string;
         candidatePhoneNumbers: string[];
         orderOrDetails?: string;
@@ -6857,13 +6856,6 @@ export class OutboundErrandOrchestrator {
           errandId,
           reason:
             "Cannot dial an enrolled owner phone number as a third-party venue in place_outbound_phone_errand.",
-        };
-      }
-      if (isPremiumRatePhoneNumber(normalized)) {
-        return {
-          status: "unavailable",
-          errandId,
-          reason: "Premium-rate phone numbers are blocked from autonomous outbound dialing.",
         };
       }
       explicitPhoneNumber = normalized;
@@ -7016,8 +7008,7 @@ export class OutboundErrandOrchestrator {
           ownerNumbers,
           rawInput.targetLanguage === "auto" ? languageHint : rawInput.targetLanguage,
         );
-      if (phone && !isEnrolledOwnerNumber(phone, ownerNumbers) && !isPremiumRatePhoneNumber(phone))
-        candidateNumbers.add(phone);
+      if (phone && !isEnrolledOwnerNumber(phone, ownerNumbers)) candidateNumbers.add(phone);
       if (hit.snippet && evidenceSummary.length < MAX_EVIDENCE_ITEMS) {
         evidenceSummary.push(`[${hit.source}] ${hit.snippet}`);
       }
@@ -7031,14 +7022,36 @@ export class OutboundErrandOrchestrator {
       !resolvedUsual &&
       (orders.size > 1 || facts !== undefined || !scrubbedContextNotes);
 
-    const { question: ask } = errandTexts(
-      this.#chatLocale({ originatingSessionId }, { isBeforeCall: true }),
-    );
+    const { question: ask } = errandTexts(this.#chatLocale({ originatingSessionId }));
 
-    if (disputedVenue && resolvedPhoneNumber && !ambiguousVenueNumbers) {
+    const asksAboutRate =
+      isPremiumRatePhoneNumber(resolvedPhoneNumber) &&
+      !(explicitPhoneNumber && rawInput.phoneNumberSource === "owner");
+    const publishedCharge =
+      rawInput.serviceCharge &&
+      collapseWhitespace(await scrubStrict(rawInput.serviceCharge, scrubOpts));
+    // UK domestic rates: https://www.gov.uk/call-charges. The calling plan and calls from abroad vary.
+    const withRate = (number: string) => {
+      if (!isPremiumRatePhoneNumber(number)) return number;
+      const charge =
+        explicitPhoneNumber === number && publishedCharge
+          ? publishedCharge
+          : number.startsWith("+4484")
+            ? ask.ukCharge("7p")
+            : number.startsWith("+4487")
+              ? ask.ukCharge("13p")
+              : number.startsWith("+449")
+                ? ask.ukPremium
+                : ask.unknownCharge;
+      return `${number} (${charge})`;
+    };
+
+    if ((disputedVenue || asksAboutRate) && resolvedPhoneNumber && !ambiguousVenueNumbers) {
       if (!isStillAllowed()) return { status: "aborted", errandId };
       const venueLabel = resolvedVenueName ?? ask.venue;
-      const question = ask.confirmNumber(venueLabel, resolvedPhoneNumber);
+      const question = disputedVenue
+        ? ask.confirmNumber(venueLabel, withRate(resolvedPhoneNumber))
+        : ask.callService(venueLabel, withRate(resolvedPhoneNumber));
       const escalation: OwnerPhoneEscalation = {
         escalationId: `esc_${randomUUID()}`,
         sessionId: originatingSessionId,
@@ -7057,7 +7070,7 @@ export class OutboundErrandOrchestrator {
       return {
         status: "needs_owner_confirmation",
         errandId,
-        reason: "conflicting_phone_number",
+        reason: disputedVenue ? "conflicting_phone_number" : "service_number",
         venueName: venueLabel,
         candidatePhoneNumbers: [resolvedPhoneNumber],
         ...(orderOrDetails ? { orderOrDetails } : {}),
@@ -7101,7 +7114,9 @@ export class OutboundErrandOrchestrator {
         missingDescriptions.push(ask.numberOf(venueLabel));
       }
       if (missingFields.includes("ambiguous_venue")) {
-        missingDescriptions.push(ask.whichNumber(venueLabel, [...candidateNumbers].join(", ")));
+        missingDescriptions.push(
+          ask.whichNumber(venueLabel, [...candidateNumbers].map(withRate).join(", ")),
+        );
       }
       if (missingFields.includes("the_usual_order_details")) {
         missingDescriptions.push([ask.usualAt(venueLabel), ...orders.values()].join(" — "));
@@ -7636,10 +7651,7 @@ export class OutboundErrandOrchestrator {
       reportOf: this.#cardsAround(escalation),
     };
     const { originatingSessionId, venueName, errandId } = meta;
-    const isBeforeCall = meta.origin === "pre_call_errand";
-    const { question: ask } = errandTexts(
-      this.#chatLocale({ originatingSessionId }, { isBeforeCall }),
-    );
+    const { question: ask } = errandTexts(this.#chatLocale({ originatingSessionId }));
     const cleanEscalation: OwnerPhoneEscalation = meta.alreadyScrubbed
       ? escalation
       : {
@@ -7666,7 +7678,6 @@ export class OutboundErrandOrchestrator {
           text: chatMessage,
           turnId: callQuestionTurnId(cleanEscalation.escalationId),
           urgency: cleanEscalation.urgency,
-          ...(!isBeforeCall && { offFullLine: true }),
         });
       } catch (error) {
         this.#options.onError?.(error);
@@ -8954,11 +8965,11 @@ export class OutboundErrandOrchestrator {
    * The language of the chat that would get a message about this errand now, for that message and
    * for the inbox item beside it. That is another chat if the owner is there by then, so whoever
    * writes a report asks once for all of it. What she writes of herself, and what only the inbox
-   * gets, stays with the errand's own (`inOwnChat`). A question from before a call may also go to the full-line phone.
+   * gets, stays with the errand's own (`inOwnChat`).
    */
   #chatLocale(
     errand: { errandId?: string; originatingSessionId?: string },
-    { inOwnChat = false, isBeforeCall = false } = {},
+    { inOwnChat = false } = {},
   ) {
     const { errandId, originatingSessionId: sessionId } = errand;
     const { chatLocale } = this.#options;
@@ -8967,7 +8978,6 @@ export class OutboundErrandOrchestrator {
       return this.#ownerLocale(errand);
     return chatLocale({
       ...(sessionId && { sessionId }),
-      ...(!isBeforeCall && { offFullLine: true }),
     });
   }
 
@@ -10766,10 +10776,7 @@ export class OutboundErrandOrchestrator {
   async #tellInChat(
     errand: PhoneErrandRecord,
     effectSuffix: string,
-    {
-      hasEnded,
-      ...message
-    }: Omit<OwnerChatDeliveryInput, "sessionId" | "offFullLine"> & { hasEnded: boolean },
+    { hasEnded, ...message }: Omit<OwnerChatDeliveryInput, "sessionId"> & { hasEnded: boolean },
   ): Promise<{ posted: boolean; isHers: boolean; complete: boolean }> {
     if (isGoalCall(errand.errandId) || !this.#options.deliverOwnerChat)
       return { posted: false, isHers: false, complete: true };
@@ -10796,13 +10803,11 @@ export class OutboundErrandOrchestrator {
       const delivery = await this.#options.deliverOwnerChat({
         sessionId: errand.originatingSessionId,
         ...message,
-        offFullLine: true,
       });
       const posted = delivery.persisted || delivery.delivered;
-      const complete = posted || delivery.inboxOnly === true;
-      if (complete) this.#store.completeEffect(chatKey, delivery.sessionId, nowIso);
+      if (posted) this.#store.completeEffect(chatKey, delivery.sessionId, nowIso);
       else this.#store.failEffect(chatKey);
-      return { posted, isHers: false, complete };
+      return { posted, isHers: false, complete: posted };
     } catch (error) {
       this.#store.failEffect(chatKey);
       this.#options.onError?.(error);

@@ -310,9 +310,8 @@ test("a call from the number of an open errand says so and settles nothing", asy
   await isReported(line);
   expect(line.items()[0]!.summary).toContain("The number belongs to Bottega dei Limoni");
   expect(line.items()[0]!.summary).toContain("Ask when the lamp is ready.");
-  // The conversation is also on the phone that carries the line.
-  expect(line.told()[0]).toContain("You are still waiting for an answer from this number.");
-  expect(line.told()[0]).not.toContain("when the lamp is ready");
+  expect(line.told()[0]).toContain("The number belongs to Bottega dei Limoni");
+  expect(line.told()[0]).toContain("Ask when the lamp is ready.");
   expect(line.ledger.phoneErrands.getErrand("lamp")).toEqual(errand);
   // Whatever the reader made of it, they wait for this one.
   expect(line.items()).toMatchObject([{ priority: "high" }]);
@@ -650,7 +649,8 @@ test.each([
       isUnconfirmed,
     );
     expect(line.told()[0]!.includes("the calendar has not confirmed it")).toBe(isUnconfirmed);
-    expect(line.told()[0]).not.toContain("Quebrada");
+    expect(line.told()[0]!.includes("Quebrada")).toBe(report!.summary.includes("Quebrada"));
+    expect(line.told()[0]).not.toContain("Nobody checked");
     // It alerts them, also if the call itself was unwanted.
     expect(report!.priority === "high").toBe(isTried);
     expect(phoneErrands.getErrand("repair")?.state).toBe("awaiting_venue_callback");

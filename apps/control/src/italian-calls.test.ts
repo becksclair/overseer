@@ -87,7 +87,7 @@ describe("Italian numbers", () => {
     );
   });
 
-  test("premium lines are never taken for a venue's number", () => {
+  test("premium lines are recognized for the service charge question", () => {
     for (const number of ["+39899000000", "+39892000000"])
       expect(isPremiumRatePhoneNumber(number)).toBe(true);
     for (const number of ["+390550000000", "+393330000000", "+39800000000"])

@@ -258,6 +258,12 @@ const EN = {
     needsDecision: "This needs your decision.",
     howToGoOn: "Please confirm how to proceed.",
     venue: "the venue",
+    callService: (venue: string, number: string) => `Shall I call ${venue} on ${number}?`,
+    ukCharge: (rate: string) =>
+      `up to ${rate}/min in the UK plus the provider’s access charge, rates abroad may differ`,
+    ukPremium:
+      "up to £3.60/min plus the provider’s access charge and 5p–£6 per call in the UK, rates abroad may differ",
+    unknownCharge: "premium rate, exact charge unknown",
     checkNumber: (venue: string) => `The number for ${venue} needs verification.`,
     confirmNumber: (venue: string, numbers: string) =>
       `Please confirm the number for ${venue}. The listing doesn’t match: ${numbers}.`,
@@ -700,6 +706,12 @@ const ES: ErrandTexts = {
     needsDecision: "Esto necesita tu decisión.",
     howToGoOn: "Dime cómo sigo.",
     venue: "ese local",
+    callService: (venue, number) => `¿Llamo a ${venue} al ${number}?`,
+    ukCharge: (rate) =>
+      `hasta ${rate}/min en el Reino Unido más la tarifa de acceso del operador, desde el extranjero puede variar`,
+    ukPremium:
+      "hasta 3,60 £/min más el acceso del operador y de 5 peniques a 6 £ por llamada en el Reino Unido, desde el extranjero puede variar",
+    unknownCharge: "tarifa especial, importe exacto desconocido",
     checkNumber: (venue) => `Hay que comprobar el número de ${venue}.`,
     confirmNumber: (venue, numbers) =>
       `¿Es ${numbers} el número de ${venue}? Los datos no coinciden.`,
@@ -1138,6 +1150,12 @@ const IT: ErrandTexts = {
     needsDecision: "Qui devi decidere tu.",
     howToGoOn: "Come vuoi che proceda?",
     venue: "il locale",
+    callService: (venue, number) => `Chiamo ${venue} al numero ${number}?`,
+    ukCharge: (rate) =>
+      `fino a ${rate}/min nel Regno Unito più il costo di accesso dell’operatore, dall’estero può variare`,
+    ukPremium:
+      "fino a 3,60 £/min più l’accesso dell’operatore e da 5 pence a 6 £ a chiamata nel Regno Unito, dall’estero può variare",
+    unknownCharge: "tariffa speciale, importo esatto sconosciuto",
     checkNumber: (venue) => `C’è da verificare il numero di ${venue}.`,
     confirmNumber: (venue, numbers) => `È ${numbers} il numero di ${venue}? I dati non coincidono.`,
     missing: (venue, goal) => `Per chiamare ${venue} (${goal}) mi manca ancora qualche dettaglio.`,

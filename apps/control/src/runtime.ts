@@ -338,7 +338,6 @@ import {
   areNamed,
   asCarried,
   ContextSources,
-  holdsOutsideText,
   joinSources,
   type SourceKind,
   type SourceLabel,
@@ -460,6 +459,7 @@ import {
 import {
   callOf,
   ambientSources,
+  holdsOutsideCallText,
   eventSources,
   lentSources,
   recordedSources,
@@ -8162,7 +8162,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   ): boolean => {
     const { sessionId, sources } = work;
     const isElsewhere = id !== sessionId;
-    if (!isPrivateConversation(id) || service.onFullLinePhone(id)) return false;
+    if (!isPrivateConversation(id)) return false;
     if (isElsewhere && !(isOwnersPart(id) && isOwnersPart(sessionId))) return false;
     if (!sources || !areNamed(sources)) return false;
     if (!work.taskId) return true;
@@ -13703,12 +13703,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
               // What such a call says is not the owner's own word alone, so its recap is outside
               // text for the calls after it, and no other call forks from it.
               const privateStartup = Boolean(
-                surroundings.location ||
                 ownerBriefing?.hasUntrustedExternal ||
                 tellsOutsideRecap(ledger.database, ownerBriefing?.included.get("episodes")) ||
                 // What this session said before can repeat a recap that is no longer told.
                 snapshotSources(ledger.database, sessionId, captured.snapshot, later).some(
-                  holdsOutsideText,
+                  holdsOutsideCallText,
                 ) ||
                 (typed && drawsOnOutside(typed.sources)) ||
                 callers ||
@@ -15034,12 +15033,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           mayWriteUnasked(sessionId) === "yes" &&
           !heldByApproval(lineOf.work) &&
           generation !== undefined &&
-          ledger.isCurrentGeneration(sessionId, generation) &&
-          !service.onFullLinePhone(sessionId),
+          ledger.isCurrentGeneration(sessionId, generation),
         tell: (sessionId, dedupeKey) => jobAlerts.tellItem(sessionId, dedupeKey),
       },
       reachesOwnerPhone: () => service.reachesPhone(),
-      onFullLinePhone: (sessionId) => service.onFullLinePhone(sessionId),
       nowFollowup: () => options.nowFollowup?.(),
       injectLiveCallContext: ({ phoneSessionId, brief, trust, withdraws }) => {
         const conn = openAiConnections.get(phoneSessionId);
@@ -15115,7 +15112,6 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           const conn = openAiConnections.get(id);
           if (
             ownerChatPosted &&
-            !service.onFullLinePhone(id) &&
             conn?.state === "ready" &&
             outcome.status === "confirmed" &&
             outcome.price &&
@@ -19639,7 +19635,6 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         sources,
         isCurrent: () => pointerConnection(call) === connection && valid(),
       });
-    if (hasLocation()) connection.privateStartup = true;
     sendFact(
       service.conversationDeviceContext(call.voiceSessionId, undefined, connection.callDevice),
       () => true,
