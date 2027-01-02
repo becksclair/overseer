@@ -377,7 +377,7 @@ const sendAskedInputArgsSchema = sendInputArgsSchema.extend({
 });
 
 const waitAgentArgsSchema = z.strictObject({
-  targets: z.array(z.string().trim().min(1).max(128)).min(1).max(6),
+  targets: z.array(z.string().trim().min(1).max(128)).min(1),
   timeout_ms: z.number().int().min(1_000).max(MAX_WAIT_TIMEOUT_MS).optional(),
 });
 

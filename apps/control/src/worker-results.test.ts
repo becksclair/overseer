@@ -2206,6 +2206,26 @@ describe("a source still preparing the answer", () => {
     );
   });
 
+  test("eight can be waited for together, and stay listed beside many that are done", async () => {
+    const { promise: held, resolve } = Promise.withResolvers<string>();
+    const made = session((_id, prompt) => (prompt.startsWith("Hold") ? held : "done"));
+    const targets: string[] = [];
+    for (let i = 0; i < 8; i++)
+      targets.push((await made.spawn("Hold on", { wait: false })).data!.agentId as string);
+    for (let i = 0; i < 31; i++) await made.spawn("Be quick");
+
+    const { data } = await made.call("list_agents", {});
+    const { agents } = data as unknown as { agents: { agentId: string; status: string }[] };
+    const running = agents.filter(({ status }) => status === "running");
+    expect(running.map(({ agentId }) => agentId).toSorted()).toEqual(targets.toSorted());
+    expect(agents).toHaveLength(8 + 30);
+
+    const waited = made.call("wait_agent", { targets });
+    resolve("held until now");
+    const { data: ended } = await waited;
+    expect(ended).toMatchObject({ agents: targets.map(() => ({ status: "completed" })) });
+  });
+
   test("a failed reopen uses the worker's last delay within the same deadline", async () => {
     using clock = stoppedClock();
     const made = session(lookupHandler);
