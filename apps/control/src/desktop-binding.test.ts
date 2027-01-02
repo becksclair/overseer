@@ -782,6 +782,33 @@ test("independent calls overlap and conflicting effects run in the proposed orde
   expect(p.binding.desktop!.canReport!()).toBe(true);
 });
 
+test("an app whose window has another ID than its desktop entry stays proven by a later list", async () => {
+  const window = {
+    pid: 50,
+    window_id: 20,
+    app: "Notes",
+    bundle_id: "com.example.NotesWindow",
+    title: "Notes",
+    focused: true,
+    hidden: false,
+  };
+  let windows = [window];
+  const p = proposalFixture(async (name) =>
+    name === "desktop_list_windows"
+      ? { kind: "windows", windows, omitted: 0 }
+      : { ...launched, windows },
+  );
+  const reportAfter = async (later: typeof windows) => {
+    windows = [window];
+    await Promise.all(p.batch([["desktop_launch_app", { bundle_id: "example-notes" }]]));
+    windows = later;
+    await Promise.all(p.batch([["desktop_list_windows", {}]]));
+    return p.binding.desktop!.canReport!();
+  };
+  expect(await reportAfter([window])).toBe(true);
+  expect(await reportAfter([])).toBe(false);
+});
+
 test("one proposal can finish encoding a frame while a later sibling replaces the native snapshot", async () => {
   const second = Promise.withResolvers<void>();
   const gate = Promise.withResolvers<void>();

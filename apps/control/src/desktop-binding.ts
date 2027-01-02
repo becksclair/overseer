@@ -823,7 +823,12 @@ function desktopEvidence(
           ? aimed?.window
           : undefined;
       let wanted: WindowFact | undefined;
-      if (call?.name === "desktop_launch_app") wanted = { kind: "open", window: call.args };
+      if (call?.name === "desktop_launch_app") {
+        // On Linux a window can report another ID than the desktop entry it was opened by.
+        const opened =
+          observation?.window ?? ("windows" in result ? result.windows?.[0] : undefined);
+        wanted = { kind: "open", window: opened ?? call.args };
+      }
       if (call?.name === "desktop_activate_window") {
         const window = sameWindow(call.args, observation?.window) ? observation?.window : undefined;
         wanted = { kind: "focused", window: window ?? call.args };

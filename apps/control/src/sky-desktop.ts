@@ -436,14 +436,15 @@ export function createSkyDesktop(
   return native && skyDesktop(native, { menus: process.platform === "darwin", browser });
 }
 
-/** Opens an installed app outside a desktop task, or finds it running. */
+/** Opens an installed app outside a desktop task, or finds it running. False means nothing was started. */
 export async function openInstalledApp(id: string, env = process.env) {
   // The service limits how long a launch takes.
   const opened = await installedService(env)?.launch(id, {
     signal: new AbortController().signal,
     isCurrent: () => true,
   });
-  return opened?.kind === "confirmed";
+  // An app that was slow to confirm or to show its window may still be on its way.
+  return opened?.kind === "confirmed" || opened?.kind === "unknown";
 }
 
 function installedService(env: NodeJS.ProcessEnv, ownHome = env.HOME ?? homedir()) {
