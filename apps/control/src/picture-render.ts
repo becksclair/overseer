@@ -48,7 +48,7 @@ export async function makePicture(
     references.map(async (ref) => fitInput(await upright(ref), google)),
   );
   const notes: string[] = [];
-  async function render(photo?: Buffer, region?: Region) {
+  async function render(photo?: Buffer, region?: Region, neighbours?: Parameters<typeof blend>[3]) {
     const masked = photo && region ? await maskedInput(photo, region, google) : undefined;
     const images = photo ? [masked?.base ?? (await fitInput(photo, google)), ...extras] : extras;
     const dimensions = photo && (await new Bun.Image(photo).metadata());
@@ -78,7 +78,7 @@ export async function makePicture(
     const requested = google ? size : openAISize(size, aspect_ratio);
     if (requested && undersized(width, height, requested, provider, aspect_ratio))
       notes.push(`Provider returned ${width}×${height}, smaller than requested (${requested}).`);
-    return masked ? blend(photo!, rendered, masked.region) : rendered;
+    return masked ? blend(photo!, rendered, masked.region, neighbours) : rendered;
   }
   let result: Buffer;
   let faces: Awaited<ReturnType<typeof locate>> | undefined;
@@ -91,8 +91,9 @@ export async function makePicture(
       regions = selectFaceRegions(faces, mask.faces);
     } else regions = [mask];
     for (const region of regions) {
-      const crop = await editCrop(photo, region);
-      const patch = PNG.sync.read(await render(crop.original, crop.mask));
+      const others = faces?.flatMap((face) => (face !== region && face.box ? [face.box] : []));
+      const crop = await editCrop(photo, region, others);
+      const patch = PNG.sync.read(await render(crop.original, crop.mask, crop.neighbours));
       PNG.bitblt(patch, photo, 0, 0, crop.width, crop.height, crop.x, crop.y);
     }
     result = PNG.sync.write(photo);

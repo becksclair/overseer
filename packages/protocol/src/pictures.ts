@@ -8,6 +8,7 @@ export const openaiSize = z.union([z.literal("auto"), z.string().regex(/^[1-9]\d
 export const pictureDefaults = z.strictObject({
   create: pictureProvider,
   edit: pictureProvider,
+  retouchStyle: z.string().optional(),
   quality: pictureQuality,
   openaiSize: openaiSize,
   googleSize: googleSize,
