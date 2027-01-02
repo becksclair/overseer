@@ -11,6 +11,16 @@ from unittest.mock import patch
 import reranker
 
 
+class TestStartup(unittest.TestCase):
+    def test_warms_multiple_full_batches_with_long_texts_before_serving(self):
+        batches = []
+        reranker.warm_up(lambda query, docs: batches.append(docs))
+        self.assertGreaterEqual(len(batches), 2)
+        for docs in batches:
+            self.assertEqual(len(docs), 75)
+            self.assertEqual(sum(len(doc.split()) > 512 for doc in docs), 12)
+
+
 class TestServer(unittest.TestCase):
     def setUp(self):
         def score(query, docs):

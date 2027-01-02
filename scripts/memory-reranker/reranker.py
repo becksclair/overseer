@@ -12,6 +12,22 @@ MODEL = "hindsight-ai/hs-rerank-1"
 PORT = 39170
 
 
+def warm_up(score):
+    # Exercise long inputs and the partial last batch before accepting requests.
+    lengths = (
+        [45] * 18
+        + [75] * 19
+        + [125] * 12
+        + [190] * 6
+        + [310] * 8
+        + [567] * 10
+        + [810, 850]
+    )
+    docs = ["studio " * length for length in lengths]
+    for _ in range(2):
+        score("Which studio did we book?", docs)
+
+
 def load(path):
     import torch
     from transformers import AutoModelForSequenceClassification, AutoTokenizer
@@ -43,7 +59,7 @@ def load(path):
         torch.cuda.empty_cache()
         return scores
 
-    score("warm up", ["studio"] * 4)
+    warm_up(score)
     return score
 
 
