@@ -301,7 +301,6 @@ import { BrainTranscriptStore, migrateBrainSchema } from "./brain-transcript-sto
 import { migrateHindsightReceipts } from "./hindsight-receipts.ts";
 import { limitCallsAtReset, readCleared, type Cleared } from "./call-limits.ts";
 import { migrateHindsightLive } from "./hindsight-live.ts";
-import { migrateBrainEvidence } from "./learning/brain-evidence.ts";
 import { SCHEMA_VERSION } from "./ledger-schema.ts";
 import {
   createSourceLabels,
@@ -1666,7 +1665,17 @@ export class Ledger {
       });
     if (version < 55)
       this.transaction(() => {
-        migrateBrainEvidence(this.database);
+        // Nothing writes here any more.
+        this.database.exec(`
+          CREATE TABLE IF NOT EXISTS brain_learning_actions (
+            session_id TEXT NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE,
+            dispatch_id TEXT NOT NULL REFERENCES task_dispatches(command_id) ON DELETE CASCADE,
+            owner_hash TEXT NOT NULL, source_ref TEXT NOT NULL,
+            action_id TEXT NOT NULL, tool TEXT NOT NULL,
+            PRIMARY KEY (dispatch_id, action_id)
+          ) STRICT, WITHOUT ROWID;
+          CREATE INDEX IF NOT EXISTS brain_learning_source ON brain_learning_actions(source_ref);
+        `);
         this.database.exec("PRAGMA user_version = 55");
       });
     // Version 56 queued spoken turns. Since version 83 a position in the ledger replaces that.

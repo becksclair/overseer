@@ -103,6 +103,31 @@ test("what she learns in one conversation is in view in another, after a restart
   expect(last(refused)).toContain("nothing was saved");
 });
 
+test("what a review of her work changed stands in the chat as one line", async () => {
+  const work = await startTypedWork(library());
+  const chat = await work.owner("chat");
+  await chat.say("hello", "Hello.", [], []);
+  const before = work.ledger.replay("chat", 0).events.length;
+  work.runtime.showReviewed({
+    learned: ["train times", "the court"],
+    corrected: ["invoices"],
+    setAside: ["old trains"],
+    broughtBack: ["the pool"],
+  });
+  expect(work.ledger.replay("chat", 0).events.slice(before)).toMatchObject([
+    {
+      type: "AssistantTurnFinal",
+      source: "system",
+      ingestionPolicy: "exclude",
+      payload: {
+        text:
+          "Learned: train times, the court · Corrected: invoices · Set aside: old trains · " +
+          "Brought back: the pool",
+      },
+    },
+  ]);
+});
+
 /**
  * A stand-in for the model that goes by what it can see and by nothing else. It knows the way if a
  * skill in its request says it, opens one that is in view, and otherwise tries one dead end after

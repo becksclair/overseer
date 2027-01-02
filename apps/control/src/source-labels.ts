@@ -230,16 +230,6 @@ export function parseSources(labels: string | null): Sources {
   }
 }
 
-/**
- * For SQL over an attached ledger, where `d` is a task's dispatch: its words are not kept from a
- * later model. A ledger without labels has nothing recorded that would keep them.
- */
-export const isToldTask = (database: Database): string =>
-  database.query("SELECT 1 FROM ledger.sqlite_schema WHERE name = 'source_labels'").get()
-    ? `NOT EXISTS (SELECT 1 FROM ledger.source_labels l WHERE l.session_id = d.session_id
-        AND l.source = d.task_id AND l.labels = '"kept-out"')`
-    : "TRUE";
-
 const readLabels = (database: Database, sessionId: string, source: string): string | null =>
   database
     .query<{ labels: string }, [string, string]>(
@@ -323,7 +313,7 @@ const askingLeg = (database: Database, sessionId: string, taskId: string): strin
     .get(sessionId, taskId)?.leg;
 
 /** Whether an event from a connected app began this task, and no request of the owner's. */
-const isBegunByEvent = (database: Database, sessionId: string, taskId: string): boolean =>
+export const isBegunByEvent = (database: Database, sessionId: string, taskId: string): boolean =>
   database
     .query(`
       SELECT 1 FROM session_events

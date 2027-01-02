@@ -131,134 +131,61 @@ Tell her to forget how she does something and she puts the procedure away with
 `change_procedure`. She no longer finds it, and it comes back when you ask. One that you
 put away or switched off stays that way until then, also if she learns the same thing again.
 
-The daemon also reviews its own record after a task and after a typed correction, without
-a model. These reviews cover checks of the requested model and effort, the
-saved session voice, and daemon health. A tool call must have a matching successful
-host result. The learner keeps the useful checks and their order, never the values
-they returned. An empty procedure search is harmless. Once a search returns
-saved text, the rest of that conversation cannot teach another procedure
-until Reset. A requested availability check may teach one recheck if the first
-status was `connecting` and the second was `available`. Denials and other
-failures never count as a recovery. Kate skips unrecognized requests,
-ambiguous steers, personal lookups,
-images, attachments, parallel calls and deleted or reset sources. It will not
-overwrite a human or bundled skill or recreate an archived one. The
-[maintenance commands](docs/operator-learning-skill-cli.md) support inspection,
-rollback, archive and restore with revision checks.
+Once a day she also looks back at her own work, if [you have switched that on](#the-daily-review).
 
 Fresh Brain tasks of the owner, typed or spoken on any device, can search descriptions with `find_procedures`
 and load a matching `read_procedure` result. A procedure is untrusted reference
 material. Reading it grants no access, approval or permission to run code.
-Development defaults to a separate `dev` workspace and checkpoint under
+Development defaults to a separate `dev` workspace under
 `~/.overseer/learning-profiles`. A development daemon pointed at the production
-ledger cannot run learning. The installed Mac owner keeps its existing library
-and checkpoint. Hindsight availability does not control either library.
+ledger cannot run learning. The installed Mac owner keeps its existing library.
+Hindsight availability does not control either library. The
+[maintenance commands](docs/operator-learning-skill-cli.md) support inspection,
+rollback, archive and restore with revision checks.
 
-Run `bun run learning:install --production-owner` on the daemon host to
-install the legacy T3 schedule's reader or prepare it for rollback. The command
-defaults to a separate development library without that flag. Set `--workspace`
-when the operator project uses a custom location. Set `--database` to the live ledger path
-for a packaged Mac app or a standalone daemon with a custom database path. This
-installs the authoring skill and a standalone history reader in the operator workspace, so
-future reviews can run independently of this checkout. Create one daily T3 scheduled task in
-the operator project with the prompt printed by the installer, an unbound thread, and a fresh
-session per run. Reinstall after updating the reader or scheduled instructions. Installation
-preserves an existing `kate-learn/SKILL.md`, including any local edits.
+#### The daily review
 
-Each run checks up to twelve completed tasks from the last seven days in current foreground
-session bindings, compares them with existing skills, and saves justified changes automatically.
-It skips tasks with a delivered or possibly delivered mid-task correction because the ledger
-stores that correction without an ingestion policy. A failed review resumes from the last
-acknowledged record within the review window. The schedule reports changes in its own T3 thread.
+In this review she reads what she did since the last one: the requests that ended, with the
+steps of her workers and what they noted as worth keeping, and the phone calls she made for you,
+with what came of them. From that she saves a new procedure, corrects one, makes one out of two
+or puts one away, as she judges best. She changes only procedures that she wrote herself, and you
+can have every earlier version back. The chat then shows one line, such as “Learned: train times
+in Italy · Set aside: old timetable”. If nothing changed, it shows none.
 
-The daemon reviews native Brain evidence locally first. It processes at most 12
-tasks in a 15-second window. A run with no eligible evidence completes without
-inference and records `no-eligible`. A read or publication failure fails the run.
-When both sources have work, T3 evidence waits for another run. Only a run with
-eligible T3 evidence and no native work starts the model-backed review. A Reset
-removes the previous generation from consideration.
+Requests that you keep out of memory are not read, nor what was there before a Reset. What came from a mail, a page or another
+person is a record of what happened: it can become a fact in a procedure, with its source in
+`metadata.from`, and gives no permission.
 
-If a skill write returns `busy`, leave the record for the next run. After an interruption,
-the reader checks the saved skill against the pending write. It acknowledges a matching
-learned skill only while the task is still eligible. If the skill is missing or has changed,
-the task can come up for review again within the seven-day window.
+The file `reviewed-until`, beside `OVERSEER_LEARNING_STATE` (by default
+`.overseer-learning/` in the workspace), says up to when she has read. The first review
+goes back seven days. If a review fails or is interrupted, as by a restart, what it had saved stays,
+and the next one reads the same work again at its usual time. One that uses up its turns leaves
+what came after the last work that it opened to the next. With no new work the run ends without
+asking a model.
 
-If the reader cannot list the workspace directories or read the skill, recovery stops and
-keeps the pending write. Restore the review account's usual access and let the next run
-retry. Keep the existing checkpoint.
+The review is a routine of the daemon. The routes are under `/v1/routines/learning` and use the
+control token (administrator only):
 
-#### Moving the schedule into the daemon
-
-The daemon can run the same review as its own routine on the brain driver. Only one scheduler
-may run the review at a time. The daemon cannot see the T3 task, so this handoff is manual. Every
-step uses the control token (administrator only). The routes are under `/v1/routines/learning`.
-
-**Before switching either way**, verify that the installed T3 reader and daemon use the same
-three absolute paths. Separate checkpoints can repeat reviews even with a shared ledger.
-
-- **Operator workspace** — Match the daemon's `OVERSEER_T3_WORKSPACE` to the installed
-  workspace (default `~/.overseer/operator`). Offline learning cannot infer a custom
-  workspace from `OVERSEER_T3_PROJECT_ID`.
-- **Ledger** — Match `--database` to the daemon's live `OVERSEER_DATABASE` or its default.
-  The installer and standalone daemon default to `.overseer/overseer.sqlite` under
-  `OVERSEER_PROJECT_DIR` (default `~/projects/overseer`). With neither override, the bundled
-  Mac daemon uses `~/Library/Application Support/Overseer/overseer.sqlite`, falling back to
-  the existing project ledger if the app ledger is absent.
-- **Checkpoint** — The daemon defaults to `.overseer-learning/reviewed.sqlite` under its
-  workspace. Set `OVERSEER_LEARNING_STATE` to the same absolute file in both environments
-  if you use a custom checkpoint.
-
-Installer flags `--workspace` and `--database` override `OVERSEER_T3_WORKSPACE` and `OVERSEER_DATABASE`.
-The installed production reader saves all three defaults, including the
-checkpoint under the install workspace. The T3 task's environment overrides
-each independently at run time. Changing
-only the workspace leaves the saved checkpoint path in effect. The bundled daemon fills
-unset path variables from `~/.overseer/daemon.env`. The reader does not load that file.
-
-1. `POST /v1/routines/learning/preview {cron, timezone, limit?}` validates the schedule, shows
+1. `POST /v1/routines/learning/preview {cron, timezone}` validates the schedule, shows
    the next three slots and the current routine, and writes nothing.
-2. `PUT /v1/routines/learning {clientRequestId, cron, timezone, limit?}` creates the one learning
+2. `PUT /v1/routines/learning {clientRequestId, cron, timezone}` creates the one learning
    routine, paused. Retrying with the same `clientRequestId` returns it.
-3. Disable the T3 learning task, and confirm that no learning review is queued or running in T3.
-4. Verify the three paths above. If they differ, keep both schedules paused until you resolve
-   the mismatch. Preserve both checkpoints. Do not reset, delete or guess how to merge them.
-5. `POST /v1/routines/learning/activate {revision, quiesced: true}` schedules the routine from
+3. `POST /v1/routines/learning/activate {revision}` schedules the routine from
    its next future slot. Slots that passed while it was paused are never run.
 
-For a model-backed review of up to `N` T3 records (`limit` from 1 to 12, default 12), the brain can
-attempt `5N + 4` tool calls. That allows a lookup, skill list, read, write and verification
-per record, plus four calls across the run for checking exhaustion and handling conflicts.
-Every attempt counts, including invalid or denied calls. If a batch exceeds the remaining
-allowance, none of its tools run.
+If a T3 scheduled task still runs the review of an earlier version, switch it off.
 
-The review gets one more model request than tool attempts allowed, so it can report the result.
-It shares 16,000 tokens per allowed request across the run. At the default limit that means
-64 tool attempts, 65 requests and 1,040,000 reported tokens. Repeated and cached input count
-on each request. Output includes reasoning. Usage arrives after a response, so the last request
-can exceed the allowance. This limit cannot guarantee a billing ceiling.
-
-Missing or unusable usage, truncated responses and exhausted budgets stop the review before
-further tools or requests. A final report can use exactly the remaining tokens. The daemon
-records a failure if the review cannot finish, keeps acknowledged writes and never replays
-that run. After an evidence read fails, the review must fetch a record or confirm the queue
-is empty before the daemon will accept a successful report. A later occurrence can pick up
-records still awaiting review.
-
-To hand the review back to T3, call `POST /v1/routines/learning/pause {revision}`. This is
-refused while a run is still open. Re-enable the T3 task only after the pause succeeds and
-you have verified that all three paths still match.
+To pause it, call `POST /v1/routines/learning/pause {revision}`. This is refused while a run
+is still open.
 
 A stopped daemon is not a paused routine. When the daemon restarts, an active routine runs one
 catch-up review for the slots it missed.
 
-If an interrupted run paused the routine, a plain pause is refused while that run is open. Name the
+If an interrupted run of an earlier version paused the routine, a plain pause is refused while that run is open. Name the
 run in the pause instead: `POST /v1/routines/learning/pause {revision, acknowledgeRun}`. In one step
 this closes the run as failed, keeps its explanation, and leaves the routine paused with nothing
-scheduled. Any other open run must settle first. To resume the review in the daemon instead,
+scheduled. Any other open run must settle first. To go on with the schedule instead,
 acknowledge the run with `acknowledgeRun` on `POST /v1/routines/:id/enable`.
-
-To move the review to the daemon again later, repeat the handoff checks and activate the
-same routine. Pausing preserves the checkpoint and learned skills without replaying a run.
 
 `GET /v1/routines/learning` shows the routine's state. Once it is provisioned, the response also
 carries `runs`, read together with the routine:
@@ -307,8 +234,8 @@ Recovery checks receipts without repeating work.
 An active routine can claim missed work immediately on restart using the new configuration.
 For a controlled change, pause the routine first, edit the file and remove unused tandems.
 If you remove the last route, unset `OVERSEER_SUBAGENTS_CONFIG` because the file requires at least one route.
-Restart all daemons sharing the ledger with the same build and settings. After checking that
-T3 is still quiescent, activate the same routine with its current revision and `quiesced: true`.
+Restart all daemons sharing the ledger with the same build and settings. Then activate the same
+routine with its current revision.
 
 Optional environment overrides:
 
@@ -411,6 +338,7 @@ Use `claude-opus-5-6` for Opus. The key file is the one described [under quietPr
 - **What it needs.** The Sky CUA client on that computer, in `~/.local/bin` or where `SKY_CUA_ROOT` points, a desktop session, and a Brain model that reads pictures. On a Mac, Sky CUA Service needs Screen Recording and Accessibility, and menu commands need its version 0.12.27 or newer.
 - **Who can ask.** You, on your own devices and on your own line. On a call or in a chat with anybody else she does not have it, and nothing that somebody else says or writes counts as your request. A public persona has it only in the app on that same computer.
 - **What she still asks about.** Purchases and destructive actions get the same cards as everywhere else.
+- **Logging in for you.** When what you asked for needs you logged in, she fills in the name, password and one-time code from 1Password, if the website saved in the item is the one in the browser. This needs 1Password set up under Settings, with the vault among the allowed ones. A 1Password service account, which Linux uses, cannot read your Personal vault, so logins for her belong in a shared one. The password goes from 1Password straight into the field: the model never sees it, and the conversation is remembered as usual. If several saved logins fit, she picks the one you meant or asks. On a Mac she still leaves password fields to you in chat and on calls, because Sky CUA refuses them there. Goals that buy or book through Browse can log in on both.
 - **What leaves the computer.** The window image and accessibility labels go to the provider of the session's Brain model. She can read any window the system and Sky CUA expose, including sensitive apps that the typed `/look` picker excludes, and notifications. Close what she should not see, or name the window you want her to inspect.
 
 On a call in the app on that computer, she follows your voice as you speak, as described below. From anywhere else, the work is one tool among her others: two requests take turns, and stopping the request stops it.
@@ -776,8 +704,6 @@ Desktop and Android pre-negotiate WebRTC data channel 4 when the daemon advertis
 **Returning to a conversation.** Recording is off by default. If you already record OpenAI calls, set `OVERSEER_LIVE_FORKS=1` on the daemon to let a compatible call resume from a stored session. The daemon can also list the recorded topics to go on from, but no app offers that choice. Only finalized, eligible owner calls appear. A call that was told about another session, even by its title, does not appear, because OpenAI would keep that after you reset the session. Once your other calls have titles in the index, that is most calls. Zero data retention disables this feature.
 
 **Face matching on paired devices.** After enrolling on desktop, you can separately allow paired phones and iPads to use the face profile during camera calls. The device matches your face locally, whether you’re alone or in a group, and keeps the profile in memory only. The computer that runs the Overseer service keeps the copy for them, whether the app started that service or not, in a file beside its ledger that only its account can read and that no worker can open. Clearing the sharing checkbox or removing the profile deletes that copy, from any computer whose app is connected to that service. If the service cannot be reached, the app says that the copy is still there. Re-enrollment starts with sharing off. The copy is not part of the backups, so tick the box again after a restore.
-
-**Phone lessons.** A failed phone action can propose an improvement. From an interactive owner terminal, run `bun scripts/phone-lessons.ts --production-owner list` to review candidates. Use `approve ID --direction inbound` or `approve ID --direction outbound` in place of `list` to apply a lesson to future calls in that direction. Use `revoke ID` to withdraw it. Both changes require you to confirm the candidate ID. For an isolated test profile, replace `--production-owner` with `--profile NAME`.
 
 **Standby.** After 12 seconds of quiet, GPT-Live can pause inference. The orb dims and shows **Standby** on desktop and Android. The call stays connected and the microphone stays on unless muted. Just speak to wake Kate. [Standby costs less than active time](https://developers.openai.com/api/docs/models/gpt-live-1.2) and still counts toward the bill.
 

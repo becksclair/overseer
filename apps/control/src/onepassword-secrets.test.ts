@@ -28,6 +28,7 @@ import {
   OnePasswordSecretPlane,
   OP_LIST_ITEMS_TOOL_NAME,
   parseOnePasswordReference,
+  type OnePasswordItem,
   type OnePasswordItemSummary,
   type OnePasswordSdkClientLike,
   type OnePasswordSdkLike,
@@ -42,11 +43,16 @@ function createMockSdk(options: {
   saVaults?: OnePasswordVaultSummary[];
   saItems?: Record<string, OnePasswordItemSummary[]>;
   saSecrets?: Record<string, string>;
+  /** Whole items by id. */
+  fields?: Record<string, OnePasswordItem["fields"]>;
   desktopVaults?: OnePasswordVaultSummary[];
   desktopItems?: Record<string, OnePasswordItemSummary[]>;
   desktopSecrets?: Record<string, string>;
   onCreateClient?: (auth: string | unknown) => void;
 }): OnePasswordSdkLike {
+  const get = async (_vaultId: string, itemId: string) => ({
+    fields: options.fields?.[itemId] ?? [],
+  });
   const saClient: OnePasswordSdkClientLike = {
     vaults: {
       async list() {
@@ -57,6 +63,7 @@ function createMockSdk(options: {
       async list(vaultId: string) {
         return options.saItems?.[vaultId] ?? [];
       },
+      get,
     },
     secrets: {
       async resolve(ref: string) {
@@ -76,6 +83,7 @@ function createMockSdk(options: {
       async list(vaultId: string) {
         return options.desktopItems?.[vaultId] ?? [];
       },
+      get,
     },
     secrets: {
       async resolve(ref: string) {
@@ -358,6 +366,75 @@ test("Dual-auth routing: Path 1 plugin injection uses Service Account ONLY, Path
     expect(linuxTest.desktopApp.error).toContain("only supported on macOS");
   } finally {
     rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a saved login is read for its field from an allowed vault, and logs leave the password out", async () => {
+  const folder = mkdtempSync(join(tmpdir(), "overseer-op-logins-"));
+  chmodSync(folder, 0o700);
+  const sdk = createMockSdk({
+    saVaults: [
+      { id: "v-home", title: "Home" },
+      { id: "v-work", title: "Work" },
+    ],
+    saItems: {
+      "v-home": [
+        {
+          id: "library",
+          title: "Library",
+          category: "Login",
+          vaultId: "v-home",
+          websites: [{ url: "https://library.example.com", autofillBehavior: "ExactDomain" }],
+        },
+      ],
+      "v-work": [{ id: "work", title: "Work", category: "Login", vaultId: "v-work" }],
+    },
+    fields: {
+      library: [
+        { id: "username", fieldType: "Text", value: "invented-reader" },
+        { id: "password", fieldType: "Concealed", value: "Invented-Pin-7731" },
+        {
+          id: "TOTP_1",
+          fieldType: "Totp",
+          value: "otpauth://totp/invented",
+          details: { type: "Otp", content: { code: "481516" } },
+        },
+      ],
+    },
+  });
+  const plane = new OnePasswordSecretPlane({
+    configPath: join(folder, "onepassword.json"),
+    defaultTokenPath: join(folder, "1password-sa.token"),
+    platform: "linux",
+    sdkLoader: async () => sdk,
+  });
+  try {
+    await plane.updateSettings({
+      enabled: true,
+      serviceAccountToken: "ops_invented_token_for_logins",
+      allowedServiceAccountVaults: ["Home"],
+    });
+    const logins = plane.savedLogins();
+    const saved = await logins.list();
+    expect(saved).toEqual([
+      {
+        id: "library",
+        title: "Library",
+        vault: "Home",
+        websites: [{ url: "https://library.example.com", autofillBehavior: "ExactDomain" }],
+      },
+    ]);
+    expect(await logins.read(saved[0]!, "username")).toBe("invented-reader");
+    expect(await logins.read(saved[0]!, "password")).toBe("Invented-Pin-7731");
+    expect(await logins.read(saved[0]!, "one_time_code")).toBe("481516");
+    const logged = JSON.stringify(sanitize({ seen: "invented-reader Invented-Pin-7731 481516" }));
+    expect(logged).toContain("invented-reader");
+    expect(logged).not.toContain("Invented-Pin-7731");
+    expect(logged).not.toContain("481516");
+  } finally {
+    plane.close();
+    clearRuntimeSecrets();
+    rmSync(folder, { recursive: true, force: true });
   }
 });
 

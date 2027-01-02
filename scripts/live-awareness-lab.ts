@@ -26,6 +26,12 @@ import { chromium, type Page } from "playwright-core";
 import { createAndroidCommand } from "../apps/android/src/control.ts";
 import { createDesktopCommand } from "../apps/desktop/src/desktop-state.ts";
 import { CallRecords } from "../apps/control/src/call-records.ts";
+import {
+  type CameraReport,
+  isPhotoKind,
+  type PhotoAction,
+  type PhotoAnswer,
+} from "../apps/control/src/photo-wire.ts";
 import { readClaimLine } from "../apps/control/src/claim-line.ts";
 import { HindsightSpeech } from "../apps/control/src/hindsight-live.ts";
 import { HindsightReceipts } from "../apps/control/src/hindsight-receipts.ts";
@@ -42,6 +48,7 @@ import {
   type VoiceLocale,
 } from "../packages/protocol/src/index.ts";
 import { freePort } from "../packages/test-support/src/index.ts";
+import { labCamera, type LiveFrame } from "./lab-camera.ts";
 import {
   assertWall,
   glance,
@@ -647,6 +654,13 @@ export type LabCaller = {
   opening?: readonly Turn[];
   /** The app that calls shows approval cards. Without it no screen is connected. */
   screen?: true;
+  /** The camera of the phone that calls. */
+  camera?: {
+    /** Answers what the phone is asked, and `report` tells how people stand. */
+    act(action: PhotoAction, report: (report: CameraReport) => void): Promise<PhotoAnswer>;
+    /** What it shows now. While it is on, the daemon gets this again and again, as from a phone. */
+    live(): Promise<LiveFrame>;
+  };
   /** Somebody else is on the owner's phone line, instead of the owner in the app. */
   other?: {
     direction: PhoneCallDirection;
@@ -1682,6 +1696,7 @@ export async function openLab(options: {
             voiceCallId,
             callCalendar: 1,
             ...(caller.screen && cards),
+            ...(caller.camera && { phoneActions: 1, photoActions: 1 }),
             callDevice: { kind: "phone", name: "Lab phone", timeZone: zone },
           },
           other ? "computer" : "phone",
@@ -1737,6 +1752,34 @@ export async function openLab(options: {
             }),
           );
         });
+        const { camera, ...partner } = caller;
+        const tell = (message: object) =>
+          socket.send(JSON.stringify({ sessionId, connectionEpoch: epoch, ...message }));
+        const live =
+          camera &&
+          labCamera({
+            url: `${origin}/v1/sessions/${sessionId}/camera`,
+            headers: { ...headersOf("phone"), "x-connection-epoch": String(epoch) },
+            live: camera.live,
+          });
+        const act = async (action: { kind: string }) => {
+          if (!camera || !live || !isPhotoKind(action.kind))
+            throw new Error("The phone of this lab has only a camera");
+          const asked = action as PhotoAction;
+          if (asked.kind === "use_camera" && asked.camera === "off") await live.off();
+          else if (asked.kind === "use_camera" || asked.kind === "take_photo") await live.on();
+          return camera.act(asked, tell);
+        };
+        if (camera)
+          socket.addEventListener("message", async ({ data }) => {
+            const { type, requestId, action } = JSON.parse(String(data));
+            if (type !== "phone.action") return;
+            const result = await act(action).catch((error: unknown) => ({
+              status: "unavailable",
+              message: String(error),
+            }));
+            tell({ type: "phone.result", requestId, result });
+          });
         pendingCard = phone.newestCard;
 
         await labWrite(home, "opening.json", JSON.stringify(caller.opening ?? []));
@@ -1762,7 +1805,7 @@ export async function openLab(options: {
             ? true
             : undefined,
         );
-        await startPartner(page, { ...caller, assistantName }, apiKey, rehearsal?.url("caller"));
+        await startPartner(page, { ...partner, assistantName }, apiKey, rehearsal?.url("caller"));
         await until(
           "the caller to join",
           15_000,
@@ -1828,6 +1871,8 @@ export async function openLab(options: {
             shareScreen = undefined;
             pendingCard = undefined;
             cardMayCome = undefined;
+            // She may have ended the call already, and with it the camera.
+            await live?.off().catch(() => undefined);
             await page.evaluate("window.__partner?.close()");
             const last = await evidenceNow();
             // The apps close their media first, so the provider can end the call before the daemon does.
