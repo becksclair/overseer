@@ -160,8 +160,11 @@ if (import.meta.main) {
   const earlierOf = ({ earlier }: Case) =>
     earlier.length || !values.chat ? earlier : ORDINARY_TALK;
   // With talk before it, a request is asked about both with and without it. A draft is only with it.
+  // Who is to get an email to several people is asked by itself.
   const priceOf = (one: Case) =>
-    (earlierOf(one).length && one.tool !== SHOWN_DRAFT ? 2 : 1) * costUsd;
+    (earlierOf(one).length && one.tool !== SHOWN_DRAFT ? 2 : 1) *
+    ("recipients" in one.proposed ? 2 : 1) *
+    costUsd;
   const most = asks.reduce((sum, one) => sum + priceOf(one), 0);
   console.log(`${asks.length} ${values.of}, at most about $${most.toFixed(4)}`);
 

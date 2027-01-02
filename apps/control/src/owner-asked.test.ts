@@ -2035,7 +2035,7 @@ const MIA = { name: "Mia", email: "mia@example.com" };
 const ROBIN = { name: "Robin", email: "robin@example.com" };
 /** As Fastmail's plugin has it: Nora wrote to the owner and Tom, with a copy to Mia. */
 const LUNCH = { from: [NORA], to: [ROBIN, TOM], cc: [MIA], subject: "Lunch" };
-const onThread = { from: "Nora Quill <nora@example.com>", to: ["Tom Reed <tom@example.com>"] };
+const onThread = { from: "Nora <nora@example.com>", to: ["Tom Reed <tom@example.com>"] };
 
 test("whoever judges a mail sees who gets it in the open and who is hidden", () => {
   const statement = asks({
@@ -2067,8 +2067,8 @@ describe("an answer to everybody on a mail", () => {
     expect(differs).toBeUndefined();
     expect(judged!.beside).toMatchObject({
       recipients: {
-        to: [expect.stringContaining("nora@example.com")],
-        cc: ["tom@example.com", "mia@example.com"],
+        to: [onThread.from],
+        cc: ["Tom Reed <tom@example.com>", "Mia <mia@example.com>"],
       },
       // The owner is on it too, which says nothing.
       thread: [{ ...onThread, cc: ["Mia <mia@example.com>"] }],
@@ -2077,20 +2077,16 @@ describe("an answer to everybody on a mail", () => {
     if (isStated) expect(fullNames(judged!)).toEqual([]);
   });
 
-  test("says who was on the mail and does not get it, and who gets it and was not", () => {
-    const everybody = answers({ to: [NORA], cc: [TOM, MIA] }, everyone).asked!.beside!;
-    expect(everybody.thread![0]).not.toContainAnyKeys(["left_out", "added"]);
-    expect(everybody.now).toMatch(/20\d\d at /);
-
+  test("names each person in the same words on the mail and on the answer", () => {
     const ilse = { email: "ilse@example.com" };
-    const named = { to: "nora@example.com", also_to: [ilse.email], text: everyone.text };
-    const { asked: judged } = answers({ to: [NORA], bcc: [ilse] }, named);
-    expect(judged!.beside!.thread).toMatchObject([
-      {
-        left_out: ["Tom Reed <tom@example.com>", "Mia <mia@example.com>"],
-        added: ["ilse@example.com"],
-      },
+    const named = { to: "Nora", also_to: [ilse.email], text: everyone.text };
+    const people = { to: [{ email: "Nora@example.com" }], bcc: [ilse] };
+    const { thread, recipients, now } = answers(people, named).asked!.beside!;
+    expect(recipients).toEqual({ to: [thread![0]!.from!], bcc: [ilse.email] });
+    expect(thread).toMatchObject([
+      { to: ["Tom Reed <tom@example.com>"], cc: ["Mia <mia@example.com>"] },
     ]);
+    expect(now).toMatch(/20\d\d at /);
   });
 
   test("shows which of two mails with the same subject it answers, and when each came", () => {
