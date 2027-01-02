@@ -10748,7 +10748,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
                   sessionId: target,
                   taskId: expected.taskId,
                   generation,
-                  retryOf: wake?.pictureJob,
+                  retryOf: ledger.taskDispatchForCommand(dispatchId)?.wake?.pictureJob,
                 },
                 name,
                 args,
