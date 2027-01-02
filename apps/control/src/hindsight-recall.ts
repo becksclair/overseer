@@ -3,8 +3,6 @@ import { CollectiveMemory } from "./hindsight-collective.ts";
 import type { HindsightMemory } from "./hindsight-memory.ts";
 
 export type Claim = {
-  speaker?: string;
-  listener?: string;
   text: string;
   context?: string;
   domain?: string;
@@ -13,6 +11,8 @@ export type Claim = {
   part?: number;
   parts?: number;
   sourceRole?: "user" | "assistant";
+  speaker?: string;
+  listener?: string;
   sourceAuthor?: string;
   /** `sourceAuthor` wrote some of what it was made from, and not all of it or nobody knows. */
   othersWrotePart?: true;

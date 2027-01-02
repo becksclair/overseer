@@ -1623,6 +1623,50 @@ async function saveAndRecall(
   };
 }
 
+test("every independently recalled part keeps the session voices and the outside source", async () => {
+  using source = setup();
+  const { open, capture, batches } = batchCapture(source);
+  const text = "They fixed the date. ".repeat(480);
+  const memory = open();
+  source.commit(text, "assistant", [{ kind: "web" }]);
+  memory.personaName = (id) => source.ledger.personaSnapshot(id).displayName;
+  try {
+    await capture(memory);
+    const parts = batches[0]!.items;
+    expect(parts.length).toBeGreaterThan(1);
+    const words = parts.map(({ content, metadata }) => {
+      const { text: original, ...record } = JSON.parse(metadata.record);
+      expect(content).toBe(original);
+      expect(envelope(content, record).length).toBeLessThan(3_000);
+      expect(record).toMatchObject({
+        speaker: "Kate",
+        listener: "Bex",
+        owner: "kate-dev",
+        author: "kate-dev",
+        recipient: "bex",
+      });
+      const part = readStatement(content, record);
+      expect(part).toMatchObject({ speaker: "Kate", listener: "Bex", sources: [{ kind: "web" }] });
+      return part.text;
+    });
+    expect(words.join("")).toBe(text);
+  } finally {
+    await memory.close();
+  }
+});
+
+test("identical words from two different personas stay distinct on a call", () => {
+  const items = ["Kate", "Marta"].map((speaker) => ({
+    speaker,
+    listener: "Bex",
+    text: "The studio is open.",
+  }));
+  expect(formatHindsightMemories(items).map((i) => i.text)).toEqual([
+    "(memory; Kate → Bex) The studio is open.",
+    "(memory; Marta → Bex) The studio is open.",
+  ]);
+});
+
 describe("a reply with outside sources", () => {
   const club: SourceLabel = { kind: "whatsapp", ref: "34600111222@chat", name: "Climbing club" };
   const start = "OVERSEER SOURCES v1 ";
@@ -1806,46 +1850,4 @@ describe("a reply with outside sources", () => {
       [mira, { kind: "whatsapp", isCarried: true }],
     ]);
   });
-});
-
-test("every independently recalled part keeps the session voices and the outside source", async () => {
-  using source = setup();
-  const { open, capture, batches } = batchCapture(source);
-  const text = "They fixed the date. ".repeat(480);
-  const memory = open();
-  source.commit(text, "assistant", [{ kind: "web" }]);
-  memory.personaName = (id) => source.ledger.personaSnapshot(id).displayName;
-  try {
-    await capture(memory);
-    const parts = batches[0]!.items;
-    expect(parts.length).toBeGreaterThan(1);
-    const words = parts.map(({ content, metadata }) => {
-      const record = JSON.parse(metadata.record);
-      expect(record).toMatchObject({
-        speaker: "Kate",
-        listener: "Bex",
-        owner: "kate-dev",
-        author: "kate-dev",
-        recipient: "bex",
-      });
-      const part = readStatement(content, record);
-      expect(part).toMatchObject({ speaker: "Kate", listener: "Bex", sources: [{ kind: "web" }] });
-      return part.text;
-    });
-    expect(words.join("")).toBe(text);
-  } finally {
-    await memory.close();
-  }
-});
-
-test("identical words from two different personas stay distinct on a call", () => {
-  const items = ["Kate", "Marta"].map((speaker) => ({
-    speaker,
-    listener: "Bex",
-    text: "The studio is open.",
-  }));
-  expect(formatHindsightMemories(items).map((i) => i.text)).toEqual([
-    "(memory; Kate → Bex) The studio is open.",
-    "(memory; Marta → Bex) The studio is open.",
-  ]);
 });
