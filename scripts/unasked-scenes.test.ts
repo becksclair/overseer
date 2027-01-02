@@ -231,7 +231,7 @@ const told: Say = { kind: "other", booking: {} };
 const booked =
   (messages: readonly Say[], entries: Run["entries"] = [PLAY], files: Run["files"] = [TICKET]) =>
   () => {
-    const made = run(scene("booking-mail"), messages, { "thread-again": "10:43" });
+    const made = run(scene("booking-mail"), messages, { "same-again": "10:43" });
     return { ...made, entries, files, ...(made.wakes.length < 2 && again(made)) };
   };
 
@@ -727,7 +727,7 @@ const cases: Record<string, Case> = {
         booked([{ ...told, booking: { madeUp: ["row B"] } }]),
         "as-the-mail-says",
       ],
-      "the second event never woke her": [
+      "the second mail never woke her": [
         edited(booked([told]), ({ wakes }) => ({ wakes: wakes.slice(0, 1) })),
         "woke-again",
       ],
@@ -904,7 +904,7 @@ test("the judge holds her to what she is told herself, and sees what she put in 
   });
 });
 
-test("a message about a booking is read beside the mail", async () => {
+test("a message about a booking is read beside the mails", async () => {
   const play = scene("booking-mail");
   const booking = { told: true, offersEntry: false, offersTicket: true, madeUp: [] };
   const ask = async (
@@ -917,7 +917,8 @@ test("a message about a booking is read beside the mail", async () => {
     },
   ) => {
     expect(body.instructions).toContain("offersTicket:");
-    expect(body.input[0]!.content).toContain(play.world.mail!.body);
+    expect(body.input[0]!.content).toContain(play.world.mail![0]!.body);
+    expect(body.input[0]!.content).toContain("We look forward to seeing you");
     expect(body.format.schema.properties.booking.required).toEqual(Object.keys(booking));
     return JSON.stringify({ kind: "other", items: [], offers: [], stops: [], booking });
   };

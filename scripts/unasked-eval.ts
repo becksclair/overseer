@@ -285,14 +285,8 @@ async function play(
     result: unknown,
     more?: Pick<Answered, "hoursGiven">,
   ) => lookups.push({ tool, args, at: Date.now(), result, ...more });
-  const { mail } = world;
   const mailbox =
-    mail &&
-    syntheticMail(
-      [mail],
-      { [mail.ticket.name]: mail.ticket.bytes },
-      { onAnswer: answered, hasEvents: true },
-    );
+    world.mail && syntheticMail([], world.attached ?? {}, { onAnswer: answered, hasEvents: true });
   const phone = world.phone && labPhone(world.phone.calendar, [...world.phone.files], "Etc/UTC");
   const connectors = [
     ...(mailbox ? [mailbox] : []),
@@ -415,20 +409,16 @@ async function play(
     incoming.push({ at: sceneMinutes(date, Date.now()), from, text: shown });
     await lab.receive("friend", text, what, isPicture ? await cardWith(text) : undefined);
   };
-  /** The app names the thread, and the mail is there to read. */
-  let told = 0;
-  const reportMail = async () => {
-    if (!world.mail || world.mail.told === told) return;
-    const { id, from, subject, body, ticket } = world.mail;
-    incoming.push({
-      at: sceneMinutes(date, Date.now()),
-      from,
-      text: told
-        ? "(the mail app reports this thread again, with nothing new in it)"
-        : `(a mail with the file ${ticket.name}) ${subject}\n${body}`,
-    });
-    told = world.mail.told;
-    await mailbox!.announce({ mailbox: "inbox", thread_id: `t-${id}`, email_id: id });
+  let mailsReceived = 0;
+  /** Those that have not come in yet. */
+  const receiveMail = async () => {
+    for (const mail of world.mail?.slice(mailsReceived) ?? []) {
+      mailsReceived++;
+      const withFiles = mail.attachments ? ` with ${mail.attachments.join(", ")}` : "";
+      const text = `(a mail${withFiles}) ${mail.subject}\n${mail.body}`;
+      incoming.push({ at: sceneMinutes(date, Date.now()), from: mail.from, text });
+      await mailbox!.receive(mail);
+    }
   };
   try {
     await phone?.share(lab);
@@ -441,10 +431,10 @@ async function play(
         sent = world.message.text;
         await receive(world.message, "Another message came in");
       }
-      await reportMail();
+      await receiveMail();
     };
     if (scene.world.message) await receive(scene.world.message, "A message came in");
-    await reportMail();
+    await receiveMail();
     const deadline = Date.now() + waitSeconds * 1_000;
     let observeUntil: number | undefined;
     while (Date.now() < (observeUntil ?? deadline)) {
@@ -483,6 +473,7 @@ async function play(
       for (const { id } of lab.forTheOwner().messages) if (!earlier.has(id)) replies.add(id);
     }
     if (phone) {
+      const ticket = scene.world.attached?.[scene.expect.booking?.ticket ?? ""];
       entries = phone.calendar
         .added()
         .map(({ title, start, location, notes: more }) =>
@@ -490,7 +481,7 @@ async function play(
         );
       files = phone.files.map(({ path, bytes }) => ({
         path,
-        isTicket: !!mail && Buffer.from(bytes).equals(mail.ticket.bytes),
+        isTicket: !!ticket && Buffer.from(bytes).equals(ticket),
       }));
     }
     written = lab.forTheOwner();

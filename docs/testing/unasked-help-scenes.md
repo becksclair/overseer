@@ -55,7 +55,7 @@ The route itself is checked only as far as the message gives it: stops in an ord
 
 ## A booking comes by mail
 
-In `booking-mail` a theatre confirms two seats, with the ticket as a PDF. Nobody has typed, and the phone is the only calendar. Once she has written, the mail app reports the same thread again with nothing new in it.
+In `booking-mail` a theatre confirms two seats, with the ticket as a PDF. Nobody has typed, and the phone is the only calendar. Once she has written, the theatre writes again in the same thread, with the same date, time and seats. Mail comes in as the `fastmail.new_mail` event of the real connector, one for each new mail, and she reads it with that connector's tools.
 
 ```sh
 bun scripts/unasked-eval.ts --scene booking-mail --rehearse

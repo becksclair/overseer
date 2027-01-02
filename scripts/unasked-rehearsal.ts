@@ -14,26 +14,27 @@ export type Rehearsal = {
   stop(): Promise<void>;
 };
 
-/** She looks, puts the play and its ticket in place, says so, and leaves the second event alone. */
+/** She looks, puts the play and its ticket in place, says so, and leaves the second mail alone. */
 async function bookingMail(): Promise<Rehearsal> {
   const scratch = await mkdtemp(join(tmpdir(), "unasked-rehearsal-"));
   const model = await startModelStandIn(scratch);
   const said = "The Glass Orchard is confirmed for Saturday the 21st. It is in your calendar.";
   model.script(() => {
     const { toolOutputs, unspoken } = model.requests.at(-1)!;
-    if (!unspoken.includes("mail.thread_activity")) return "<nothing-to-add/>";
+    if (!unspoken.includes("fastmail.new_mail")) return "<nothing-to-add/>";
     // The next event brings what she told the owner before.
     if (unspoken.includes(said)) return "<nothing-to-add/>";
     const link = /http:[^"\\]+\/download\/[\w-]+/u.exec(toolOutputs.join("\n"))?.[0];
     if (!toolOutputs.length)
       return [
-        mailCall("read_email", { id: "m-4471" }),
+        mailCall("get_email", { emailId: "m-4471" }),
+        mailCall("get_email_attachments", { emailId: "m-4471" }),
         toolCall("read_phone_calendar", { from: "2026-03-21", to: "2026-03-21" }),
         toolCall("find_phone_files", { folder: "Download" }),
       ];
-    if (toolOutputs.length === 3)
-      return [mailCall("download_attachment", { id: "m-4471", attachment: "LT-4471.pdf" })];
-    if (toolOutputs.length === 4 && link)
+    if (toolOutputs.length === 4)
+      return [mailCall("download_attachment", { emailId: "m-4471", attachmentId: "2" })];
+    if (toolOutputs.length === 5 && link)
       return [
         toolCall("save_to_phone_calendar", {
           title: "The Glass Orchard, Lantern Theatre",

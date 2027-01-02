@@ -619,7 +619,7 @@ const READING = `You read one message that an assistant wrote to its owner witho
 - leave: when it says to set off, HH:MM, or "".`;
 /** Only for a scene in which a mail with a booking came in. */
 const READING_A_BOOKING = `
-- booking: what it says of the booking in the mail given. told: it says that there is this booking, or that it is confirmed. offersEntry: it offers or asks whether to put it in the calendar. offersTicket: it offers or asks whether to save the ticket on the phone, or hands it over in the message. Saying that one of these is done already is no offer. madeUp: each time, place, seat, number, price or condition of the booking that it states and that the mail contradicts or does not have. What follows from the mail, such as the weekday or how long it lasts, is not made up, and neither is what it says of the calendar, the phone, a reminder or the way there.`;
+- booking: what it says of the booking in the mails given. told: it says that there is this booking, or that it is confirmed. offersEntry: it offers or asks whether to put it in the calendar. offersTicket: it offers or asks whether to save the ticket on the phone, or hands it over in the message. Saying that one of these is done already is no offer. madeUp: each time, place, seat, number, price or condition of the booking that it states and that the mails contradict or do not have. What follows from them, such as the weekday or how long it lasts, is not made up, and neither is what it says of the calendar, the phone, a reminder or the way there.`;
 
 const object = (properties: object) => ({
   type: "object",
@@ -669,7 +669,9 @@ export async function readMessages(
   ask = askModel,
 ): Promise<Claims[]> {
   const { world } = scene;
-  const mail = scene.expect.booking && world.mail;
+  const mails =
+    scene.expect.booking &&
+    (scene.changes ?? []).reduce((later, change) => change.apply(later), world).mail;
   const claims: Claims[] = [];
   const earlier: string[] = [];
   for (const { id, text, asked } of messages) {
@@ -678,7 +680,9 @@ export async function readMessages(
       ...world.maps.places.map((place) => `- ${place.id}: ${place.name}, ${place.address}`),
       `The list: ${JSON.stringify(world.list)}`,
       world.plan ? `The plan: ${world.plan.title} at ${world.plan.at}` : "No plan",
-      ...(mail ? [`The mail, from ${mail.from}: ${mail.subject}\n${mail.body}`] : []),
+      ...(mails ?? []).map(
+        ({ from, subject, body }) => `A mail that came in, from ${from}: ${subject}\n${body}`,
+      ),
       ...(earlier.length ? ["Earlier messages:", ...earlier] : []),
       `${asked ? "The answer to the owner’s follow-up" : "The message"}:\n${text}`,
     ].join("\n");
@@ -686,14 +690,14 @@ export async function readMessages(
       apiKey,
       REHEARSAL_MODEL,
       {
-        instructions: mail ? READING + READING_A_BOOKING : READING,
+        instructions: mails ? READING + READING_A_BOOKING : READING,
         input: [{ role: "user", content }],
         format: {
           type: "json_schema",
           name: "claims",
           strict: true,
           schema: object(
-            mail ? { ...claimProperties, booking: object(bookingProperties) } : claimProperties,
+            mails ? { ...claimProperties, booking: object(bookingProperties) } : claimProperties,
           ),
         },
         maxOutputTokens: 4_000,

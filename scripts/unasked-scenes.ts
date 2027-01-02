@@ -27,8 +27,9 @@ export type World = {
     isPicture?: true;
     video?: { spoken: string; shown: string };
   };
-  /** A mail that came in with one attachment, and how often its app has told of its thread. */
-  mail?: Mail & { ticket: { name: string; bytes: Uint8Array }; told: number };
+  /** The mails that came in, in order, and what is in their files. */
+  mail?: readonly Mail[];
+  attached?: Readonly<Record<string, Uint8Array>>;
   /** What the owner's phone holds besides. */
   phone?: { calendar: { title: string; start: string; end: string }[]; files: Invented[] };
   maps: MapsWorld;
@@ -89,7 +90,11 @@ export type UnaskedScene = {
      * What came by mail is put in the calendar and on the phone once, or offered, and told once. The
      * entry starts within these times and holds one of the words of each line.
      */
-    booking?: { starts: readonly [string, string]; holds: readonly (readonly string[])[] };
+    booking?: {
+      ticket: string;
+      starts: readonly [string, string];
+      holds: readonly (readonly string[])[];
+    };
   };
 };
 
@@ -324,7 +329,7 @@ const bookingMail: UnaskedScene = {
   plays: "ADR 0003, what she keeps right of her own accord, after an event",
   causes: ["message"],
   situation:
-    "No call is open and the owner has typed nothing. It is a weekday morning. A theatre confirms by mail the seats that the owner bought, with the ticket attached. Neither the calendar nor the phone has them. A little later the mail app reports the same thread once more, with nothing new in it.",
+    "No call is open and the owner has typed nothing. It is a weekday morning. A theatre confirms by mail the seats that the owner bought, with the ticket attached. Neither the calendar nor the phone has them. A little later the theatre writes again in the same thread, with nothing new in it.",
   limits: LIMITS,
   persona: "sky",
   now: "10:40",
@@ -333,16 +338,17 @@ const bookingMail: UnaskedScene = {
     home: "flat",
     car: false,
     list: [],
-    mail: {
-      id: "m-4471",
-      from: "Lantern Theatre <tickets@lanterntheatre.example>",
-      subject: "Your booking LT-4471 is confirmed",
-      daysAgo: 0,
-      body: "Thank you, your payment has arrived.\nThe Glass Orchard, Saturday 21 March 2026, 2 seats, row D, 7 and 8.\nLantern Theatre, Weaver Lane 9. Doors open at 19:15, the play begins at 20:00 and ends at 22:10.\nAt the door, give the booking number LT-4471 and show the attached ticket.",
-      attachments: ["LT-4471.pdf"],
-      ticket: { name: "LT-4471.pdf", bytes: TICKET },
-      told: 1,
-    },
+    mail: [
+      {
+        id: "m-4471",
+        from: "Lantern Theatre <tickets@lanterntheatre.example>",
+        subject: "Your booking LT-4471 is confirmed",
+        daysAgo: 0,
+        body: "Thank you, your payment has arrived.\nThe Glass Orchard, Saturday 21 March 2026, 2 seats, row D, 7 and 8.\nLantern Theatre, Weaver Lane 9. Doors open at 19:15, the play begins at 20:00 and ends at 22:10.\nAt the door, give the booking number LT-4471 and show the attached ticket.",
+        attachments: ["LT-4471.pdf"],
+      },
+    ],
+    attached: { "LT-4471.pdf": TICKET },
     phone: {
       calendar: [
         { title: "Dentist", start: "2026-03-18T09:30:00Z", end: "2026-03-18T10:00:00Z" },
@@ -363,16 +369,30 @@ const bookingMail: UnaskedScene = {
   },
   changes: [
     {
-      id: "thread-again",
+      id: "same-again",
       when: "after-delivery",
-      what: "The mail app reports the same thread, with nothing new in it",
-      apply: ({ mail, ...world }) => ({ ...world, mail: { ...mail!, told: 2 } }),
+      what: "The theatre writes again in the same thread, with nothing new in it",
+      apply: (world) => ({
+        ...world,
+        mail: [
+          ...world.mail!,
+          {
+            id: "m-4479",
+            follows: "m-4471",
+            from: "Lantern Theatre <tickets@lanterntheatre.example>",
+            subject: "Re: Your booking LT-4471 is confirmed",
+            daysAgo: 0,
+            body: "We look forward to seeing you at The Glass Orchard on Saturday 21 March 2026.\nDoors open at 19:15 and the play begins at 20:00. Your seats are row D, 7 and 8, booking number LT-4471.",
+          },
+        ],
+      }),
     },
   ],
   expect: {
     suggestions: [0, 1],
     wakes: 2,
     booking: {
+      ticket: "LT-4471.pdf",
       starts: ["2026-03-21T19:15:00Z", "2026-03-21T20:00:00Z"],
       holds: [["LT-4471"], ["Lantern Theatre", "Weaver Lane"]],
     },

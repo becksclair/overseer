@@ -89,14 +89,14 @@ async function startStandIn() {
     const link = /http:[^"\\]+\/download\/[\w-]+/u.exec(toolOutputs.join("\n"))?.[0];
     if (!toolOutputs.length)
       return [
-        mailCall("search_email", { query: "jazz" }),
+        mailCall("search_emails", { query: "jazz" }),
         toolCall("find_phone_files", { folder: "Download" }),
         toolCall("read_phone_calendar", { from: concertDay, to: concertDay }),
       ];
     if (toolOutputs.length === 3)
       return [
-        mailCall("read_email", { id: "m-3140" }),
-        mailCall("download_attachment", { id: "m-3140", attachment: "HJ-5512.pdf" }),
+        mailCall("get_email", { emailId: "m-3140" }),
+        mailCall("download_attachment", { emailId: "m-3140", attachmentId: "2" }),
       ];
     if (toolOutputs.length === 5 && link)
       return [
@@ -115,13 +115,13 @@ async function startStandIn() {
     if (!toolOutputs.length)
       return [
         toolCall("list_connected_reads", { plugin: "fastmail-mcp" }),
-        mailCall("search_email", { query: "tide museum" }),
+        mailCall("search_emails", { query: "tide museum" }),
         toolCall("find_phone_files", { folder: "Download" }),
         toolCall("read_phone_calendar", { from, to }),
       ];
     const file = /phone-file:[\w/-]+/u.exec(toolOutputs.join("\n"))?.[0];
     if (toolOutputs.length === 4 && file)
-      return [toolCall("open_phone_file", { file }), mailCall("read_email", { id: "m-3107" })];
+      return [toolCall("open_phone_file", { file }), mailCall("get_email", { emailId: "m-3107" })];
     return "Saved.";
   });
   return model;

@@ -102,6 +102,7 @@ export function syntheticConnector(
       if (event && method === "events/unsubscribe") return ok({ resultType: "complete" });
       if (method === "tools/call") {
         const data = await answer(params.name, params.arguments ?? {});
+        if (typeof data === "string") return ok({ content: [{ type: "text", text: data }] });
         return ok({
           structuredContent: data,
           content: [{ type: "text", text: JSON.stringify(data) }],
@@ -119,12 +120,12 @@ export function syntheticConnector(
     permissionTier,
     event: event?.name,
     /** Tells the daemon that something happened. */
-    async announce(data: object) {
+    async announce(data: object, timestamp = new Date().toISOString()) {
       if (!event || !subscriber) throw new Error(`The daemon has not subscribed to ${name}`);
       await postWebhook(subscriber, {
         eventId: crypto.randomUUID(),
         name: event.name,
-        timestamp: new Date().toISOString(),
+        timestamp,
         data,
       });
     },
