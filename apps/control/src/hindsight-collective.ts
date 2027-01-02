@@ -156,8 +156,7 @@ const reducedRecallLimit = Math.floor(recallBytes / (6 * captureBytes));
 
 // Collective requires account IDs in its byline. Keep both voices next to
 // the words as well, so consolidation can resolve the apparent conflict.
-const dialogueLine = (speaker: string, listener: string) =>
-  `The byline identifies storage accounts. In the actual conversation, ${speaker} told ${listener}: `;
+const dialogueLine = (speaker: string, listener: string) => `${speaker} told ${listener}: `;
 
 export function readStatement(content: string, record: Record<string, unknown>): Claim {
   const claim = readClaimLine(content);

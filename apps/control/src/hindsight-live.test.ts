@@ -267,7 +267,7 @@ test.each(["brain", "t3"] as const)(
       await until(() => !f.waits);
       expect(f.records).toMatchObject([
         {
-          text: `The byline identifies storage accounts. In the actual conversation, Bex told ${persona}: Is the fair on?\nMm-hm`,
+          text: `Bex told ${persona}: Is the fair on?\nMm-hm`,
           speaker: "Bex",
           listener: persona,
           author: "bex",
@@ -276,7 +276,7 @@ test.each(["brain", "t3"] as const)(
           scope: "agent_private",
         },
         {
-          text: `The byline identifies storage accounts. In the actual conversation, ${persona} told Bex: It opens at ten.`,
+          text: `${persona} told Bex: It opens at ten.`,
           speaker: persona,
           listener: "Bex",
           author: "kate-dev",
