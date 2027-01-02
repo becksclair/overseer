@@ -226,7 +226,7 @@ export const openPhoneFileTool = {
 export const saveToPhone = {
   name: "save_to_phone",
   description:
-    "Save pictures or files to the owner's phone, in its gallery or its Downloads, when they ask for that. " +
+    "Save pictures or files to the owner's phone, in its gallery or its Downloads, such as a ticket that came by mail. " +
     "The answer says for each file whether the phone has confirmed it. Only then is it saved. It adds a new file and never replaces one. " +
     "The phone can be locked and the app closed, but it has to be on and online.",
   inputSchema: z.strictObject({
@@ -235,7 +235,7 @@ export const saveToPhone = {
       .min(1)
       .max(10)
       .describe(
-        'A file on this computer by its absolute path, or one that starts with "~/". A file the owner attached by its reference, which starts with "overseer-file:", and one from a phone by its "phone-file:" reference.',
+        'A file on this computer by its absolute path, or one that starts with "~/". A file the owner attached by its reference, which starts with "overseer-file:", one from a phone by its "phone-file:" reference, and one from a mail or another app by the download link that the app gives for it.',
       ),
     to: z
       .enum(PLACES)

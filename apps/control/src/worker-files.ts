@@ -397,6 +397,44 @@ export type ReadPhoneFile = (
   | Promise<{ name: string; location: string; mime: string; bytes: Buffer } | undefined>
   | undefined;
 
+/** The name that the answer gives its file, or else the last part of the address. */
+function nameOf({ url, headers }: Response) {
+  const given = headers.get("content-disposition") ?? "";
+  const encoded = /filename\*\s*=\s*[\w-]+'[^']*'([^;]+)/iu.exec(given)?.[1];
+  const plain = /filename\s*=\s*(?:"([^"]*)"|([^;]+))/iu.exec(given);
+  const name = encoded ?? plain?.[1] ?? plain?.[2] ?? new URL(url).pathname;
+  let decoded = name;
+  try {
+    decoded = decodeURIComponent(name);
+  } catch {
+    // It has a percent sign of its own.
+  }
+  return basename(decoded.trim()) || "file";
+}
+
+/** Some links work only once, so it is asked for only once. */
+async function handLink(link: string, limit: number, signal: AbortSignal) {
+  const response = await fetch(link, { signal });
+  if (!response.ok) {
+    await response.body?.cancel();
+    throw new Refused(
+      `The link answered with ${response.status}. One that an app gives out can run out or work only once, so get a new one there.`,
+    );
+  }
+  const length = Number(response.headers.get("content-length"));
+  if (length > limit) await response.body?.cancel();
+  assertSize(length, limit);
+  const bytes = Buffer.from(await response.arrayBuffer());
+  assertSize(bytes.length, limit);
+  const name = nameOf(response);
+  return {
+    name,
+    location: `${name} (from ${new URL(link).host})`,
+    mime: response.headers.get("content-type")?.split(";")[0]!.trim() || Bun.file(name).type,
+    bytes,
+  };
+}
+
 async function handLocal(
   named: string,
   limit: number,
@@ -438,7 +476,11 @@ export async function handFiles(
       const { bytes, ...file } =
         onPhone ??
         (await withinLimit(READ_MS, signal, (stop) =>
-          upload ? handUpload(upload, left, readUpload) : handLocal(named, left, stop, closed),
+          upload
+            ? handUpload(upload, left, readUpload)
+            : /^https?:\/\//iu.test(named)
+              ? handLink(named, left, stop)
+              : handLocal(named, left, stop, closed),
         ));
       files.push({
         ref: upload ? named : `${SCHEME}${index + 1}`,

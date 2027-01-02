@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, onTestFinished, spyOn, test } from "bun:test";
 import type { OperatorToolBinding } from "@overseer/operator-contract";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import * as disk from "node:fs/promises";
@@ -265,6 +265,41 @@ describe("handing files to a plugin worker", () => {
     expect(withHandedFiles(`data:image/png;base64,${mark}`, files).sent).toBe(
       "data:image/png;base64,////AQ==",
     );
+  });
+
+  test("takes the file behind a download link, which may work only once", async () => {
+    const left = new Set(["/download/1", "/plans/Seat%20plan.pdf"]);
+    const app = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch(request) {
+        const { pathname } = new URL(request.url);
+        if (!left.delete(pathname)) return new Response("Gone", { status: 404 });
+        const named = `attachment; filename="Entradas _.pdf"; filename*=UTF-8''Entradas%20%C3%B1.pdf`;
+        return new Response("%PDF-ticket", {
+          headers: {
+            "content-type": "application/pdf",
+            ...(pathname === "/download/1" && { "content-disposition": named }),
+          },
+        });
+      },
+    });
+    onTestFinished(() => app.stop(true));
+    const links = ["download/1", "plans/Seat%20plan.pdf"].map((path) => app.url.href + path);
+    const handed = await handFiles(links, ENVIRONMENT);
+    if ("refused" in handed) throw new Error(handed.refused);
+    expect(handed.files).toEqual(
+      ["Entradas ñ.pdf", "Seat plan.pdf"].map((name) =>
+        expect.objectContaining({
+          name,
+          mime: "application/pdf",
+          base64: Buffer.from("%PDF-ticket").toString("base64"),
+        }),
+      ),
+    );
+    expect(await handFiles([links[0]!], ENVIRONMENT)).toEqual({
+      refused: expect.stringContaining("get a new one"),
+    });
   });
 
   test("holds no more for one worker than one file may be", async () => {

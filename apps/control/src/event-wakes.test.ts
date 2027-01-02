@@ -1162,6 +1162,42 @@ test("what people write has her look with all that a message brought before, and
   expect(work.requests.at(-1)!.tools).toEqual(expect.arrayContaining([...OWNER_LOOKUPS]));
 });
 
+test("after an event she keeps the owner's calendar, phone and reminders right with no card, also with the app away", async () => {
+  using clock = stoppedClock();
+  const every = await everyTool(onCleanup);
+  const { work, socket, subscribe, deliver, settle } = await owner(clock, {
+    withLedger: (ledger) => ({ ...every.options(ledger), brainSubagents: undefined }),
+  });
+  const due = new Date(Date.now() + 3 * 86_400_000).toISOString().replace(/T.*/u, "T13:45:00Z");
+  work.follow([
+    ["save_to_phone_calendar", { title: "Tide Museum", start: due }],
+    ["save_to_phone", { files: ["https://mail.example/download/1"] }],
+    [
+      "save_reminder",
+      {
+        title: "Leave for the museum",
+        dueAt: due,
+        timezone: "UTC",
+        asksFor: "new",
+        settledBy: "14:30",
+      },
+    ],
+    ["remove_from_phone_calendar", { event: "0".repeat(32) }],
+    { says: "Your museum visit is in your calendar." },
+  ]);
+  const mailbox = subscribe();
+  socket.close();
+  await clock.until(() => !work.runtime.appConnected(MAC));
+  await deliver(mailbox, "one", { mailbox: "kate" });
+  await settle(1);
+  // Before that come the looks at the lists and calendars that each event brings.
+  expect(every.reached.slice(-3)).toEqual(["appointment", "save", "appointment"]);
+  expect(work.ledger.reminders.scheduled().map(({ title }) => title)).toEqual([
+    "Leave for the museum",
+  ]);
+  expect(work.ledger.database.query(`SELECT 1 FROM ${allCardWaits}`).all()).toEqual([]);
+});
+
 test("a chat that cannot be read still wakes her, as does a message that failed", async () => {
   using clock = stoppedClock();
   const { work, wakes, subscribe, deliver, settle } = await owner(clock, {
