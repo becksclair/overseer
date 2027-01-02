@@ -551,6 +551,8 @@ export function brainFromEnvironment(
   describeCovered?: BrainOperatorOptions["describeCovered"],
   /** Whether a chat can be condensed while the owner is away. */
   isAtRest?: BrainOperatorOptions["isAtRest"],
+  /** The saved procedures as a thread is told them, read again with each prompt. */
+  proceduresInView?: BrainOperatorOptions["proceduresInView"],
 ): BrainDriver {
   const fireworksKeyFile = fireworksKeyFromEnvironment(environment, allowFireworksPluginRoute);
   const anthropicKeyFile = anthropicBrainKeyFromEnvironment(environment);
@@ -570,6 +572,7 @@ export function brainFromEnvironment(
     ...(describeSaves && { describeSaves }),
     ...(foregroundPointerIndex && { foregroundPointerIndex }),
     ...(describeCovered && { describeCovered }),
+    ...(proceduresInView && { proceduresInView }),
     ...(isAtRest && { isAtRest }),
     ...(sessionPersona && {
       foregroundSystemPrompt: (threadId, { trustTier, personaId, externalPhone }) => {

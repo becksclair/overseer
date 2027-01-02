@@ -251,10 +251,12 @@ export async function startTypedWork(
       fireworksTestBaseUrl: model.baseUrl,
       onUsage: recordsUsage(ledger),
       describeSaves: (requests) => describeSaves(ledger.database, requests, clockIn("UTC")),
+      ...(extra.procedureDiscovery && { proceduresInView: extra.procedureDiscovery.inView }),
     });
     coordinator = new BrainSubagentCoordinator({
       brain: hasRealWorkers ? manager : brain,
       store: ledger.subagents,
+      ...(extra.procedureDiscovery && { procedures: extra.procedureDiscovery }),
       ...workersOf,
       resolveModel: () =>
         hasRealWorkers

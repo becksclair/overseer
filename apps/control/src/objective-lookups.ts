@@ -21,7 +21,7 @@ import {
   PLACE_HOURS_HELP,
   placeSource,
 } from "./phone-places.ts";
-import { PUBLIC_WEB_TOOL_NAMES, WebAddresses } from "./public-web-verify.ts";
+import { PUBLIC_WEB_TOOL_NAMES } from "./public-web-verify.ts";
 import { nodeReplToolNames, type NodeReplSessions } from "./node-repl-worker.ts";
 
 export const OBJECTIVE_LOOKUPS = 24;
@@ -139,7 +139,7 @@ export function goalCoding(
  * boundary.
  */
 export function objectiveLookups(options: {
-  web: (addresses: WebAddresses, maxLookups: number) => OperatorToolBinding;
+  web: (maxLookups: number) => OperatorToolBinding;
   search?: NamedPlaceSearch;
   /** Gives the run a JavaScript session under its ID. Who runs it closes the session afterwards. */
   nodeRepl?: NodeReplSessions;
@@ -161,8 +161,7 @@ export function objectiveLookups(options: {
     onSeen?: (current: Objective) => void,
   ) => {
     const { id } = objective;
-    const addresses = new WebAddresses();
-    const web = options.web(addresses, OBJECTIVE_LOOKUPS);
+    const web = options.web(OBJECTIVE_LOOKUPS);
     const offers: ObjectiveToolOffer[] = [
       {
         binding: web,

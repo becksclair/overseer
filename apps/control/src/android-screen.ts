@@ -3,15 +3,15 @@ import type { ServerWebSocket } from "bun";
 
 type Socket = Pick<ServerWebSocket, "send">;
 
-/**
- * One user-offered assist capture. Only the phone retains its text until the reader asks. It gives
- * the text once, so whoever asks again gets it from here, for as long as the capture is on offer.
- */
+/** One request per capture, shared by every question until the phone withdraws it. */
 export class AndroidScreenCapture implements AndroidScreenOffer {
   readonly #abort = new AbortController();
   readonly signal = this.#abort.signal;
   #read?: { id: string; resolve: (text: string) => void };
   #text?: Promise<string>;
+  capturedAt?: string;
+  jpeg?: string;
+  protectedWindow?: boolean;
 
   constructor(
     readonly sessionId: string,
@@ -28,7 +28,7 @@ export class AndroidScreenCapture implements AndroidScreenOffer {
         sessionId: this.sessionId,
         connectionEpoch: this.connectionEpoch,
         captureId: this.captureId,
-        ...(requestId ? { requestId } : {}),
+        ...(requestId ? { requestId, picture: true } : {}),
       }),
     );
   }
@@ -40,6 +40,7 @@ export class AndroidScreenCapture implements AndroidScreenOffer {
     this.#read?.resolve("");
     this.#read = undefined;
     this.#text = undefined;
+    this.jpeg = undefined;
     this.send("android.screen.consumed");
   }
 
@@ -56,11 +57,23 @@ export class AndroidScreenCapture implements AndroidScreenOffer {
     return result.promise;
   }
 
-  receive(requestId: unknown, text: unknown) {
+  receive(
+    requestId: unknown,
+    text: unknown,
+    capturedAt?: unknown,
+    jpeg?: unknown,
+    protectedWindow?: unknown,
+  ) {
     if (!this.#read || this.#read.id !== requestId || this.signal.aborted) return;
-    this.#read.resolve(
-      typeof text === "string" && Buffer.byteLength(text, "utf8") <= 8_000 ? text.trim() : "",
-    );
+    if (typeof capturedAt === "number" && Number.isFinite(new Date(capturedAt).getTime()))
+      this.capturedAt = new Date(capturedAt).toISOString();
+    if (
+      typeof jpeg === "string" &&
+      Buffer.from(jpeg.slice(0, 4), "base64").equals(Buffer.from([0xff, 0xd8, 0xff]))
+    )
+      this.jpeg = jpeg;
+    this.protectedWindow = protectedWindow === true;
+    this.#read.resolve(typeof text === "string" ? text : "");
     this.#read = undefined;
   }
 }

@@ -258,7 +258,7 @@ final class AssistantScenes {
         Intent prepare = new Intent(BIFROST + ".PREPARE_SCENE")
             .setClassName(HOST, "sky.bifrost.tv.PrepareSceneActivity")
             .putExtra("sceneId", id).putExtra("revision", revision).putExtra("reply", frameworkReceiver(reply));
-        if (AssistantScreenPlugin.state.mayPlace(ticket, SystemClock.elapsedRealtime())
+        if (AssistantScreenPlugin.state.expectsCapture(ticket)
                 && AssistantScreenPlugin.mayCapture(app)) prepare.putExtra("avoid", panel.avoid());
         try {
             MAIN.postDelayed(timeout, 12_000);
