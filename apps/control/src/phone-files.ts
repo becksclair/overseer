@@ -15,29 +15,10 @@ import type { PhoneAction, PhoneResult } from "./device-tools.ts";
 import { heicToJpeg, isHeic } from "./heic.ts";
 import { untilAborted } from "./live-context-briefing.ts";
 import { phoneResult } from "./phone-actions.ts";
+import { count, phoneFileRow as row, type PhoneFileRow as Row } from "./phone-file-row.ts";
 import { folded, hasWords, UNCHANGED } from "./phone-records.ts";
 import { MAX_FILE_BYTES, PAGE_CHARS, textIn, type ReadPhoneFile } from "./worker-files.ts";
 
-const time = z.iso.datetime();
-const count = z.int().nonnegative();
-const row = z.strictObject({
-  /** Its row in the media store of the phone. */
-  id: count,
-  name: z.string(),
-  /** From the top of the shared storage, such as "DCIM/Camera". */
-  folder: z.string(),
-  type: z.string(),
-  bytes: count,
-  takenAt: time.optional(),
-  /** Unknown if the media store holds no time that can be. */
-  addedAt: time.optional(),
-  width: count.optional(),
-  height: count.optional(),
-  seconds: z.number().nonnegative().optional(),
-  latitude: z.number().optional(),
-  longitude: z.number().optional(),
-});
-type Row = z.infer<typeof row>;
 const mark = z.strictObject({ at: z.int(), id: count });
 
 export const filesUpdate = z.strictObject({

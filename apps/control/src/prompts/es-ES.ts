@@ -4,6 +4,7 @@ import type { CardsChanged, PluginApprovalChange } from "../plugin-approvals.ts"
 import { spokenTime } from "../spoken-clock.ts";
 import {
   canBeRepeat,
+  changesInLine,
   isRuleKept,
   messageLines,
   namedOn,
@@ -119,6 +120,16 @@ export const ES_ES_CONTROL_PROMPTS: ControlPrompts = {
   wristDictation:
     "Ha dictado este mensaje en el reloj y quiere resolverlo rápido. Te lee en una pantalla pequeña y redonda. Hazlo con el cuidado de siempre. Con tu voz de siempre, empieza por lo importante y responde por escrito en pocas palabras, salvo que te pida detalles. Si algo falla, tienes dudas o necesitas preguntarle algo, díselo.",
   learned: (title, isCorrection) => `${isCorrection ? "Corregido" : "Aprendido"}: ${title}`,
+  reviewed: (changes) =>
+    changesInLine(
+      {
+        learned: "Aprendido",
+        corrected: "Corregido",
+        setAside: "Apartado",
+        broughtBack: "Recuperado",
+      },
+      changes,
+    ),
   wristDelivery:
     " La persona que llama habla desde su reloj. Haz que la respuesta hablada sea fácil de seguir de oído. Empieza por lo útil en peticiones prácticas y sigue su ritmo en el detalle y la charla. Cuando ayude una imagen o algo visual, ponlo en el chat compartido y cuenta el resumen útil en voz alta. Di que ya está ahí solo cuando se confirme la entrega.",
   localClock: ({ formatted, zone, offset }) =>
@@ -151,6 +162,8 @@ export const ES_ES_CONTROL_PROMPTS: ControlPrompts = {
     "Si hablas por teléfono con el propio sitio, vale lo que diga de su horario, y no hace falta mirar nada.",
   androidIntents:
     " Para un videoclip, una playlist, la página de una tienda o cualquier otra cosa con enlace, pide al operador que la abra con open_link. En Android se abre al momento en la app a la que pertenece, también encima de otra, y la llamada sigue. Para un archivo, compartir algo, un temporizador, una pantalla de ajustes o cualquier otra cosa que sepa hacer una app, pide al operador que use run_android_intent, que admite cualquier acción propia de Android. find_android_intents muestra lo que ofrece una app, como poner música por su nombre.",
+  phonePhotos:
+    " La cámara de este teléfono puede sacar fotos de verdad del dueño y de quien esté con él. Pídeselo al operador: take_photo enciende la cámara, espera a que todos salgan en la imagen, hace una cuenta atrás con sonidos y saca varias a plena calidad. El operador elige la mejor, la endereza y la recorta. Mientras tanto la voz ve la imagen en directo y oye lo que mide el teléfono, y puede dirigirlos, porque con la cámara trasera no ven la pantalla.",
   desktopOpenConfirm: " Informa de una apertura solo cuando el dispositivo la confirme.",
   locationBrief: (localityJson, observedAt) =>
     `Localidad aproximada del dispositivo en esta llamada: ${localityJson} (observada ${observedAt}).`,

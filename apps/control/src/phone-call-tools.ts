@@ -151,8 +151,6 @@ export type BindPhoneCallToolsOptions = {
     pressing(press: KeyPress): readonly string[] | undefined;
     failed(press: KeyPress): void;
   };
-  /** Only after an attempted bridge operation, never on invalid arguments or denied access. */
-  onKeypadFailure?: () => string | undefined;
   now?: () => Date;
 };
 
@@ -421,11 +419,7 @@ export function bindPhoneCallTools(options: BindPhoneCallToolsOptions): Operator
           pauseMs,
           detail: "Could not send DTMF digits.",
         });
-        const recoveryProcedure = options.onKeypadFailure?.();
-        return {
-          ...denied("Could not send DTMF digits."),
-          ...(recoveryProcedure ? { recoveryProcedure } : {}),
-        };
+        return denied("Could not send DTMF digits.");
       } finally {
         pressing.delete(sending);
       }

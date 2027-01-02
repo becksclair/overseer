@@ -22,6 +22,7 @@ import {
   type SkyWindow,
 } from "./sky-desktop-native.ts";
 import { note } from "./diagnostic-note.ts";
+import { findLogin, readLogin, type LoginChoice, type SavedLogins } from "./saved-logins.ts";
 import {
   elementOperations,
   parseSkyDesktopCall,
@@ -190,6 +191,8 @@ export type SkyDesktopResult =
        * It is kept after the alert is gone, because it often says why the input had no result.
        */
       alertShown?: string;
+      /** Only for `desktop_fill_login`: the one used, and any others for the same website. */
+      login?: LoginChoice & { others?: LoginChoice[] };
       /** Missing when the window closed or could not be read back. */
       observation?: SkyDesktopObservation;
       /** Windows of the app, when the action opened or closed one. */
@@ -206,6 +209,8 @@ export type SkyDesktopResult =
       repeatedGesture?: true;
       /** The window to bring to the front before this input can run. */
       activate?: { pid: number; window_id: number };
+      /** The saved logins to choose from. */
+      logins?: LoginChoice[];
       observation?: SkyDesktopObservation;
       windows?: SkyDesktopWindow[];
       /** How many more there were. `desktop_list_windows` lists them. */
@@ -265,14 +270,20 @@ type Observed = {
 type Place = { find?: string; element: number; offset: number };
 type ObservedAction = Exclude<
   Extract<SkyDesktopCall, { args: { observation: string } }>,
-  { name: "desktop_inspect_elements" | "desktop_list_menu_commands" | "desktop_press_plan" }
+  {
+    name:
+      | "desktop_inspect_elements"
+      | "desktop_list_menu_commands"
+      | "desktop_press_plan"
+      | "desktop_fill_login";
+  }
 >;
 type PlannedPress = SkyDesktopArguments<"desktop_press_plan">["steps"][number];
 type Expectation = PlannedPress["expect"];
 type Step = { input: MacOperation; effect?: SkyEffect } | { accessibility: AxOperation };
 /** An input that was sent, with the call and snapshot it was sent for. */
 type Sent = {
-  call: ObservedAction;
+  call: SkyDesktopCall;
   before: Observed;
   outcome: SkyOutcome;
   delivered: number;
@@ -327,6 +338,11 @@ const reasons: Record<string, string> = {
   UnknownElement: "The observation has no such element.",
   UnknownCommand:
     "No such command was listed for this observation, so nothing was pressed. Call desktop_list_menu_commands with this observation, then use an id from its result.",
+  NoSavedLogin: "No saved login fits this page.",
+  PageAddressUnknown:
+    "The browser did not report the address of this page, so no saved login can be matched to it. Nothing was filled in.",
+  NotAPasswordField:
+    "This field shows its text, so no password was filled in. Choose the password field. If the page shows the password in it, hide it there first.",
   PlanNotAllowed: "This cannot run as a plan, so nothing was pressed. Use single steps instead.",
   ButtonDeliveryUncertain:
     "The service did not confirm delivery. This press may already have taken effect. Do not repeat it or switch input methods. Check for the result and explain what remains uncertain.",
@@ -342,6 +358,16 @@ const reasons: Record<string, string> = {
       ? "The desktop session has not granted the desktop service the permission this needs."
       : "macOS has not granted the desktop service the permission this needs.",
   MacosAppLaunchDisabled: "The owner has not enabled opening apps in the desktop service.",
+  ApplicationNotFound: "No installed app has this ID.",
+  ApplicationUnsupported:
+    "This app has no window of its own to open, for example a terminal program.",
+  ApplicationAmbiguous:
+    "Nothing was started, because more than one app could be meant. An open window may already be the right one, so look at the open windows.",
+  ApplicationLaunchFailed: "The system could not start this app.",
+  ApplicationLaunchUncertain:
+    "The system did not confirm the start in time. The app may still open, so look at the open windows before opening it again.",
+  ApplicationWindowMissing:
+    "The app was started, but no window of its own has appeared yet. Look at the open windows before opening it again.",
   DesktopBusy: "Another desktop request is running.",
   InvalidRequest: "The desktop service does not accept this input.",
   AccessibilityCoverageLimited:
@@ -419,28 +445,39 @@ const unfocusedInput =
 export function createSkyDesktop(
   env: NodeJS.ProcessEnv,
   ownHome = env.HOME ?? homedir(),
-  browser?: string,
+  { browser, logins }: { browser?: string | undefined; logins?: SavedLogins | undefined } = {},
 ): SkyDesktop | undefined {
+  const native = installedService(env, ownHome);
+  // Only a Mac has one menu bar outside the windows.
+  return native && skyDesktop(native, { menus: process.platform === "darwin", browser, logins });
+}
+
+/** Opens an installed app outside a desktop task, or finds it running. False means nothing was started. */
+export async function openInstalledApp(id: string, env = process.env) {
+  // The service limits how long a launch takes.
+  const opened = await installedService(env)?.launch(id, {
+    signal: new AbortController().signal,
+    isCurrent: () => true,
+  });
+  // An app that was slow to confirm or to show its window may still be on its way.
+  return opened?.kind === "confirmed" || opened?.kind === "unknown";
+}
+
+function installedService(env: NodeJS.ProcessEnv, ownHome = env.HOME ?? homedir()) {
   const { path: client, home, isInstalled } = skyCuaClient(env, ownHome);
   if (!isInstalled) return;
   const socket = resolveSkyCuaSocketPath(env, home);
-  return skyDesktop(
-    skyNative(socket, async (signal) => {
-      // The installed client starts the signed service. No permission prompt and no setup.
-      const { stdout } = await promisify(execFile)(client, ["health"], {
-        env: skyCuaClientEnv(home, env),
-        cwd: "/",
-        signal,
-        timeout: 25_000,
-        maxBuffer: 256 * 1024,
-      });
-      z.object({ ok: z.literal(true), service_socket: z.literal(socket) }).parse(
-        JSON.parse(stdout),
-      );
-    }),
-    // Only a Mac has one menu bar outside the windows.
-    { menus: process.platform === "darwin", browser },
-  );
+  return skyNative(socket, async (signal) => {
+    // The installed client starts the signed service. No permission prompt and no setup.
+    const { stdout } = await promisify(execFile)(client, ["health"], {
+      env: skyCuaClientEnv(home, env),
+      cwd: "/",
+      signal,
+      timeout: 25_000,
+      maxBuffer: 256 * 1024,
+    });
+    z.object({ ok: z.literal(true), service_socket: z.literal(socket) }).parse(JSON.parse(stdout));
+  });
 }
 
 export function skyDesktop(
@@ -449,7 +486,13 @@ export function skyDesktop(
     settleAgainMs = SETTLE_AGAIN_MS,
     menus = true,
     browser,
-  }: { settleAgainMs?: number; menus?: boolean; browser?: string | undefined } = {},
+    logins,
+  }: {
+    settleAgainMs?: number;
+    menus?: boolean;
+    browser?: string | undefined;
+    logins?: SavedLogins | undefined;
+  } = {},
 ): SkyDesktop {
   const session = randomUUID().slice(0, 8);
   const ended = new AbortController();
@@ -847,6 +890,95 @@ export function skyDesktop(
     return { call: aimed, before: base, outcome, delivered, button, proof };
   }
 
+  /**
+   * Puts one value of a saved login into its field. The value goes from the password manager to the
+   * service and nowhere else. The field and the address are read again right before it is sent.
+   */
+  async function fillLogin(
+    call: Extract<SkyDesktopCall, { name: "desktop_fill_login" }>,
+    live: Live,
+  ): Promise<SkyDesktopResult> {
+    const { observation, element, field, login: wanted } = call.args;
+    const before = findObservation(observation);
+    if (!before || !logins) return refused(logins ? "StaleObservation" : "InvalidArguments");
+    const target = before.shot.elements[element];
+    if (!target) return refused("UnknownElement");
+    // Anywhere else it would stand on the screen in plain text.
+    if (field === "password" && !isPasswordField(target)) return refused("NotAPasswordField");
+
+    // Reading the address retires the snapshot in the service. The next input takes a new one.
+    latest = undefined;
+    const address = await native.pageAddress(before.window, live);
+    if (!isLive(live)) return cancelled(false);
+    if (!address) return refused("PageAddressUnknown");
+    const found = await findLogin(logins, address, wanted);
+    if (found.kind === "refused")
+      return refused("NoSavedLogin", {
+        reason: found.reason,
+        ...(found.logins && { logins: found.logins }),
+      });
+    const { id, title, vault } = found.login;
+    const read = await readLogin(logins, found.login, field);
+    if (!("value" in read)) return refused("NoSavedLogin", { reason: read.reason });
+
+    keep(undefined);
+    const focusing = await inputGrant(live);
+    if (!focusing) return cancelled(false);
+    const first = await see(before.window, focusing);
+    const seen = sameLoginField(target, first.observed.shot);
+    if (!seen) return refused("SnapshotStale", { observation: view(first.observed, first.png) });
+    first.png.fill(0);
+    const focused = await native.accessibility(
+      first.observed.shot,
+      { action: elementOperations.focus, elementIndex: seen.element_index, arguments: {} },
+      focusing,
+    );
+    if (!isLive(live)) return cancelled(focused.kind !== "not_sent");
+    if (focused.kind !== "confirmed")
+      return refused("code" in focused ? focused.code : "ServiceUnavailable");
+
+    const issued = await inputGrant(live);
+    if (!issued) return cancelled(false);
+    const now = await native.pageAddress(before.window, issued);
+    const ready = await see(before.window, issued);
+    const spot = sameLoginField(target, ready.observed.shot);
+    const isElsewhere =
+      spot &&
+      !hasFocus(spot) &&
+      ready.observed.shot.elements.some((e) => hasFocus(e) && /text|entry|combo/iu.test(e.role));
+    if (!spot || isElsewhere || !now || URL.parse(now)?.origin !== URL.parse(address)?.origin)
+      return refused("SnapshotStale", { observation: view(ready.observed, ready.png) });
+    ready.png.fill(0);
+    keep(undefined);
+
+    const { window, shot } = ready.observed;
+    const at = { element_index: spot.element_index };
+    let delivered = 0;
+    let outcome = await native.input(
+      window,
+      shot,
+      { kind: "press_key", key: "Ctrl+A", ...at },
+      issued,
+    );
+    if (outcome.kind === "confirmed") {
+      delivered++;
+      outcome = await native.input(
+        window,
+        shot,
+        { kind: "type_text", text: read.value, ...at },
+        issued,
+      );
+      if (outcome.kind === "confirmed") delivered++;
+    }
+    if (!isLive(live)) return cancelled(delivered > 0 || outcome.kind === "unknown");
+    if (!delivered && outcome.kind !== "unknown")
+      return refused("code" in outcome ? outcome.code : "ServiceUnavailable");
+    const settled = await settle({ call, before: ready.observed, outcome, delivered }, live);
+    if (settled.kind !== "action") return settled;
+    const { others } = found;
+    return { ...settled, login: { id, title, vault, ...(others.length && { others }) } };
+  }
+
   /** Reads the window back after an input, and reports what became of it. */
   async function settle(sent: Sent, live: Live): Promise<SkyDesktopResult> {
     const { call, outcome, button } = sent;
@@ -1138,13 +1270,15 @@ export function skyDesktop(
     const completed = outcome.kind === "confirmed";
     const pid = target?.pid ?? (completed ? outcome.pid : undefined);
     const windows = await list(live).catch(() => []);
-    const owned = windows.filter((window) =>
-      launch
-        ? window.pid === pid && window.appId.toLowerCase() === call.args.bundle_id.toLowerCase()
-        : sameWindow(window, target!),
+    const sameProcess = windows.filter((window) =>
+      launch ? window.pid === pid : sameWindow(window, target!),
     );
-    const window =
-      owned.find(({ focused }) => focused) ?? (owned.length === 1 ? owned[0] : undefined);
+    // A browser's process also owns the windows of its web apps.
+    const named = launch
+      ? sameProcess.filter(({ appId }) => entryName(appId) === entryName(call.args.bundle_id))
+      : sameProcess;
+    const owned = named.length ? named : sameProcess;
+    const window = owned.length === 1 ? owned[0] : named.find(({ focused }) => focused);
     const seen = window && (await see(window, live).catch(() => undefined));
     if (!isLive(live)) {
       seen?.png.fill(0);
@@ -1160,10 +1294,13 @@ export function skyDesktop(
       ...(proven && {
         proof: {
           kind: launch ? ("app_window" as const) : ("window_focused" as const),
-          observed: clip((window ?? owned[0]!).title),
+          observed: window ? clip(window.title) : `The app has ${owned.length} windows open.`,
         },
       }),
-      ...("code" in outcome && { code: outcome.code }),
+      ...("code" in outcome && {
+        code: outcome.code,
+        ...(launch && reasons[outcome.code] && { note: reasons[outcome.code] }),
+      }),
       ...(seen && { observation: view(seen.observed, seen.png) }),
       ...(launch && !window && attached(owned)),
     };
@@ -1205,6 +1342,8 @@ export function skyDesktop(
           return await bring(call, live, onCause);
         case "desktop_press_plan":
           return await pressPlan(call, live, onCause);
+        case "desktop_fill_login":
+          return await fillLogin(call, live);
         default:
           return await act(call, live, onCause);
       }
@@ -1218,7 +1357,9 @@ export function skyDesktop(
 
   return {
     tools: skyDesktopTools
-      .filter(({ name }) => menus || !isMenuTool(name))
+      .filter(
+        ({ name }) => (menus || !isMenuTool(name)) && (logins || name !== "desktop_fill_login"),
+      )
       .map((tool) =>
         browser && tool.name === "desktop_list_windows"
           ? Object.assign({}, tool, { description: `${tool.description} ${webBrowser(browser)}` })
@@ -1304,7 +1445,13 @@ function refused(
   extra: Partial<
     Pick<
       Extract<SkyDesktopResult, { kind: "refused" }>,
-      "reason" | "repeatedGesture" | "activate" | "observation" | "windows" | "windowsOmitted"
+      | "reason"
+      | "repeatedGesture"
+      | "activate"
+      | "logins"
+      | "observation"
+      | "windows"
+      | "windowsOmitted"
     >
   > = {},
 ): Refused {
@@ -2427,6 +2574,21 @@ function labelsOf({ name, description }: SkyElement, { role, identifier }: Nativ
   ].filter((label): label is string => !!label);
 }
 
+/** Linux names it in the role, a Mac in the states. */
+const isPasswordField = ({ role, state_flags }: SkyElement) =>
+  /password/iu.test(role) || state_flags.includes("password");
+
+const hasFocus = ({ state_flags }: SkyElement) => state_flags.includes("focused");
+
+/** The one field like this in a newer snapshot, at the same place. Its value may have changed. */
+function sameLoginField(target: SkyElement, { elements }: Observed["shot"]) {
+  const { role, name, description, bounds } = target;
+  const [found, another] = elements.filter((e) =>
+    isDeepStrictEqual([e.role, e.name, e.description, e.bounds], [role, name, description, bounds]),
+  );
+  return another ? undefined : found;
+}
+
 function isConcealed({ state_flags }: SkyElement) {
   return state_flags.some((flag) =>
     ["hidden", "invisible", "offscreen", "password"].includes(flag),
@@ -2719,7 +2881,10 @@ function describe({ pid, windowId, appId, app, title, focused, hidden, display }
 }
 
 const webBrowser = (id: string) =>
-  `For websites use ${id}, the default browser of this computer, even if another one is in front or looks alike. If it has several profiles, use the owner's personal one. Use another browser or profile only when the owner means that one.`;
+  `For websites use ${id}, the default browser of this computer, even if another one is in front or looks alike. If it isn't open, open it with desktop_launch_app. If it has several profiles, use the owner's personal one. Use another browser or profile only when the owner means that one.`;
+
+/** A window may report the name of its desktop entry with or without `.desktop`. */
+const entryName = (id: string) => id.toLowerCase().replace(/\.desktop$/u, "");
 
 /** Windows that accompany another result, with a count of those that do not fit. */
 function attached(windows: SkyWindow[]) {

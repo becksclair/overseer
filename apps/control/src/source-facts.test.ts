@@ -23,7 +23,6 @@ import { gmailLabelReadToolName } from "./gmail-label-read.ts";
 import { googleContactsReadToolName } from "./google-contacts-read.ts";
 import { googleDriveReadToolName } from "./google-drive-read.ts";
 import { hindsightToolNames } from "./hindsight-capture.ts";
-import { markCorrectionToolName } from "./learning/brain-learning-tools.ts";
 import {
   findProceduresToolName,
   readProcedureToolName,
@@ -371,7 +370,6 @@ test("it is known of every tool whether it searches something of the owner's", (
     readProcedureToolName,
     saveProcedureToolName,
     changeProcedureToolName,
-    markCorrectionToolName,
     SESSION_PLAN_READ_TOOL_NAME,
     SESSION_PLAN_UPDATE_TOOL_NAME,
     endPhoneCallToolName,
