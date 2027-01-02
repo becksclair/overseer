@@ -332,22 +332,35 @@ test("an event ready while the owner waits for an answer gets the exchange befor
   const finishAnswer = await clock.through(waiting);
   const draft = "The parcel is here.";
   const news = "Your teapot is at the front desk.";
-  work.follow([{ says: draft }, { says: news }]);
+  work.follow([{ says: draft }]);
   finishWork();
   await clock.until(
     () => ends().length > 0 || work.ledger.queuedTaskDispatches().some((t) => t.wake),
   );
   const before = posts(work.ledger);
+  const nextLook = work.holdNextDispatch();
   finishAnswer();
   await clock.through(answered);
+
+  const finishLook = await clock.through(nextLook);
+  const followup = "And which floor?";
+  const floor = "The second floor.";
+  work.followInChat([{ says: floor }]);
+  await clock.through(typed(followup, floor));
+  const secondDraft = "The teapot is here.";
+  work.follow([{ says: secondDraft }, { says: news }]);
+  finishLook();
   await settle(1);
 
   expect(before).toEqual([]);
-  expect(posts(work.ledger)).toEqual([answer, news]);
+  expect(posts(work.ledger)).toEqual([answer, floor, news]);
   const reconsidered = work.requests.at(-1)!;
   for (const text of [
     question,
     answer,
+    followup,
+    floor,
+    secondDraft,
     "teapot",
     "front desk",
     draft,
@@ -379,6 +392,31 @@ test("in one lane the owner goes first and the event can then end quietly", asyn
   expect(work.requests.at(-1)!.text.includes(words)).toBe(true);
   expect(work.requests.at(-1)!.text.includes(answer)).toBe(true);
   expect(posts(work.ledger)).toEqual([answer]);
+});
+
+test("a request waiting for the desktop to reconnect lets event news through", async () => {
+  using clock = stoppedClock();
+  const { work, socket, connect, subscribe, deliver, ends } = await owner(clock);
+  socket.close();
+  const desk = await clock.through(connect());
+  const waiting = work.holdNextDispatch();
+  const answer = "Your appointment is at ten.";
+  work.followInChat([{ says: answer }]);
+  const first = desk.say("time", "When is my appointment?", [], []);
+  const release = await clock.through(waiting);
+  await clock.through(desk.leave("directions", "Which entrance do I use?", []));
+  desk.socket.close();
+  await clock.until(() => !work.runtime.appConnected(MAC), "the desktop to disconnect");
+  release();
+  await clock.through(first);
+
+  const update = "The library has your book.";
+  work.follow([{ says: update }]);
+  await deliver(subscribe(), "loan", { book: "The Winter Garden" });
+  await clock.pass(BURST);
+  await clock.until(() => ends().length === 1, "the event while the desktop is away");
+  expect(posts(work.ledger)).toEqual([answer, update]);
+  expect(work.state("directions")).toBe("queued");
 });
 
 test("an event with nothing to tell ends at once, also if the owner wrote meanwhile", async () => {

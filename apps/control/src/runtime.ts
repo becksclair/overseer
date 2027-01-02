@@ -17161,6 +17161,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   function currentQueueHead(line: Line, queue = ledger.queuedTaskDispatches()) {
     const waiting: TaskDispatch[] = [];
     const ids = new Set<string>();
+    let ownerFirst: boolean | undefined;
     let head: QueueHead | undefined;
     for (const task of queue) {
       const threadGeneration = ledger.operatorGeneration(
@@ -17169,17 +17170,26 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       )?.threadGeneration;
       const id = `${task.commandId}:${threadGeneration}`;
       ids.add(id);
-      if (head || task.lane !== line.lane || parked(task) || !heldRequest(task)) continue;
-      // An event can come back in the very lane the owner needs for their answer.
-      if (
-        task.wake &&
-        (allLines.some(
-          (other) =>
-            other.slot.task && ledger.isTyped(other.slot.task.commandId) && !heldByApproval(other),
-        ) ||
-          queue.some((other) => other.needsOwner && !parked(other) && !isBehindCard(other)))
-      )
-        continue;
+      if (head || task.lane !== line.lane) continue;
+      // The same answer holds every event back. A request waiting for the desktop to
+      // reconnect cannot start, so it leaves the way clear even in its own lane.
+      if (task.wake) {
+        ownerFirst ??=
+          allLines.some((other) => {
+            const active = other.slot.task;
+            return (
+              active &&
+              (active.needsOwner || ledger.isTyped(active.commandId)) &&
+              !heldByApproval(other)
+            );
+          }) ||
+          queue.some(
+            (other) =>
+              other.needsOwner && !parked(other) && !isBehindCard(other) && heldRequest(other),
+          );
+        if (ownerFirst) continue;
+      }
+      if (parked(task) || !heldRequest(task)) continue;
       if (queueRetries.get(id)?.timer) {
         waiting.push(task);
         continue;
