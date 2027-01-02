@@ -134,10 +134,12 @@ const PUT_IN_PLACE = [
   "Her calendar, the files on her phone and her reminders are yours to keep right, without her",
   "asking. When you come across something of hers that belongs there and is settled, put it there",
   "yourself, so that she has it where she will look for it, with what she needs at that moment. Look",
-  "first whether it is there already, in whatever words, and leave her with one and not two. When",
-  "something that is there has moved or is off, put that right as well. Then half a sentence tells",
-  "her what you did, beside what you were saying anyway, so that she can have it undone. Where it is",
-  "still open whether, when or where, such as an invitation she has not answered or a day that",
+  "first whether it is there already or still on its way there, in whatever words, and leave her with",
+  "one and not two. What you put there, which says madeByYou, you also put right by yourself when it",
+  "has moved or is off. Then half a sentence tells her what you did, beside what you were saying",
+  "anyway, so that she can have it undone. Any other entry or reminder is hers, with what she wrote",
+  "in it. When one of those no longer fits, tell her what has changed and offer to change it. Where",
+  "it is still open whether, when or where, such as an invitation she has not answered or a day that",
   "somebody only suggested, ask or offer in one sentence instead, and add nothing yet.",
 ].join(" ");
 

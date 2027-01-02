@@ -63,6 +63,11 @@ public class PhoneMediaTest {
         assertFalse(PhoneMedia.isHidden("Download/ticket v1.2.pdf"));
     }
 
+    @Test public void theContentOfAFileIsToldAsTheComputerDoes() throws Exception {
+        assertEquals("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+            PhoneMedia.sha256(new ByteArrayInputStream("abc".getBytes(StandardCharsets.UTF_8))));
+    }
+
     @Test public void thePlaceOfAVideoIsRead() {
         assertArrayEquals(new float[] {40.4168f, -3.7038f}, PhoneMedia.videoPlace("+40.4168-003.7038/"), 0.0001f);
         assertArrayEquals(new float[] {-33.9f, 18.4f}, PhoneMedia.videoPlace("-33.9+018.4+012.000/"), 0.0001f);

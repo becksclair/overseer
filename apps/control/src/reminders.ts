@@ -310,7 +310,7 @@ export function zonedIso(at: string, timeZone: string): string {
   }
 }
 
-function foregroundDefinition(reminder: ReminderDefinition) {
+function foregroundDefinition(reminder: ReminderDefinition, madeByYou: boolean) {
   const { id, revision, title, kind, dueAt, cron, timezone } = reminder;
   return {
     id,
@@ -320,6 +320,7 @@ function foregroundDefinition(reminder: ReminderDefinition) {
     dueAt: dueAt && zonedIso(dueAt, timezone),
     cron,
     timezone,
+    ...(madeByYou && { madeByYou }),
   };
 }
 
@@ -1300,8 +1301,17 @@ export class ReminderStore {
 
   /** Current reminder state for the foreground tool, with no scheduler side effects. */
   foregroundList() {
+    // Only what she saves has the command of her request in its ID, "voice:" on calls before v16.5.2.
+    const hers = this.#database.query<{ id: string }, [string]>(
+      `SELECT routine_id AS id FROM routines WHERE routine_id = ?
+        AND (client_request_id GLOB 'request:*' OR client_request_id GLOB 'voice:*')`,
+    );
     const page = (reminders: ReminderDefinition[]) =>
-      foregroundPage(reminders, foregroundDefinition, FOREGROUND_REMINDER_LIMIT);
+      foregroundPage(
+        reminders,
+        (one) => foregroundDefinition(one, hers.get(one.id) !== null),
+        FOREGROUND_REMINDER_LIMIT,
+      );
     const result = {
       reminders: page(this.scheduled(FOREGROUND_REMINDER_LIMIT + 1)),
       pausedReminders: page(this.paused(FOREGROUND_REMINDER_LIMIT + 1)),

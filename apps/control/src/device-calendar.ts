@@ -12,6 +12,8 @@ const answers = {
   /** By this `save_to_phone_calendar` finds it again. An app from before it gave `entry` for some. */
   event: z.string().optional(),
   entry: z.string().optional(),
+  /** She added it. Nobody knows that of one from an app from before it said so. */
+  madeByYou: z.literal(true).optional(),
   calendar: z.string().optional(),
   location: z.string().optional(),
   notes: z.string().optional(),
