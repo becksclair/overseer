@@ -376,6 +376,160 @@ test("what is told of a promise has no credential in it", async () => {
   expect(on.requests[0]!.text).toContain(told.slice(1, -1));
 });
 
+const CORRECTION = "I named the wrong coffee. What I want is the Marlin, not the Heron.";
+const ofCoffee = (name: string) => `When you order coffee, order the ${name}.`;
+
+/** The owner corrects a rule on a call, and the line drops. */
+async function corrected(
+  changeInSettings: (rules: Ledger["standingInstructions"]) => unknown,
+  options?: Parameters<typeof droppedCall>[0],
+) {
+  const on = await droppedCall({
+    said: CORRECTION,
+    reply: "I'll change that to the Marlin.",
+    ...options,
+  });
+  const store = on.ledger.standingInstructions;
+  store.change({ action: "add", text: ofCoffee("Heron") }, "assistant");
+  store.change({ action: "add", text: "Use metric." }, "assistant");
+  await changeInSettings(store);
+  const updatedAt = Date.parse(store.list()[0]!.updatedAt);
+  await until(() => Date.now() > updatedAt);
+  return {
+    ...on,
+    rule: () => store.list()[0]!.text,
+    /** What the Brain does with the next request. */
+    triesMarlin: () => {
+      const { id, revision } = store.list()[0]!;
+      on.follow([
+        ["list_standing_instructions"],
+        ["update_standing_instruction", { id, revision, text: ofCoffee("Marlin") }],
+        { says: "That is how it stands." },
+      ]);
+    },
+  };
+}
+
+const toFinch = (store: Ledger["standingInstructions"]) =>
+  store.change({ ...store.list()[0]!, action: "update", text: ofCoffee("Finch") }, "owner");
+
+test.each([
+  ["that rule", "Finch", toFinch],
+  [
+    "that rule, which has changed again since",
+    "Marlin",
+    async (store) => {
+      toFinch(store);
+      const now = Date.parse(store.list()[0]!.updatedAt);
+      await until(() => Date.now() > now);
+      store.change(
+        { ...store.list()[0]!, action: "update", text: ofCoffee("Kestrel") },
+        "assistant",
+      );
+    },
+  ],
+  [
+    "another rule",
+    "Marlin",
+    (store) => store.change({ ...store.list()[1]!, action: "update", text: "Use miles." }, "owner"),
+  ],
+] satisfies [string, string, Parameters<typeof corrected>[0]][])(
+  "a correction that is kept late, after the owner changed %s in Settings, leaves the %s",
+  async (_, coffee, changeInSettings) => {
+    const on = await corrected(changeInSettings);
+    on.triesMarlin();
+    on.giveUp();
+    await until(() => on.done(MAC) === 1);
+    expect(on.rule()).toBe(ofCoffee(coffee));
+    if (coffee === "Finch") expect(on.requests.at(-1)!.text).toContain("by hand in Settings");
+  },
+);
+
+test("nor does it go over what the owner set if the daemon stopped meanwhile", async () => {
+  const on = await corrected(toFinch);
+  on.triesMarlin();
+  await on.restart();
+  await until(() => on.done(MAC) === 1);
+  expect(on.rule()).toBe(ofCoffee("Finch"));
+});
+
+test.each([
+  ["what they had asked for before", "Finch"],
+  ["what they ask for after that", "Marlin"],
+] as const)("added to work asked for since, %s leaves the %s", async (when, coffee) => {
+  const isLate = when === "what they had asked for before";
+  const on = await corrected(isLate ? toFinch : () => {});
+  const { standingInstructions } = on.ledger;
+  on.follow([
+    // Its first call is not started, because it has not read the addition yet.
+    ["list_standing_instructions"],
+    ["list_standing_instructions"],
+    () => {
+      const { id, revision } = standingInstructions.list()[0]!;
+      return ["update_standing_instruction", { id, revision, text: ofCoffee("Marlin") }];
+    },
+    { says: "That is how it stands." },
+  ]);
+  await on.comesBack();
+  const finish = on.keepBusy();
+  const call = { voiceSessionId: MAC, providerSessionId: "live-2" };
+  const working = on.runtime.handleOpenAiFunctionCall({
+    ...call,
+    name: "delegate_to_operator",
+    providerCallId: "ferns",
+    instruction: "Water the ferns.",
+  });
+  await until(() => on.requests.length === 1);
+  if (!isLate) {
+    toFinch(standingInstructions);
+    const set = Date.parse(standingInstructions.list()[0]!.updatedAt);
+    await until(() => Date.now() > set);
+  }
+  const turn = { providerSessionId: "live-2", role: "user" as const, startMs: 1_000 };
+  on.runtime.recordVoiceTurn({ ...call, ...turn, text: CORRECTION, sources: [] });
+  await on.runtime.handleOpenAiFunctionCall({
+    ...call,
+    name: "steer_operator",
+    providerCallId: "coffee",
+    instruction: CORRECTION,
+    said: [turn],
+    ...(isLate && {
+      promised: [{ reply: "I'll change that.", at: Date.now() - 60_000, isDropped: true }],
+    }),
+  });
+  finish();
+  await working;
+  await until(() => on.done(MAC) === 1);
+  expect(on.rule()).toBe(ofCoffee(coffee));
+});
+
+test("what the owner asks for after they set a rule in Settings is saved", async () => {
+  const on = await corrected(toFinch);
+  on.triesMarlin();
+  on.typeHere("Make it the Marlin after all.");
+  await until(() => on.done(MAC) === 1);
+  expect(on.rule()).toBe(ofCoffee("Marlin"));
+});
+
+test("a typed change that takes long leaves what the owner set meanwhile", async () => {
+  const on = await corrected(() => {});
+  const finish = on.keepBusy();
+  const store = on.ledger.standingInstructions;
+  const change = (): Call => {
+    const { id, revision } = store.list()[0]!;
+    return ["update_standing_instruction", { id, revision, text: ofCoffee("Marlin") }];
+  };
+  on.follow([["list_standing_instructions"], change, { says: "That is how it stands." }]);
+  on.typeHere("Make it the Marlin.");
+  await until(() => on.requests.length === 1);
+  const typed = Date.now();
+  await until(() => Date.now() > typed);
+  toFinch(store);
+  finish();
+  await until(() => on.done(MAC) === 1);
+  expect(on.rule()).toBe(ofCoffee("Finch"));
+});
+
 /** The minute is over and the promise is being judged as the call comes back on a new connection. */
 async function backWhileJudged() {
   const verdict = Promise.withResolvers<boolean>();

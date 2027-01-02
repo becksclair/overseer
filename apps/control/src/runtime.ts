@@ -9769,6 +9769,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                         isOwnerSilent: claimed.isOwnerSilent === true,
                       }),
                       givenSources: () => claimed.givenSources ?? [],
+                      promisedAt: () => claimed.promisedAt,
                       said: () => ({
                         isTyped: !heardOnCall,
                         turns: (claimed.said ?? []).map(({ sessionId, id }) => ({

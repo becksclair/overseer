@@ -11,7 +11,12 @@ import {
 } from "@overseer/protocol";
 import type { RingAgain } from "./after-call-turn.ts";
 import { ringVenueAgain } from "./ring-venue-again-tool.ts";
-import { bindStandingTools, type RuleWord, standingTools } from "./standing-instructions.ts";
+import {
+  bindStandingTools,
+  changesByHand,
+  type RuleWord,
+  standingTools,
+} from "./standing-instructions.ts";
 import { PUBLIC_WEB_TOOL_NAMES, WebAddresses } from "./public-web-verify.ts";
 import { isCoordinates } from "./phone-places.ts";
 import { voicePlaces, resolveArea, voicePlaceChoices } from "./voice-places.ts";
@@ -734,6 +739,8 @@ const COMES_WITH_REQUEST: ReadonlySet<string> = new Set([
 ]);
 /** How the app says that it can change the calendar. One from before could not change every event. */
 const CHANGES_EVENTS: ReadonlySet<string | null> = new Set(["any", "later"]);
+const RULE_SET_BY_HAND =
+  "Nothing was changed. The owner set this standing instruction by hand in Settings after they had asked for this. Tell them that it still says what they set there.";
 function isUntrustedToolResult(value: unknown): value is { kind: "untrusted"; source: string } {
   return (
     value !== null &&
@@ -9113,6 +9120,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
         progress?: () => RequestProgress;
         /** What it was given with its prompt comes from, such as a file. */
         givenSources?: () => Sources;
+        /** When the owner said the oldest words in it that the voice had promised to see to. */
+        promisedAt?: () => number | undefined;
         /** Where the owner's words for it are. */
         said?: () => RequestWords;
         /** What this message of the owner's can do with their other requests. */
@@ -9482,6 +9491,28 @@ export function createControlService(options: ControlServiceOptions = {}) {
           ...turns,
           ...passedOn,
         ];
+      };
+      /**
+       * Whether this would change or delete a rule that the owner has set in Settings since they asked
+       * for it, as on a call that lost its line. What they set last stands.
+       */
+      const isSetSince = (args: unknown, words: readonly RuleWord[]) => {
+        const { id, text } = (args ?? {}) as { id?: unknown; text?: unknown };
+        const rule = ledger.standingInstructions.list().find((one) => one.id === id);
+        if (!rule || rule.text === text) return false;
+        const at = rule.updatedAt;
+        if (!changesByHand(ledger.database).some((one) => one.id === id && one.at === at))
+          return false;
+        const promised = bindOptions?.promisedAt?.();
+        if (promised !== undefined && promised < Date.parse(at)) return true;
+        const asked = [
+          ledger.taskDispatchForCommand(dispatchId)?.createdAt,
+          ...words.map(({ eventId }) => {
+            const word = ledger.findSessionEventById(eventId);
+            return word && ledger.eventTime(word.sessionId, word.sequence);
+          }),
+        ].filter((time) => time !== undefined);
+        return asked.length > 0 && asked.every((time) => time < at);
       };
       // The verified owner can ask for the same work by phone. Device actions still belong
       // to the app that asked, never the device that carries the public line.
@@ -10489,6 +10520,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
           const rule = isSilent || isApprovedOwn(name, args) ? ruleOf(name) : "free";
           if (rule === "refused") return { kind: "denied", reason: NEEDS_OWNERS_WORDS };
           const asks = rule === "card" || rule === "destroys";
+          if (standing.tools.some((tool) => tool.name === name) && isSetSince(args, words))
+            return { kind: "denied", reason: RULE_SET_BY_HAND };
           if (asks) {
             const reason = await refusedOnCard(approve, {
               tool: name,
