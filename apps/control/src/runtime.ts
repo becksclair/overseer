@@ -254,7 +254,6 @@ import { note } from "./diagnostic-note.ts";
 import { withToolDiagnostics } from "./diagnostic-tools.ts";
 import type { SkyDesktop } from "./sky-desktop.ts";
 import { readFacts } from "./event-facts.ts";
-import { MESSAGE_LOOKUPS } from "./brain-tool-search.ts";
 import { readFailedEvents } from "./failed-events.ts";
 import { readFailedRequests } from "./failed-requests.ts";
 import type { FinderScope } from "./finder-files.ts";
@@ -9471,7 +9470,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         if (!sendable && closing) return;
         if (!sendable) result = { ...NOT_SENT, commandId: claimed.commandId };
       }
-      if (operator && !result && effectiveTrustTier === "owner" && claimed.wake?.isFromPeople) {
+      if (operator && !result && effectiveTrustTier === "owner" && claimed.wake) {
         const signal = AbortSignal.timeout(UNATTENDED_TIME_MS);
         claimed.facts = await readFacts(unattendedReads(claimed.sessionId, signal), signal);
       }
@@ -9743,7 +9742,6 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                         },
                       }),
                       previousTask: previousTaskOf(claimed),
-                      ...(claimed.wake?.isFromPeople && { inSight: MESSAGE_LOOKUPS }),
                       ...(canReachRequests && {
                         requestChanges: requestChangesOf(claimed, fromOwnerLine),
                       }),

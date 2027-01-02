@@ -18,7 +18,7 @@ import { enrollPhone, onCleanup, outcomes, useBrainDaemon } from "./brain-driver
 import { withAlerts } from "./alert-text.ts";
 import { command } from "./brain-driver-fixture.ts";
 import { allCardWaits } from "./card-waits.ts";
-import { DeferredToolRegistry } from "./brain-tool-search.ts";
+import { DeferredToolRegistry, OWNER_LOOKUPS } from "./brain-tool-search.ts";
 import { count, MAC, working } from "./chat-lane-fixture.ts";
 import { BURST, dm, friendWrites, now, owner } from "./event-wakes-fixture.ts";
 import { CHAT_BURST, wakePrompt } from "./event-wakes.ts";
@@ -146,8 +146,10 @@ test("a daemon killed as a turn is on its way to the model gives it the event ag
 });
 
 test("with unasked messages turned off she is not told to pass messages on", () => {
-  expect(wakePrompt(true)).toContain("Whenever somebody writes to the owner directly, tell them");
-  expect(wakePrompt(false)).not.toContain("Whenever somebody writes");
+  expect(wakePrompt(true)).toContain(
+    "Whenever a person writes to the owner directly, in whichever app, tell them",
+  );
+  expect(wakePrompt(false)).not.toContain("Whenever a person writes");
 });
 
 test("a turn that a restart cut off goes on with its tools", async () => {
@@ -847,7 +849,7 @@ test("a WhatsApp message wakes her with its words, once however often its chat i
   await settle(1);
   expect(work.requests[0]!.text).toContain("Lunch? first");
   expect(work.requests[0]!.text).toContain(
-    "Whenever somebody writes to the owner directly, tell them",
+    "Whenever a person writes to the owner directly, in whichever app, tell them",
   );
   expect(work.requests[0]!.text).toContain("what is easy for them to miss");
   expect(wakes()[0]).toMatchObject({ from: "whatsapp mcp", text: "Ilo" });
@@ -891,6 +893,24 @@ test("what somebody says in several messages is one turn, and it comes even if t
   await clock.until(() => ends().length === 2);
 });
 
+test("a chat of any app gets the same pause, and what names no chat does not", async () => {
+  using clock = stoppedClock();
+  const { work, wakes, subscribe, deliver, settle } = await owner(clock);
+  const team = subscribe({ eventName: "chat.message" });
+  work.follow([NOTHING, NOTHING]);
+  for (const text of ["pump", "valve"]) {
+    await deliver(team, text, { chat_id: "workshop", text });
+    await clock.pass(CHAT_BURST.pause / 2);
+  }
+  expect(wakes()).toHaveLength(0);
+  await settle(1);
+  for (const text of ["pump", "valve"]) expect(work.requests[0]!.text).toContain(text);
+
+  await deliver(team, "status", { text: "All is well" });
+  await clock.pass(BURST);
+  await clock.until(() => wakes().length === 2);
+});
+
 test("she opens a link that a message brought along, and none that she made up", async () => {
   using clock = stoppedClock();
   const friend = friendWrites();
@@ -921,7 +941,7 @@ test("she opens a link that a message brought along, and none that she made up",
   expect(opened).toEqual([sent]);
 });
 
-test("what people write comes with the owner's lists and calendar as they are then, and other events do not", async () => {
+test("an event of any app comes with the owner's lists and calendar as they are then", async () => {
   using clock = stoppedClock();
   const vault = mkdtempSync(join(tmpdir(), "event-facts-"));
   onCleanup(() => rmSync(vault, { recursive: true }));
@@ -965,11 +985,12 @@ test("what people write comes with the owner's lists and calendar as they are th
   await settle(3);
   const other = work.requests.at(-1)!;
   expect(other.text).toContain("mailbox");
-  expect(other.text).not.toContain("oat milk");
-  expect(other.tools).toContain("read_errand_lists");
+  expect(other.text).toContain("oat milk");
+  expect(other.text).toContain("Pottery");
+  expect(other.tools).toContain("calendar_list_upcoming");
 });
 
-test("what people write has her look with all that a message brought before, and typed words do not change", async () => {
+test("what people write has her look with all that a message brought before, and so do typed words", async () => {
   using clock = stoppedClock();
   const every = await everyTool(onCleanup);
   const { work, typed, subscribe, deliver, settle } = await owner(clock, {
@@ -981,20 +1002,6 @@ test("what people write has her look with all that a message brought before, and
       deferredTools: new DeferredToolRegistry(),
     }),
   });
-  const lookups = [
-    "list_connected_reads",
-    "read_connected_app",
-    "find_vault_notes",
-    "obsidian_read_note",
-    "find_files",
-    "read_file",
-    "read_phone_location",
-    "calendar_list_upcoming",
-    "obsidian_find_notes",
-    "fastmail_search_subjects",
-    "read_phone_texts",
-    "get_call_weather",
-  ];
   const whatsapp = subscribe({ plugin: "whatsapp-mcp", eventName: "whatsapp.chat_activity" });
   for (const [turn, chat] of [dm, { ...dm, chat_id: "rowers", chat_kind: "group" }].entries()) {
     work.follow([NOTHING]);
@@ -1003,7 +1010,7 @@ test("what people write has her look with all that a message brought before, and
     const { text, tools } = work.requests.at(-1)!;
     expect(tools).toEqual(
       expect.arrayContaining([
-        ...lookups,
+        ...OWNER_LOOKUPS,
         "public_web_search",
         "public_web_fetch",
         "find_nearby_place",
@@ -1014,7 +1021,6 @@ test("what people write has her look with all that a message brought before, and
       ]),
     );
     for (const part of [
-      "You can read and look things up. Use connected apps for information you don't have.",
       "Opening hours come from Google Maps.",
       "Local date and time when this context was prepared:",
       "The latest of the conversation with the owner",
@@ -1026,7 +1032,7 @@ test("what people write has her look with all that a message brought before, and
   }
 
   await clock.through(typed("Hello", "Hi."));
-  for (const name of lookups) expect(work.requests.at(-1)!.tools).not.toContain(name);
+  expect(work.requests.at(-1)!.tools).toEqual(expect.arrayContaining([...OWNER_LOOKUPS]));
 });
 
 test("a chat that cannot be read still wakes her, as does a message that failed", async () => {

@@ -203,7 +203,7 @@ const deferredSpecs: ToolSpec[] = [
     schema: z.strictObject({ query: z.string().min(1) }),
   },
   {
-    name: "get_call_weather",
+    name: "get_weather_warnings",
     description: "Get the current weather conditions and forecast for a location during a call.",
     schema: z.strictObject({
       location: z.string().min(1),
@@ -285,7 +285,7 @@ function estimateTokens(tools: OperatorToolBinding["tools"]): number {
   return Math.ceil(serialized.length / 4);
 }
 
-test("wrapping a 34-tool registry defers schemas and cuts upfront tokens in half", () => {
+test("wrapping a 34-tool registry defers schemas and cuts upfront tokens", () => {
   const { binding } = makeRegistryBinding();
   const registry = new DeferredToolRegistry();
   expect(binding.tools).toHaveLength(34);
@@ -312,10 +312,10 @@ test("wrapping a 34-tool registry defers schemas and cuts upfront tokens in half
   expect(toolNames(wrapped)).toContain("end_phone_call");
   expect(toolNames(wrapped)).toContain("send_dtmf");
   expect(toolNames(wrapped)).toContain("end_voice_call");
-  expect(toolNames(wrapped)).not.toContain("get_call_weather");
+  expect(toolNames(wrapped)).not.toContain("get_weather_warnings");
   expect(toolNames(wrapped)).not.toContain("draft_message");
   expect(afterTokens).toBeLessThan(beforeTokens);
-  expect((beforeTokens - afterTokens) / beforeTokens).toBeGreaterThan(0.5);
+  expect((beforeTokens - afterTokens) / beforeTokens).toBeGreaterThan(0.4);
 });
 
 const describeSearch = (wrapped: OperatorToolBinding) =>
@@ -372,17 +372,17 @@ test("core tools execute with zero tool_search calls while unloaded deferred too
   expect(calls.map((call) => call.name)).toEqual(["memory_recall", "spawn_agent"]);
   expect(registry.loadedTools("session-1", 1)).toEqual([]);
 
-  const denied = await wrapped.invoke("get_call_weather", {}, { toolCallId: "call-3" });
+  const denied = await wrapped.invoke("get_weather_warnings", {}, { toolCallId: "call-3" });
   expect(denied).toEqual({
     kind: "denied",
-    reason: 'Tool "get_call_weather" is deferred; call tool_search first to load it.',
+    reason: 'Tool "get_weather_warnings" is deferred; call tool_search first to load it.',
   });
   expect(calls).toHaveLength(2);
 });
 
 test("tool_search discovers deferred tools by natural language queries through BM25", async () => {
   const queries: { query: string; expected: string }[] = [
-    { query: "weather", expected: "get_call_weather" },
+    { query: "weather", expected: "get_weather_warnings" },
     { query: "reminder", expected: "create_reminder" },
     { query: "watch rule", expected: "list_watch_rules" },
     { query: "calendar", expected: "google_calendar_list_events" },
@@ -390,7 +390,7 @@ test("tool_search discovers deferred tools by natural language queries through B
     { query: "git branch", expected: "coding_start_job" },
     { query: "shell command", expected: "coding_start_job" },
     { query: "email draft", expected: "draft_message" },
-    { query: "obsidian notes", expected: "obsidian_find_notes" },
+    { query: "procedures", expected: "find_procedures" },
     { query: "daemon health", expected: "daemon_health" },
     { query: "voice session", expected: "session_voice_status" },
     { query: "current model", expected: "get_current_model" },
@@ -413,7 +413,7 @@ test("tool_search discovers deferred tools by natural language queries through B
     // The definition comes with the tool itself, so the result only names it.
     expect(result.loaded).toContainEqual({ name: expected });
     expect(wrapped.tools.map((tool) => tool.name)).toContain(expected);
-    expect(result.totalDeferredRemaining).toBe(20 - result.loaded.length);
+    expect(result.totalDeferredRemaining).toBe(17 - result.loaded.length);
     expect(registry.loadedTools("session-q", 1)).toEqual(result.loaded.map((tool) => tool.name));
   }
 });
@@ -480,18 +480,18 @@ test("loaded deferred tools persist per generation, reset on new generation, and
     { toolCallId: "call-1" },
   )) as { kind: string; loaded: { name: string }[] };
   expect(search.kind).toBe("result");
-  expect(toolNames(wrapped1)).toContain("get_call_weather");
-  expect(registry.loadedTools("session-1", 1)).toContain("get_call_weather");
+  expect(toolNames(wrapped1)).toContain("get_weather_warnings");
+  expect(registry.loadedTools("session-1", 1)).toContain("get_weather_warnings");
   expect(loadedCallbacks).toHaveLength(1);
-  expect(loadedCallbacks[0]).toContain("get_call_weather");
+  expect(loadedCallbacks[0]).toContain("get_weather_warnings");
 
   const loadedNow = await wrapped1.invoke(
-    "get_call_weather",
+    "get_weather_warnings",
     { location: "Brisbane" },
     { toolCallId: "call-2" },
   );
-  expect(loadedNow).toMatchObject({ kind: "result", tool: "get_call_weather" });
-  expect(first.calls.map((call) => call.name)).toEqual(["get_call_weather"]);
+  expect(loadedNow).toMatchObject({ kind: "result", tool: "get_weather_warnings" });
+  expect(first.calls.map((call) => call.name)).toEqual(["get_weather_warnings"]);
 
   const repeat = await wrapped1.invoke(
     TOOL_SEARCH_TOOL_NAME,
@@ -506,23 +506,23 @@ test("loaded deferred tools persist per generation, reset on new generation, and
     sessionId: "session-1",
     threadGeneration: 1,
   });
-  expect(toolNames(wrappedSameGeneration)).toContain("get_call_weather");
+  expect(toolNames(wrappedSameGeneration)).toContain("get_weather_warnings");
   const direct = await wrappedSameGeneration.invoke(
-    "get_call_weather",
+    "get_weather_warnings",
     { location: "Brisbane" },
     { toolCallId: "call-4" },
   );
-  expect(direct).toMatchObject({ kind: "result", tool: "get_call_weather" });
+  expect(direct).toMatchObject({ kind: "result", tool: "get_weather_warnings" });
 
   const third = makeRegistryBinding();
   const wrappedNewGeneration = registry.wrap(third.binding, {
     sessionId: "session-1",
     threadGeneration: 2,
   });
-  expect(toolNames(wrappedNewGeneration)).not.toContain("get_call_weather");
+  expect(toolNames(wrappedNewGeneration)).not.toContain("get_weather_warnings");
   expect(registry.loadedTools("session-1", 2)).toEqual([]);
   const denied = await wrappedNewGeneration.invoke(
-    "get_call_weather",
+    "get_weather_warnings",
     { location: "Brisbane" },
     { toolCallId: "call-5" },
   );
@@ -535,14 +535,14 @@ test("loaded deferred tools persist per generation, reset on new generation, and
     sessionId: "session-1",
     threadGeneration: 1,
   });
-  expect(toolNames(wrappedAfterClear)).not.toContain("get_call_weather");
+  expect(toolNames(wrappedAfterClear)).not.toContain("get_weather_warnings");
   await wrappedAfterClear.invoke(
     TOOL_SEARCH_TOOL_NAME,
     { query: "weather" },
     { toolCallId: "call-6" },
   );
   registry.wrap(first.binding, { sessionId: "session-2", threadGeneration: 1 });
-  expect(registry.loadedTools("session-1", 1)).toContain("get_call_weather");
+  expect(registry.loadedTools("session-1", 1)).toContain("get_weather_warnings");
   expect(registry.loadedTools("session-2", 1)).toEqual([]);
 
   registry.clearSession("session-1");
@@ -586,7 +586,7 @@ test("tool_search respects authorize/abort gates and tags untrustedToolNames as 
   const wrapped = registry.wrap(binding, {
     sessionId: "s-auth",
     threadGeneration: 1,
-    untrustedToolNames: new Set(["get_call_weather"]),
+    untrustedToolNames: new Set(["get_weather_warnings"]),
     authorize: () => allow,
   });
 

@@ -8,7 +8,7 @@ import { enrollPhone, outcomes, useBrainDaemon } from "./brain-driver-daemon.ts"
 import { task } from "./brain-driver-fixture.ts";
 import { DeferredToolRegistry } from "./brain-tool-search.ts";
 import { openCall } from "./phone-runtime-fixture.ts";
-import { type Call, startTypedWork } from "./typed-work-fixture.ts";
+import { startTypedWork } from "./typed-work-fixture.ts";
 
 useBrainDaemon();
 
@@ -21,7 +21,6 @@ const CARDS = {
 };
 const PHONE = { ...CARDS, phoneActions: 1, intentActions: 1 };
 const MAC = { ...CARDS, reminderCreateCards: 1, desktopMapActions: 1 };
-const find = (query: string): Call => ["tool_search", { query }];
 
 const work = () =>
   startTypedWork({
@@ -73,13 +72,11 @@ test("a computer sends the same tools whatever else is connected, and through a 
   expect(reconnected!.sentTools).toBe(onCall!.sentTools);
 });
 
-test("the weather is found by a search, on a call or not", async () => {
+test("the weather is at hand, on a call or not", async () => {
   const { owner, runtime } = await work();
   const mac = await owner("chat", undefined, MAC);
-  const [before, after] = await mac.say("no call", "How warm is it?", [], [find("weather")]);
-  expect(before!.tools).not.toContain("get_call_weather");
-  expect(before!.sentTools).toContain("get_call_weather");
-  expect(after!.tools).toContain("get_call_weather");
+  const [before] = await mac.say("no call", "How warm is it?", [], []);
+  expect(before!.tools).toContain("get_call_weather");
   await openCall(runtime, "chat", mac.socket.epoch, { sessionChannel: "standard" });
   const [onCall] = await mac.say("ask", "How warm is it?", [], []);
   expect(onCall!.tools).toContain("get_call_weather");
