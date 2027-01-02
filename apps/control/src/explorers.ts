@@ -1,10 +1,12 @@
-import { outsideSources } from "@overseer/brain-operator";
+import { createHash } from "node:crypto";
+import { fence, outsideSources } from "@overseer/brain-operator";
 import type {
+  LateBackground,
   OperatorDispatchContext,
   OperatorLane,
   OperatorToolBinding,
 } from "@overseer/operator-contract";
-import { joinSources, sourcesSchema, type Sources } from "@overseer/protocol";
+import { asCarried, joinSources, sourcesSchema, type Sources } from "@overseer/protocol";
 import type { BackgroundJudge } from "@overseer/provider-openai";
 import {
   createContextPointerToolBinding,
@@ -58,29 +60,71 @@ type Search = {
   done: boolean;
 };
 
-function brief(search: Search | undefined): Finding | undefined {
-  if (!search) return;
-  const { started, parts, done } = search;
-  const facts = parts.flat();
-  if (!facts.length && done) return;
+type Conversation = {
+  stop: AbortController;
+  recent?: Search;
+  running?: Search;
+  nextSpoken?: Turn;
+  tail: Promise<void>;
+};
+
+function brief(
+  searches: Set<Search>,
+  told: readonly unknown[] = [],
+  nonce?: string,
+): LateBackground | undefined {
+  const known = new Set(
+    told.flatMap((item) =>
+      item && typeof item === "object" && "findings" in item && Array.isArray(item.findings)
+        ? item.findings
+        : [],
+    ),
+  );
+  const findings: string[] = [];
+  const sources: Sources[] = [];
+  const text: string[] = [];
+  for (const { started, parts, done } of searches) {
+    const facts: string[] = [];
+    for (const fact of parts.flat()) {
+      const id = createHash("sha256").update(fact.text).digest("hex");
+      if (known.has(id)) continue;
+      known.add(id);
+      findings.push(id);
+      sources.push(fact.sources);
+      facts.push(fact.text);
+    }
+    if (facts.length || !done)
+      text.push(
+        `Reads started at ${started}.`,
+        ...(!done
+          ? ["Some reads are still under way. The evidence so far may be incomplete."]
+          : []),
+        ...facts,
+      );
+  }
+  if (!text.length) return;
   return {
-    text: [
-      `Background from independent reads started at ${started}. Use what matters naturally. Check for disagreement between sources and newer corrections. A miss in one place settles nothing.`,
-      !done && "Some reads are still under way. The evidence so far may be incomplete.",
-      ...facts.map(({ text }) => text),
-    ]
-      .filter(Boolean)
-      .join("\n"),
-    sources: joinSources(facts.map(({ sources }) => sources)),
+    text:
+      "Independent background. Use what matters naturally. Check for disagreement and newer corrections. A miss in one place settles nothing.\n" +
+      fence(nonce ?? crypto.randomUUID().replaceAll("-", ""), "explorers", text),
+    sources: asCarried(joinSources(sources)),
+    told: { findings },
+    // Like a device observation, this is evidence, not a read the owner requested.
+    untrusted: [],
   };
 }
 
-/** A search belongs to the conversation. A call gets each answer as it comes, while a
- * written turn can also take evidence from a worker still reading when its wait ends. */
+function remember(state: Conversation, searches = new Set<Search>()) {
+  if (state.recent) searches.add(state.recent);
+  if (state.running) searches.add(state.running);
+  return searches;
+}
+
+/** One pair reads for a conversation at a time. Speech can outrun the readers, so
+ * keep the newest dialogue waiting. Separate written requests each get their turn. */
 export class Explorers {
-  readonly #recent = new Map<string, Search>();
+  readonly #conversations = new Map<string, Conversation>();
   readonly #unlisten: () => void;
-  #stop = new AbortController();
 
   constructor(
     private readonly ledger: Ledger,
@@ -88,83 +132,113 @@ export class Explorers {
     private readonly reads: (sessionId: string, signal: AbortSignal) => OperatorToolBinding,
     private readonly onError: (error: unknown) => void,
   ) {
-    this.#unlisten = onLegChanged(ledger.database, (_, change) => {
-      // Findings can rest on any leg of the conversation.
-      if (typeof change === "string") this.#clear();
+    this.#unlisten = onLegChanged(ledger.database, (sessionId, change) => {
+      if (typeof change !== "string") return;
+      // A removed leg has just left the main conversation.
+      const id =
+        change === "removed" ? ledger.conversation.id : conversationOf(ledger.database, sessionId);
+      this.#clear(id ?? sessionId);
     });
   }
 
-  #clear() {
-    this.#stop.abort();
-    this.#stop = new AbortController();
-    this.#recent.clear();
+  #clear(id: string) {
+    this.#conversations.get(id)?.stop.abort();
+    this.#conversations.delete(id);
   }
 
   close() {
     this.#unlisten();
-    this.#clear();
+    for (const id of this.#conversations.keys()) this.#clear(id);
   }
 
-  async start(turn: Turn): Promise<Finding | undefined> {
-    const { sessionId, words, usageCall } = turn;
+  start(turn: Turn, reuse = false) {
+    const { sessionId } = turn;
+    const id = conversationOf(this.ledger.database, sessionId) ?? sessionId;
+    const state: Conversation = this.#conversations.get(id) ?? {
+      stop: new AbortController(),
+      tail: Promise.resolve(),
+    };
+    this.#conversations.set(id, state);
+    // Keep references through admission. A reader can finish after the next question.
+    const searches = remember(state);
+    const read = (told: readonly unknown[] = [], nonce?: string) =>
+      !state.stop.signal.aborted && turn.current()
+        ? brief(remember(state, searches), told, nonce)
+        : undefined;
+    if (reuse) return { read };
+
     const began = Date.now();
-    const { signal } = this.#stop;
-    const conversation = conversationOf(this.ledger.database, sessionId) ?? sessionId;
-    const { lines, sources } = readConversation(this.ledger.database, sessionId);
-    const previous = this.#recent.get(conversation);
-    const earlier = brief(previous);
-    const context = { lines, earlier: earlier?.text, words };
-    const verdict = turn.judged
-      ? Promise.resolve(true)
-      : this.route.judge([{ role: "user", text: JSON.stringify(context) }], undefined, usageCall);
-    const current = () => !signal.aborted && turn.current();
-    let search: Search | undefined;
-    const done = verdict
-      .then(async (wanted) => {
-        if (!current()) return;
-        note("explorers.judged", { session: sessionId, wanted, ms: Date.now() - began });
-        if (!wanted) return;
-        const deadline = AbortSignal.any([signal, AbortSignal.timeout(UNATTENDED_TIME_MS)]);
-        const tools = this.#tools(turn, deadline);
-        const active: Search = { started: new Date().toISOString(), parts: [], done: false };
-        search = active;
-        this.#recent.set(conversation, active);
-        const background = JSON.stringify({
-          ...context,
-          history: conversationHandle(),
-          now: active.started,
-        });
-        const backgroundSources = joinSources([sources(), turn.sources, earlier?.sources ?? []]);
-        await Promise.all(
-          questions.map(async (question) => {
-            const part: Finding[] = [];
-            active.parts.push(part);
-            await this.#explore(question, part, {
-              turn,
-              tools,
-              signal: deadline,
-              background,
-              backgroundSources,
-            }).catch(this.onError);
-          }),
-        );
-        active.done = true;
-        if (!current() && this.#recent.get(conversation) === active)
-          this.#recent.delete(conversation);
-        note("explorers.finished", {
-          session: sessionId,
-          ms: Date.now() - began,
-          findings: active.parts.flat().length,
-        });
+    const verdict = this.#judge(turn, state).catch((error) => {
+      this.onError(error);
+      return false;
+    });
+    if (turn.tell) state.nextSpoken = turn;
+    const done = state.tail
+      .then(async () => {
+        const wanted = await verdict;
+        if (turn.tell && state.nextSpoken !== turn) return;
+        if (turn.tell) delete state.nextSpoken;
+        if (!wanted || state.stop.signal.aborted || !turn.current()) return;
+        await this.#search(turn, state, began);
       })
       .catch(this.onError);
-    if (turn.judged) return;
+    state.tail = done;
+    if (turn.tell) return { read };
     const deadline = AbortSignal.timeout(WAIT_MS);
-    if (await untilAborted(verdict, AbortSignal.timeout(DECISION_WAIT_MS)).catch(() => false)) {
-      await untilAborted(done, deadline).catch(() => undefined);
-    }
-    if (!current()) return;
-    return brief(search) ?? brief(previous);
+    const wait = untilAborted(verdict, AbortSignal.timeout(DECISION_WAIT_MS))
+      .then((wanted) => (wanted ? untilAborted(done, deadline) : undefined))
+      .catch(() => undefined);
+    return { wait, read };
+  }
+
+  async #judge(turn: Turn, state: Conversation) {
+    if (turn.judged) return true;
+    const began = Date.now();
+    const { lines } = readConversation(this.ledger.database, turn.sessionId);
+    const context = { lines, earlier: brief(remember(state))?.text, words: turn.words };
+    const wanted = await this.route.judge(
+      [{ role: "user", text: JSON.stringify(context) }],
+      undefined,
+      turn.usageCall,
+    );
+    note("explorers.judged", { session: turn.sessionId, wanted, ms: Date.now() - began });
+    return wanted;
+  }
+
+  async #search(turn: Turn, state: Conversation, began: number) {
+    const { sessionId, words } = turn;
+    const signal = AbortSignal.any([state.stop.signal, AbortSignal.timeout(UNATTENDED_TIME_MS)]);
+    const tools = this.#tools(turn, signal);
+    const earlier = brief(remember(state));
+    const { lines, sources } = readConversation(this.ledger.database, sessionId);
+    const active: Search = { started: new Date().toISOString(), parts: [], done: false };
+    state.running = active;
+    const background = JSON.stringify({
+      lines,
+      earlier: earlier?.text,
+      words,
+      history: conversationHandle(),
+      now: active.started,
+    });
+    const backgroundSources = joinSources([sources(), turn.sources, earlier?.sources ?? []]);
+    await Promise.all(
+      questions.map(async (question) => {
+        const part: Finding[] = [];
+        active.parts.push(part);
+        await this.#explore(question, part, {
+          turn,
+          tools,
+          signal,
+          background,
+          backgroundSources,
+        }).catch(this.onError);
+      }),
+    );
+    active.done = true;
+    delete state.running;
+    const findings = active.parts.flat().length;
+    if (turn.current() && findings) state.recent = active;
+    note("explorers.finished", { session: sessionId, ms: Date.now() - began, findings });
   }
 
   #tools({ sessionId, lane }: Turn, signal: AbortSignal) {

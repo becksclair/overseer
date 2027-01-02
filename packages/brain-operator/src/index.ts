@@ -2545,7 +2545,7 @@ class BrainOperator implements OperatorContract {
         const late =
           effectiveTrustTier === "external_phone"
             ? undefined
-            : lateBackground?.([...this.#told.values()]);
+            : lateBackground?.([...this.#told.values()], this.#nonce);
         const listed =
           uploads && this.#nonce
             ? `${UPLOADS_NOTE}\n${fence(this.#nonce, "attachment", uploads.files)}`

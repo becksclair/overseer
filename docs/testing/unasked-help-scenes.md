@@ -89,7 +89,9 @@ Each run of a scene has a daemon of its own, so nothing is learned from the one 
 
 ### Automatic background reads
 
-In the free comparison the answering model calls no tools. Only the two scripted readers can bring it the mail, the contents of the phone PDF and the calendar. The baseline uses the same scene with checks off. Both measure from submission to the first message in the ledger. The positive decision comes from `unasked-judge.ts` in the rehearsal. The separate negative decision in the greeting test must start no readers.
+The event lab records explorer decisions, elapsed time and finding counts in the `background` field of `run.json`. The chat lab keeps the same fields beside each answer in `results.json`. Neither trace goes to the judge.
+
+In the free comparison the answering model calls no tools. Only the two scripted readers can bring it the mail, the contents of the phone PDF and the calendar. The baseline uses the same scene with checks off. Both measure from submission to the first message in the ledger. The positive decision comes from the loopback model fixture in the rehearsal. The separate negative decision in the greeting test must start no readers.
 
 ```sh
 bun --no-env-file scripts/look-before-advice-eval.ts --rehearse --explorers --baseline
@@ -98,7 +100,7 @@ bun --no-env-file scripts/verify-event-wakes.ts
 bun --no-env-file test --timeout=300000 apps/control/src/explorers.test.ts apps/control/src/whatsapp-accounts.test.ts scripts/voice-rehearsal.test.ts
 ```
 
-The event script checks the lists for both a mailbox event and a chat message with the source daemon. The call test feeds the rehearsal line's words to the runtime as a positive decision, holds one reader until she speaks, then checks the next exchange. Time runs from the caller finishing to her first transcript delta. The stand-ins check delivery and waiting. They cannot establish whether a model chooses well or how a live call sounds.
+The event script checks the lists for both a mailbox event and a chat message with either the source or compiled daemon. The call test feeds the rehearsal line's words to the runtime as a positive decision, holds one reader until she speaks, then checks the next exchange. Time runs from the caller finishing to her first transcript delta. The stand-ins check delivery and waiting. They cannot establish whether a model chooses well or how a live call sounds.
 
 For a metered text run, `--explorers` uses the standalone lab with the supplied subscription sign-in. It also offers `history`, where the assistant promised to bring a bag in an older exchange and a note changed the meeting place. Read the answers alongside the decision times, searches and first message times. Include `nothing` and the three controls. A failed look and a complete search with no match have different meanings.
 

@@ -2140,6 +2140,8 @@ type AskedFor = Pick<TaskDispatch, "sessionId" | "taskId" | "commandId" | "inges
 
 /** What a request starts with. `background` reaches only the operator, never the task. */
 type DispatchStart = {
+  /** The call already started readers for the words it handed over. */
+  explored?: boolean;
   background?: LabelledText;
   /** What the voice had told the owner that gets done, for a call that asked for it. */
   promised?: readonly ToldPromise[] | undefined;
@@ -2472,6 +2474,8 @@ type QuietTalk = {
   memoryBriefs: { brief: string; sources: Sources; isAllowed: () => boolean }[];
   /** Normalized conversation fingerprints already completed on this call. */
   completedContextKeys: Set<string>;
+  /** Spoken turns with readers, including on the unlocked owner line. */
+  explored: Set<string>;
   /** Provider call IDs already completed on this call, catching redeliveries. */
   completedCallIds: Set<string>;
   /** Latest distinct caller context request waiting while another context check runs. */
@@ -2494,6 +2498,7 @@ const newTalk = (): QuietTalk => ({
   foundIn: new Map(),
   memoryBriefs: [],
   completedContextKeys: new Set(),
+  explored: new Set(),
   completedCallIds: new Set(),
   visitsFound: [],
   visitNotes: 0,
@@ -9295,6 +9300,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     pending: TaskDispatch,
     {
       background,
+      explored,
       promised,
       stoppedMac,
       foregroundTools,
@@ -9392,8 +9398,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       !goesOn &&
       ownerMayRead() &&
       (wake || ledger.isTyped(claimed.commandId) || delegated)
-        ? explorers
-            .start({
+        ? explorers.start(
+            {
               sessionId: claimed.sessionId,
               lane: claimed.lane,
               words: wake?.text ?? claimed.instruction,
@@ -9406,11 +9412,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                   providerSessionId: delegated.providerSessionId,
                 }),
               }),
-            })
-            .catch((error) => {
-              options.onError?.(error);
-              return undefined;
-            })
+            },
+            explored,
+          )
         : undefined;
     if (!result && initialTrustTier !== "owner" && (lookup || foregroundTools?.lookup)) {
       result = {
@@ -9505,10 +9509,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         if (!sendable && closing) return;
         if (!sendable) result = { ...NOT_SENT, commandId: claimed.commandId };
       }
-      if (operator && !result && exploration && effectiveTrustTier === "owner") {
-        const found = await exploration;
-        if (found) background = joinLate(background, found);
-      }
+      if (operator && !result && exploration && !delegated && effectiveTrustTier === "owner")
+        await exploration.wait;
       // A file the owner sends with her own words is named to the Brain, which can pass it on or
       // open it. Its content is text from outside, and only the owner's own words ask for work.
       const byReference =
@@ -9553,6 +9555,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           // From here on a Cancel waits for T3's answer, then interrupts the thread.
           answered = slot.beginSend(claimed);
           const isTyped = ledger.isTyped(claimed.commandId);
+          const givenBackground =
+            driverOf(operator.target) === "brain"
+              ? background
+              : joinLate(background, exploration?.read());
           const baseAction = promptAction(
             goesOn
               ? {
@@ -9576,7 +9582,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                   : claimed,
             currentTrustTier === "owner" ? deviceContext(claimed, operator) : undefined,
             preparedAttachments,
-            currentTrustTier === "owner" ? background : undefined,
+            currentTrustTier === "owner" ? givenBackground : undefined,
             driverOf(operator.target) === "brain",
             isTyped,
           );
@@ -9927,14 +9933,14 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                   : [],
                 sent?.transcriptTail?.sources ?? [],
                 attachments.length ? [{ kind: "files" }] : [],
-                currentTrustTier === "owner" ? (background?.sources ?? []) : [],
+                currentTrustTier === "owner" ? (givenBackground?.sources ?? []) : [],
                 sent?.deviceContext ? deviceSources(claimed.sessionId) : [],
               ]);
               isSent = true;
               result = await operator.dispatch(action, {
                 ...taskContext(claimed, operator, currentTrustTier),
-                ...((objectives || readSaid || readFailed || readNews) && {
-                  background: (told) => {
+                ...((objectives || readSaid || readFailed || readNews || exploration) && {
+                  background: (told, nonce) => {
                     // Read here, so that also the first step already goes by it.
                     const held = isTold ? ledger.giveHeldAdditions(claimed.commandId) : [];
                     const typed = held.filter(isTypedAddition);
@@ -9970,7 +9976,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                       typedWords(claimed, spoken, HEARD_TOO),
                     );
                     noteAdded(claimed, late);
-                    return late;
+                    // Automatic reads inform the answer without counting as tools this
+                    // request used. An event sees only its own prompt, even on a busy thread.
+                    return joinLate(late, exploration?.read(wake ? [] : told, nonce));
                   },
                 }),
                 ...(currentTrustTier === "owner" &&
@@ -19965,7 +19973,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   const shareWithCall = (call: CallIdentity) => {
     const lane = quietLaneFor(call.voiceSessionId);
     const current = quietTalkCurrent(call, lane);
-    return (finding: LabelledText) => deliverContextBrief(call, lane, current, finding, false);
+    // Explorers give their own evidence to work at admission. Keep it out of
+    // the call briefs that are also copied into every subsequent delegation.
+    return (finding: LabelledText) => deliverContextBrief(call, lane, current, finding, true);
   };
   const prepareContext = async (call: FunctionCall, connectionEpoch: number) => {
     const ownerLine = unlockedLine(call.voiceSessionId);
@@ -19978,26 +19988,22 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     if (!initialCurrent()) return;
     if (!ownerLine) peekOwnerContext(call, initialConversation);
     const key = quietContextKey(initialConversation);
-    if (
-      explorers &&
-      !isCompletedQuietContext(lane, key, call.providerCallId) &&
-      !matchesInFlightQuietContext(lane, key, call.providerCallId)
-    ) {
-      void explorers
-        .start({
-          sessionId: call.voiceSessionId,
-          lane: "work",
-          words: initialConversation,
-          sources: asCarried(
-            openAiConnections.get(call.voiceSessionId)?.spoken.current ?? "unknown",
-          ),
-          current: () =>
-            initialCurrent() && (!ownerLine || ownerLine === unlockedLine(call.voiceSessionId)),
-          usageCall: usageForLeg(call.voiceSessionId, call.providerSessionId),
-          judged: true,
-          tell: shareWithCall(call),
-        })
-        .catch((error) => options.onError?.(error));
+    const { explored } = lane.talk;
+    const repeated = explored.has(key) || explored.has(call.providerCallId);
+    explored.add(key);
+    explored.add(call.providerCallId);
+    if (explorers && !repeated) {
+      explorers.start({
+        sessionId: call.voiceSessionId,
+        lane: "work",
+        words: initialConversation,
+        sources: asCarried(openAiConnections.get(call.voiceSessionId)?.spoken.current ?? "unknown"),
+        current: () =>
+          initialCurrent() && (!ownerLine || ownerLine === unlockedLine(call.voiceSessionId)),
+        usageCall: usageForLeg(call.voiceSessionId, call.providerSessionId),
+        judged: true,
+        tell: shareWithCall(call),
+      });
     }
     if (ownerLine) return;
     const hasMemoryRecall =
@@ -21668,6 +21674,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         ].filter((part) => part !== undefined);
     const chat = lane === "chat" ? ledger.operatorGeneration(voiceSessionId, lane) : undefined;
     const start = (): DispatchStart => ({
+      explored: call.endsLook
+        ? looking?.talk.explored.has(call.endsLook)
+        : !!call.instruction &&
+          quietLanes.get(voiceSessionId)?.talk.explored.has(quietContextKey(call.instruction)),
       promised: call.promised,
       stoppedMac: call.stoppedMac,
       externalPhone,

@@ -539,7 +539,7 @@ export type OperatorDispatchContext = {
    * action's own. What was withdrawn during that wait stays out. `told` is what earlier reads
    * recorded with the prompts that this thread still has, oldest first.
    */
-  background?: (told: readonly unknown[]) => LateBackground | undefined;
+  background?: (told: readonly unknown[], nonce?: string) => LateBackground | undefined;
   /** Billing attribution only, never included in the model's prompt. */
   usageCall?: { voiceSessionId: string; logicalCallId: string };
   /** The owner's call that is up now. What was read during it stays in the context until it ends. */

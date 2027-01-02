@@ -10,7 +10,9 @@ A model judges whether looking further could change the response, even for a det
 
 For a positive decision, two temporary readers work in parallel on the subscription Brain route (GPT-6.1 Terra, low effort). One starts with earlier words, promises and open matters. The other starts with independent records. Both get the same read tools, including long-term memory, mail, calendar, notes and lists, files on the computer and phone, messages, location, web and the read tools of connected apps. The history handle opens earlier words in the same conversation, including in the present thread. Neither reader can act for the owner.
 
-Text waits up to 900 ms for a decision, overlapping setup, and up to six seconds in total if a search starts in time. A reader still at work can already have evidence to pass on. The latest search stays with the conversation in memory, so a follow-up can use late answers and avoid repeating recent work. Reset clears it. Calls keep speaking. Each finding goes into the live background as it arrives, separately from the transcript excerpts kept for reconnects. Calls with others retain their existing limits.
+Text waits up to 900 ms for a decision, overlapping setup, and up to six seconds in total if a search starts in time. A reader still at work can already have evidence to pass on. The last completed search remains available while the next runs. The Brain records which facts its thread already has, and receives only new evidence in a separate fenced block. These observations keep their source labels without counting as tools the request itself used. A reset clears the affected conversation.
+
+One pair reads at a time for a conversation. During a call only the newest spoken context waits behind it. Each finding goes into the live background as it arrives. Work handed over by the call starts immediately and can reuse the same search. Calls with others retain their existing limits.
 
 ## Two lanes
 

@@ -61,6 +61,7 @@ export async function startBrainRecall(home: string, cleanup: DisposableStack) {
         failure?.type !== "TaskFailed" ||
         failure.payload.code !== "operator_unavailable" ||
         failure.payload.retryable !== true ||
+        codex.backgroundDecisions.length !== 0 ||
         codex.requests.length !== 0 ||
         codex.refreshes.length !== 0 ||
         memory.recalls !== 0
@@ -108,6 +109,11 @@ export async function startBrainRecall(home: string, cleanup: DisposableStack) {
         throw new Error("Expected the recall task to be cancelled");
     },
     verify() {
+      if (
+        codex.backgroundDecisions.length !== 1 ||
+        !codex.backgroundDecisions[0]?.includes("Synthetic query")
+      )
+        throw new Error("Expected one background decision for the admitted request alone");
       if (memory.recalls !== 1 || codex.requests.length !== 2 || codex.cancelled !== 1)
         throw new Error("Expected one recall, one return to the Brain and one cancelled response");
     },

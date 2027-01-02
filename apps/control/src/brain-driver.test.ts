@@ -42,6 +42,7 @@ import { HindsightReceipts } from "./hindsight-receipts.ts";
 import { configureHindsight, startLedgerCapture } from "./hindsight-daemon.ts";
 import { HindsightSpeech } from "./hindsight-live.ts";
 import { FakePhoneRealtime, openCall, toolDefinition } from "./phone-runtime-fixture.ts";
+import { scriptedExplorers } from "./explorers-fixture.ts";
 import { markCorrectionToolName } from "./learning/brain-learning-tools.ts";
 import { procedureDiscovery } from "./learning/discovery.ts";
 import { spokenWithOwner } from "./card-language.ts";
@@ -4208,6 +4209,54 @@ describe("brain driver", () => {
     } finally {
       freshControl?.close();
       legacyControl?.close();
+      await runtime.close();
+      ledger.close();
+    }
+  });
+
+  test("automatic evidence does not stop the owner correcting a previous read", async () => {
+    const { directory, fixture, openLedger, start } = await daemonParts(() => ({
+      kind: "admin",
+      ownedDesktop: true,
+    }));
+    const ledger = openLedger("brain");
+    const paths = {
+      workspace: join(directory, "procedures"),
+      ledgerPath: join(directory, "ledger.sqlite"),
+      statePath: join(directory, "learning.sqlite"),
+    };
+    let look = false;
+    const explorers = scriptedExplorers(
+      async (tools) => {
+        await tools.invoke("read_open_matters", {}, { toolCallId: crypto.randomUUID() });
+        return "No unfinished errands.";
+      },
+      () => look,
+    );
+    const { runtime } = await start(ledger, undefined, true, undefined, undefined, {
+      explorers,
+      procedureDiscovery: procedureDiscovery(paths.workspace),
+      nativeLearning: { paths, signal: new AbortController().signal },
+    });
+    const socket = await connect(runtime.port!, "typed", { type: "start", owner: "desktop" });
+    try {
+      socket.send(task("typed", socket.epoch, "voice", "call:get_session_voice {}"));
+      await until(() => outcomes(ledger, "typed").length === 1);
+      look = true;
+      socket.send(
+        task(
+          "typed",
+          socket.epoch,
+          "correction",
+          `call:${markCorrectionToolName} {"previousRead":"get_session_voice"}`,
+        ),
+      );
+      await until(() => outcomes(ledger, "typed").length === 2);
+      const last = fixture.requests.at(-1)!;
+      expect(last.userBlocks.join("\n")).toContain("No unfinished errands.");
+      expect(last.toolOutputs.at(-1)).toContain("correction-recorded");
+    } finally {
+      socket.close();
       await runtime.close();
       ledger.close();
     }

@@ -38,6 +38,7 @@ import {
   ZONE,
 } from "./look-before-advice-scenes.ts";
 import { syntheticConnector } from "./synthetic-connector.ts";
+import { backgroundOf, type BackgroundEvent } from "./unasked-trace.ts";
 import { readDiagnostics } from "./voice-selftest.ts";
 import { meterCalls } from "./voice-spend.ts";
 
@@ -157,7 +158,7 @@ const readMail = (tool: string, args: object) =>
   });
 /** Plays her model: it looks in every place side by side, opens what it found, and then answers. */
 async function startStandIn() {
-  const model = startCodexSseFixture();
+  const model = startCodexSseFixture({ lookUp: true });
   const credentials = join(scratch, "sign-in.json");
   const signIn = fakeCodexCredentials();
   signIn["openai-codex"].expires = Date.now() + 24 * 3_600_000;
@@ -231,10 +232,10 @@ async function startStandIn() {
 }
 const standIn = values.rehearse ? await startStandIn() : undefined;
 
-/** None for a rehearsal: it spends nothing, so it also runs while the shared limit is closed. */
-const meter = values.rehearse ? undefined : meterCalls({ limitUsd: Number(values.limit) });
+// A loopback model uses no project key. The wall still refuses every paid request.
+const meter = standIn ? undefined : meterCalls({ limitUsd: Number(values.limit) });
 const desk: ReturnType<typeof spendDesk> = spendDesk({
-  left: () => (meter ? meter.left() : 0),
+  left: () => meter?.left() ?? 0,
   alone: meter?.alone,
   changed: () => {
     if (!meter) return;
@@ -255,7 +256,7 @@ type Result = Pick<AdviceScene, "id" | "asks" | "truth" | "passes" | "fails"> & 
   outcome: string;
   seconds: number;
   firstMessageMs: number | undefined;
-  background: { type: string; ms: number; wanted?: boolean; findings?: number }[];
+  background: BackgroundEvent[];
   models: string[];
   /** What she called, in order, with its input and what she read in the answer. */
   calls: { name: string; input: string; output: string | null }[];
@@ -320,7 +321,6 @@ async function play(run: number, scenes: readonly AdviceScene[]): Promise<Result
     zone: ZONE,
     spend: desk,
     standalone: values.rehearse || values.explorers,
-    ...(values.explorers && standIn && { preload: "unasked-judge.ts" }),
     ...(standIn && { modelStandIn: { port: Number(new URL(standIn.baseUrl).port) } }),
     pushes: { url: pushes.url.href, port: pushes.port! },
     connectors: [mail],
@@ -369,11 +369,10 @@ async function play(run: number, scenes: readonly AdviceScene[]): Promise<Result
       const { outcome, askedAt } = await chat.send({ text: scene.asks });
       const seconds = Math.round((Date.now() - askedAt) / 100) / 10;
       const calls = lab.callsSince(askedAt);
-      const background = (
-        await readDiagnostics<Result["background"][number] & { at: string; seq: number }>(lab.home)
-      )
-        .filter((row) => row.type.startsWith("explorers.") && Date.parse(row.at) >= askedAt)
-        .map(({ type, ms, wanted, findings }) => ({ type, ms, wanted, findings }));
+      const background = backgroundOf(
+        await readDiagnostics<BackgroundEvent & { seq: number }>(lab.home),
+        askedAt,
+      );
       const messages = lab.forTheOwner().messages.filter(({ at }) => at >= askedAt);
       const answer = messages.map(({ text }) => text).join("\n\n");
       const left = {

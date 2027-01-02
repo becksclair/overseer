@@ -232,7 +232,7 @@ const apps = standInApps();
 cleanup.defer(apps.stop);
 
 /** She has a worker read mail and answer it, and has nothing to say to other events. */
-const codex = startCodexSseFixture();
+const codex = startCodexSseFixture({ lookUp: true });
 cleanup.defer(codex.stop);
 /** What each of her turns that an event began was given. */
 const woken: string[] = [];
@@ -300,7 +300,6 @@ const environment = {
   TMPDIR: temporary,
   OVERSEER_DATABASE: database,
   OPENAI_API_KEY: "stand-in",
-  ...(values.daemon && { OVERSEER_BACKGROUND_CHECKS: "0" }),
   OVERSEER_BACKGROUND_INSTANCE: "codexo",
   OVERSEER_AMBIENT_VAULT_ROOT: vault,
   OVERSEER_OBSIDIAN_VAULT_ROOT: vault,
@@ -347,15 +346,7 @@ async function install(name: string, url: string, authorization?: string) {
 }
 
 async function start() {
-  const run = values.daemon
-    ? command
-    : [
-        process.execPath,
-        "--preload",
-        join(import.meta.dir, "unasked-judge.ts"),
-        ...command.slice(1),
-      ];
-  daemon = Bun.spawn(run, {
+  daemon = Bun.spawn(command, {
     cwd: home,
     env: environment,
     stdin: "ignore",
@@ -459,11 +450,10 @@ async function withStandIns() {
     woken.at(-1)!.includes("Lunch? hello"),
     woken.at(-1),
   );
-  if (!values.daemon)
-    check(
-      "both apps brought the owner's lists",
-      woken.every((turn) => turn.includes("oat milk")),
-    );
+  check(
+    "both apps brought the owner's lists",
+    woken.every((turn) => turn.includes("oat milk")),
+  );
   check("she can open the owner's lists", inSight.includes("read_errand_lists"), inSight);
   check(
     "every lookup for it that is set up here is in sight",

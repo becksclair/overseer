@@ -1297,6 +1297,22 @@ async function startDaemon(
       console.error("Decisions request failed", errorMessage(error)),
     ),
   };
+  // The loopback Brain also plays the background judge, including for a compiled helper.
+  const judgeBackground = createBackgroundJudge(
+    brainBaseUrl
+      ? {
+          apiKey: "loopback",
+          fetch: notedJudgeFetch(
+            Object.assign(
+              (_url: string | URL | Request, init?: RequestInit) =>
+                fetch(new URL("/v1/decisions", brainBaseUrl), init),
+              fetch,
+            ),
+          ),
+          onError: decisions.onError,
+        }
+      : decisions,
+  );
   const toolIntentJudge = createToolIntentJudge(decisions);
   const liveDecisions = { ...decisions, fetch: checks.wrap() };
   const classifier = createDecisionsClassifier(liveDecisions);
@@ -1461,7 +1477,7 @@ async function startDaemon(
     ...(process.env.OVERSEER_BACKGROUND_CHECKS === "0"
       ? {}
       : {
-          judgeBackground: createBackgroundJudge(decisions),
+          judgeBackground,
           onMemoryRecall: (input) => voice?.handleOpenAiMemoryRecall(input),
           ...(visits && { onVisit: (input) => voice?.handleOpenAiVisit(input) }),
         }),
@@ -1690,6 +1706,11 @@ async function startDaemon(
     ...(!phoneToolsFixture && {
       search: configuredPlaceSearch(),
     }),
+  };
+  const explorerModel = {
+    instanceId: BRAIN_PROVIDER,
+    model: DEFAULT_BRAIN_MODEL,
+    options: [{ id: "reasoningEffort", value: "low" }],
   };
   const runtime = await createOperatorRuntime({
     onStopDelayed,
@@ -2153,12 +2174,9 @@ async function startDaemon(
     backgroundChecksEnabled: process.env.OVERSEER_BACKGROUND_CHECKS !== "0",
     explorers: {
       ...unattended,
-      judge: createBackgroundJudge(decisions),
-      model: () => ({
-        instanceId: BRAIN_PROVIDER,
-        model: DEFAULT_BRAIN_MODEL,
-        options: [{ id: "reasoningEffort", value: "low" }],
-      }),
+      // If the subscription cannot run a reader, there is no decision to pay for.
+      judge: async (...args) => !(await unavailable(explorerModel)) && judgeBackground(...args),
+      model: () => explorerModel,
     },
     backgroundReads: brainBackgroundReads(
       brain.manager,

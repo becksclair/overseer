@@ -10,7 +10,7 @@ export function scriptedExplorers(
 ) {
   const asked: string[] = [];
   let runs = 0;
-  const brain = makeFakeBrainFactory((_id, _prompt, _turn, tools) => read(tools!, ++runs));
+  const brain = makeFakeBrainFactory((_id, _prompt, _turn, tools) => read(tools!, ++runs), []);
   return {
     asked,
     get runs() {

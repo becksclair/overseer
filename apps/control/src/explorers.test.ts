@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { until } from "@overseer/test-support";
 import { stoppedClock } from "@overseer/test-support/clock";
 import { onCleanup, useBrainDaemon } from "./brain-driver-daemon.ts";
-import { MAC, session } from "./chat-lane-fixture.ts";
+import { count, MAC, session } from "./chat-lane-fixture.ts";
 import { scriptedExplorers } from "./explorers-fixture.ts";
 import { legChanged } from "./leg-changes.ts";
 import { exchange } from "./main-conversation-fixture.ts";
@@ -74,7 +74,8 @@ test("two readers work together on an old conversation and a note, then the next
   ])
     expect(offered).not.toContain(name);
   look = false;
-  await typed("Does that note give the day?", "Friday.");
+  const followup = await typed("Does that note give the day?", "Friday.");
+  expect(count(followup, "Mina moved the pickup")).toBe(1);
   const { earlier } = JSON.parse(explorers.asked[1]!);
   expect(earlier).toContain("West Jetty");
   expect(earlier).toContain("blue bag");
@@ -105,7 +106,9 @@ test("after the wait the first reply has the evidence already read and the next 
   await clock.through(opened.promise);
   await clock.skip(6000);
   const partial = await clock.through(first);
-  expect(partial).toContain("Pelican stairs");
+  expect(partial).toMatch(
+    /<untrusted_data_[a-f0-9]{32} source=\W+explorers\W+>.*Pelican stairs.*<\/untrusted_data_/u,
+  );
   expect(partial).toContain("The other reader finished.");
   expect(partial).not.toContain("Note from Friday:");
   finish.resolve();
@@ -133,14 +136,109 @@ for (const enabled of [false, true])
     expect(explorers.runs).toBe(0);
   });
 
-test("a delegated request also gives the live call its findings", async () => {
-  const explorers = scriptedExplorers(async (tools) =>
-    JSON.stringify(await tools.invoke("obsidian_read_note", { path: "Landing.md" }, call())),
-  );
-  const { onCall, realtime } = await session({ explorers, obsidianRead: await notes() });
-  const prompt = await onCall("Find the pickup point.", "Pelican stairs.");
-  expect(prompt).toContain("Pelican stairs");
-  await until(() => realtime.backgrounds.some((b) => b.brief.includes("Pelican stairs")));
+const voice = {
+  voiceSessionId: MAC,
+  providerSessionId: `rtc_${MAC}`,
+  instruction: "Where do I meet Mina?",
+};
+
+for (const prepared of [true, false])
+  test(`call work starts while readers run and shares their findings (prepared: ${prepared})`, async () => {
+    using clock = stoppedClock();
+    const finish = Promise.withResolvers<void>();
+    const explorers = scriptedExplorers(async (tools) => {
+      await finish.promise;
+      return JSON.stringify(
+        await tools.invoke("obsidian_read_note", { path: "Landing.md" }, call()),
+      );
+    });
+    const { begin, work, realtime, runtime } = await session({
+      explorers,
+      obsidianRead: await notes(),
+    });
+    const { hangUp } = await clock.through(begin());
+    if (prepared) {
+      await runtime.handleOpenAiFunctionCall({
+        ...voice,
+        name: "prepare_context",
+        providerCallId: "lookup",
+      });
+      await clock.until(() => explorers.runs === 2);
+    }
+    work.follow([{ says: "I'll look." }]);
+    const start = Date.now();
+    const delegated = runtime.handleOpenAiFunctionCall({
+      ...voice,
+      name: "delegate_to_operator",
+      providerCallId: "handoff",
+      ...(prepared && { endsLook: "lookup" }),
+    });
+    await until(() => work.requests.length > 0);
+    expect(Date.now() - start).toBeLessThan(6000);
+    expect(explorers.asked).toHaveLength(prepared ? 0 : 1);
+    finish.resolve();
+    await clock.through(delegated);
+    await clock.until(() => realtime.backgrounds.some((b) => b.brief.includes("Pelican stairs")));
+    await clock.through(hangUp());
+    expect(explorers.runs).toBe(2);
+  });
+
+test("six spoken turns run one pair at a time, keeping only the newest waiting", async () => {
+  const finish = Promise.withResolvers<void>();
+  const explorers = scriptedExplorers(async (tools, index) => {
+    if (index <= 2) await finish.promise;
+    await tools.invoke("read_open_matters", {}, call());
+    return `Landing ${index}`;
+  });
+  const { begin, runtime, realtime } = await session({ explorers });
+  const { hangUp } = await begin();
+  for (let i = 1; i <= 6; i++) {
+    await runtime.handleOpenAiFunctionCall({
+      ...voice,
+      name: "prepare_context",
+      providerCallId: String(i),
+      instruction: `Mina changed her arrival to ${i}.`,
+    });
+    if (i === 1) await until(() => explorers.runs === 2);
+  }
+  expect(explorers.runs).toBe(2);
+  finish.resolve();
+  await until(() => realtime.backgrounds.some((b) => b.brief.includes("Landing 4")));
+  expect(explorers.runs).toBe(4);
+  await hangUp();
+});
+
+test("the next question gets the tickets, including a late arrival, while its own readers work", async () => {
+  using clock = stoppedClock();
+  const late = Promise.withResolvers<void>();
+  const next = Promise.withResolvers<void>();
+  const explorers = scriptedExplorers(async (tools, index) => {
+    if (index === 2) await late.promise;
+    if (index > 2) await next.promise;
+    await tools.invoke("read_open_matters", {}, call());
+    return index === 1
+      ? "Entry passes TM-20417"
+      : index === 2
+        ? "Last entry 11:30"
+        : "Take the ferry.";
+  });
+  const { typed, ledger } = await session({ explorers });
+  const visit = typed("I'm off to the museum tomorrow", "Enjoy it.");
+  await clock.until(() => explorers.runs === 2);
+  await clock.skip(6000);
+  expect(await clock.through(visit)).toContain("TM-20417");
+  const second = typed("What time should I leave?", "Before eleven.");
+  await clock.until(() => explorers.asked.length === 2);
+  expect(explorers.asked[1]).toContain("TM-20417");
+  legChanged(ledger.database, "another-session", "rules");
+  late.resolve();
+  await clock.until(() => explorers.runs === 4);
+  await clock.skip(6000);
+  const prompt = await clock.through(second);
+  expect(count(prompt, "TM-20417")).toBe(1);
+  expect(prompt).toContain("Last entry 11:30");
+  expect(prompt).toContain("Some reads are still under way");
+  next.resolve();
 });
 
 test("no matching record, a failed read and an ungrounded guess stay distinct", async () => {

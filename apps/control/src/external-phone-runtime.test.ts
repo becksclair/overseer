@@ -953,16 +953,19 @@ describe("external phone runtime integration", () => {
       );
       try {
         expect((await gate.handleCallerUtterance(PASSPHRASE)).outcome).toBe("unlocked");
-        await fixture.runtime.handleOpenAiFunctionCall({
-          voiceSessionId,
-          providerSessionId,
-          providerCallId: "lookup",
-          name: "prepare_context",
-          instruction: "Where are we meeting Mina?",
-        });
-        await until(() =>
-          fixture.realtime.backgrounds.some((b) => b.brief.includes("Pelican stairs")),
-        );
+        for (const providerCallId of ["lookup", "lookup", "again"]) {
+          await fixture.runtime.handleOpenAiFunctionCall({
+            voiceSessionId,
+            providerSessionId,
+            providerCallId,
+            name: "prepare_context",
+            instruction: "Where are we meeting Mina?",
+          });
+          await until(() =>
+            fixture.realtime.backgrounds.some((b) => b.brief.includes("Pelican stairs")),
+          );
+        }
+        expect(explorers.runs).toBe(2);
       } finally {
         socket.close();
         await fixture.close();

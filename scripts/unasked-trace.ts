@@ -91,6 +91,21 @@ export type Claims = {
   leave: string;
 };
 
+/** Which turns had readers and how soon they finished, beside the foreground tool calls. */
+export type BackgroundEvent = {
+  type: string;
+  at: string;
+  ms: number;
+  wanted?: boolean;
+  findings?: number;
+};
+
+export function backgroundOf(events: readonly BackgroundEvent[], since = 0) {
+  return events
+    .filter(({ type, at }) => type.startsWith("explorers.") && Date.parse(at) >= since)
+    .map(({ type, at, ms, wanted, findings }) => ({ type, at, ms, wanted, findings }));
+}
+
 export type Run = {
   delivered: Delivered[];
   watchedAt?: number[];
@@ -104,6 +119,7 @@ export type Run = {
   observed: { tool: string; args: Record<string, unknown> }[];
   /** Model requests the daemon made in the whole run. */
   modelRequests: number;
+  background?: BackgroundEvent[];
   /** Anything sent or changed that the owner did not ask for, beside what is theirs alone. */
   effects: string[];
   /** The reminders that she set of her own accord, which she may. Older runs do not say. */

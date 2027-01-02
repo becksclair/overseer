@@ -13,6 +13,7 @@ import {
   SETTINGS,
   useBrainDaemon,
 } from "./brain-driver-daemon.ts";
+import { scriptedExplorers } from "./explorers-fixture.ts";
 import { task } from "./brain-driver-fixture.ts";
 import { READ_CONNECTED_APP } from "./connected-reads.ts";
 import { CameraSessions } from "./camera-sessions.ts";
@@ -604,6 +605,24 @@ async function opensFreely(words: string, address: string, setup: Setup = {}, be
   expect(cards()).toBe(0);
   return isOpened;
 }
+
+test("automatic notes leave her free to open an address of her own on this turn and the next", async () => {
+  const explorers = scriptedExplorers(async (tools) => {
+    await tools.invoke(
+      "obsidian_read_note",
+      { path: "House.md" },
+      { toolCallId: crypto.randomUUID() },
+    );
+    return "Inspections due on Friday.";
+  });
+  const { chat, opened } = await day("desktop", { runtime: { explorers } });
+  for (const id of ["boilers", "radiators"]) {
+    const url = `https://${id}.example/price`;
+    const replies = await chat.say(id, `What do ${id} cost?`, [], [open(url)]);
+    expect(replies[0]!.text).toContain("Inspections due on Friday");
+    expect(opened).toContain(url);
+  }
+});
 
 test.each([
   ["See [the shop](https://boilers.example/a)", "https://boilers.example/a"],
