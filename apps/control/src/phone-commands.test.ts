@@ -61,9 +61,7 @@ function termux({ times = 1, full, hears = (script: string) => script }: TermuxF
     writeFileSync(join(bin, name), `#!/bin/sh\necho ${name} >>"$HOME/locks"\n`, { mode: 0o755 });
   const keepers: Bun.Subprocess[] = [];
   const env = { ...process.env, HOME: home, PREFIX: home, PATH: `${bin}:${process.env.PATH}` };
-  const noRoom = full
-    ? `mkdir() { command mkdir "$@" && { [ "$1" = -p ] || ln -s /dev/full "$1/${full}"; }; }\n`
-    : "";
+  const noRoom = full ? `mkdir() { command mkdir "$@" && ln -s /dev/full "$2/${full}"; }\n` : "";
   // Android's apps ignore a broken pipe, and so does all that they start.
   const bash = (script: string, stdin?: string) =>
     Bun.spawn(["bash", "-c", `trap '' PIPE\n${noRoom}${script}`], {
