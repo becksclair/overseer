@@ -718,6 +718,42 @@ test("while a card holds the work, an event's turn gets no more of the chat eith
   expect(next).not.toContain("Ilo");
 });
 
+test("a turn that fails before it begins ends with that, and the next one runs", async () => {
+  using clock = stoppedClock();
+  let broken = false;
+  const errors: unknown[] = [];
+  const phoneFiles = {
+    isThere: () => true,
+    bind: () => ({ tools: [], invoke: () => {} }),
+    runsCommands() {
+      if (broken) throw new Error("no such column");
+      return false;
+    },
+  } as never;
+  const { work, typed, subscribe, ends, deliver, settle } = await owner(clock, {
+    phoneFiles,
+    onError: (error) => errors.push(error),
+  });
+  const mailbox = subscribe();
+  broken = true;
+  await deliver(mailbox, "one", { mailbox: "kate" });
+  await settle(1);
+  await clock.through(typed("Are you there?", "I am.").catch(() => {}));
+  const failures = outcomes(work.ledger, MAC).filter(({ type }) => type === "TaskFailed");
+  expect(ends()[0]).toMatchObject({ type: "TaskFailed" });
+  expect(failures).toHaveLength(2);
+  expect(JSON.stringify(failures)).toContain("It did not begin, because of a fault in Overseer");
+  expect(errors).toHaveLength(2);
+  expect(work.requests).toEqual([]);
+
+  broken = false;
+  work.follow([NOTHING]);
+  await deliver(mailbox, "two", { mailbox: "kate" });
+  await settle(2);
+  expect(ends()[1]).toMatchObject({ type: "TaskCompleted" });
+  expect(await clock.through(typed("And now?", "Yes."))).toContain("And now?");
+});
+
 test("an event that finds nobody connected goes on with its tools as the app comes back", async () => {
   using clock = stoppedClock();
   const { work, subscribe, deliver, settle } = await owner(clock);
