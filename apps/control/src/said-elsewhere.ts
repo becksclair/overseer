@@ -81,7 +81,7 @@ import {
   REPLY_NOT_SHOWN,
   SAID_IN_PRIVATE,
 } from "./source-labels.ts";
-import { shownTurns } from "./spoken-order.ts";
+import { inSpokenOrder, shownTurns } from "./spoken-order.ts";
 import { IS_WORKED_ON, isUntouched, workOnRecord } from "./work-on-record.ts";
 
 /*
@@ -2058,7 +2058,25 @@ export function talkThrough(
   const isEnd = ({ sessionId, event }: (typeof newest)[number]) =>
     sessionId === end.sessionId && event.sequence === end.sequence;
   if (!newest.some(isEnd)) return [];
-  return newest.map(({ sessionId, event, role, text, at }): EarlierSaid => {
+  // Words of a call that were recorded late go back to their place in it, and take its time.
+  const latestFirst = newest.toReversed();
+  const spoken = new Map(
+    [...new Set(newest.map(({ sessionId }) => sessionId))].map((id) => {
+      const turns = latestFirst.filter(({ sessionId }) => sessionId === id);
+      const events = turns.map((turn) => {
+        const { eventId, sequence } = turn.event;
+        return { eventId, sequence, createdAt: turn.at, turn };
+      });
+      return [id, inSpokenOrder(database, id, events)];
+    }),
+  );
+  const inOrder = latestFirst
+    .map(({ sessionId, at }) => {
+      const { event, role, text } = spoken.get(sessionId)!.next().value!.turn;
+      return { sessionId, event, role, text, at };
+    })
+    .toReversed();
+  return inOrder.map(({ sessionId, event, role, text, at }): EarlierSaid => {
     if (role === "user") return { by: "owner", text, at };
     const reply: EarlierSaid = { by: "assistant", text, at };
     if (!areOnly(eventSources(database, sessionId, [event]), OWNERS_OWN)) reply.isOutside = true;

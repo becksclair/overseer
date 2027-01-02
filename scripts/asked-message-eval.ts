@@ -58,7 +58,7 @@ function draftQuestion(
   owner: readonly string[],
 ) {
   const whole = [...earlier, ...owner.map((words) => said.owner(words))];
-  const { talk } = talkOfDraft(whole, stated.text);
+  const { talk } = talkOfDraft(whole, stated);
   return askAboutDraft(stated, owner.join("\n"), earlierToJudge(talk, ASKED_ACTION_NOW.timeZone));
 }
 

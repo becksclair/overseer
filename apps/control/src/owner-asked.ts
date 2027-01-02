@@ -198,6 +198,8 @@ const nameKey = (name: string) =>
     .toLowerCase();
 const nameWords = (name: string): string[] => nameKey(name).match(/[\p{L}\p{N}]+/gu) ?? [];
 const words = (text: string) => text.normalize("NFC").replace(/\r\n?/g, "\n").trim();
+/** The subject of a mail, without the mark of an answer. */
+const withoutRe = (subject: string) => words(subject).replace(/^re:\s*/i, "");
 
 const PHONE_NUMBER = /^\+?[\d\s().-]{7,}$/;
 /** A phone number has to be there in full. One without its country can be anyone's elsewhere. */
@@ -506,22 +508,23 @@ const asRead = (text: string) =>
 /**
  * The part of a talk that shows whether the owner agreed to a message: its latest turns, and always
  * those from the reply on in which she last showed just this text, however long ago that was, with
- * what led to it.
+ * what led to it. Of a draft that stands nowhere in it, as after a change, it is the whole talk.
  */
 export function talkOfDraft(
   said: readonly EarlierSaid[],
-  text: string,
-): { talk: EarlierSaid[]; isWordForWord: boolean } {
+  { text, accepted_draft: accepted }: Pick<StatedMessage, "text" | "accepted_draft">,
+): { talk: EarlierSaid[]; isDraft: boolean } {
   const message = asRead(text);
   const shown = said.findLastIndex(
     ({ by, text: reply }) => by === "assistant" && asRead(reply).includes(message),
   );
+  if (shown < 0) return { talk: [...said], isDraft: !!accepted && said.length > 0 };
   const latest = said.length - TOOL_INTENT_LIMITS.earlierItems;
-  const from = Math.max(0, shown < 0 ? latest : Math.min(latest, shown - 1));
+  const from = Math.max(0, Math.min(latest, shown - 1));
   const talk = said.map((turn, at) =>
     at === shown ? { ...turn, hasMessage: true as const } : turn,
   );
-  return { talk: talk.slice(from), isWordForWord: shown >= 0 };
+  return { talk: talk.slice(from), isDraft: true };
 }
 
 /** What the check of a draft that the owner agreed to is asked. */
@@ -830,9 +833,11 @@ export class AskedByOwner {
         words(message.subject) ===
           (/^re:/i.test(mail.subject) ? mail.subject : `Re: ${mail.subject}`);
       const isAnswer = mails.some(isAnswerTo);
-      // An answer keeps the subject of the mail, which she cannot know before that is read.
-      if (!isAnswer && (!subject || words(message.subject) !== words(subject)))
-        return { differs: DOUBTS.otherSubject };
+      // An answer keeps the subject of the mail, which she may not know before that is read.
+      const isSubject = isAnswer
+        ? !subject || withoutRe(message.subject) === withoutRe(subject)
+        : !!subject && words(message.subject) === words(subject);
+      if (!isSubject) return { differs: DOUBTS.otherSubject };
       if (message.plainText !== undefined) return { differs: DOUBTS.otherPlainText };
       if (message.mayAlreadyBeSent) return { differs: DOUBTS.mayBeSent };
       // Only an answer goes to someone whom nothing but a mail names.

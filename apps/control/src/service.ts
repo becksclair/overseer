@@ -10117,8 +10117,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           after?: number,
         ) => {
           const said = readTalk(words, after);
-          const { talk, isWordForWord } = talkOfDraft(said, proposed.text);
-          const isDraft = said.length > 0 && (!!proposed.accepted_draft || isWordForWord);
+          const { talk, isDraft } = talkOfDraft(said, proposed);
           const isNamedIn = (texts: string[]) =>
             !needsNameCheck(proposed.to) ||
             texts.some((text) => ownerGaveFullName(proposed.to, text));
@@ -10131,7 +10130,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           // She may have named in full whom a draft of hers is for.
           if (isDraft && isNamedIn([...said.map(({ text }) => text), words.instruction]))
             questions.push(askAboutDraft(proposed, words.instruction, earlierTurns(talk)));
-          return { questions, said: isDraft ? said : undefined, isWordForWord };
+          return { questions, said: isDraft ? said : undefined };
         };
         const handedOver =
           messages.length && JSON.stringify([wordsToJudge()?.revision, readEarlier()]);
@@ -10212,10 +10211,11 @@ export function createControlService(options: ControlServiceOptions = {}) {
             if (isFirst && isAction) return stillCurrent;
             earlier = readEarlier();
             // The early check can have said no to words that nobody may look at again.
-            let mayGoUnanswered =
-              isFirst && JSON.stringify([words.revision, earlier]) === handedOver;
-            let questions: AskedQuestion[];
             const acceptedDraft = !isAction && !!proposed.accepted_draft;
+            // Which draft the owner agreed to, and to all of it, only the check can say.
+            const mayGoUnanswered =
+              !acceptedDraft && isFirst && JSON.stringify([words.revision, earlier]) === handedOver;
+            let questions: AskedQuestion[];
             if (isAction)
               questions = [
                 {
@@ -10231,10 +10231,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
                 },
               ];
             else {
-              const about = questionsAbout(proposed, words, earlier, after);
-              ({ questions, said } = about);
-              // Unlike the owner's own words, a draft that nobody finds in the talk needs a clear yes.
-              if (acceptedDraft && !about.isWordForWord) mayGoUnanswered = false;
+              ({ questions, said } = questionsAbout(proposed, words, earlier, after));
               if (!questions.length)
                 return acceptedDraft && !said ? DOUBTS.notAgreed : DOUBTS.fullName;
               if (sentBefore.length) {
@@ -10247,7 +10244,12 @@ export function createControlService(options: ControlServiceOptions = {}) {
             }
             const ask = (question: AskedQuestion) => {
               const key = JSON.stringify([words.revision, question]);
-              const answer = begun.get(key) ?? judge(question, signal);
+              const early = begun.get(key);
+              // The early check of a draft can have failed. That is no reason for a card yet.
+              const answer =
+                early && acceptedDraft
+                  ? early.catch(() => undefined).then((given) => given ?? judge(question, signal))
+                  : (early ?? judge(question, signal));
               return mayGoUnanswered || questions.length > 1
                 ? answer?.catch(() => undefined)
                 : answer;

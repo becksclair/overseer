@@ -28,7 +28,7 @@ type Shown = { talk: EarlierTurn[]; message: { text: string; asked_change?: stri
  * Stands for the model behind the check. Of a draft it says that the message is the latest one if it
  * stands in the last reply that shows one, or if that reply's draft with `change` made is the message.
  */
-function checking(change = (draft: string) => draft, readsAlone = true) {
+function checking(change = (draft: string) => draft, answers = { alone: true, draft: true }) {
   const shown: Shown[] = [];
   /** Requests that were judged from the owner's words alone. */
   const alone: string[] = [];
@@ -51,7 +51,7 @@ function checking(change = (draft: string) => draft, readsAlone = true) {
       const given = JSON.parse(input[0].content[0].text);
       const isAgain = format.format.schema.required.includes("again");
       const reply = { ...answer(given), ...(isAgain && { again: "yes" }) };
-      if (!readsAlone && "owner_said" in given) return new Response(null, { status: 503 });
+      if (!answers["talk" in given ? "draft" : "alone"]) return new Response(null, { status: 503 });
       return Response.json({
         status: "completed",
         output: [{ content: [{ type: "output_text", text: JSON.stringify(reply) }] }],
@@ -68,8 +68,8 @@ const sends = (words: string, stated: Partial<StatedMessage> = {}): Step => {
 };
 
 /** The owner's desktop app, with what shows whether a card came. */
-async function chat(change?: (draft: string) => string, readsAlone?: boolean) {
-  const check = checking(change, readsAlone);
+async function chat(...model: Parameters<typeof checking>) {
+  const check = checking(...model);
   const { work, ...at } = await session({ judgeAskedMessage: check.judge });
   work.ledger.plugins.knownRecipients.add("messenger", "nora", NORA);
   const owner = await at.owner();
@@ -138,9 +138,15 @@ test.each([true, false])(
 );
 
 test("a no to the draft holds even if the check of the owner's own words gives no answer", async () => {
-  const at = await chat((draft) => `${draft} Not this one.`, false);
+  const at = await chat((draft) => `${draft} Not this one.`, { alone: false, draft: true });
   await at.says("What could I answer Nora?", [{ says: draftOf(text) }]);
   await at.getsCard("Hm, maybe", [sends(text, { accepted_draft: undefined })]);
+});
+
+test("a part of a draft does not go out because the check gives no answer", async () => {
+  const at = await chat(undefined, { alone: true, draft: false });
+  await at.says("What could I answer Nora?", [{ says: draftOf(text) }]);
+  await at.getsCard("Send it", [sends("Friday at one works.")]);
 });
 
 test("a draft that she read out on a call goes out on the owner's word", async () => {
@@ -159,6 +165,8 @@ test("a draft that she read out on a call goes out on the owner's word", async (
   speaks(1, "user", "What could I answer Nora?");
   // What is spoken has no marks around the draft, so the stand-in for the model gets one.
   speaks(2, "assistant", draftOf(text));
+  // It was recorded late, after what the owner said next.
+  speaks(4, "user", "And then water the plants.");
   speaks(3, "user", "Lovely, send that.");
   at.work.follow([sends(text), { says: "Sent." }]);
   await at.work.runtime.handleOpenAiFunctionCall({
@@ -171,11 +179,14 @@ test("a draft that she read out on a call goes out on the owner's word", async (
   await until(() => at.work.notes.length > 0 || cardsOn(at.owner).length > 0);
   expect(at.work.notes).toEqual([`send_message ${text}`]);
   expect(
-    at.shown.at(-1)!.talk.map(({ said_by, word_for_word }) => [said_by, word_for_word]),
+    at.shown
+      .at(-1)!
+      .talk.map(({ said_by, word_for_word, text: said }) => [said_by, word_for_word ?? said]),
   ).toEqual([
-    ["owner", undefined],
+    ["owner", "What could I answer Nora?"],
     ["assistant", true],
-    ["owner", undefined],
+    ["owner", "Lovely, send that."],
+    ["owner", "And then water the plants."],
   ]);
   await hangUp();
 });
