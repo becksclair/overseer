@@ -470,7 +470,7 @@ const NOTHING_TO_FIND: Record<string, string> = {
   // No other phone is paired, and no phone line is set up.
   send_walking_directions_to_phone: "unavailable",
   place_outbound_phone_errand: "unavailable",
-  read_procedure: "refused: Find it with find_procedures first",
+  read_procedure: "unavailable",
   peek_context: "refused: Context pointer not found or inaccessible in this session.",
   look_at_phone_screen: "refused: The owner is not sharing their phone screen now.",
   change_request: "refused: Nothing was done. There is no such request",

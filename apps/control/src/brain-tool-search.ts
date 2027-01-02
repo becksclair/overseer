@@ -1,4 +1,5 @@
 import { markCorrectionToolName } from "./learning/brain-learning-tools.ts";
+import { PROCEDURE_TOOL_NAMES } from "./learning/discovery.ts";
 import { callCalendarTool } from "./call-calendars.ts";
 import { standingTools } from "./standing-instructions.ts";
 import { PUBLIC_WEB_TOOL_NAMES } from "./public-web-verify.ts";
@@ -81,6 +82,8 @@ export const DEFAULT_CORE_BRAIN_TOOLS: ReadonlySet<string> = new Set([
   ...requestTools.map((tool) => tool.name),
   askOwnerTool.name,
   ...PUBLIC_WEB_TOOL_NAMES,
+  // Behind the search they were never looked for, so nothing was learned or used.
+  ...PROCEDURE_TOOL_NAMES,
   "watch_video",
   "spawn_agent",
   "send_input",
@@ -122,8 +125,7 @@ const CATEGORY_NAMESPACES: readonly CodeModeDiscoveryNamespace[] = [
   },
   {
     name: "notes",
-    description:
-      "Notes, memory, and procedures: Obsidian find and read notes, memory retain and forget, finding, reading, saving and forgetting procedures.",
+    description: "Notes and memory: Obsidian find and read notes, memory retain and forget.",
   },
   {
     name: "coding",

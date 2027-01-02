@@ -1615,6 +1615,11 @@ export class WebAddresses {
     }
   }
 
+  /** A skill of hers names this. She fills in what the task at hand needs, such as a date. */
+  learned(data: unknown) {
+    for (const text of textsIn(data)) this.typed(text);
+  }
+
   /** She gave this to a tool. What somebody gave her before is not hers. */
   wrote(input: unknown) {
     const isKnown = (address: string) => this.isRead(address) || this.isGivenLink(address, "");

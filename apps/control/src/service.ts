@@ -123,7 +123,7 @@ import { hindsightToolNames, type HindsightIntegration } from "./hindsight-captu
 import { eventsIn } from "./event-wakes.ts";
 import { ownerReads } from "./owner-reads.ts";
 import { followAddresses, toolsOnCall } from "./other-party-reads.ts";
-import { holdsPrivate, isAsWritten, mayOpenUngiven, sourcesRead } from "./private-reads.ts";
+import { holdsPrivate, mayOpenUngiven, noteAddresses, sourcesRead } from "./private-reads.ts";
 import { openMatters, readOpenMattersToolName } from "./open-matters.ts";
 import { places } from "./objective-lookups.ts";
 import type { NamedPlaceSearch } from "./phone-places.ts";
@@ -11007,7 +11007,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             const { source, data } = (result ?? {}) as { source?: string; data?: unknown };
             if (isUntrustedToolResult(result)) {
               turnTainted = true;
-              if (isAsWritten(name, source)) webAddresses.read(data);
+              noteAddresses(webAddresses, name, result);
             }
             return result;
           }
