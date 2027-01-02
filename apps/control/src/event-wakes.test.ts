@@ -1166,7 +1166,12 @@ test("after an event she keeps the owner's calendar, phone and reminders right w
   using clock = stoppedClock();
   const every = await everyTool(onCleanup);
   const { work, socket, subscribe, deliver, settle } = await owner(clock, {
-    withLedger: (ledger) => ({ ...every.options(ledger), brainSubagents: undefined }),
+    withLedger: (ledger) => ({
+      ...every.options(ledger),
+      brainSubagents: undefined,
+      // With one, the link would really be fetched.
+      phoneFiles: undefined,
+    }),
   });
   const due = new Date(Date.now() + 3 * 86_400_000).toISOString().replace(/T.*/u, "T13:45:00Z");
   work.follow([
