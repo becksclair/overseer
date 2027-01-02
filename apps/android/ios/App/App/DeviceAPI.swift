@@ -56,6 +56,9 @@ enum DeviceAPI {
     guard let http = response as? HTTPURLResponse else {
       throw DeviceError("Invalid service response")
     }
+    if operation == "memoryCheck", http.statusCode == 502 || http.statusCode == 503 {
+      return (data, http)
+    }
     if http.statusCode == 409
       && (operation == "replaceSessionPlan" || operation == "patchSessionPlanItem" || operation == "objectives")
     {

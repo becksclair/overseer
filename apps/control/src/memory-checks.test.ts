@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { T3McpError } from "@overseer/t3-operator";
 import type { ProblemReportLaunch } from "@overseer/operator-contract";
 import { toolService } from "./control-service-fixture.ts";
 import { Ledger } from "./ledger.ts";
@@ -23,7 +24,7 @@ function inspector() {
             itemId: "final",
             type: "assistant_message",
             runId: "run",
-            text: "Writes look good.\n\nHere are the details.",
+            text: "## Memory and skills\n\nWrites look good.\n\nHere are the details.",
           },
         ],
       };
@@ -44,7 +45,7 @@ test("a lost launch and a restart keep one T3 key, one chat message and one noti
       inspector: t3,
       launch: async (input) => {
         calls.push(input);
-        if (calls.length === 1) throw new Error("reply lost");
+        if (calls.length === 1) throw new T3McpError("reply lost", "ambiguous");
         return receipt;
       },
       alert: (_, key) => alerts.push(key),
@@ -81,12 +82,48 @@ test("a lost launch and a restart keep one T3 key, one chat message and one noti
   }
 });
 
+test("a refusal is forgotten even after a restart and the next check gets its own topic", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "check-refused-"));
+  const ledger = new Ledger(join(dir, "ledger.sqlite"));
+  const calls: ProblemReportLaunch[] = [];
+  const open = () =>
+    new MemoryChecks({
+      ledger,
+      inspector: inspector(),
+      launch: async (input) => {
+        calls.push(input);
+        if (calls.length === 1) throw new T3McpError("Start T3 Code", "definite", "unreachable");
+        return receipt;
+      },
+      alert: () => {},
+      publish: () => {},
+    });
+  let checks = open();
+  try {
+    await expect(checks.start("one", "recent calls")).rejects.toThrow("Start T3 Code");
+    expect(checks.status()).toEqual({ state: "none" });
+    checks.close();
+    checks = open();
+    expect(checks.status()).toEqual({ state: "none" });
+    const check = await checks.start("two", "saved skills");
+    expect(check.requestId).toBe("two");
+    expect(calls[1]!.message).toContain("saved skills");
+    expect(calls[1]!.message).not.toContain("recent calls");
+  } finally {
+    checks.close();
+    ledger.close();
+    rmSync(dir, { recursive: true });
+  }
+});
+
 test("Settings on either device and the owner's typed and spoken tools share a launch", async () => {
   const calls: ProblemReportLaunch[] = [];
+  const reason = "Open the Overseer source repository as a project in T3 Code";
   await using fixture = toolService(
     {
       launchProblemReport: async (input) => {
         calls.push(input);
+        if (calls.length === 1) throw new Error(reason);
         return receipt;
       },
       pointerInspector: inspector(),
@@ -103,6 +140,9 @@ test("Settings on either device and the owner's typed and spoken tools share a l
       headers: { "x-fixture-device": "1" },
       body: JSON.stringify(request),
     });
+  const refusal = await post();
+  expect(refusal.status).toBe(502);
+  expect(await refusal.json()).toMatchObject({ error: { message: reason } });
   expect(await (await fetch(url)).json()).toEqual({ state: "none" });
   for (const voice of [true, false]) {
     const binding = service.bindOperatorTools(
@@ -125,5 +165,5 @@ test("Settings on either device and the owner's typed and spoken tools share a l
   }
   expect(await (await post()).json()).toMatchObject(receipt);
   expect(await (await fetch(url)).json()).toMatchObject({ ...receipt, state: "running" });
-  expect(calls).toHaveLength(1);
+  expect(calls).toHaveLength(2);
 });

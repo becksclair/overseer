@@ -640,7 +640,10 @@ public class SecureCredentialPlugin extends Plugin {
         if (body == null) request.method(method, null);
         else request.method(method, RequestBody.create(body.toString(), Clients.JSON));
         try (Response response = client.newCall(request.build()).execute()) {
-            if (!response.isSuccessful()) throw new HttpStatusException(response.code());
+            // Settings shows the service's launch failure, including how to fix it.
+            boolean checkError = path.equals("/v1/settings/memory-check")
+                && (response.code() == 502 || response.code() == 503);
+            if (!response.isSuccessful() && !checkError) throw new HttpStatusException(response.code());
             ResponseBody responseBodyValue = response.body();
             String responseBody = responseBodyValue == null
                 ? "{}"

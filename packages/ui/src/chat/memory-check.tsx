@@ -1,4 +1,8 @@
-import { problemReportResultSchema, type VoiceLocale } from "@overseer/protocol";
+import {
+  problemReportResultSchema,
+  settingsErrorResponseSchema,
+  type VoiceLocale,
+} from "@overseer/protocol";
 import { useRef, useState } from "react";
 import { Button } from "../button.tsx";
 import { useSettingRefresh } from "./setting-refresh.ts";
@@ -64,7 +68,10 @@ export const checkTexts = {
 };
 
 function read(value: unknown) {
-  if (!value || typeof value !== "object" || !("state" in value)) throw new Error();
+  if (!value || typeof value !== "object" || !("state" in value)) {
+    const failure = settingsErrorResponseSchema.safeParse(value);
+    throw new Error(failure.data?.error.message);
+  }
   return {
     state: String(value.state),
     requestId: "requestId" in value ? value.requestId : undefined,
@@ -96,7 +103,8 @@ export function MemoryCheckSetting({ api }: { api: MemoryCheckApi }) {
       setFocus("");
     }
     const unconfirmed = request.current && value.state !== "starting";
-    setError(value.unreachable || unconfirmed || value.state === "retry" ? t.offline : "");
+    // The automatic status read after a failed POST must keep the actual reason.
+    if (!unconfirmed) setError(value.unreachable || value.state === "retry" ? t.offline : "");
   }
   useSettingRefresh(
     "memory",
@@ -104,7 +112,7 @@ export function MemoryCheckSetting({ api }: { api: MemoryCheckApi }) {
     busy,
     async () => read(await api.memoryCheck()),
     show,
-    () => setError(t.unavailable),
+    (cause) => setError((cause instanceof Error && cause.message) || t.unavailable),
   );
 
   async function start() {
@@ -114,8 +122,8 @@ export function MemoryCheckSetting({ api }: { api: MemoryCheckApi }) {
     try {
       const requestId = (request.current ??= crypto.randomUUID());
       show(read(await api.memoryCheck({ requestId, focus: focus.trim() })));
-    } catch {
-      setError(t.offline);
+    } catch (cause) {
+      setError((cause instanceof Error && cause.message) || t.offline);
     } finally {
       setBusy(false);
     }
@@ -135,6 +143,7 @@ export function MemoryCheckSetting({ api }: { api: MemoryCheckApi }) {
             disabled={starting || retry}
             onChange={(event) => {
               request.current = undefined;
+              setError("");
               setFocus(event.currentTarget.value);
             }}
           />

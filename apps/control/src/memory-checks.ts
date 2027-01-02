@@ -127,9 +127,22 @@ export class MemoryChecks {
             language: cardLanguage(this.options.ledger),
           };
     if (check !== last) this.#history.push(check);
-    this.#launching = this.#launch(check).finally(() => {
-      this.#launching = undefined;
-    });
+    this.#launching = this.#launch(check)
+      .catch(async (error: unknown) => {
+        // A refused retry cannot settle an earlier launch whose reply was lost.
+        if (
+          check !== last &&
+          !check.thread &&
+          !(error instanceof T3McpError && error.kind === "ambiguous")
+        ) {
+          this.#history.pop();
+          await this.#save();
+        }
+        throw error;
+      })
+      .finally(() => {
+        this.#launching = undefined;
+      });
     return this.#launching;
   }
 
@@ -195,7 +208,10 @@ export class MemoryChecks {
           final?.textTruncated && inspector.readItemText
             ? await inspector.readItemText(check.thread.threadId, final.itemId)
             : final?.text;
-        verdict = report?.trim().split(/\n\s*\n/u)[0];
+        verdict = report
+          ?.trim()
+          .replace(/^(?:#{1,6}[ \t]+[^\n]*\n\s*)+/u, "")
+          .split(/\n\s*\n/u)[0];
       }
     } catch (error) {
       if (!(error instanceof T3McpError && error.code === "thread_not_found")) {

@@ -6190,12 +6190,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
         bunServer.timeout(request, 0);
         try {
           return privateJson(await memoryChecks.start(input.data.requestId, input.data.focus));
-        } catch {
-          return errorResponse(
-            "unavailable",
-            "Could not confirm the launch in T3 Code. Retry this check.",
-            502,
-          );
+        } catch (error) {
+          return errorResponse("unavailable", safeMessage(error), 502);
         }
       }
       if (url.pathname === "/v1/settings/own-writing") {

@@ -10,7 +10,6 @@ from unittest.mock import patch
 import memory_check as check
 
 WINDOW = ("2027-01-01", "2027-01-03")
-EXCLUDE = ("", "")
 
 
 class MemoryCheck(unittest.TestCase):
@@ -18,7 +17,7 @@ class MemoryCheck(unittest.TestCase):
         with TemporaryDirectory() as root:
             directory = Path(root)
             self.assertEqual(
-                check.diagnostics(directory, WINDOW, EXCLUDE), "diagnostics unavailable"
+                check.diagnostics(directory, WINDOW), "diagnostics unavailable"
             )
 
             def write(part, *rows):
@@ -53,7 +52,7 @@ class MemoryCheck(unittest.TestCase):
                     "ms": 212,
                 },
             )
-            result = check.diagnostics(directory, WINDOW, EXCLUDE)
+            result = check.diagnostics(directory, WINDOW)
             self.assertEqual(result["firstRecord"], WINDOW[0])
             self.assertEqual(result["lastRecord"], "2027-01-02")
             self.assertEqual(result["explorers"]["finishedAfterContext"], 1)
@@ -62,7 +61,6 @@ class MemoryCheck(unittest.TestCase):
                 (reads["requests"], reads["cached"], reads["delivered"]), (2, 1, 1)
             )
             self.assertEqual(reads["firstDeliveryMs"]["median"], 490)
-            self.assertEqual(reads["withoutDelivery"], 1)
 
     def test_counts_results_without_exporting_text_or_writing(self):
         with TemporaryDirectory() as root:
@@ -93,7 +91,7 @@ class MemoryCheck(unittest.TestCase):
             with check.database(file) as db:
                 with self.assertRaises(sqlite3.OperationalError):
                     db.execute("DELETE FROM brain_transcript_entries")
-                direct, skills, _ = check.tools(db, WINDOW, EXCLUDE)
+                direct, skills, _ = check.tools(db, WINDOW)
             self.assertNotIn("private", json.dumps([direct, skills]))
             self.assertEqual(direct["repeatSlots"], 1)
             self.assertEqual(
@@ -109,6 +107,13 @@ class MemoryCheck(unittest.TestCase):
         INSERT INTO routine_executions VALUES (1,'learning','completed',unixepoch('2027-01-01')*1000),
                                             (2,'learning','completed',unixepoch('2027-01-02')*1000);
         """)
+        db.execute(
+            "INSERT INTO routine_executions VALUES (3,'learning','completed',unixepoch('2027-01-02')*1000)"
+        )
+        db.execute(
+            "INSERT INTO routine_transcript_entries VALUES (3,'event',?,'2027-01-02')",
+            (json.dumps({"review": {"reason": "reviewed", "updated": 2}}),),
+        )
         for tool, status in [
             ("save_procedure", "saved"),
             ("change_procedure", "forgotten"),
@@ -125,10 +130,11 @@ class MemoryCheck(unittest.TestCase):
                 (json.dumps(payload),),
             )
         result = check.nightly(db, WINDOW)
-        self.assertEqual(result["runs"]["completed"], 2)
-        self.assertEqual(result["retainedTranscripts"], 1)
-        self.assertEqual(result["toolResults"]["saved"], 1)
-        self.assertEqual(result["toolResults"]["forgotten"], 1)
+        self.assertEqual(result["runs"]["completed"], 3)
+        self.assertEqual(result["retainedTranscripts"], 2)
+        self.assertEqual(result["changes"]["updated"], 2)
+        self.assertEqual(result["changes"]["saved"], 1)
+        self.assertEqual(result["changes"]["forgotten"], 1)
 
     @patch("memory_check.subprocess.run")
     def test_multiple_units_do_not_duplicate_writes(self, run):
@@ -139,6 +145,6 @@ class MemoryCheck(unittest.TestCase):
         self.assertEqual(
             (result["matched"], result["rawUnits"], result["consolidated"]), (1, 2, 1)
         )
-        self.assertEqual(result["writeMs"]["brain"]["n"], 1)
+        self.assertEqual(result["saidToStoredMs"]["brain"]["n"], 1)
         run.side_effect = OSError()
         self.assertIn("unavailable", check.hindsight(receipts, WINDOW))

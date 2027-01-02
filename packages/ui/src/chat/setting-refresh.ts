@@ -7,7 +7,7 @@ export function useSettingRefresh<T>(
   busy: boolean,
   get: () => Promise<T>,
   show: (value: T) => void,
-  onError?: () => void,
+  onError?: (error: unknown) => void,
 ) {
   useEffect(() => {
     if (busy) return;
@@ -25,8 +25,8 @@ export function useSettingRefresh<T>(
         if (!active || turn < shown) return;
         shown = turn;
         show(saved);
-      } catch {
-        if (active && turn >= shown) onError?.();
+      } catch (error) {
+        if (active && turn >= shown) onError?.(error);
       }
     }
     let timer: ReturnType<typeof setInterval> | undefined;

@@ -37,7 +37,7 @@ def latency(samples):
     }
 
 
-def captures(db, window, exclude):
+def captures(db, window):
     receipts = {
         key: (doc, state, content, session)
         for key, doc, state, content, session in db.execute(
@@ -61,8 +61,8 @@ def captures(db, window, exclude):
         FROM brain_transcript_entries JOIN operator_thread_bindings USING(voice_session_id,thread_generation)
         JOIN session_persona_snapshots ON session_id=voice_session_id
         WHERE capture_role IS NOT NULL AND capture_text IS NOT NULL AND driver='brain' AND persona_id IN ('sky','base','marta','renata')
-        AND committed_at >= ? AND committed_at < ? AND NOT (committed_at>=? AND committed_at<?)""",
-        (*window, *exclude),
+        AND committed_at >= ? AND committed_at < ?""",
+        window,
     ):
         key = digest(["capture", session, generation, str(seq)])
         counts[lane]["eligible"] += 1
@@ -105,13 +105,13 @@ def captures(db, window, exclude):
         WHERE e.event_type='UserTurnFinal' AND e.envelope_json->>'$.source'='openai'
           AND e.envelope_json->>'$.ingestionPolicy'='eligible' AND e.envelope_json->>'$.taskId' IS NULL
           AND s.persona_id IN ('sky','base','marta','renata')
-          AND e.created_at>=? AND e.created_at<? AND NOT (e.created_at>=? AND e.created_at<?)
+          AND e.created_at>=? AND e.created_at<?
           AND NOT EXISTS (SELECT 1 FROM hindsight_call_limits l LEFT JOIN voice_call_usage v
             ON v.voice_session_id=l.session_id AND v.provider_session_id=l.provider_session_id
             WHERE l.session_id=e.session_id AND l.cause='reset' AND l.after_sequence<e.sequence
             AND coalesce(v.logical_call_id,l.provider_session_id)=coalesce(u.logical_call_id,u.provider_session_id))
         ORDER BY e.session_id,e.sequence""",
-        (*window, *exclude),
+        window,
     ):
         legs[session, leg].append((seq, event, call, words))
 
@@ -174,7 +174,7 @@ def count_procedure(counts, name, data):
         counts[status] += 1
 
 
-def tools(db, window, exclude):
+def tools(db, window):
     reads = Counter(requests=0, returned=0, errors=0, empty=0)
     skills = Counter(
         find_procedures=0,
@@ -195,8 +195,8 @@ def tools(db, window, exclude):
               ('memory_recall','find_procedures','read_procedure','save_procedure',
                'change_procedure','mark_owner_correction') THEN payload->>'$.message.content[0].text' END
             FROM {table} WHERE kind='message' AND payload->>'$.message.role'='toolResult'
-              AND committed_at>=? AND committed_at<? AND NOT (committed_at>=? AND committed_at<?)""",
-            (*window, *exclude),
+              AND committed_at>=? AND committed_at<?""",
+            window,
         )
         for name, error, ms, text in rows:
             if error:
@@ -222,8 +222,8 @@ def tools(db, window, exclude):
                 count_procedure(skills, name, data)
     reads["admissions"] = db.execute(
         """SELECT count(*) FROM brain_transcript_entries
-        WHERE kind='admission' AND committed_at>=? AND committed_at<? AND NOT (committed_at>=? AND committed_at<?)""",
-        (*window, *exclude),
+        WHERE kind='admission' AND committed_at>=? AND committed_at<?""",
+        window,
     ).fetchone()[0]
     return (
         dict(
@@ -237,7 +237,7 @@ def tools(db, window, exclude):
     )
 
 
-def diagnostics(directory, window, exclude):
+def diagnostics(directory, window):
     calls, delivered = {}, {}
     sweeps = defaultdict(list)
     counts, times = Counter(), []
@@ -263,7 +263,7 @@ def diagnostics(directory, window, exclude):
                     counts["unreadableLines"] += 1
                     continue
                 at = row.get("at", "")
-                if not window[0] <= at < window[1] or exclude[0] <= at < exclude[1]:
+                if not window[0] <= at < window[1]:
                     continue
                 event = row.get("type")
                 if event == "memory.read":
@@ -308,7 +308,6 @@ def diagnostics(directory, window, exclude):
             "results": sum(r["count"] for r in group),
             "latencyMs": latency([r["durationMs"] for r in group]),
             "delivered": len(delays),
-            "withoutDelivery": len(group) - len(delays),
             "firstDeliveryMs": latency(delays),
         }
     return {
@@ -320,45 +319,41 @@ def diagnostics(directory, window, exclude):
 
 
 def nightly(db, window):
+    # Settled transcripts expire before their run outcomes. Older reviews wrote
+    # one summary event, newer ones record each procedure change as it happens.
     rows = db.execute(
-        """SELECT e.state, t.payload->>'$.review.reason',t.payload->>'$.review.saved',
-        t.payload->>'$.review.updated',t.payload->>'$.review.unchanged'
-        FROM routine_executions e LEFT JOIN routine_transcript_entries t ON t.run_id=e.run_id
-        AND t.kind='event' AND t.payload->'$.review' IS NOT NULL
-        WHERE e.executor='learning' AND e.due_at >= unixepoch(?) * 1000 AND e.due_at < unixepoch(?) * 1000""",
-        window,
-    )
-    state, reasons, results = Counter(), Counter(), Counter()
-    for status, reason, *changes in rows:
-        state[status] += 1
-        reasons[reason or "no receipt"] += 1
-        results.update(
-            {k: v or 0 for k, v in zip(("saved", "updated", "unchanged"), changes)}
-        )
-    # The scheduler keeps run outcomes longer than the corresponding transcripts.
-    tools = Counter()
-    retained = set()
-    for run, name, text in db.execute(
-        """
-        SELECT e.run_id, t.payload->>'$.message.toolName',
-          CASE WHEN t.kind='message' AND t.payload->>'$.message.role'='toolResult'
-            AND t.payload->>'$.message.toolName' IN ('save_procedure','change_procedure')
+        """SELECT e.run_id, e.state, t.kind,
+          CASE WHEN t.kind='event' THEN t.payload->'$.review'
+            WHEN t.kind='message' AND t.payload->>'$.message.role'='toolResult'
+              AND t.payload->>'$.message.toolName' IN ('save_procedure','change_procedure')
             THEN t.payload->>'$.message.content[0].text' END
-        FROM routine_executions e JOIN routine_transcript_entries t USING(run_id)
-        WHERE e.executor='learning' AND e.due_at >= unixepoch(?) * 1000 AND e.due_at < unixepoch(?) * 1000
-          AND t.committed_at < ?
-        """,
-        (*window, window[1]),
-    ):
-        retained.add(run)
-        if text:
-            count_procedure(tools, name, decoded(text))
+        FROM routine_executions e LEFT JOIN routine_transcript_entries t
+          ON t.run_id=e.run_id AND t.committed_at < ?
+        WHERE e.executor='learning' AND e.due_at >= unixepoch(?) * 1000 AND e.due_at < unixepoch(?) * 1000""",
+        (window[1], *window),
+    )
+    runs, retained = {}, set()
+    reasons, changes = Counter(), Counter()
+    for run, state, kind, text in rows:
+        runs[run] = state
+        if kind:
+            retained.add(run)
+        if not text:
+            continue
+        data = decoded(text)
+        if kind == "event":
+            if data.get("reason"):
+                reasons[data["reason"]] += 1
+            changes.update(
+                {k: data[k] for k in ("saved", "updated", "unchanged") if k in data}
+            )
+        elif data.get("status") in ("saved", "updated", "forgotten", "back"):
+            changes[data["status"]] += 1
     return {
-        "runs": state,
+        "runs": Counter(runs.values()),
         "retainedTranscripts": len(retained),
-        "receipts": reasons,
-        "changes": results,
-        "toolResults": tools,
+        "reasons": reasons,
+        "changes": changes,
     }
 
 
@@ -467,7 +462,7 @@ def hindsight(documents, window):
         "matched": len(matched),
         "rawUnits": units,
         "consolidated": sum(map(len, consolidation.values())),
-        "writeMs": {k: latency(v) for k, v in ingest.items()},
+        "saidToStoredMs": {k: latency(v) for k, v in ingest.items()},
         "consolidationMs": {k: latency(v) for k, v in consolidation.items()},
     }
 
@@ -483,17 +478,14 @@ def main():
     parser.add_argument("--ledger", type=Path, required=True)
     parser.add_argument("--workspace", type=Path)
     parser.add_argument("--until", type=datetime.fromisoformat, required=True)
-    parser.add_argument("--since", type=datetime.fromisoformat)
-    parser.add_argument("--exclude-window", type=datetime.fromisoformat, nargs=2)
     args = parser.parse_args()
-    window = (iso(args.since or args.until - timedelta(days=14)), iso(args.until))
-    exclude = tuple(map(iso, args.exclude_window)) if args.exclude_window else ("", "")
+    window = (iso(args.until - timedelta(days=14)), iso(args.until))
     report = {"since": window[0], "until": window[1]}
     try:
         with database(args.ledger) as db:
-            report["writes"], docs = captures(db, window, exclude)
+            report["writes"], docs = captures(db, window)
             report["direct"], report["skills"], report["repeatedToolErrors"] = tools(
-                db, window, exclude
+                db, window
             )
             report["nightly"] = nightly(db, window)
         report["server"] = hindsight(docs, window)
@@ -508,9 +500,7 @@ def main():
     except OSError:
         report["library"] = "workspace unavailable"
     try:
-        report["diagnostics"] = diagnostics(
-            args.ledger.parent / "diagnostics", window, exclude
-        )
+        report["diagnostics"] = diagnostics(args.ledger.parent / "diagnostics", window)
     except OSError:
         report["diagnostics"] = "diagnostics unavailable"
     print(json.dumps(report, indent=2, sort_keys=True))
