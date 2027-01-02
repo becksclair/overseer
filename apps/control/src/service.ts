@@ -1,3 +1,5 @@
+import { PictureStudio, pictureTools, type PictureReport } from "./picture-studio.ts";
+import { newestOwnerSession } from "./owner-sessions.ts";
 import { cardRefusals } from "./card-reasons.ts";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { deviceCalendar, type DeviceCalendar } from "./device-calendar.ts";
@@ -8,6 +10,7 @@ import {
   type Sources,
   standingInstructionChangeSchema,
   workerProfileSettingsSchema,
+  pictureChangeSchema,
 } from "@overseer/protocol";
 import type { RingAgain } from "./after-call-turn.ts";
 import { ringVenueAgain } from "./ring-venue-again-tool.ts";
@@ -853,6 +856,8 @@ export type ControlServiceOptions = {
    */
   cameraCapable?: boolean;
   pairedOwnerFiles?: PairedOwnerFiles;
+  pictureSettings?: import("./picture-settings.ts").PictureSettingsStore;
+  onPicturesCompleted?: (report: PictureReport) => void;
   /** Receives every validated `client.live_video.stats` report (including `activeSource: "none"` stops). */
   onLiveVideoStats?: (report: LiveVideoStatsReport) => void;
   /** Fired when a screen-only outbound video sender stops via disconnect or call teardown. */
@@ -3885,6 +3890,37 @@ export function createControlService(options: ControlServiceOptions = {}) {
     }
   };
 
+  const pictures =
+    options.pictureSettings &&
+    new PictureStudio({
+      store: options.pictureSettings,
+      completed: options.onPicturesCompleted,
+      attachments,
+      ledger: ledger.database.filename,
+      phone: options.phoneFiles,
+      models: options.pairedOwnerFiles?.modelPaths ?? [],
+      current: ({ sessionId, generation }) => ledger.isCurrentGeneration(sessionId, generation),
+      publish: ({ sessionId, taskId }, text, asset) => {
+        const connection = ledger.currentSessionConnection(sessionId);
+        if (connection)
+          ledger.appendEvent(
+            sessionId,
+            connection.connectionEpoch,
+            {
+              eventId: "picture:" + crypto.randomUUID(),
+              source: "operator",
+              ingestionPolicy: "exclude",
+              type: "TaskDisplay",
+              taskId,
+              payload: { text, assets: asset ? [asset] : [] },
+            },
+            publish,
+          );
+      },
+      onError: options.onError,
+    });
+  void pictures?.resume().catch((error) => options.onError?.(error));
+
   const publishPhoneSettings = (
     previous: PhoneLineSettingsRecord,
     saved: PhoneLineSettingsRecord,
@@ -4147,6 +4183,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
               ? { ifNoneMatch: request.headers.get("if-none-match") }
               : undefined,
             request.headers.get("x-overseer-display") === "webp",
+            request.headers.get("x-overseer-display") === "gallery",
           );
           // That can change while the file is looked for.
           assertMayOpen();
@@ -6296,6 +6333,31 @@ export function createControlService(options: ControlServiceOptions = {}) {
             return errorResponse("rate_limited", "Too much is read or said at once.", 429);
           options.onError?.(error);
           return errorResponse("unavailable", "Could not read this message aloud", 502);
+        }
+      }
+      if (url.pathname === "/v1/settings/pictures") {
+        const store = options.pictureSettings;
+        if (!store) return errorResponse("not_found", "Pictures are unavailable", 404);
+        try {
+          if (request.method === "GET") return privateJson(await store.settings());
+          if (request.method !== "PUT")
+            return errorResponse("method_not_allowed", "Use GET or PUT", 405);
+          const input = pictureChangeSchema.parse(
+            JSON.parse(await readBoundedRequestBody(request, 65536)),
+          );
+          return privateJson(await store.change(input));
+        } catch (error) {
+          if (
+            error instanceof z.ZodError ||
+            error instanceof SyntaxError ||
+            error instanceof RequestBodyTooLarge
+          )
+            return errorResponse("invalid_request", "Invalid picture settings", 400);
+          return errorResponse(
+            "revision_conflict",
+            "Could not access picture settings. Reload them before saving.",
+            409,
+          );
         }
       }
       if (url.pathname === "/v1/settings/worker-profiles") {
@@ -10133,6 +10195,11 @@ export function createControlService(options: ControlServiceOptions = {}) {
         allowVoicePlugins &&
         !phoneCallSession &&
         initialTrustTier === "owner";
+      const studio =
+        ownerRequest ||
+        (!lookup && !ephemeralReplay && initialTrustTier === "owner" && !phoneCallSession)
+          ? pictures
+          : undefined;
       const showFiles = ownerRequest ? options.showFiles : undefined;
       const savesToPhone =
         ownerRequest && isPrivate && options.phoneFiles?.isThere() !== false
@@ -10620,6 +10687,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           ...actions.tools,
           ...(ownerWeb?.tools ?? []),
           ...(placesTool ? [placesTool] : []),
+          ...(studio ? pictureTools : []),
           ...(showFiles ? [showInConversation] : []),
           ...(savesToPhone ? [saveToPhone] : []),
           ...(runsOnPhone ? [runOnPhoneTool] : []),
@@ -10725,6 +10793,37 @@ export function createControlService(options: ControlServiceOptions = {}) {
             if (call.signal?.aborted || !jobContinues()) return denied;
             if (isUntrustedToolResult(result)) turnTainted = true;
             return result;
+          }
+          if (studio && pictureTools.some((tool) => tool.name === name)) {
+            const target = unlocked ? newestOwnerSession(ledger.database) : sessionId;
+            const generation =
+              target === sessionId
+                ? expected.threadGeneration
+                : target && ledger.operatorGeneration(target)?.threadGeneration;
+            if (!target || !generation || !runs()) return denied;
+            try {
+              const data = await studio.invoke(
+                {
+                  sessionId: target,
+                  taskId: expected.taskId,
+                  generation,
+                  retryOf: wake?.pictureJob,
+                },
+                name,
+                args,
+              );
+              return {
+                kind: "untrusted",
+                source: "pictures",
+                sourceLabels: [{ kind: "files" }],
+                data,
+              };
+            } catch (error) {
+              return {
+                kind: "denied",
+                reason: error instanceof Error ? error.message : "Picture unavailable.",
+              };
+            }
           }
           if (showFiles && name === showInConversation.name) {
             const input = showInConversation.inputSchema.safeParse(args);
@@ -11810,6 +11909,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
     async close() {
       if (closed) return;
       closed = true;
+      pictures?.close();
       liveVideoTelemetry.clear();
       const lastReadings = readings?.close();
       phoneLineWatch?.close();

@@ -142,6 +142,7 @@ const FILE_SETTING =
   /^(?:OVERSEER_[A-Z0-9_]+|GOOGLE_APPLICATION)_(?:CREDENTIALS?|KEY_FILE|CONFIG)$/u;
 /** What the daemon keeps beside its ledger, which can be in a folder that holds other things too. */
 const BESIDE_LEDGER = [
+  "pictures.json",
   "onepassword.json",
   "1password-sa.token",
   "phone-line-passphrase.key",

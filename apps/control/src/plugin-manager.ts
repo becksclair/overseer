@@ -392,7 +392,9 @@ export class PluginManager {
       installedNames.add(pkg.name);
       const record = installations.get(pkg.name);
       const enabled =
-        record?.enabled ?? (pkg.bundled === true && pkg.sessionScope === "phone-call-only");
+        record?.enabled ??
+        (pkg.bundled === true &&
+          (pkg.sessionScope === "phone-call-only" || pkg.name === "picture-studio"));
       const pkgRealRoot = await realpath(pkg.root).catch(() => undefined);
       const managed = Boolean(managedRoot && pkgRealRoot && within(managedRoot, pkgRealRoot));
 
