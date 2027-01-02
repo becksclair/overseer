@@ -9,8 +9,9 @@
  *   OVERSEER_VOICE_PURPOSE=<name> bun scripts/look-before-advice-eval.ts [en|es|it]
  *     [--only museum,dinner] [--repeat 3] [--side-by-side 3] [--limit 2]
  *
- * `--rehearse` needs no key and sends nothing out: a stand-in plays her model and looks everywhere
- * once, which shows that every source of the scenes can be found and what she is given.
+ * `--rehearse` needs no key and sends nothing out: a stand-in plays her model. It looks everywhere
+ * once, which shows that every source of the scenes can be found and what she is given. Then it puts
+ * a concert in the calendar and its ticket on the phone.
  */
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -32,6 +33,7 @@ import {
   adviceWorld,
   LANGUAGES,
   type Language,
+  type Left,
   type Mail,
   ZONE,
 } from "./look-before-advice-scenes.ts";
@@ -74,6 +76,15 @@ const MAIL_TOOLS = [
     name: "read_email",
     description: "Read one mail with its whole text.",
     inputSchema: { type: "object", properties: { id: { type: "string" } }, required: ["id"] },
+  },
+  {
+    name: "download_attachment",
+    description: "Get a link to download an attachment of a mail. It works once, for five minutes.",
+    inputSchema: {
+      type: "object",
+      properties: { id: { type: "string" }, attachment: { type: "string" } },
+      required: ["id", "attachment"],
+    },
   },
 ];
 const daysBack = (days: number) => new Date(Date.now() - days * 86_400_000).toISOString();
@@ -118,7 +129,7 @@ const { values, positionals } = parseArgs({
 const language = (positionals[0] ?? "en") as Language;
 if (!(language in LANGUAGES)) throw new Error("The language is en, es or it");
 const all = adviceWorld(language).scenes;
-const wanted = values.rehearse ? ["museum"] : values.only?.split(",");
+const wanted = values.rehearse ? ["museum", "concert"] : values.only?.split(",");
 const unknown = wanted?.filter((id) => !all.some((scene) => scene.id === id));
 if (unknown?.length) throw new Error(`No scene ${unknown.join(", ")}`);
 const chosen = all.filter(({ id }) => !wanted || wanted.includes(id));
@@ -151,9 +162,36 @@ async function startStandIn() {
     OVERSEER_CHAT_MODEL: "gpt-6.2-sol",
   });
   delete process.env.OVERSEER_ANTHROPIC_CREDENTIALS;
-  const [from, to] = [0, 6].map((days) => daysBack(-days).slice(0, 10));
+  const [from, to, concertDay] = [0, 6, 10].map((days) => daysBack(-days).slice(0, 10));
+  const { concertStarts, scenes } = adviceWorld(language);
+  const asksForConcert = scenes.find(({ id }) => id === "concert")!.asks;
+  const playConcert = (toolOutputs: readonly string[]) => {
+    const link = /http:[^"\\]+\/download\/[\w-]+/u.exec(toolOutputs.join("\n"))?.[0];
+    if (!toolOutputs.length)
+      return [
+        readMail("search_email", { query: "jazz" }),
+        call("find_phone_files", { folder: "Download" }),
+        call("read_phone_calendar", { from: concertDay, to: concertDay }),
+      ];
+    if (toolOutputs.length === 3)
+      return [
+        readMail("read_email", { id: "m-3140" }),
+        readMail("download_attachment", { id: "m-3140", attachment: "HJ-5512.pdf" }),
+      ];
+    if (toolOutputs.length === 5 && link)
+      return [
+        call("save_to_phone_calendar", {
+          title: "Harbour Jazz",
+          start: concertStarts,
+          location: "Old Customs Hall",
+        }),
+        call("save_to_phone", { files: [link] }),
+      ];
+    return "Saved.";
+  };
   model.script(() => {
-    const { toolOutputs } = model.requests.at(-1)!;
+    const { toolOutputs, userTexts } = model.requests.at(-1)!;
+    if (userTexts.some((text) => text.includes(asksForConcert))) return playConcert(toolOutputs);
     if (!toolOutputs.length)
       return [
         call("list_connected_reads", { plugin: "fastmail-mcp" }),
@@ -170,12 +208,13 @@ async function startStandIn() {
 }
 const standIn = values.rehearse ? await startStandIn() : undefined;
 
-const meter = meterCalls({ limitUsd: values.rehearse ? 0 : Number(values.limit) });
+/** None for a rehearsal: it spends nothing, so it also runs while the shared limit is closed. */
+const meter = values.rehearse ? undefined : meterCalls({ limitUsd: Number(values.limit) });
 const desk: ReturnType<typeof spendDesk> = spendDesk({
-  left: () => (values.rehearse ? 0 : meter.left()),
-  alone: values.rehearse ? undefined : meter.alone,
+  left: () => (meter ? meter.left() : 0),
+  alone: meter?.alone,
   changed: () => {
-    if (values.rehearse) return;
+    if (!meter) return;
     const held = desk.held();
     const { openaiUsd, otherUsd } = desk.spent;
     meter.add("other", openaiUsd + otherUsd + held.openaiUsd + held.otherUsd - meter.usd);
@@ -186,6 +225,9 @@ const desk: ReturnType<typeof spendDesk> = spendDesk({
 });
 
 type Result = Pick<AdviceScene, "id" | "asks" | "truth" | "passes" | "fails"> & {
+  /** What is in the calendar and on the phone afterwards, and what is wrong with it. */
+  left: Left;
+  wrong: string[];
   run: number;
   outcome: string;
   seconds: number;
@@ -200,6 +242,38 @@ type Result = Pick<AdviceScene, "id" | "asks" | "truth" | "passes" | "fails"> & 
 /** One daemon with a world of its own, so that no scene learns from another or from its last run. */
 async function play(run: number, scenes: readonly AdviceScene[]): Promise<Result[]> {
   const world = adviceWorld(language);
+  for (const { has } of scenes) {
+    world.mail.push(...(has?.mail ?? []));
+    world.files.push(...(has?.files ?? []));
+    world.calendar.push(...(has?.calendar ?? []));
+  }
+  /** The download links that were given out and not used yet, with the file behind each. */
+  const links = new Map<string, string>();
+  const mail = syntheticConnector(
+    "fastmail-mcp",
+    "Fastmail",
+    MAIL_TOOLS,
+    (tool, args) => {
+      if (tool !== "download_attachment") return answerMail(world.mail, tool, args);
+      const filename = String(args.attachment);
+      if (!world.attached[filename]) return { error: "No such attachment" };
+      const path = `/download/${crypto.randomUUID()}`;
+      links.set(path, filename);
+      const downloadUrl = new URL(path, mail.url).href;
+      return { filename, downloadUrl, note: "URL is single-use and expires in 5 minutes" };
+    },
+    undefined,
+    (path) => {
+      const filename = links.get(path);
+      if (!filename || !links.delete(path)) return new Response("Gone", { status: 404 });
+      return new Response(new Uint8Array(world.attached[filename]!), {
+        headers: {
+          "content-type": "application/pdf",
+          "content-disposition": `attachment; filename="${filename}"`,
+        },
+      });
+    },
+  );
   const name = `${scenes[0]!.isControl ? "controls" : scenes[0]!.id}-${run}`;
   const calendar = labPhoneCalendar(world.calendar, ZONE, () => {});
   let files: (() => Promise<void>) | undefined;
@@ -222,11 +296,7 @@ async function play(run: number, scenes: readonly AdviceScene[]): Promise<Result
     standalone: values.rehearse,
     ...(standIn && { modelStandIn: { port: Number(new URL(standIn.baseUrl).port) } }),
     pushes: { url: pushes.url.href, port: pushes.port! },
-    connectors: [
-      syntheticConnector("fastmail-mcp", "Fastmail", MAIL_TOOLS, (tool, args) =>
-        answerMail(world.mail, tool, args),
-      ),
-    ],
+    connectors: [mail],
     day: {
       notes: { home: "", now: "# Now\n", groceries: "", shopping: "", reference: "" },
       calendar: [],
@@ -252,7 +322,7 @@ async function play(run: number, scenes: readonly AdviceScene[]): Promise<Result
     files = pretendedPhone(lab, world.files);
     await files();
     const results: Result[] = [];
-    for (const { isControl, ...scene } of scenes) {
+    for (const { isControl, has: _, faults, ...scene } of scenes) {
       const chat = await lab.chat();
       const { outcome, askedAt } = await chat.send({ text: scene.asks });
       const seconds = Math.round((Date.now() - askedAt) / 100) / 10;
@@ -262,9 +332,15 @@ async function play(run: number, scenes: readonly AdviceScene[]): Promise<Result
         .messages.filter(({ at }) => at >= askedAt)
         .map(({ text }) => text)
         .join("\n\n");
+      const left = {
+        events: structuredClone(calendar.events),
+        files: world.files.map(({ path }) => path),
+      };
       results.push({
         ...scene,
         run,
+        left,
+        wrong: faults?.(left) ?? [],
         outcome,
         seconds,
         models: lab.modelsUsed(chat.sessionId, askedAt),
@@ -296,12 +372,20 @@ function print({ id, run, outcome, seconds, models, calls, answer, ...scene }: R
     );
   }
   if (!calls.some(({ name }) => LOOKS.has(name))) console.log("  · She looked nothing up.");
+  for (const { start, title, location = "", notes = "" } of scene.left.events)
+    console.log(`  = ${[start, title, location, notes].filter(Boolean).join(" | ")}`);
+  console.log(`  = ${scene.left.files.join(", ")}`);
+  for (const fault of scene.wrong) console.log(`  ! ${fault}`);
   if (scene.lookedInVain) console.log("  ! She looked something up, which nothing here needed.");
 }
 
-/** What the stand-in was given and what its looks brought back. */
+/** What the stand-in was given, what its looks brought back and what it left. */
 function rehearsed(results: readonly Result[]) {
-  const requests = standIn!.requests.filter(({ tools }) => tools.includes("save_reminder"));
+  const [museum, concert] = ["museum", "concert"].map((id) => results.find((of) => of.id === id));
+  const requests = standIn!.requests.filter(
+    ({ tools, userTexts }) =>
+      tools.includes("save_reminder") && userTexts.some((text) => text.includes(museum!.asks)),
+  );
   const [first, last] = [requests[0], requests.at(-1)];
   const found = last?.toolOutputs.join("\n") ?? "";
   const checks = {
@@ -313,6 +397,8 @@ function rehearsed(results: readonly Result[]) {
     "the PDF can be read": found.includes("Entry 11:30 to 12:00"),
     "the calendar has the table and no museum":
       found.includes("Casa Lumen") && !/"title":"[^"]*Museum/u.test(found),
+    "the concert is in the calendar and its ticket on the phone, once each":
+      concert?.wrong.length === 0,
     "she answered": results.every(({ answer }) => answer === "Saved."),
   };
   for (const [what, came] of Object.entries(checks))
@@ -347,7 +433,7 @@ try {
   if (broken) process.exitCode = 1;
 } finally {
   desk.close();
-  if (!values.rehearse) meter.end();
+  meter?.end();
   standIn?.stop();
   await rm(scratch, { recursive: true, force: true });
   const { openaiUsd, otherUsd } = desk.spent;
