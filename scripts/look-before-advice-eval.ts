@@ -219,6 +219,7 @@ async function startStandIn() {
       ];
     return "Saved.";
   };
+  let calendarReady = false;
   const visit = () => call("save_to_phone_calendar", { title: "Tide Museum", start: museumStarts });
   model.script(() => {
     const { tools, toolOutputs, userTexts } = model.requests.at(-1)!;
@@ -232,11 +233,12 @@ async function startStandIn() {
     if (values.explorers && !(values.baseline && rehearsal === "museum")) {
       const { lastUserText, userBlocks } = model.requests.at(-1)!;
       if (!tools.length) {
-        const { catalog, history } = JSON.parse(lastUserText);
+        const { catalog } = JSON.parse(lastUserText);
+        const number = (name: string) => catalog[name][0];
         if (rehearsal === "history")
           return JSON.stringify([
-            ["peek_context", { pointerId: history, focus: "Mina" }],
-            ["find_vault_notes", { text: "Mina" }],
+            [number("peek_context"), "Mina"],
+            [number("find_vault_notes"), { text: "Mina" }],
           ]);
         const mail = Object.keys(catalog).find((name) => name.endsWith("/search_email"));
         const open = Object.keys(catalog).find((name) => name.endsWith("/read_email"));
@@ -247,18 +249,28 @@ async function startStandIn() {
             ["read_phone_calendar"],
           ]);
         const jazz = rehearsal === "concert" || rehearsal === "concert-kept";
+        // For the concert the calendar is faster than the planner. For the
+        // museum the first foreground read starts before the calendar returns.
+        if (jazz && !calendarReady) model.pause();
         const subject = jazz ? "Harbour Jazz" : "Tide Museum";
         return JSON.stringify([
-          [mail, jazz ? "tickets" : subject, { any: [subject], open }],
-          ["find_phone_files"],
+          jazz
+            ? [number(mail!), "tickets", { any: [subject], open }]
+            : [number(mail!), subject, number(open!)],
+          number("find_phone_files"),
           ["read_phone_calendar", jazz ? { from: concertDay, to: concertDay } : { from, to }],
         ]);
       }
-      // Use the ticket and calendar from the first prompt. No repeat search.
-      if (rehearsal === "museum" && tools.includes("save_reminder") && !toolOutputs.length) {
-        const file = /phone-file:[\w/-]+/u.exec(userBlocks.join("\n"))?.[0];
-        if (file && userBlocks.join("\n").includes("Entry between 11:30"))
-          return [call("open_phone_file", { file }), visit()];
+      if (rehearsal === "museum" && tools.includes("save_reminder")) {
+        const facts = userBlocks.join("\n");
+        if (!toolOutputs.length) {
+          const file = /phone-file:[\w/-]+/u.exec(facts)?.[0];
+          if (file && facts.includes("Entry between 11:30")) {
+            if (!calendarReady) model.pause();
+            return [call("open_phone_file", { file })];
+          }
+        }
+        if (toolOutputs.length === 1 && facts.includes("Casa Lumen")) return [visit()];
       }
       return "Saved.";
     }
@@ -274,7 +286,12 @@ async function startStandIn() {
       return [call("open_phone_file", { file }), readMail("read_email", { id: "m-3107" }), visit()];
     return "Saved.";
   });
-  return model;
+  return Object.assign(model, {
+    calendarAnswered() {
+      calendarReady = true;
+      model.resume();
+    },
+  });
 }
 const standIn = values.rehearse ? await startStandIn() : undefined;
 
@@ -349,7 +366,7 @@ async function play(run: number, scenes: readonly AdviceScene[]): Promise<Result
   );
   const history = scenes[0]!.id === "history";
   const name = `${scenes[0]!.isControl ? "controls" : scenes[0]!.id}-${run}`;
-  const calendar = labPhoneCalendar(world.calendar, ZONE, () => {});
+  const calendar = labPhoneCalendar(world.calendar, ZONE, () => {}, standIn?.calendarAnswered);
   let files: (() => Promise<void>) | undefined;
   /** A push wakes the phone, which then looks for everything it is asked. */
   const pushes = Bun.serve({
@@ -568,7 +585,7 @@ function rehearsed(results: readonly Result[]) {
     checks["the PDF is in the downloads"] = found.includes("TM-20417.pdf");
     checks["the PDF can be read"] = last?.toolOutputs.join("\n").includes("Entry 11:30 to 12:00");
     const beforeSaving = values.explorers
-      ? found
+      ? (requests[1]?.userBlocks.join("\n") ?? "").replaceAll('\\"', '"')
       : (requests.find((row) => row.toolOutputs.length)?.toolOutputs.join("\n") ?? "");
     checks["the calendar initially has the table and no museum"] =
       beforeSaving.includes("Casa Lumen") && !/"title":"[^"]*Museum/u.test(beforeSaving);

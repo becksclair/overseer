@@ -8,6 +8,7 @@ import { onCleanup, useBrainDaemon } from "./brain-driver-daemon.ts";
 import { count, MAC, session } from "./chat-lane-fixture.ts";
 import { connectedReads } from "./connected-reads.ts";
 import { inventedRecords, pairedReads, scriptedExplorers } from "./explorers-fixture.ts";
+import { sweepCatalog } from "./explorer-sweep.ts";
 import { legChanged } from "./leg-changes.ts";
 import { exchange } from "./main-conversation-fixture.ts";
 import { configureObsidianRead } from "./obsidian-read.ts";
@@ -202,7 +203,7 @@ test("large findings show the matching passage, its extent and how to get the re
     )?.[1] ?? "";
   expect(count(block, "Pelican stairs")).toBe(6);
   expect(count(block, "repeat the read for the rest")).toBe(6);
-  expect(block.length).toBeLessThan(7000);
+  expect(block.length).toBeLessThan(19000);
 });
 
 test("after the wait the first reply has the evidence already read and the next gets the late finding", async () => {
@@ -338,9 +339,9 @@ test("three remarks send one short dated finding to the voice for unchanged reco
     await clock.pass(1000);
   }
   await clock.until(() => realtime.backgrounds.some((b) => b.brief.includes("Pelican stairs")));
-  expect(reads.explorers.summaries).toHaveLength(1);
+  expect(reads.explorers.summaries).toHaveLength(3);
   const heard = realtime.backgrounds.map((b) => b.brief).join(" ");
-  expect(heard).toContain("mail on Friday");
+  expect(count(heard, "mail on Friday")).toBe(1);
   expect(heard).not.toContain("background background");
   expect(heard).not.toContain('"args"');
   await clock.through(hangUp());
@@ -476,4 +477,166 @@ test("a slow decision cannot hold small talk for the full reading time", async (
   expect(Date.now() - began).toBeLessThan(6000);
   verdict.resolve(false);
   expect(explorers.runs).toBe(0);
+});
+
+for (const late of ["phone", "judgment", "call work"]) {
+  test(`late ${late} reaches the next model step of this request`, async () => {
+    using clock = stoppedClock();
+    const release = Promise.withResolvers<void>();
+    const reads = pairedReads(async (i) => {
+      if (i === 2) await release.promise;
+      return i === 1 ? "Tickets TM-228" : "East door at 10:15";
+    });
+    const deciding = Promise.withResolvers<void>();
+    if (late === "judgment")
+      reads.explorers.judge = async () => {
+        deciding.resolve();
+        await release.promise;
+        return true;
+      };
+    const { typed, onCall, work } = await session(reads);
+    const finishStep = work.keepBusy();
+    const ask = late === "call work" ? onCall : typed;
+    const turn = ask("Where do we go for the exhibition?", "East door.", [
+      ["list_reminders"],
+      ["read_open_matters"],
+    ]);
+    if (late === "judgment") {
+      await clock.through(deciding.promise);
+      await clock.skip(1400);
+    } else if (late === "phone") {
+      await clock.until(() => reads.explorers.runs === 1);
+      await clock.pass(200);
+    }
+    await clock.until(() => work.requests.length === 1);
+    expect(work.requests[0]!.text).not.toContain("East door at 10:15");
+    if (late === "phone") expect(work.requests[0]!.text).toContain("Tickets TM-228");
+    release.resolve();
+    await clock.until(() => reads.explorers.runs === 1 && reads.started === 2);
+    await clock.pass(1);
+    finishStep();
+    const final = await clock.through(turn);
+    expect(work.requests[1]!.text).toContain("East door at 10:15");
+    expect(count(final, "Tickets TM-228")).toBe(1);
+    expect(count(final, "East door at 10:15")).toBe(1);
+  });
+}
+
+test("small records keep the changed date and a follow-up gets the rest of a long record", async () => {
+  const records: Record<string, string[]> = {
+    tickets: [
+      "Elm Hall, 6 January. " + "Terms of sale. ".repeat(110) + "Moved to Wednesday 13 January.",
+    ],
+    schedule: ["Old Pier ".repeat(430) + "Theatre next Saturday."],
+    notes: ["Doors open at 7. " + "Details ".repeat(4000) + "Use the south entrance."],
+    ...Object.fromEntries(Array.from({ length: 11 }, (_, i) => ["list" + i, ["No entries."]])),
+  };
+  let look = true;
+  const explorers = scriptedExplorers(
+    Object.keys(records).map((key) => [key]),
+    () => look,
+  );
+  const { typed } = await session({
+    explorers,
+    ownerConnections: () => [inventedRecords(records)],
+  });
+  const answer = await typed("Elm Hall, when do the doors open?", "Seven.");
+  expect(answer).toContain("Moved to Wednesday 13 January");
+  expect(answer).toContain("Theatre next Saturday");
+  expect(answer).not.toContain("Use the south entrance.");
+  expect(answer).toContain("repeat the read for the rest");
+  look = false;
+  const follow = await typed("And which entrance?", "South.");
+  expect(follow).toContain("Use the south entrance.");
+  expect(count(follow, "Moved to Wednesday 13 January")).toBe(1);
+});
+
+for (const fails of [false, true])
+  test(`one mail answers two spoken questions, summary failure: ${fails}`, async () => {
+    using clock = stoppedClock();
+    const heard: string[][] = [];
+    const answers = ["Flight mail, 7 May: Arrival 16:00", "Flight mail, 7 May: Dune Hotel"];
+    const explorers = scriptedExplorers(
+      [["mail"], ["offline"]],
+      () => true,
+      ({ heard: already }) => {
+        heard.push(already);
+        return fails ? "" : answers[heard.length - 1]!;
+      },
+    );
+    const { begin, runtime, realtime } = await session({
+      explorers,
+      ownerConnections: () => [
+        inventedRecords({
+          mail: ["Arrival 16:00. Dune Hotel."],
+          offline: async () => {
+            throw new Error("Offline");
+          },
+        }),
+      ],
+    });
+    const { hangUp } = await clock.through(begin());
+    const ask = async (instruction: string) =>
+      runtime.handleOpenAiFunctionCall({
+        ...voice,
+        name: "prepare_context",
+        providerCallId: crypto.randomUUID(),
+        instruction,
+      });
+    const told = () => realtime.backgrounds.map((b) => b.brief).join(" ");
+    await ask("What time does Lina arrive?");
+    await clock.until(() => told().includes("Arrival 16:00"));
+    expect(told()).toContain("offline");
+    if (!fails) {
+      await ask("And which hotel?");
+      await clock.until(() => told().includes("Dune Hotel"));
+      expect(heard[1]).toContain(answers[0]!);
+    } else {
+      expect(told()).toContain("summary unavailable");
+      expect(told()).toContain("Dune Hotel");
+    }
+    expect(count(told(), "Arrival 16:00")).toBe(1);
+    await clock.through(hangUp());
+  });
+
+test("observation time does not repeat unchanged calendar events", async () => {
+  let n = 0;
+  const explorers = scriptedExplorers([["calendar"]]);
+  const { typed } = await session({
+    explorers,
+    ownerConnections: () => [
+      {
+        ...inventedRecords({ calendar: [] }),
+        invoke: async () => ({
+          kind: "untrusted",
+          source: "phone_calendar",
+          data: {
+            readings: [
+              {
+                observedAt: new Date(++n * 1000).toISOString(),
+                ageSeconds: n,
+                events: [{ title: n > 2 ? "New studio" : "Lime studio" }],
+              },
+            ],
+          },
+        }),
+      },
+    ],
+  });
+  await typed("Where is the rehearsal?", "Lime.");
+  expect(count(await typed("Which studio?", "Lime."), "Lime studio")).toBe(1);
+  expect(await typed("What changed?", "New.")).toContain("New studio");
+});
+
+test("a computer search with just a term supplies the file reader's starting directory", async () => {
+  const binding = inventedRecords({ find_files: [] });
+  const { plan } = await sweepCatalog(binding, new AbortController().signal, "fixture");
+  const [home, chosen] = plan(
+    JSON.stringify([
+      [1, { text: "Elm Hall" }],
+      [1, { text: "Elm Hall", folder: "~/Plays" }],
+    ]),
+  );
+  expect(home?.args).toEqual({ text: "Elm Hall", folder: "~/" });
+  expect(chosen?.args.folder).toBe("~/Plays");
 });

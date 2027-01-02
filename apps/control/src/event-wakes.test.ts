@@ -1427,3 +1427,28 @@ test("messages that waited in an older version still wake her", async () => {
   expect(wakes()[0]!.text).toBe("Ilo");
   expect(work.requests[0]!.text).toContain("Lunch?");
 });
+
+test("late evidence reaches the same app event on its next model step", async () => {
+  using clock = stoppedClock();
+  const late = Promise.withResolvers<void>();
+  const reads = pairedReads(async (i) => {
+    if (i === 2) await late.promise;
+    return i === 1 ? "Meeting at Elm Hall" : "Aisle 9, seat 32";
+  });
+  const { work, subscribe, deliver, settle } = await owner(clock, reads);
+  const finish = work.keepBusy();
+  work.follow([["list_reminders"], NOTHING]);
+  await deliver(subscribe(), "notice", { mailbox: "kate" });
+  await clock.pass(BURST);
+  await clock.until(() => reads.explorers.runs === 1);
+  await clock.skip(6000);
+  await clock.until(() => work.requests.length === 1);
+  expect(work.requests[0]!.text).not.toContain("Aisle 9");
+  late.resolve();
+  await clock.pass(1);
+  finish();
+  await settle(1);
+  const answer = work.requests.at(-1)!.text;
+  expect(count(answer, "Meeting at Elm Hall")).toBe(1);
+  expect(count(answer, "Aisle 9, seat 32")).toBe(1);
+});

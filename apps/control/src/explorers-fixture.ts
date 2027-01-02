@@ -7,6 +7,7 @@ import type { ExplorerRoute } from "./explorers.ts";
 export function scriptedExplorers(
   plan: unknown[] | ((request: { catalog: Record<string, unknown>; words: string }) => unknown[]),
   wanted = () => true,
+  summarize?: (input: { words: string; heard: string[]; results: string[] }) => string,
 ) {
   const asked: string[] = [];
   let runs = 0;
@@ -15,6 +16,7 @@ export function scriptedExplorers(
     const request = JSON.parse(prompt);
     if (request.results) {
       summaries.push(request.results);
+      if (summarize) return summarize(request);
       return request.results
         .map((row: string) => {
           const { name, result } = JSON.parse(row);

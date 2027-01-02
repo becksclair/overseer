@@ -59,6 +59,7 @@ export function labPhoneCalendar(
   }[],
   timeZone: string,
   onAsked: (days: Days) => void,
+  onAnswered?: () => void,
 ) {
   const date = dayIn(timeZone);
   let row = 0;
@@ -181,6 +182,7 @@ export function labPhoneCalendar(
     for (const { id, ...days } of asked) {
       onAsked(days);
       await send("POST", "calendar-days", { id, reading: reading(days) });
+      onAnswered?.();
     }
   }
   const server = Bun.serve({

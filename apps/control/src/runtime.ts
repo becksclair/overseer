@@ -9946,6 +9946,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
               isSent = true;
               result = await operator.dispatch(action, {
                 ...taskContext(claimed, operator, currentTrustTier),
+                ...(exploration && { backgroundUpdate: exploration.update }),
                 ...((objectives || readSaid || readFailed || readNews || exploration) && {
                   background: (told, nonce) => {
                     // Read here, so that also the first step already goes by it.

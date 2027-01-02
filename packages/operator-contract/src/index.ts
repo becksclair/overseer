@@ -540,6 +540,8 @@ export type OperatorDispatchContext = {
    * recorded with the prompts that this thread still has, oldest first.
    */
   background?: (told: readonly unknown[], nonce?: string) => LateBackground | undefined;
+  /** New evidence since admission. Read again before each model step in this run only. */
+  backgroundUpdate?: (nonce: string) => Pick<LateBackground, "text" | "sources"> | undefined;
   /** Billing attribution only, never included in the model's prompt. */
   usageCall?: { voiceSessionId: string; logicalCallId: string };
   /** The owner's call that is up now. What was read during it stays in the context until it ends. */
