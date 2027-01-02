@@ -128,6 +128,16 @@ test("what they type on their computer can be about the screen of their call too
   await typing;
 });
 
+test("work started after Clear is offered neither the hint nor the tool", async () => {
+  const call = await sharing();
+  await call.clear();
+  await call.atWork(async () => {
+    expect(hinted(call)).toBe(false);
+    expect(call.bound().tools.map(({ name }) => name)).not.toContain(lookAtPhoneScreen.name);
+  });
+  expect(call.reads()).toBe(0);
+});
+
 test("a screen that was taken back is not read, and what was read of it is not told", async () => {
   const call = await sharing();
   await call.atWork(async () => {
@@ -211,7 +221,7 @@ test("a screen shared with a public persona stays out of the owner's own convers
   const typing = say("typed", "Until when can I cancel for free?", [], []);
   await until(() => call.requests.length > 0);
   expect(hinted(call)).toBe(false);
-  expect(await call.look()).toEqual(NO_PHONE_SCREEN);
+  expect(call.bound().tools.map(({ name }) => name)).not.toContain(lookAtPhoneScreen.name);
   release();
   await typing;
   expect(call.reads()).toBe(0);

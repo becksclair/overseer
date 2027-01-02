@@ -5654,7 +5654,6 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     });
   async function lookAtPhoneScreen(
     sessionId: string,
-    _question: string,
     signal?: AbortSignal,
   ): Promise<PhoneScreenAnswer> {
     const call = callWithScreen(sessionId);
@@ -12400,7 +12399,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       },
       showFiles,
       ...(options.phoneFiles && { saveToPhone }),
-      lookAtPhoneScreen,
+      lookAtPhoneScreen(sessionId) {
+        if (callWithScreen(sessionId) === undefined) return;
+        // A share may be cleared or replaced after the model receives its tools.
+        return (signal) => lookAtPhoneScreen(sessionId, signal);
+      },
       writeInChat(askedIn, text, sources) {
         const sessionId = ownerSession(askedIn);
         if (sessionId) postToOwner(sessionId, text, sources, undefined)();

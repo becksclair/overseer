@@ -1114,12 +1114,10 @@ export type ControlServiceOptions = {
     input: SaveToPhone,
     signal?: AbortSignal,
   ) => Promise<SavedOnPhone | { kind: string; reason: string }>;
-  /** Asks about the phone screen that the owner shares, on this call or on another one of theirs. */
+  /** Available only while the owner shares a phone screen on a private call. */
   lookAtPhoneScreen?: (
     sessionId: string,
-    question: string,
-    signal?: AbortSignal,
-  ) => Promise<PhoneScreenAnswer>;
+  ) => ((signal?: AbortSignal) => Promise<PhoneScreenAnswer>) | undefined;
   /** Leaves the owner a message from her in their chat. False if there is no chat of theirs. */
   writeInChat?: (sessionId: string, text: string, sources: Sources) => boolean;
   afterCommit?: (
@@ -10191,7 +10189,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
           : undefined;
       const runsOnPhone = ownerRequest && isPrivate && options.phoneFiles?.runsCommands() === true;
       const appointments = ownerRequest && isPrivate ? options.phoneAppointments : undefined;
-      const lookAtScreen = ownerRequest && isPrivate ? options.lookAtPhoneScreen : undefined;
+      const lookAtScreen =
+        ownerRequest && isPrivate ? options.lookAtPhoneScreen?.(sessionId) : undefined;
       const sceneHost = ownerVisuals
         ? options.voiceScenes?.(sessionId, expected.connectionEpoch, "android")
         : undefined;
@@ -10827,7 +10826,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             const input = lookAtPhoneScreen.inputSchema.safeParse(args);
             if (!input.success) return { kind: "denied", reason: z.prettifyError(input.error) };
             if (!jobContinues()) return denied;
-            const result = await lookAtScreen(sessionId, input.data.question, call.signal);
+            const result = await lookAtScreen(call.signal);
             if (call.signal?.aborted || !jobContinues()) return denied;
             if (isUntrustedToolResult(result)) turnTainted = true;
             return result;
