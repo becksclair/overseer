@@ -14001,6 +14001,18 @@ describe("Fireworks foreground Brain", () => {
   });
 
   test.each([
+    "The API key on the page is fw_3Z8xK2mN9pQ4rS7tV1wX5yZ0aB6c.",
+    "The header in that window is Bearer aBcDeFgHiJkLmNoPqRsTuVwXyZ012345.",
+    "The token is:\neyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.\neyJzdWIiOiIxMjM0NTY3ODkwIn0.\ndozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U",
+    "The value in the file is U29tZSByYXcgYmluYXJ5IGJsb2IgZW5jb2RlZCBpbiBiYXNlNjQ=",
+  ])("the owner hears a key that is on their own screen: %s", async (answer) => {
+    const { run, state, rejections } = await desktopSetup();
+    state.final = answer;
+    expect(texts(await run())).toEqual([answer]);
+    expect(rejections).toEqual([]);
+  });
+
+  test.each([
     [
       "wrapped old image fragment",
       sample
@@ -14013,34 +14025,14 @@ describe("Fireworks foreground Brain", () => {
       sample.slice(18, 82).replaceAll("+", "-").replaceAll("/", "_"),
     ],
     ["midpoint-corrupted old image echo", `${sample.slice(18, 50)}!${sample.slice(50, 82)}`],
-    [
-      "heavily corrupted base64 echo",
-      "EAAAABCAQAAxC1HAwCAAAyC0lEQVR42mNk+z8AAQUBAScY42YAAwAASUVORK5CYI",
-    ],
-    [
-      "wrapped corrupted base64 echo",
-      "EAAAABCAQAAxC1HA\nwCAAAyC0lEQVR42m\nNk+z8AAQUBAScY42\nYAAwAASUVORK5CYI.",
-    ],
-    ["padded base64 blob", "U29tZSByYXcgYmluYXJ5IGJsb2IgZW5jb2RlZCBpbiBiYXNlNjQ="],
     ["malformed data URL", "data:image;base64,abc"],
     ["truncated octet-stream base64", "data:application/octet-stream;base64 broken"],
     ["colon PNG hex magic", "89:50:4e:47:0d:0a:1a:0a"],
     ["0x PNG hex array", "0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a"],
-    [
-      "JWT token",
-      "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U",
-    ],
-    [
-      "wrapped JWT token",
-      "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.\neyJzdWIiOiIxMjM0NTY3ODkwIn0.\ndozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U",
-    ],
-    ["Fireworks API key", "fw_3Z8xK2mN9pQ4rS7tV1wX5yZ0aB6c"],
-    ["Bearer token", "Bearer aBcDeFgHiJkLmNoPqRsTuVwXyZ012345"],
-    ["opaque mixed token", "opaqueTokenX9kLm2Pq7Rs4Tv8Wx1Yz5Ab3Cd6Ef"],
     ["line-wrapped observation id", "private-\ntoken"],
     ["line-wrapped call id", "private-\ncall-0"],
     ["untrusted fence tag", `<untrusted_data_${"a".repeat(32)}>`],
-  ])("desktop suppresses malformed echo, token or wrapped id (%s)", async (_kind, echo) => {
+  ])("desktop suppresses image data and its own ids (%s)", async (_kind, echo) => {
     const { run, state, transcripts, rejections } = await desktopSetup();
     state.final = `The result is ${echo}`;
     const events = await run();
