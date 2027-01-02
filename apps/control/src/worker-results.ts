@@ -80,6 +80,14 @@ const reportFields = z.strictObject({
     .describe(
       "Only if this job was to save, send or change something and that has not happened: what is still to be done. A job that only looks something up leaves it out, also when it finds that something was not done.",
     ),
+  worthKeeping: z
+    .string()
+    .trim()
+    .min(1)
+    .optional()
+    .describe(
+      "Only if you had to find out how such a job is done and the next one would need that again: the way that worked, with its tools and addresses, and the dead ends to skip. Say which skill it corrects if you followed one that was wrong. It is for the main Brain, which decides whether to save it, so nothing that answers this job belongs here.",
+    ),
   source: workerSourceSchema.optional().describe("The material you actually worked from."),
   lookAgain: z
     .strictObject({
@@ -131,7 +139,7 @@ export const workerReportSchema = complete(reportFields);
 /** A job that only reads leaves nothing undone. The owner would be told of it as work that failed. */
 const readReportSchema = complete(reportFields.omit({ undone: true }));
 
-export const WORKER_REPORT_RULE = `Your sources stay with you. The main Brain sees only what you file with ${REPORT_RESULT_TOOL_NAME}, so call it once for each new job, and again if a correction changes your answer. What you file reaches it at once, also while you go on. A message that you send can wait long for the owner to approve it on a card, and whatever you have found and not filed by then waits with it. So if the job asks for more than the message, file the rest before you send it, and once you know what came of the message, file all of it again. A source still preparing the answer is unfinished work, even if it returned no rows. File unknown with lookAgain for the outstanding read instead of giving up or polling in a loop. A read-only worker will check for you, also after the call. Decide when and for how long from the source and what the owner needs. File that before waiting on a card. Then end with one short line of text. When a follow-up only asks for a detail, answer it in text and leave the filed result as it is. Overseer adds its own record of what the owner was asked on an approval card and answered, so leave cards out of your account.`;
+export const WORKER_REPORT_RULE = `Your sources stay with you. The main Brain sees only what you file with ${REPORT_RESULT_TOOL_NAME}, so call it once for each new job, and again if a correction changes your answer. What you file reaches it at once, also while you go on. A message that you send can wait long for the owner to approve it on a card, and whatever you have found and not filed by then waits with it. So if the job asks for more than the message, file the rest before you send it, and once you know what came of the message, file all of it again. A source still preparing the answer is unfinished work, even if it returned no rows. File unknown with lookAgain for the outstanding read instead of giving up or polling in a loop. A read-only worker will check for you, also after the call. Decide when and for how long from the source and what the owner needs. File that before waiting on a card. If you had to find out how such a job is done, put the way that worked in worthKeeping. Then end with one short line of text. When a follow-up only asks for a detail, answer it in text and leave the filed result as it is. Overseer adds its own record of what the owner was asked on an approval card and answered, so leave cards out of your account.`;
 
 /** What a finished run says. Only code sets `failed` and `cancelled`. */
 export type WorkerOutcome = WorkerReport["outcome"] | "unfiled" | "failed" | "cancelled";
@@ -163,6 +171,8 @@ export type WorkerResult = {
   undone?: string;
   error?: string;
   source?: WorkerSource;
+  /** How such a job is done, for whoever gave it. It is no part of the answer. */
+  worthKeeping?: string;
   /** What the worker drew on when it filed this, or until now if it filed nothing. */
   sources: Sources;
   /**
@@ -731,9 +741,10 @@ export class WorkerResultStore {
       database.run(
         `INSERT INTO brain_subagent_events
            (agent_id, voice_session_id, event_type, detail_json, created_at)
-         SELECT agent_id, voice_session_id, 'filed', json_object('run', seq), finished_at
+         SELECT agent_id, voice_session_id, 'filed',
+           json_patch(json_object('run', seq), json_object('worthKeeping', ?)), finished_at
          FROM brain_worker_runs WHERE seq = ?`,
-        [seq],
+        [report.worthKeeping ?? null, seq],
       );
     })();
   }
@@ -1403,6 +1414,7 @@ export class WorkerResultStore {
         run.used_revision ??
         all.findLast(({ seq, used_revision }) => seq < run.seq && used_revision)?.used_revision;
       const drafts = turn?.until ? undefined : this.pendingDrafts?.(run.agent_id);
+      const worthKeeping = filed(outcome) ? this.#worthKeeping(run) : undefined;
       const used = filed(outcome) && usesOf(run, all);
       // The state of a run that had filed its result does not say that it was stopped afterwards.
       const { cutOff, doneBefore, stoppedAt } = this.#actions(
@@ -1418,6 +1430,7 @@ export class WorkerResultStore {
           filed(outcome) || run.sources
             ? parseSources(run.sources)
             : helperWorkSources(this.#db(), voiceSessionId, run.agent_id),
+        ...(worthKeeping && { worthKeeping }),
         ...(used && { used }),
         ...(asked.length > 0 && { cards: asked }),
         ...(drafts?.length && { drafts }),
@@ -1447,6 +1460,17 @@ export class WorkerResultStore {
       };
       return [result];
     });
+  }
+
+  /** It lies with the filing, as only whoever gave the job needs it, and not with the answer. */
+  #worthKeeping({ agent_id, seq }: RunRow) {
+    return this.#db()
+      .query<{ kept: string | null }, [string, number]>(
+        `SELECT detail_json ->> 'worthKeeping' AS kept FROM brain_subagent_events
+         WHERE agent_id = ? AND event_type = 'filed' AND detail_json ->> 'run' = ?
+         ORDER BY seq DESC LIMIT 1`,
+      )
+      .get(agent_id, seq)?.kept;
   }
 
   get(worker: Pick<BrainSubagentRecord, "agentId" | "voiceSessionId" | "threadGeneration">) {
@@ -2145,6 +2169,8 @@ function factsOf(result: WorkerResult): string {
     // The answer to the request brings what came of it. Only one that was left out is news.
     interim: _i,
     about: _a,
+    // It is for whoever gave the job, and a call is not told again over it.
+    worthKeeping: _w,
     used,
     cards,
     error,

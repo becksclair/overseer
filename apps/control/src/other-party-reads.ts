@@ -4,6 +4,7 @@ import { type ConnectedApps, LIST_PLUGINS_TOOL_NAME, notListedOf } from "./brain
 import { LIST_CONNECTED_READS } from "./connected-reads.ts";
 import { combineOperatorToolBindings } from "./external-phone-policy.ts";
 import { applyAsyncScrubber, type AsyncPersonalDataScrubber } from "./personal-data-scrubber.ts";
+import { PROCEDURE_SOURCE } from "./learning/discovery.ts";
 import { holdsPrivate, isAsWritten, mayOpenUngiven, sourcesRead } from "./private-reads.ts";
 import { PUBLIC_WEB_FETCH_TOOL_NAME, type WebAddresses } from "./public-web-verify.ts";
 import { pluginSources } from "./source-labels.ts";
@@ -100,7 +101,9 @@ export function followAddresses(
 
       const result = await tools.invoke(name, args, call);
       const outside = outsideResult(result);
-      if (outside) {
+      // It says how a task is done. What she learned it from is not in it, whatever that was.
+      if (outside?.source === PROCEDURE_SOURCE) addresses.learned(outside.data);
+      else if (outside) {
         const now = drawnOn.get(addresses) ?? [];
         drawnOn.set(addresses, joinSources([now, sourcesRead(outside)]));
         if (isAsWritten(name, outside.source)) addresses.read(outside.data);

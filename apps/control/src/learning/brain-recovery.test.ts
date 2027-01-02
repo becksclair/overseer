@@ -303,6 +303,8 @@ async function session(
   }
 }
 
+const guidance = JSON.stringify(PROCEDURE_DISCOVERY_PROMPT).slice(1, -1);
+
 test("a verified readiness recheck teaches a fresh Brain session to recheck once", async () => {
   const paths = library();
   let checkpoint: () => boolean;
@@ -311,7 +313,7 @@ test("a verified readiness recheck teaches a fresh Brain session to recheck once
     expect((await listSkills(paths.workspace)).length).toBe(0);
     await using training = await session(paths, "training", "discover", connecting());
     const recovered = await training.ask(question);
-    expect(JSON.stringify(training.requests[0]).includes(PROCEDURE_DISCOVERY_PROMPT)).toBe(true);
+    expect(JSON.stringify(training.requests[0])).toContain(guidance);
     expect(recovered.actions).toEqual([find, health, health]);
     expect(recovered.stamped).toEqual([find, health + ":pending", health + ":ready"]);
     expect(recovered.summary === reply).toBe(true);
@@ -347,7 +349,7 @@ test("a verified readiness recheck teaches a fresh Brain session to recheck once
     expect(result.summary === reply).toBe(true);
     expect(fresh.requests.length).toBe(4);
     const sent = (i: number, marker: string) => JSON.stringify(fresh.requests[i]).includes(marker);
-    expect(sent(0, PROCEDURE_DISCOVERY_PROMPT)).toBe(true);
+    expect(sent(0, guidance)).toBe(true);
     expect(sent(0, skill.name)).toBe(false);
     expect(sent(1, skill.description)).toBe(true);
     expect(sent(1, recheck)).toBe(false);

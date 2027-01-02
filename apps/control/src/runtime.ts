@@ -12472,6 +12472,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         // A share may be cleared or replaced after the model receives its tools.
         return (signal) => lookAtPhoneScreen(sessionId, signal);
       },
+      showLearned,
       writeInChat(askedIn, text, sources) {
         const sessionId = ownerSession(askedIn);
         if (sessionId) postToOwner(sessionId, text, sources, undefined)();
@@ -16264,6 +16265,29 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       if (await sendBack(task, "rest", base)) return;
     }
     completeTask(task, base);
+  }
+
+  function showLearned(
+    asked: { sessionId: string; taskId: string },
+    title: string,
+    isCorrected: boolean,
+  ) {
+    // The phone line is no part of the chat.
+    const sessionId = ownerSession(asked.sessionId);
+    if (!sessionId) return;
+    const { connectionEpoch } = ledger.currentSessionConnection(sessionId)!;
+    const event = ledger.appendEvent(sessionId, connectionEpoch, {
+      eventId: `learned:${crypto.randomUUID()}`,
+      source: "operator",
+      ingestionPolicy: "exclude",
+      type: "TaskDisplay",
+      taskId: asked.taskId,
+      payload: {
+        text: controlPrompts(sessionLocale(sessionId)).learned(title, isCorrected),
+        assets: [],
+      },
+    });
+    service.publish(event);
   }
 
   /** Shows the owner files in the conversation, for the task they asked it in. */

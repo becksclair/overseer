@@ -249,7 +249,12 @@ test("offers saved procedures to the owner's own Brain turns on any computer", a
 test("a public persona on this computer cannot write a procedure, with everything set up to learn", async () => {
   const { connect, ledger } = setup();
   const local = await connect("local");
-  const invoice = { name: "file-an-invoice", description: "File it.", procedure: "Add a row." };
+  const invoice = {
+    name: "file-an-invoice",
+    title: "filing an invoice",
+    description: "File it.",
+    procedure: "Add a row.",
+  };
   const own = await local.dispatch("own", { learns: true });
   await own.complete();
 

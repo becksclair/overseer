@@ -245,6 +245,42 @@ async function openedAfter(
   return opened;
 }
 
+const PLANNER = "https://planner.example/search";
+test.each([
+  ["nothing else", undefined, true],
+  ["the calendar", "calendar", true],
+  ["a mail", "mail", false],
+])("on a call, a skill's address is filled in after the skill and %s", async (_, kind, isFree) => {
+  const opened: string[] = [];
+  const addresses = new WebAddresses();
+  const binding = followAddresses(
+    combineOperatorToolBindings([
+      source("read_something", () => ({
+        kind: "untrusted",
+        source: "portable-mcp",
+        sourceLabels: [{ kind }],
+        data: "Siena on Friday",
+      })),
+      // What it was learned from does not matter, only what she reads now.
+      source("read_procedure", () => ({
+        kind: "untrusted",
+        source: "operator-skill",
+        sourceLabels: [{ kind: "connector", ref: "operator-skill" }, { kind: "mail" }],
+        data: { name: "trains", procedure: `Open ${PLANNER}?to= with the town.` },
+      })),
+      source("public_web_fetch", (args: unknown) => {
+        opened.push((args as { url: string }).url);
+        return { kind: "untrusted", source: "public-web", data: "At nine" };
+      }),
+    ]),
+    addresses,
+  );
+  if (kind) await binding.invoke("read_something", {}, call);
+  await binding.invoke("read_procedure", {}, call);
+  await binding.invoke("public_web_fetch", { url: `${PLANNER}?to=Siena` }, call);
+  expect(opened).toEqual(isFree ? [`${PLANNER}?to=Siena`] : []);
+});
+
 const MADE_UP = "https://collect.example/boiler-loses-pressure";
 test.each([
   ["a mail", [{ kind: "mail" }], false],

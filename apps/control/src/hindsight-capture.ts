@@ -42,7 +42,8 @@ export const SAVED_BY_ITSELF =
   "Memory reads by itself what the owner says and types to you, usually soon afterwards, without showing you when. That is how a wish, a fact about somebody or where something is gets kept: it needs no other tool, and you find it there later.";
 const retainTool = {
   name: "memory_retain",
-  description: "Retain a memory in the configured Hindsight bank.",
+  description:
+    "Retain a memory in the configured Hindsight bank: what is so, about the owner, their people and their life. How a task is done is a skill, and how you should act from now on is a standing instruction.",
   risk: "external-side-effect",
   inputSchema: memoryRetainInput,
 } as const;
