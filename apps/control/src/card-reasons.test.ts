@@ -168,6 +168,7 @@ const REASONS: [Reason, string][] = [
   [DOUBTS.otherAddress, "This is a different address from the one you gave."],
   [DOUBTS.fullName, "I couldn't confirm the full name from your request."],
   [DOUBTS.ownWords, "I couldn't confirm this message from your own words."],
+  [DOUBTS.notAgreed, "It is not clear that you agreed to exactly this."],
   [DOUBTS.thisToo, "I couldn't confirm that you want to send them this as well."],
   [DOUBTS.lookedUp, "I couldn't confirm what was looked up for it from your own words."],
   [DOUBTS.readOthers, "Kate had read something before that is not from you."],
