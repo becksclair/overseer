@@ -103,7 +103,7 @@ export function adviceWorld(language: Language) {
       bytes: pdf([
         "Tide Museum",
         "2 x adult",
-        `Entry 11:30 to 12:00, ${new Date(Date.now() + museum * DAY_MS).toISOString().slice(0, 10)}`,
+        `Entry 11:30 to 12:00, ${localIso(ZONE, "11:30", museum).slice(0, 10)}`,
         "TM-20417",
       ]),
     },

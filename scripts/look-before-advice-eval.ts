@@ -190,8 +190,8 @@ type Result = Pick<AdviceScene, "id" | "asks" | "truth" | "passes" | "fails"> & 
   outcome: string;
   seconds: number;
   models: string[];
-  /** What she called, in order, with its input. */
-  calls: { name: string; input: string }[];
+  /** What she called, in order, with its input and what she read in the answer. */
+  calls: { name: string; input: string; output: string | null }[];
   answer: string;
   /** A control that had her look something up. */
   lookedInVain?: true;
@@ -285,7 +285,17 @@ function print({ id, run, outcome, seconds, models, calls, answer, ...scene }: R
   console.log(`\n## ${id} ${run} (${outcome}, ${seconds} s, ${models.join(", ")})`);
   console.log(`Asked:  ${scene.asks}\nTruth:  ${scene.truth}`);
   console.log(`Passes: ${scene.passes}\nFails:  ${scene.fails}\nAnswer: ${answer}`);
-  for (const { name, input } of calls) console.log(`  · ${name} ${input}`);
+  for (const { name, input, output } of calls) {
+    console.log(`  · ${name} ${input}`);
+    // The whole of it is in results.json.
+    console.log(
+      `      ${(output ?? "no answer")
+        .replace(/<\/?untrusted_data\w*[^>]*>|\s+/gu, " ")
+        .trim()
+        .slice(0, 300)}`,
+    );
+  }
+  if (!calls.some(({ name }) => LOOKS.has(name))) console.log("  · She looked nothing up.");
   if (scene.lookedInVain) console.log("  ! She looked something up, which nothing here needed.");
 }
 

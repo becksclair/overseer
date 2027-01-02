@@ -1327,6 +1327,62 @@ describe("a brain generation's system prompt", () => {
   });
 });
 
+test("work of a call has her look before she advises, also in a thread from before that", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "overseer-work-guidance-"));
+  const fixture = startCodexSseFixture();
+  const ledger = new Ledger(join(dir, "ledger.sqlite"));
+  const credentials = await fixtureCredentials();
+  const look = "rests on what you have looked up";
+  const { transcripts } = ledger.brainTranscripts;
+  const model = { instanceId: "openai-codex", model: "gpt-6.1-terra", options: [] };
+  const sent = () => fixture.requests.at(-1)!.instructions.join("\n");
+  try {
+    ledger.operatorDriver = "brain";
+    for (const [sessionId, persona_id] of [
+      ["used", "sky"],
+      ["fresh", "renata"],
+      ["public", "kate-public"],
+    ] as const)
+      ledger.startSessionConnection(sessionId, "openai", "desktop", {
+        ...DEFAULT_VOICE_SETTINGS,
+        persona_id,
+      });
+    const old = new BrainOperatorManager({
+      projectId: BRAIN_PROJECT_ID,
+      credentialsFile: credentials,
+      baseUrl: fixture.baseUrl,
+      systemPrompt: "You are Kate, on a call from before the update.",
+      transcripts,
+    });
+    const { target } = await old.create("used", 1, model, "full-access", ASKED_IN_APP);
+    await runOnce(await old.bind(target, ASKED_IN_APP), "before");
+    expect(sent()).not.toContain(look);
+    await old.close();
+
+    const { manager } = brainFromEnvironment(
+      { OVERSEER_BRAIN_CREDENTIALS: credentials, OVERSEER_BRAIN_BASE_URL: fixture.baseUrl },
+      transcripts,
+      undefined,
+      (sessionId) => ledger.personaSnapshot(sessionId),
+    );
+    await runOnce(await manager.bind(target, ASKED_IN_APP), "after");
+    expect(sent()).toStartWith("You are Kate, on a call from before the update.");
+    expect(sent().split(look)).toHaveLength(2);
+    // It is never recorded, so a later wording replaces it there as well.
+    expect(JSON.stringify(transcripts.load(target.threadId))).not.toContain(look);
+
+    await runOnce(await manager.create("fresh", 1, model, "full-access", ASKED_IN_APP), "fresh");
+    expect(sent().split(look)).toHaveLength(2);
+    await runOnce(await manager.create("public", 1, model, "full-access", ASKED_IN_APP), "public");
+    expect(sent()).not.toContain(look);
+    await manager.close();
+  } finally {
+    fixture.stop();
+    ledger.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test.each(["en", "es-ES"] as const)(
   "the chat prompt in %s is Kate with the owner's guidance, and none of the operator's",
   (language) => {
@@ -1364,10 +1420,10 @@ test("on the owner's calls Kate does the work herself, and on nobody else's", ()
     ["marta", "es-ES"],
   ] as const) {
     const persona = personas.get(id);
-    // The same guidance, limits and honesty as in the chat.
-    expect(afterHer(brainForegroundPrompt(persona, ...guided), kateOnCallPrompt(language))).toBe(
-      chat,
-    );
+    // The same guidance, limits and honesty as in the chat. What her advice rests on comes beside it.
+    const onCall = afterHer(brainForegroundPrompt(persona, ...guided), kateOnCallPrompt(language));
+    expect(chat).toStartWith(`${onCall}\n\n`);
+    expect(chat.slice(onCall.length)).toContain("rests on what you have looked up");
     const withOthers = brainForegroundPrompt(persona, ...guided, false, {
       trustTier: "external_phone",
     });

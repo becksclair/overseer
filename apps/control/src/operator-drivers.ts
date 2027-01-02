@@ -109,7 +109,8 @@ const BRAIN_OPERATOR_CONTRACT = [
 
 /**
  * What her advice rests on, for the chat, the turns that events begin and the work of a call alike.
- * They all have the same lookups in sight (`OWNER_LOOKUPS`).
+ * They all have the same lookups in sight (`OWNER_LOOKUPS`). Each request gets it as it is now. The
+ * thread of a call's work keeps its first prompt, so there it comes beside that (`workGuidance`).
  */
 const LOOK_BEFORE_ADVICE = [
   "What you advise, suggest or ask her rests on what you have looked up. A plan, an errand, a",
@@ -129,7 +130,6 @@ const LOOK_BEFORE_ADVICE = [
 const KATE_CONTRACT = [
   "You do the work yourself, with your own tools and the helpers you send. Act only within the",
   "authority that her request and the host's approval boundaries grant.",
-  LOOK_BEFORE_ADVICE,
   "Preserve her exact intent and where things come from, and keep confirmed evidence, inference,",
   "uncertainty and your own opinion distinct. Never invent or conceal tool results, changes,",
   "completion, cancellation or approvals. Something is done only once its result is in. What",
@@ -240,14 +240,17 @@ export const brainChatPrompt = (
   offersNodeRepl = false,
   hasMemory = false,
 ): string =>
-  kateWith(
-    kateTextPrompt(language),
-    rule,
-    offersProcedures,
-    offersPlugins,
-    offersNodeRepl,
-    hasMemory,
-  );
+  [
+    kateWith(
+      kateTextPrompt(language),
+      rule,
+      offersProcedures,
+      offersPlugins,
+      offersNodeRepl,
+      hasMemory,
+    ),
+    LOOK_BEFORE_ADVICE,
+  ].join("\n\n");
 
 /**
  * Resolves the active Brain provider/model and its supported reasoning efforts from Pi's provider
@@ -571,6 +574,10 @@ export function brainFromEnvironment(
         offersNodeRepl,
         hasMemory(sessionId),
       );
+    },
+    workGuidance: (threadId) => {
+      const persona = sessionPersona?.(parseThreadId(threadId).voiceSessionId);
+      return persona && isPrivatePersona(persona.id) ? LOOK_BEFORE_ADVICE : undefined;
     },
     projectId: BRAIN_PROJECT_ID,
     transcripts,

@@ -1588,8 +1588,13 @@ export async function openLab(options: {
       callsSince(since: number) {
         using ledger = labDatabase(database);
         return ledger
-          .query<{ name: string; input: string }, [string]>(`
-            SELECT part.value ->> '$.name' AS name, part.value ->> '$.arguments' AS input
+          .query<{ name: string; input: string; output: string | null }, [string]>(`
+            SELECT part.value ->> '$.name' AS name, part.value ->> '$.arguments' AS input,
+              (SELECT group_concat(given.value ->> '$.text', char(10))
+                FROM brain_transcript_entries AS result, json_each(result.payload, '$.message.content') AS given
+                WHERE result.voice_session_id = entry.voice_session_id
+                  AND result.thread_generation = entry.thread_generation AND result.kind = 'message'
+                  AND result.payload ->> '$.message.toolCallId' = part.value ->> '$.id') AS output
             FROM brain_transcript_entries AS entry, json_each(
               iif(json_type(entry.payload, '$.message.content') = 'array', entry.payload, '{}'),
               '$.message.content'
