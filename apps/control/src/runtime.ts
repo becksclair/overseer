@@ -16727,7 +16727,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         askOnCall(task, question, event.prompt);
         break;
       case "assistant-text":
-        if (task.reconsiderWake) {
+        if (task.reconsiderWake && !addsNothing(event.text)) {
           // The Brain keeps the draft and tool results with this request. Resume it in the
           // same thread, with no cards to wait for, once the owner has their answer.
           if (!isWaiting) beginCardWait(ledger.database, task, []);

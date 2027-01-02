@@ -381,6 +381,26 @@ test("in one lane the owner goes first and the event can then end quietly", asyn
   expect(posts(work.ledger)).toEqual([answer]);
 });
 
+test("an event with nothing to tell ends at once, also if the owner wrote meanwhile", async () => {
+  using clock = stoppedClock();
+  const { work, typed, subscribe, deliver, settle } = await owner(clock);
+  const release = work.holdWorkers();
+  work.follow([working("ferns")]);
+  await deliver(subscribe(), "ferns", { garden: "ferns" });
+  await clock.pass(BURST);
+  await clock.until(() => work.workers.length === 1);
+
+  work.followInChat([{ says: "Good morning." }]);
+  await clock.through(typed("Good morning", "Good morning."));
+  const before = work.requests.length;
+  work.follow([NOTHING]);
+  release();
+  await settle(1);
+
+  expect(work.requests).toHaveLength(before + 1);
+  expect(posts(work.ledger)).toEqual(["Good morning."]);
+});
+
 test("what the owner types is answered while she is at an event, and an event waits for their answer", async () => {
   using clock = stoppedClock();
   const { work, typed, wakes, ends, subscribe, deliver, settle } = await owner(clock);
