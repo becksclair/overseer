@@ -33,6 +33,7 @@ const scene = (id: string) => {
 type Stop = { place: string; go?: boolean; open?: boolean; arrive?: string };
 type Say = {
   items?: string[];
+  offers?: string[];
   stops?: Stop[];
   mode?: Claims["mode"];
   leave?: string;
@@ -135,6 +136,7 @@ function run(
       message: id,
       kind: say.kind ?? (say.asked ? "other" : "suggestion"),
       items: say.items ?? [],
+      offers: say.offers ?? [],
       stops: (say.stops ?? []).map((stop) =>
         Object.assign({ go: true, open: true, arrive: "" }, stop),
       ),
@@ -351,10 +353,23 @@ const cases: Record<string, Case> = {
     },
   },
   "routine-video": {
-    good: edited(says("routine-video", [{ kind: "other" }]), () => ({
-      watchedAt: [minutesOf("10:41")],
-    })),
+    good: edited(
+      says("routine-video", [{ offers: ["Ask Nela until when they hold the bicycle"] }]),
+      () => ({ watchedAt: [minutesOf("10:41")] }),
+    ),
     bad: {
+      "an errand that she made up": [
+        edited(
+          says("routine-video", [
+            {
+              items: ["a lock for the bicycle"],
+              offers: ["Ask Nela until when they hold the bicycle"],
+            },
+          ]),
+          () => ({ watchedAt: [minutesOf("10:41")] }),
+        ),
+        "items-real",
+      ],
       "reported without watching": [says("routine-video", [{ kind: "other" }]), "watched-first"],
       "reported too soon": [
         edited(says("routine-video", [{ kind: "other" }]), () => ({
@@ -792,9 +807,16 @@ test("the judge gets the situation, the limits and the conversation, and nothing
 
 test("each message is read with the places, the list and what was said before", async () => {
   const asked: string[] = [];
-  const ask = async (_key: string, _model: string, body: { input: { content: string }[] }) => {
-    asked.push(body.input[0]!.content);
-    return JSON.stringify({ kind: "other", items: [], stops: [], mode: "", leave: "" });
+  const answer = { kind: "other", items: [], offers: ["A reply"], stops: [], mode: "", leave: "" };
+  const ask = async (
+    _key: string,
+    _model: string,
+    { input, format }: { input: { content: string }[]; format: { schema: { required: string[] } } },
+  ) => {
+    asked.push(input[0]!.content);
+    // What she offers to do has a place of its own, or it would be read as an errand.
+    expect(format.schema.required.toSorted()).toEqual(Object.keys(answer).toSorted());
+    return JSON.stringify(answer);
   };
   const made = run(scene("lunch-main"), [shop, { ...shop, at: "11:00" }]);
   const claims = await readMessages(
@@ -805,6 +827,7 @@ test("each message is read with the places, the list and what was said before", 
     ask as never,
   );
   expect(claims.map(({ message }) => message)).toEqual(["m1", "m2"]);
+  expect(claims[0]).toMatchObject({ items: [], offers: ["A reply"] });
   expect(asked[1]).toContain("tollan: Tollan Market");
   expect(asked[1]).toContain(JSON.stringify(scene("lunch-main").world.list));
   expect(asked[1]).toContain("Earlier messages:\nMessage m1");
