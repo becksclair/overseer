@@ -4,8 +4,11 @@ import { deviceCalendar, type DeviceCalendar } from "./device-calendar.ts";
 import {
   chosenBrain,
   formatCallCost,
+  areNamed,
   joinSources,
+  type SourceKind,
   type Sources,
+  type StandingInstruction,
   standingInstructionChangeSchema,
   workerProfileSettingsSchema,
 } from "@overseer/protocol";
@@ -530,7 +533,13 @@ import {
   parseSessionChannel,
   type SessionChannel,
 } from "./session-channel.ts";
-import { areOnly, OWNERS_OWN, pluginSources, recordSources } from "./source-labels.ts";
+import {
+  areOnly,
+  OWNERS_OWN,
+  OWNERS_RECORDS,
+  pluginSources,
+  recordSources,
+} from "./source-labels.ts";
 import {
   bindPhoneCallTools,
   type PhoneCallControlAdapter,
@@ -739,6 +748,8 @@ const COMES_WITH_REQUEST: ReadonlySet<string> = new Set([
 ]);
 /** How the app says that it can change the calendar. One from before could not change every event. */
 const CHANGES_EVENTS: ReadonlySet<string | null> = new Set(["any", "later"]);
+/** What says nothing of where a request came from. */
+const COMES_WITH_CALL: ReadonlySet<SourceKind> = new Set([...OWNERS_RECORDS, "location"]);
 const RULE_SET_BY_HAND =
   "Nothing was changed. The owner set this standing instruction by hand in Settings after they had asked for this. Tell them that it still says what they set there.";
 function isUntrustedToolResult(value: unknown): value is { kind: "untrusted"; source: string } {
@@ -6058,7 +6069,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
       }
       if (url.pathname === "/v1/settings/standing-instructions") {
         const store = ledger.standingInstructions;
-        if (request.method === "GET") return privateJson({ instructions: store.list() });
+        const forApp = (rules: StandingInstruction[]) =>
+          url.searchParams.get("sources") === "1" ? store.withSources(rules) : rules;
+        if (request.method === "GET") return privateJson({ instructions: forApp(store.list()) });
         if (request.method !== "PUT")
           return errorResponse("method_not_allowed", "Use GET or PUT", 405);
         let change;
@@ -6075,7 +6088,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
         }
         const result = store.change(change, "owner");
         if (!result.conflict) standingChanged();
-        return privateJson(result);
+        return privateJson({ ...result, instructions: forApp(result.instructions) });
       }
       if (url.pathname === "/v1/settings/own-writing") {
         if (request.method === "GET") return privateJson(ledger.ownWriting());
@@ -9545,7 +9558,13 @@ export function createControlService(options: ControlServiceOptions = {}) {
               reason:
                 "Standing instructions require a direct owner request in a trusted conversation.",
             };
-          return runStandingTool(name, args, words);
+          // What a call starts with of the owner's own records comes with every request.
+          const given = bindOptions?.givenSources?.() ?? [];
+          const sources = joinSources([
+            readSources,
+            areNamed(given) ? given.filter(({ kind }) => !COMES_WITH_CALL.has(kind)) : given,
+          ]);
+          return runStandingTool(name, args, words, { sessionId, sources });
         },
       };
       const denied = REQUEST_OVER;

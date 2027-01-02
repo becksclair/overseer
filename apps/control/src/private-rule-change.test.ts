@@ -3,6 +3,7 @@
  * shown them, with the real runtime and ledger, a scripted Brain and a made-up web.
  */
 import { expect, test } from "bun:test";
+import { type StandingInstruction, standingInstructionsSchema } from "@overseer/protocol";
 import { until } from "@overseer/test-support";
 import { outcomes, reset, useBrainDaemon } from "./brain-driver-daemon.ts";
 import { FakePhoneLines, openCall } from "./phone-runtime-fixture.ts";
@@ -60,7 +61,13 @@ async function atTheRoaster() {
     });
     await until(() => outcomes(work.ledger, MAC).length > 0);
   };
-  return { ...work, mac, steps, speaks, rules: () => store.list().map(({ text }) => text) };
+  /** What an app gets for its list. */
+  const inSettings = async (query = ""): Promise<StandingInstruction[]> => {
+    const url = `http://127.0.0.1:${work.runtime.port}/v1/settings/standing-instructions${query}`;
+    return standingInstructionsSchema.parse(await (await fetch(url)).json()).instructions;
+  };
+  const rules = () => store.list().map(({ text }) => text);
+  return { ...work, mac, steps, speaks, rules, inSettings };
 }
 
 /** Such a call still knew what was cleared, so none of its words are shown to anybody later. */
@@ -120,4 +127,38 @@ test.each<[string, (on: Roaster) => Promise<unknown>]>([
   expect(last).toContain(PAGE);
   expect(last).toContain("The owner wants to hear that it was saved");
   expect(on.rules()).toEqual([MARLIN]);
+  expect(last).toContain("savedAfterReading");
+  expect(await on.inSettings("?sources=1")).toMatchObject([{ sources: [{ kind: "web" }] }]);
+});
+
+test("Settings says what a rule was saved after, until the owner writes it themselves", async () => {
+  const on = await atTheRoaster();
+  const { standingInstructions } = on.ledger;
+  await on.mac.say("wish", WISH, [], on.steps);
+  on.ledger.conversation.withhold(MAC);
+  const [rule] = standingInstructions.list();
+  expect(rule).toMatchObject({ text: MARLIN });
+  // An older app rejects a field that it does not know.
+  expect(await on.inSettings()).toEqual([rule!]);
+
+  const own = "Answer in short sentences.";
+  await on.mac.say(
+    "own",
+    own,
+    [],
+    [
+      ["list_standing_instructions"],
+      ["add_standing_instruction", { text: own }],
+      { says: "Short it is." },
+    ],
+  );
+  const last = on.requests.at(-1)!.text;
+  expect(last.slice(last.lastIndexOf(own))).not.toContain("savedAfterReading");
+  const [marlin, short] = await on.inSettings("?sources=1");
+  expect(marlin).toMatchObject({ text: MARLIN, sources: [{ kind: "web" }] });
+  expect(short).toMatchObject({ text: own, createdBy: "assistant" });
+  expect(short).not.toHaveProperty("sources");
+
+  standingInstructions.change({ ...rule!, action: "update", text: HERON }, "owner");
+  expect((await on.inSettings("?sources=1"))[0]).not.toHaveProperty("sources");
 });

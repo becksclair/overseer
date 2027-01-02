@@ -1,6 +1,10 @@
 import type { Database } from "bun:sqlite";
 import type { OperatorToolBinding } from "@overseer/operator-contract";
 import {
+  areNamed,
+  joinSources,
+  OWN_KINDS,
+  type Sources,
   standingInstructionChangeSchema,
   type StandingInstruction,
   type StandingInstructionChange,
@@ -10,6 +14,7 @@ import { z } from "zod";
 import { inOneTransaction } from "./leg-reads.ts";
 import type { Clock } from "./owner-clock.ts";
 import { recordChanged } from "./request-changes.ts";
+import { hasSourceLabels, parseSources, recordSources } from "./source-labels.ts";
 
 /** A change that the owner made to a rule in Settings. Not what the rule said. */
 export type ChangeByHand = {
@@ -56,6 +61,16 @@ export const lastRuleChange = (db: Database): string =>
 
 /** Where the owner said something, by its event. */
 export type RuleWord = { sessionId: string; eventId: string };
+
+/** What a request had read by the time that it saved a rule. */
+export type ReadBefore = { sessionId: string; sources: Sources };
+/** Its labels stand among those of the session that saved it. */
+const labelsOf = (id: string) => `rule:${id}`;
+/** Without what is the owner's own, and what an earlier request read. */
+const readForIt = (sources: Sources): Sources =>
+  areNamed(sources)
+    ? sources.filter(({ kind, isCarried }) => !isCarried && !OWN_KINDS.includes(kind))
+    : [{ kind: "outside" }];
 
 type Word = { sessionId: string; sequence: number };
 /**
@@ -243,11 +258,33 @@ export class StandingInstructionStore {
       .all();
   }
 
+  /** The same rules with what had been read when she saved them. */
+  withSources(rules: readonly StandingInstruction[]): StandingInstruction[] {
+    if (!hasSourceLabels(this.db)) return [...rules];
+    const all = this.db
+      .query<{ source: string; labels: string }, [string]>(
+        "SELECT source, labels FROM source_labels WHERE source GLOB ?",
+      )
+      .all(labelsOf("*"));
+    return rules.map((rule) => {
+      const sources = joinSources(
+        all.flatMap(({ source, labels }) =>
+          source === labelsOf(rule.id) ? [parseSources(labels)] : [],
+        ),
+      );
+      if (!areNamed(sources) || !sources.length) return rule;
+      return Object.assign({}, rule, {
+        sources: sources.map(({ kind, name }) => (name ? { kind, name } : { kind })),
+      });
+    });
+  }
+
   change(
     change: StandingInstructionChange,
     author: StandingInstruction["createdBy"],
     reviewed?: readonly StandingInstruction[],
     words: readonly RuleWord[] = [],
+    before?: ReadBefore,
   ): StandingInstructions & { alreadySaved?: true } {
     return inOneTransaction(this.db, () => {
       const current = this.list();
@@ -314,6 +351,12 @@ export class StandingInstructionStore {
             )
             .run(id, now, session, event);
       }
+      if (author === "owner" || change.action === "delete") {
+        // What the owner wrote by hand is theirs.
+        if (hasSourceLabels(this.db))
+          this.db.query("DELETE FROM source_labels WHERE source = ?").run(labelsOf(id));
+      } else if (before)
+        recordSources(this.db, before.sessionId, labelsOf(id), readForIt(before.sources));
       recordChanged(this.db, { kind: "rule", id });
       return { instructions: this.list() };
     });
@@ -365,14 +408,19 @@ export const standingTools = [
   },
 ] satisfies OperatorToolBinding["tools"];
 
+/** She gets no names, because those are in the words of others. */
+const kindsOf = (sources: readonly { kind: string }[]) => [
+  ...new Set(sources.map(({ kind }) => kind)),
+];
+
 export function bindStandingTools(
   store: StandingInstructionStore,
   changed: () => void,
   clock: () => OwnersTimes,
 ) {
   let reviewed: StandingInstruction[] = [];
-  /** `words` are those that the request had when it called the tool. */
-  return (name: string, args: unknown, words?: readonly RuleWord[]) => {
+  /** `words` and `before` are what the request had when it called the tool. */
+  return (name: string, args: unknown, words?: readonly RuleWord[], before?: ReadBefore) => {
     const tool = standingTools.find((t) => t.name === name);
     const input = tool?.inputSchema.safeParse(args);
     if (!input?.success)
@@ -381,17 +429,22 @@ export function bindStandingTools(
       reviewed = store.list();
       const { full } = clock();
       return {
-        instructions: reviewed.map(({ updatedAt, ...rule }) => ({
-          ...rule,
-          saved: full(updatedAt),
-        })),
+        instructions: store
+          .withSources(reviewed)
+          .map(({ updatedAt, sources, ...rule }) =>
+            Object.assign(
+              rule,
+              { saved: full(updatedAt) },
+              sources && { savedAfterReading: kindsOf(sources) },
+            ),
+          ),
       };
     }
     const change = standingInstructionChangeSchema.parse({
       action: name.split("_")[0],
       ...input.data,
     });
-    const result = store.change(change, "assistant", reviewed, words);
+    const result = store.change(change, "assistant", reviewed, words, before);
     if (result.alreadySaved || (change.action === "add" && result.conflict === "duplicate"))
       return { alreadySaved: true };
     if (result.conflict === "duplicate")
@@ -409,9 +462,16 @@ export function bindStandingTools(
         ? reviewed.filter((row) => row.id !== change.id)
         : result.instructions;
     changed();
+    const read = before && change.action !== "delete" ? readForIt(before.sources) : [];
     return {
       action: change.action,
       saved: true,
+      ...(areNamed(read) &&
+        read.length > 0 && {
+          savedAfterReading: kindsOf(read),
+          source:
+            "This is what you had read for this request. If the rule comes from there and not from the owner's own words, tell them where it comes from. Settings shows it with the rule.",
+        }),
       confirmation:
         change.action === "delete"
           ? "Briefly confirm which standing rule was removed."

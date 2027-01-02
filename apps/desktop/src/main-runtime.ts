@@ -1580,12 +1580,12 @@ function createWindow() {
   );
   window.webContents.ipc.handle("settings-standing-get", (event) =>
     fromDesktopPage(event)
-      ? controlHttpRequest("/v1/settings/standing-instructions")
+      ? controlHttpRequest("/v1/settings/standing-instructions?sources=1")
       : { available: false, reason: "Open standing instructions from the desktop window." },
   );
   window.webContents.ipc.handle("settings-standing-put", (event, body) =>
     fromDesktopPage(event)
-      ? controlHttpRequest("/v1/settings/standing-instructions", {
+      ? controlHttpRequest("/v1/settings/standing-instructions?sources=1", {
           method: "PUT",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify(body),
