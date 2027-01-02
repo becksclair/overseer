@@ -100,6 +100,7 @@ async function request(permissionTier: (typeof TIERS)[number]) {
     authorize,
     /** What reached the plugin. */
     calls: messenger.calls,
+    loseAnswers: messenger.loseAnswers,
     received: messenger.received,
     cards: () => cards,
     reason: () => reason,
@@ -254,6 +255,58 @@ describe.each(TIERS)("in a follow-up under %s", (tier) => {
     await at.use("remember", NOTE);
     at.sentBack();
     expect(await at.use("remember", { text: "Dentist appointment 18:00" })).toBeUndefined();
+    expect(at.cards()).toBe(0);
+  });
+});
+
+describe("with full access, after a message whose answer got lost", () => {
+  const SIX = { text: "Dentist at six.", proof: "v1" };
+  /** The same message, as a later run writes it. */
+  const AGAIN = { text: "Dentist at six!", proof: "v2" };
+  async function lost() {
+    const at = await request("full_access");
+    at.loseAnswers();
+    expect(await at.use("send_message", SIX)).toContain("may or may not have been sent");
+    at.loseAnswers("");
+    at.sentBack();
+    return at;
+  }
+  const sends = (at: Awaited<ReturnType<typeof lost>>) =>
+    at.calls.filter((call) => call.startsWith("send_message"));
+
+  test.each([
+    ["with another punctuation", AGAIN],
+    ["as it was", SIX],
+  ])("a later run looks whether it arrived before it sends it %s", async (_, message) => {
+    const at = await lost();
+    const told = await at.use("send_message", message);
+    expect(told).toContain("Dentist at six.");
+    expect(told).toContain("First look in the app");
+    expect(sends(at)).toHaveLength(1);
+
+    // She has seen that it is not there.
+    await at.use("look", { text: "sent" });
+    expect(await at.use("send_message", message)).toBeUndefined();
+    expect(sends(at)).toHaveLength(2);
+    expect(at.cards()).toBe(0);
+    // That one was answered, so nothing is open any more.
+    at.sentBack();
+    expect(await at.use("send_message", message)).toContain("already made exactly this call");
+  });
+
+  test("the owner decides if nobody has looked", async () => {
+    const at = await lost();
+    await at.use("send_message", AGAIN);
+    at.declines();
+    expect(await at.use("send_message", AGAIN)).toContain("chose not to go ahead");
+    expect(at.cards()).toBe(1);
+    expect(at.reason()).toContain("This message may already have been sent to this person.");
+    expect(sends(at)).toHaveLength(1);
+  });
+
+  test("anything else goes on as before", async () => {
+    const at = await lost();
+    expect(await at.use("add_entry", NOTE)).toBeUndefined();
     expect(at.cards()).toBe(0);
   });
 });

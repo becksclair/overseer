@@ -36,6 +36,7 @@ import {
   outgoingMessage,
   REVIEW_WITH_FILES,
   sendReviewOf,
+  sentFields,
   type ReviewedFiles,
 } from "./message-review.ts";
 import type { AskedByOwner, JobAsked } from "./owner-asked.ts";
@@ -535,6 +536,8 @@ export type PortableMcpCallAuthorization = ((invocation: {
   isOneOfSeveral?: boolean;
   /** The tool belongs to a browser, which can open the page of any shop. */
   browses?: boolean;
+  /** What the call says if it sends a message, without the digest. */
+  sends?: Record<string, unknown>;
   /** Overseer's own tool. Its card leaves out credentials alone, and no other long data. */
   isOwnTool?: boolean;
   /**
@@ -581,8 +584,9 @@ export type PortableMcpCallAuthorization = ((invocation: {
   signal?: AbortSignal;
 }) => Promise<boolean> | boolean) & {
   /**
-   * Why a call needs more than its plugin's own access. `ask`: an earlier run made exactly this call
-   * and nobody knows whether it went through, or the owner has said something since, so only they
+   * Why a call needs more than its plugin's own access. `ask`: it sends a message after one of an
+   * earlier run that may have arrived, and nobody has looked since. Or an earlier run made exactly
+   * this call and nobody knows whether it went through, or the owner has said something since, so only they
    * know whether they want it again. `harmless`: only a tool that says it is harmless goes without a
    * card, whatever their settings. That holds where a call could pay once more for a purchase that the
    * owner approved, until they let that helper go on with that plugin. `browses`: it can open any shop. It also holds in a follow-up
@@ -598,6 +602,7 @@ export type PortableMcpCallAuthorization = ((invocation: {
         arguments: Record<string, unknown>;
         by?: string;
         browses?: boolean;
+        sends?: Record<string, unknown> | undefined;
       }) => "ask" | "harmless" | "low_risk" | undefined)
     | undefined;
   /**
@@ -1809,9 +1814,10 @@ export class PortableMcpPool {
       return evaluatePluginToolPermission(tier, tool.annotations);
     };
     const browses = canBrowse(conn.tools);
+    const sends = sentFields(rawTool["_meta"], args.shown);
     const limit = thread
       ? undefined
-      : options.authorize?.followUpLimit?.({ ...id, tool, arguments: args.shown, browses });
+      : options.authorize?.followUpLimit?.({ ...id, tool, arguments: args.shown, browses, sends });
     const decision =
       (!thread && requestChanged) ||
       limit === "ask" ||
@@ -1864,6 +1870,7 @@ export class PortableMcpPool {
             account: signInOf(conn),
             arguments: structuredClone(args.shown),
             browses,
+            ...(sends && { sends }),
             ...(args.used.length && {
               attached: args.used.map(({ ref, from, photo, base64 }) => ({
                 file: { ref: photo?.of ?? ref, from },

@@ -398,6 +398,14 @@ const BECAME: Record<Acted["state"] | PhoneActionOpen, string> = {
     "It was not done then. The phone answered that it is due after the call, and it does not report whether it has happened.",
 };
 
+/** What is said before a message while nobody knows whether one of an earlier run arrived. */
+const mayHaveArrived = (earlier: readonly Acted[]) =>
+  `Nobody knows yet whether an earlier message of this request arrived: ${earlier
+    .map(({ tool, sends, state }) => `"${tool}" with ${JSON.stringify(sends)}. ${BECAME[state]}`)
+    .join(
+      " ",
+    )} First look in the app whether it is there. If it arrived, do not send it again, in these or other words. If it is clear that it did not, or if yours is another message, make this call again after you have looked. If that stays open, ask the owner.`;
+
 /** After the run was cut off, nobody reports what the plugin answered. */
 const ANSWERED = "The plugin answered it without an error.";
 const UNTRACKED = "Overseer has no record of how it ended.";
@@ -621,7 +629,7 @@ const isKnown = ({ state }: OwnerCard) =>
   state === "done" || state === "refused" || state === "not_run";
 
 /** Nobody knows what came of it. */
-const isUnclear = ({ state }: OwnerCard) => state === "unknown" || state === "unreadable";
+const isUnclear = ({ state }: { state: string }) => state === "unknown" || state === "unreadable";
 
 /**
  * A worker can correct a failed send before reporting back. Giving the operator only the error
@@ -686,6 +694,8 @@ type LimitedCall = ToolOfServer & {
   arguments: Record<string, unknown>;
   by?: string | undefined;
   browses?: boolean | undefined;
+  /** What it says if it sends a message. */
+  sends?: Record<string, unknown> | undefined;
 };
 
 /** A call that was allowed, or that the owner declined, and what has become of it so far. */
@@ -739,6 +749,10 @@ type Acted = {
   /** The purchase that it can have been the click of. Known only once a look has begun. */
   spends?: object;
   isRead: boolean;
+  /** What it said if it sends a message, without the digest. */
+  sends?: Record<string, unknown>;
+  /** How much the request had done when somebody was told that nobody knows whether it arrived. */
+  toldAt?: number;
   /** The address that it opened, if it did no more than that. */
   opens?: Opening;
   args: unknown;
@@ -2454,6 +2468,29 @@ export class PluginApprovals {
                 isOf(call)(what) && what.state !== "not_run" && what.state !== "refused",
             );
     const callsSoFar = () => acted.all().map(({ what }) => what);
+    /**
+     * The messages of earlier runs of which nobody knows whether they arrived, if this call sends one
+     * with the same plugin. That can be the same message with another punctuation, which only who
+     * sends it can tell. So it is told first, and sends once it has looked. Without a look the owner
+     * decides.
+     */
+    const openSends = ({ plugin, server, sends }: LimitedCall) => {
+      const open = !sends
+        ? []
+        : acted
+            .earlier()
+            .flatMap(({ what }) =>
+              what.sends && what.plugin === plugin && what.server === server && isUnclear(what)
+                ? [what]
+                : [],
+            );
+      const untold = open.filter(({ toldAt }) => toldAt === undefined);
+      const since = Math.max(...open.map(({ toldAt = 0 }) => toldAt));
+      const hasLooked = callsSoFar()
+        .slice(since)
+        .some((what) => what.isRead && what.plugin === plugin && what.state === "done");
+      return { open, untold, isUnseen: open.length > 0 && !untold.length && !hasLooked };
+    };
     const isOfOrder =
       options.repeats !== undefined && this.#openStore.get(options.repeats)?.shown.isPurchase;
     /**
@@ -2547,7 +2584,8 @@ export class PluginApprovals {
       if (repeatsHere() && call.tool.annotations?.readOnlyHint !== true) return "repeats";
       const args = fingerprint({ args: call.arguments });
       const same = madeEarlier(call).findLast(({ what }) => what.matches.includes(args));
-      if (same?.repeat === "unclear") return "unclear";
+      const { open, isUnseen } = openSends(call);
+      if (isUnseen || (same?.repeat === "unclear" && !open.includes(same.what))) return "unclear";
       if (mayPayTwice(call)) return "may_pay_twice";
       if (asked?.seesFirst || showsNext(call)) return "sees_first";
       // They can have let this job go on already, although it could pay again.
@@ -2571,6 +2609,7 @@ export class PluginApprovals {
       ownArgs,
       isOneOfSeveral,
       browses,
+      sends,
       purchase,
       subject,
       refuse,
@@ -2600,7 +2639,7 @@ export class PluginApprovals {
         thread || withMessage || decision !== "allow" || tool.annotations?.readOnlyHint === true;
       const valid = () =>
         !signal.aborted && (current() || (outlivesTurn && options.ownerStays?.() === true));
-      const thisCall = { plugin, server, tool, arguments: toolArgs, by, browses };
+      const thisCall = { plugin, server, tool, arguments: toolArgs, by, browses, sends };
       const exactCall = {
         plugin,
         server,
@@ -2714,6 +2753,7 @@ export class PluginApprovals {
           ...(action && !isRead && { asked: action.of.map(actionKey) }),
           ...(spent && { spends: spent.purchase }),
           isRead: isRead || isScroll,
+          ...(sends && { sends }),
           ...(opens && { opens }),
           args: toolArgs,
           state,
@@ -2988,7 +3028,18 @@ export class PluginApprovals {
       const same = purchase
         ? undefined
         : madeEarlier({ plugin, server, tool }).findLast(({ what }) => shareOne(what.matches, own));
-      if (same?.repeat === "unasked" && !(thread && same.what.state === "declined") && valid()) {
+      const { open: openBefore, untold, isUnseen } = openSends(thisCall);
+      if (untold.length && valid()) {
+        for (const what of untold) what.toldAt = callsSoFar().length;
+        refuse?.(mayHaveArrived(untold));
+        return false;
+      }
+      if (
+        same?.repeat === "unasked" &&
+        !openBefore.includes(same.what) &&
+        !(thread && same.what.state === "declined") &&
+        valid()
+      ) {
         const { state } = same.what;
         refuse?.(
           state === "declined"
@@ -3239,7 +3290,8 @@ export class PluginApprovals {
                     doubt,
                   }),
         );
-        if (same) reasons.push(same.what.state === "declined" ? declinedBefore : doneBefore);
+        if (isUnseen) reasons.push(statedRepeat(true, false));
+        else if (same) reasons.push(same.what.state === "declined" ? declinedBefore : doneBefore);
         if (doubt) reasons.push(askedBut(doubt));
       }
       if (settlesRecipient && stated?.unproven)
