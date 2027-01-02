@@ -93,6 +93,12 @@ export function filesPhone(device: string, wakeFor = "phoneFiles") {
       await shell(`am force-stop ${APP}`);
       await woken;
     },
+    /** Ends only its process. Android still has what it keeps for the app, such as answers to come. */
+    async kill() {
+      woken = woken.catch(() => {});
+      await shell(`run-as ${APP} sh -c 'kill -9 $(pidof ${APP})'`);
+      await woken;
+    },
     async open() {
       await shell("input keyevent KEYCODE_WAKEUP; wm dismiss-keyguard");
       await shell(`am start -W -n ${ANDROID_DEBUG_MAIN_ACTIVITY}`);

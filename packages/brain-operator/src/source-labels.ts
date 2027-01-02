@@ -38,6 +38,7 @@ const KINDS: Readonly<Record<string, readonly SourceKind[]>> = {
   "coding-worker": ["coding"],
   "t3-code": ["coding"],
   "node-repl": ["script"],
+  phone_command: ["script"],
   hindsight: ["memory"],
   phone_call: ["phone"],
   outbound_errand: ["phone"],

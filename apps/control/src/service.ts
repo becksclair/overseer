@@ -22,6 +22,8 @@ import {
 import { isCoordinates } from "./phone-places.ts";
 import { voicePlaces, resolveArea, voicePlaceChoices } from "./voice-places.ts";
 import { showInConversation, type ShowFilesResult } from "./show-files.ts";
+import { Refused } from "./closed-places.ts";
+import { runOnPhone, runOnPhoneTool, type PhoneCommand } from "./phone-commands.ts";
 import { lookAtPhoneScreen, type PhoneScreenAnswer } from "./phone-screen.ts";
 import {
   assistantSceneRequest,
@@ -3445,6 +3447,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
   }
   /** What the app on each phone could do when it was last here. Only a public persona depends on it. */
   const deviceSupport = new Map<string, "none" | "actions" | "intents">();
+  /** What each session was last used from, also after the app closed. A watch uses its phone's pairing. */
+  const sessionKinds = new Map<string, CallDevice["kind"]>();
   /** The app on a phone of theirs, never the device that carries the public line. */
   const isOwnerPhone = (deviceId: string) => phoneLineControl.deviceRole(deviceId) !== "full_line";
   function connectedPhone(
@@ -3627,6 +3631,33 @@ export function createControlService(options: ControlServiceOptions = {}) {
       // The route also reaches a phone that has to be woken.
       const sent = await handoffs.send(action, isOwnerPhone);
       return { ...sent, device: "paired_phone" };
+    },
+  });
+  /** Where a command for this asker runs, and the way there. */
+  const commandsFor = ({ sessionId, onLine, signal, isActive }: ScreenAsker) => ({
+    choose(wanted: { name?: string } | { id: string }) {
+      // The line of the assistant is on a phone where the owner is not. A watch stands for its phone,
+      // and a device that never said what it is counts as one: a command on the wrong phone can do harm.
+      const isOnPhone = !onLine && sessionKinds.get(sessionId) !== "ipad";
+      const askedFrom = isOnPhone ? ledger.sessionDeviceId(sessionId) : undefined;
+      return options.phoneFiles!.forCommands(wanted, sessionId, askedFrom);
+    },
+    async send(device: string, command: PhoneCommand): Promise<PhoneResult> {
+      const open = connectedPhone(true, (data) => phoneAppOf(data).deviceId === device);
+      const told = open && (await sendAction(open, command));
+      // What only reads, or was started already, can be asked for again.
+      if (told && (told.status === "ran" || told.setup)) return told;
+      if (signal?.aborted || !isActive()) return told ?? NO_PHONE;
+      const woken = await options.phoneFiles!.act(command, {
+        sessionId,
+        device,
+        ...(signal && { signal }),
+      });
+      const answer = woken ?? told ?? NO_PHONE;
+      // The open app may have taken it, even if nothing answers now.
+      return told?.uncertain && answer.status === "unavailable" && !answer.setup
+        ? { ...answer, uncertain: true }
+        : answer;
     },
   });
   let closed = false;
@@ -5599,7 +5630,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
               .catch(() => undefined),
           );
           if (!update.success) return errorResponse("invalid_request", "Invalid access", 400);
-          const asked = phoneFiles.accept(deviceId, update.data);
+          const runsCommands = url.searchParams.get("commands") === "1";
+          const asked = phoneFiles.accept(deviceId, update.data, runsCommands);
           return asked
             ? json({ asked })
             : errorResponse("forbidden", "Active Android device authorization required", 403);
@@ -7553,6 +7585,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
               init.owner,
               init.provider === "openai" && !!voiceCallId,
             );
+            if (data.callDevice) sessionKinds.set(init.sessionId, data.callDevice.kind);
             ownerClock.seenIn(data.callDevice?.timeZone);
             data.actionApprovalCards = value.actionApprovalCards === 1;
             data.pluginApprovalCards = data.actionApprovalCards && value.pluginApprovalCards === 1;
@@ -9941,6 +9974,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           name === phoneContactsTool.name ||
           phoneFileReadNames.has(name) ||
           name === saveToPhone.name ||
+          name === runOnPhoneTool.name ||
           name === saveAppointment.name ||
           name === removeAppointment.name ||
           name === googleDriveReadToolName ||
@@ -10034,6 +10068,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
         ownerRequest && isPrivate && options.phoneFiles?.isThere() !== false
           ? options.saveToPhone
           : undefined;
+      const runsOnPhone = ownerRequest && isPrivate && options.phoneFiles?.runsCommands() === true;
       const appointments = ownerRequest && isPrivate ? options.phoneAppointments : undefined;
       const lookAtScreen = ownerRequest && isPrivate ? options.lookAtPhoneScreen : undefined;
       const sceneHost = ownerVisuals
@@ -10513,6 +10548,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           ...(placesTool ? [placesTool] : []),
           ...(showFiles ? [showInConversation] : []),
           ...(savesToPhone ? [saveToPhone] : []),
+          ...(runsOnPhone ? [runOnPhoneTool] : []),
           ...(appointments ? [appointments.saveTool(), removeAppointment] : []),
           ...(lookAtScreen ? [lookAtPhoneScreen] : []),
           ...(memory?.tools ?? []),
@@ -10630,6 +10666,21 @@ export function createControlService(options: ControlServiceOptions = {}) {
             if (!jobContinues()) return denied;
             const { taskId } = expected;
             return savesToPhone({ sessionId, taskId, onLine: unlocked }, input.data, call.signal);
+          }
+          if (runsOnPhone && name === runOnPhoneTool.name) {
+            const input = runOnPhoneTool.inputSchema.safeParse(args);
+            if (!input.success) return { kind: "denied", reason: z.prettifyError(input.error) };
+            if (!jobContinues()) return denied;
+            const asker = { ...askerFor(call.signal), isActive: jobContinues };
+            try {
+              const data = await runOnPhone(input.data, commandsFor(asker));
+              if (call.signal?.aborted || !jobContinues()) return denied;
+              turnTainted = true;
+              return { kind: "untrusted", source: "phone_command", data };
+            } catch (error) {
+              if (error instanceof Refused) return { kind: "denied", reason: error.message };
+              throw error;
+            }
           }
           if (appointments && name === saveAppointment.name) {
             const input = saveAppointment.inputSchema.safeParse(args);
