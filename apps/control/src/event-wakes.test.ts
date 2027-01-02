@@ -891,6 +891,24 @@ test("what somebody says in several messages is one turn, and it comes even if t
   await clock.until(() => ends().length === 2);
 });
 
+test("a chat of any app gets the same pause, and what names no chat does not", async () => {
+  using clock = stoppedClock();
+  const { work, wakes, subscribe, deliver, settle } = await owner(clock);
+  const team = subscribe({ eventName: "chat.message" });
+  work.follow([NOTHING, NOTHING]);
+  for (const text of ["pump", "valve"]) {
+    await deliver(team, text, { chat_id: "workshop", text });
+    await clock.pass(CHAT_BURST.pause / 2);
+  }
+  expect(wakes()).toHaveLength(0);
+  await settle(1);
+  for (const text of ["pump", "valve"]) expect(work.requests[0]!.text).toContain(text);
+
+  await deliver(team, "status", { text: "All is well" });
+  await clock.pass(BURST);
+  await clock.until(() => wakes().length === 2);
+});
+
 test("she opens a link that a message brought along, and none that she made up", async () => {
   using clock = stoppedClock();
   const friend = friendWrites();

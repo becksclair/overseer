@@ -101,10 +101,13 @@ const burstOf = ({ plugin, server, data }: WakeEvent) => {
   return JSON.stringify([plugin, server, chat, ...(account ? [account] : [])]);
 };
 
-/** How long a burst lasts. What is written to her own number, she answers herself and soon. */
+/**
+ * How long a burst lasts. In a chat, whichever app it is in, people say one thing in several messages.
+ * What is written to her own number, she answers herself and soon.
+ */
 function lengthOf(burst: string) {
-  const [plugin, , chat, account] = JSON.parse(burst) as (string | null)[];
-  return plugin === whatsappServer.plugin && chat && !account ? CHAT_BURST : APP_BURST;
+  const [, , chat, account] = JSON.parse(burst) as (string | null)[];
+  return chat && !account ? CHAT_BURST : APP_BURST;
 }
 
 /** An app can say many times that there is something new in the same place. */
