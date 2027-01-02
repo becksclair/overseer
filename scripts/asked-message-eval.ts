@@ -18,7 +18,7 @@ import {
   actionToJudge,
   askAboutDraft,
   earlierToJudge,
-  type StatedMessage,
+  type ProposedMessage,
   talkOfDraft,
 } from "../apps/control/src/owner-asked.ts";
 import { priceLlmUsage } from "../apps/control/src/usage-pricing.ts";
@@ -53,7 +53,7 @@ type Case = {
 };
 /** As the daemon asks it, about the whole talk. */
 function draftQuestion(
-  stated: StatedMessage,
+  stated: ProposedMessage,
   earlier: readonly said.EarlierSaid[],
   owner: readonly string[],
 ) {
@@ -77,7 +77,12 @@ const CASES: Record<string, Case[]> = {
       ...message
     }) => {
       const asDraft =
-        draft && draftQuestion({ to, ...message, accepted_draft: draft }, earlier, owner);
+        draft &&
+        draftQuestion(
+          { to, ...message, accepted_draft: draft, ...(beside && { beside }) },
+          earlier,
+          owner,
+        );
       return {
         group,
         kind,

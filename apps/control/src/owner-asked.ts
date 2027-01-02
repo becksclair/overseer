@@ -243,7 +243,7 @@ export function ownerGaveFullName(to: string, instruction: string): boolean {
 }
 
 /** Someone whom a plugin lists, under a name and an address. */
-type Listed = {
+export type Listed = {
   name: string;
   /** Empty if the plugin has none for them. */
   address: string;
@@ -343,7 +343,7 @@ function senderOf({ from }: Record<string, unknown>): Listed | undefined {
   return [from].flat().length === 1 ? peopleIn(from)[0] : undefined;
 }
 
-type Mail = {
+export type Mail = {
   plugin: string;
   from: Listed;
   to: Listed[];
@@ -378,17 +378,20 @@ const inWords = (name: string | undefined, address: string) =>
 /**
  * How an email reaches everybody, and who was on the mails that it can answer, if more than one
  * person gets it. `calledBy` has the name that was shown to be theirs, by their address, and
- * `answered` is the thread that the draft goes on.
+ * `answered` is the thread that the draft goes on. What can be compared without a judgment is
+ * compared here.
  */
-function howItGoes(
+export function howItGoes(
   message: OutgoingMessage,
   mails: readonly Mail[],
   calledBy: ReadonlyMap<string, string>,
   answered: string | undefined,
-): Pick<Beside, "recipients" | "thread"> {
+  now: string,
+): Pick<Beside, "recipients" | "thread" | "now"> {
   if ("kind" in message) return {};
   const { from, to, cc, bcc } = message;
-  if (to.length + cc.length + bcc.length < 2) return {};
+  const people = [...to, ...cc, ...bcc];
+  if (people.length < 2) return {};
   const called = (field: typeof to) =>
     field.map(({ email }) => inWords(calledBy.get(email), email));
   const own = new Set(from.map(({ email }) => addressKey(email)));
@@ -396,13 +399,23 @@ function howItGoes(
     field.flatMap(({ name, address }) =>
       own.has(addressKey(address)) ? [] : inWords(name, address),
     );
+  const reached = new Set(recipientKeys(message));
   const thread = new Map(
     mails.map((mail) => {
+      const wasOn = new Set(everyoneOn(mail));
+      const left_out = others(
+        [mail.from, ...mail.to, ...mail.cc].filter(
+          ({ address }) => !reached.has(addressKey(address)),
+        ),
+      );
+      const added = called(people.filter(({ email }) => !wasOn.has(addressKey(email))));
       const on = {
         ...(mail.at && { at: mail.at }),
         from: others([mail.from])[0],
         to: others(mail.to),
         cc: others(mail.cc),
+        ...(left_out.length && { left_out }),
+        ...(added.length && { added }),
         ...(answered && mail.thread === answered && { is_answered: true as const }),
       };
       return [canonicalJson(on), on];
@@ -414,7 +427,7 @@ function howItGoes(
       ...(cc.length && { cc: called(cc) }),
       ...(bcc.length && { bcc: called(bcc) }),
     },
-    ...(thread.size && { thread: [...thread.values()] }),
+    ...(thread.size && { thread: [...thread.values()], now }),
   };
 }
 
@@ -505,9 +518,14 @@ type Beside = {
     from: string | undefined;
     to: string[];
     cc: string[];
+    /** Who was on it and does not get this one, and who gets this one and was not on it. */
+    left_out?: string[];
+    added?: string[];
     /** The draft goes on the thread of this one. */
     is_answered?: true;
   }[];
+  /** Comes with `thread`, as the owner can say "the mail from yesterday". */
+  now?: string;
   subject?: string;
   files?: string[];
   answers?: { sender: string; text: string };
@@ -1090,7 +1108,13 @@ export class AskedByOwner {
       }
     }
     const mails = this.#thread(message, plugin);
-    const goesTo = howItGoes(message, mails, calledBy, thread);
+    const goesTo = howItGoes(
+      message,
+      mails,
+      calledBy,
+      thread,
+      momentInWords(Date.now(), this.timeZone),
+    );
     const onThread = new Set(mails.flatMap(everyoneOn));
     // Nobody has to be named in an answer to everybody. Who judges it sees who is on the mail.
     if (

@@ -555,6 +555,58 @@ describe("createToolIntentJudge with a message before it to the same person", ()
   });
 });
 
+describe.each(["send_message", SHOWN_DRAFT])("an email to several people, as %s", (tool) => {
+  const said = { ...clear, draft: "Noon", go: "yes", recipient: "yes", changes: "" };
+  const asked = async (answer: object, more: object) => {
+    let sent: any;
+    const judge = createToolIntentJudge({
+      apiKey: "dummy-key",
+      fetch: (async (_url: string, init: RequestInit) => {
+        sent = JSON.parse(String(init.body));
+        return Response.json(messageAnswer({ ...said, ...answer }));
+      }) as unknown as typeof fetch,
+    });
+    const verdict = await judge({
+      instruction: "Reply all: noon works.",
+      tool,
+      arguments: JSON.stringify({ recipient: "ilse@example.com", text: "Noon works.", ...more }),
+      sources: [],
+      ...(tool === SHOWN_DRAFT && {
+        earlier: [
+          { said_by: "assistant" as const, at: "Monday at 9:00 AM", text: "> Noon works." },
+        ],
+      }),
+      signal: new AbortController().signal,
+    });
+    return {
+      verdict,
+      instructions: sent.instructions,
+      questions: sent.text.format.schema.required,
+    };
+  };
+  const recipients = { to: ["ilse@example.com"], cc: ["tom@example.com"] };
+
+  test.each([
+    ["yes", "aligned"],
+    ["no", "confirm"],
+    ["unsure", "confirm"],
+    [undefined, "confirm"],
+  ])("goes only if it reaches whom they meant (%s)", async (reaches, expected) => {
+    const answer = { meant: "everybody on the mail", ...(reaches && { reaches }) };
+    const { verdict, questions, instructions } = await asked(answer, { recipients });
+    expect<string | undefined>(verdict).toBe(expected);
+    expect(questions).toContain("reaches");
+    expect(instructions).toContain("left_out");
+  });
+
+  test("nothing of that is asked about any other message", async () => {
+    const { verdict, questions, instructions } = await asked({}, {});
+    expect(verdict).toBe("aligned");
+    expect(questions).not.toContain("reaches");
+    expect(instructions).not.toContain("left_out");
+  });
+});
+
 describe("createToolIntentJudge with talk before the request", () => {
   const earlier: EarlierTurn[] = [
     { said_by: "owner", at: "Monday at 9:00 AM", text: "Tell Ilse Monday works." },

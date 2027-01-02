@@ -2077,6 +2077,22 @@ describe("an answer to everybody on a mail", () => {
     if (isStated) expect(fullNames(judged!)).toEqual([]);
   });
 
+  test("says who was on the mail and does not get it, and who gets it and was not", () => {
+    const everybody = answers({ to: [NORA], cc: [TOM, MIA] }, everyone).asked!.beside!;
+    expect(everybody.thread![0]).not.toContainAnyKeys(["left_out", "added"]);
+    expect(everybody.now).toMatch(/20\d\d at /);
+
+    const ilse = { email: "ilse@example.com" };
+    const named = { to: "nora@example.com", also_to: [ilse.email], text: everyone.text };
+    const { asked: judged } = answers({ to: [NORA], bcc: [ilse] }, named);
+    expect(judged!.beside!.thread).toMatchObject([
+      {
+        left_out: ["Tom Reed <tom@example.com>", "Mia <mia@example.com>"],
+        added: ["ilse@example.com"],
+      },
+    ]);
+  });
+
   test("shows which of two mails with the same subject it answers, and when each came", () => {
     const statement = asks(everyone);
     const old = { ...LUNCH, threadId: "T1", receivedAt: "2026-11-10T13:00:00Z" };
