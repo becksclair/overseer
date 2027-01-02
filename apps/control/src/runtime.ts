@@ -215,7 +215,6 @@ import {
   listApprovals,
   readHeardElsewhere,
   readConversation,
-  readRefusedWords,
   readSaidElsewhere,
   readTypedElsewhere,
   describePromise,
@@ -5067,33 +5066,15 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       sessionLocale(voiceSessionId),
       withSeconds,
     );
-  const ownerRules = (
-    sessionId: string,
-    timeZone = zoneOf(sessionId),
-    said?: ReturnType<typeof readRefusedWords>["said"],
-  ) =>
+  const ownerRules = (sessionId: string, timeZone = zoneOf(sessionId)) =>
     hasOwnerRules(sessionId)
       ? [
-          ledger.standingInstructions.prompt(clockIn(timeZone), said),
+          ledger.standingInstructions.prompt(clockIn(timeZone)),
           describeRemovals(ledger.database, sessionId, timeZone),
         ]
           .filter(Boolean)
           .join("\n")
       : undefined;
-  /**
-   * The same for the thread of a request, with what the owner said where a change of a rule was
-   * refused. That thread can give it back once it is taken back where it was said.
-   */
-  const rulesForWork = (task: ThreadOf) => {
-    const refused = readRefusedWords(
-      ledger.database,
-      task.sessionId,
-      ledger.standingInstructions.refused,
-      canPeekContext(task.sessionId, true),
-    );
-    recordRead(task, refused.given);
-    return ownerRules(task.sessionId, undefined, refused.said);
-  };
   const ambientGuidance = (id: string) => {
     if (options.liveContextEnabled === false || !isPrivatePersona(id)) return "";
     return (
@@ -9776,7 +9757,6 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                         isOwnerSilent: claimed.isOwnerSilent === true,
                       }),
                       givenSources: () => claimed.givenSources ?? [],
-                      promisedAt: () => claimed.promisedAt,
                       said: () => ({
                         isTyped: !heardOnCall,
                         turns: (claimed.said ?? []).map(({ sessionId, id }) => ({
@@ -10010,7 +9990,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                 }),
                 ...(currentTrustTier === "owner" &&
                   foregroundTools &&
-                  !lookup && { standingInstructions: () => rulesForWork(claimed) }),
+                  !lookup && { standingInstructions: () => ownerRules(claimed.sessionId) }),
                 ...(binding && { tools: binding }),
                 ...(byReference && {
                   uploads: {
@@ -10596,7 +10576,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             ...(tools &&
               !task.requiredLookup &&
               followupTrustTier === "owner" && {
-                standingInstructions: () => rulesForWork(task),
+                standingInstructions: () => ownerRules(task.sessionId),
               }),
           });
         }

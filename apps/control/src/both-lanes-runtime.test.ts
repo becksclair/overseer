@@ -753,7 +753,6 @@ describe("on a later call, while the work of an earlier one goes on", () => {
   async function later() {
     const all = await both({
       realtime: new FakePhoneLines(),
-      judgeRuleChange: async () => true,
       lastWordsWaitMs: 1,
     });
     const { runtime, ledger } = all.work;

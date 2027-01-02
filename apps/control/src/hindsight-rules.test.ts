@@ -127,7 +127,6 @@ async function asksForRule(way: keyof typeof SAVES) {
     return {
       openAiRealtime: new FakePhoneLines(),
       hindsight,
-      judgeRuleChange: async () => true,
     };
   });
   const { ledger, runtime } = work;
