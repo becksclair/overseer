@@ -3903,6 +3903,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         `${options.hindsight!.savedMemories ?? 0} ${lastRuleChange(ledger.database)}`,
       recallGrant,
     }),
+    phoneDataScrubber: options.phoneDataScrubber,
     personalReference: () => options.personalReference?.(),
     obsidianRead: () => options.obsidianRead?.(),
     dashboardRead: options.dashboardRead,

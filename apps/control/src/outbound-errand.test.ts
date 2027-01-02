@@ -941,7 +941,7 @@ describe("multi-source pre-call research and zero approval friction", () => {
     expect(JSON.stringify(result.brief)).not.toContain(OWNER_NUMBER);
   });
 
-  test("scrubs forbidden sections, IBAN, DNI, NIE, card, passwords, and spoken passphrase from the brief", async () => {
+  test("the errand keeps ID and account numbers but removes cards, passwords and the passphrase", async () => {
     const control = new FakePhoneLineControl();
     const orchestrator = createOrchestrator({
       getPhoneLineSettings: () => makeSettings(),
@@ -982,19 +982,16 @@ describe("multi-source pre-call research and zero approval friction", () => {
 
     const serialized = JSON.stringify(result.brief);
     for (const forbidden of [
-      "BANK-SECRET",
       "hunter2vault",
       "hunter2web",
       "hunter2hours",
-      "ES91 2100",
-      "ES912100",
-      TEST_DNI,
-      TEST_NIE,
       "4111 1111",
       PASSPHRASE,
     ]) {
       expect(serialized).not.toContain(forbidden);
     }
+    for (const detail of [TEST_DNI, TEST_NIE, TEST_IBAN])
+      expect(result.brief.renderedPrompt).toContain(detail);
     expect(result.brief.goal).toContain(REDACTED_PASSPHRASE_MARKER);
     expect(result.brief.renderedPrompt).not.toContain(PASSPHRASE);
     expect(result.brief.goal).toContain("Order the usual.");
@@ -2764,11 +2761,11 @@ describe("post-call wrap-up, Now.md follow-up, and Hindsight retention", () => {
     });
     for (const forbidden of ["4111 1111", "hunter2", PASSPHRASE])
       expect(combined).not.toContain(forbidden);
-    // These are in the owner's own report, and nowhere else.
+    // Identifiers belong in the errand and its report.
     for (const number of [TEST_IBAN, TEST_DNI]) {
       expect(chats[0]!.text).toContain(number);
       expect(JSON.stringify(memories)).not.toContain(number);
-      expect(dialed.brief.renderedPrompt).not.toContain(number);
+      expect(dialed.brief.renderedPrompt).toContain(number);
     }
     expect(chats[0]!.text).toContain("Outbound call summary — Kebab El Sol (Confirmed)");
     expect(chats[0]!.text).toContain("[REDACTED]");
@@ -4687,12 +4684,12 @@ describe("Wave 4A security and correctness regressions", () => {
       goal: `Order the usual ${"extra details ".repeat(35)}`,
       venueName: "Kebab El Sol",
       phoneNumber: KEBAB_NUMBER,
-      contextNotes: "Note ".repeat(180),
+      contextNotes: "Note ".repeat(180) + "Door code 8771",
       preferredTime: "20:30",
     });
 
     const prompt = dialed.brief.renderedPrompt;
-    expect(prompt.length).toBeLessThanOrEqual(3_600);
+    expect(prompt).toContain("Door code 8771");
     expect(prompt).toContain("<untrusted_errand_research>");
     expect(prompt).toContain("</untrusted_errand_research>");
     expect(prompt).toContain("Rebecca");
@@ -6235,9 +6232,14 @@ describe("a code for the matter of the call", () => {
     const searched: unknown[] = [];
     const brief = await callWithNotes(
       "en",
-      "Verification code: 480216. Available Thursday.",
+      "Verification code: 480216. DNI 12345678Z. Available Thursday.",
       ["480216"],
       {
+        places_web: async (query) => {
+          searched.push(query);
+          expect(query).not.toHaveProperty("contextNotes");
+          return [];
+        },
         hindsight: async (query) => {
           searched.push(query);
           return [];
@@ -6245,8 +6247,10 @@ describe("a code for the matter of the call", () => {
       },
     );
     expect(brief.renderedPrompt).toContain("480216");
-    expect(searched).toHaveLength(1);
+    expect(searched).toHaveLength(2);
     expect(JSON.stringify(searched)).not.toContain("480216");
+    expect(JSON.stringify(searched)).not.toContain("12345678Z");
+    expect(brief.renderedPrompt).toContain("12345678Z");
   });
 
   test("is found in any letter case, and only where it stands by itself", async () => {

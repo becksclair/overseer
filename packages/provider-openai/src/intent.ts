@@ -6074,7 +6074,8 @@ export type CallActions = Readonly<{
   keypad?:
     | readonly {
         count: number;
-        purpose?: "menu" | "number" | undefined;
+        purpose?: "menu" | "number" | "secret" | undefined;
+        enteredNumber?: string;
         result: "sent" | "failed" | "held";
         sentAs?: PhoneLineDtmfSentAs | "unknown" | undefined;
       }[]

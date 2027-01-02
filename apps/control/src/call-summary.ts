@@ -128,7 +128,7 @@ const writeIn = (locale: VoiceLocale) =>
 const VALUES =
   "Give days, times, prices, conditions and codes as they stood at the end of the call, after every correction. Write codes and numbers in digits, and say what each one is for.";
 const ACTIONS =
-  'The phone recorded "actions" even where nobody spoke. Say what mattered to the goal, including failed attempts. network_key means the normal keypad and audio_tone means sound. Give the count and purpose, never infer the digits or an unreported method. Held means the action waited and did not go through. Sending does not establish acceptance. "endedBy" tells who ended the call. Only "assistant" means she hung up. "overseer" means a service command, "this_phone" a local disconnect of unknown origin and "voice" a voice connection failure.';
+  'The phone recorded "actions" even where nobody spoke. Say what mattered to the goal, including failed attempts. network_key means the normal keypad and audio_tone means sound. Give enteredNumber when present. Otherwise give the count and purpose. Never infer digits or an unreported method. Held means the action waited and did not go through. Sending does not establish acceptance. "endedBy" tells who ended the call. Only "assistant" means she hung up. "overseer" means a service command, "this_phone" a local disconnect of unknown origin and "voice" a voice connection failure.';
 const RECOGNITION =
   'Speech recognition wrote the words down and can have misheard or cut some. In Italian "sei" is both "six" and "you are". Where a value that matters was not clearly settled, say so and what was heard, and never choose one yourself.';
 

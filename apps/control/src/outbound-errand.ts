@@ -230,7 +230,6 @@ const DEFAULT_IN_HOURS_RETRY_DELAY_MS = 15 * 60_000;
 const MAX_RESEARCH_SNIPPETS_PER_SOURCE = 6;
 const MAX_SNIPPET_CHARS = 600;
 const MAX_EVIDENCE_ITEMS = 10;
-const MAX_BRIEF_RENDER_CHARS = 3_600;
 const MAX_CALLBACK_QUEUE_SIZE = 8;
 const MAX_COMPLETED_ERRAND_IDS = 512;
 const MAX_GOOGLE_PLACES_RESPONSE_BYTES = 128 * 1024;
@@ -1310,7 +1309,7 @@ async function scrubStrict(
 ): Promise<string> {
   const sync = scrubPersonalData(raw, {
     // The sections are those of the owner's notes.
-    stripForbiddenSections: !options.reportOf,
+    stripForbiddenSections: !options.reportOf && !options.matterCodes,
     matterCodes: options.matterCodes,
     isNearCard: options.isNearCard,
     reportOf: options.reportOf,
@@ -1373,7 +1372,6 @@ const BRIEF_LABELS: CallLanguageCatalog<
     | "preferredTime"
     | "openingHours"
     | "address"
-    | "cut"
     | "constraints",
     string
   >
@@ -1382,42 +1380,37 @@ const BRIEF_LABELS: CallLanguageCatalog<
     venue: "Venue / callee",
     goal: "Errand goal",
     details: "What you know",
-    usual: '"The usual" (verified)',
+    usual: '"The usual"',
     preferredTime: "Preferred time",
     openingHours: "Known opening hours",
     address: "Address",
-    cut: "There is more in the notes than this. If something is missing, have it looked up.",
     constraints: "Fallback constraints",
   },
   "es-ES": {
     venue: "Local / destinatario",
     goal: "Objetivo del recado",
     details: "Lo que sabes",
-    usual: "Lo de siempre (verificado)",
+    usual: "Lo de siempre",
     preferredTime: "Hora preferida",
     openingHours: "Horario conocido",
     address: "Dirección",
-    cut: "En las notas hay más que esto. Si te falta algo, haz que lo miren.",
     constraints: "Restricciones y respaldo",
   },
   "it-IT": {
     venue: "Locale / chi risponde",
     goal: "Cosa serve",
     details: "Quello che sai",
-    usual: "Il solito (verificato)",
+    usual: "Il solito",
     preferredTime: "Orario preferito",
     openingHours: "Orari conosciuti",
     address: "Indirizzo",
-    cut: "Negli appunti c'è più di questo. Se ti manca qualcosa, fallo guardare.",
     constraints: "Limiti",
   },
 };
 
 /**
  * `askedAt` is when the errand was asked for, on a call that goes out later than that. `toPutRight`
- * is what this call is to change, and `ownerSaid` what the owner has said since. Both come in full
- * and cost the rest no room, and neither do the notes that were `lookedUp` for this call, with which
- * the details begin.
+ * is what this call is to change, and `ownerSaid` what the owner has said since.
  */
 function renderOutboundBriefPrompt(
   brief: Omit<OutboundCallBrief, "renderedPrompt">,
@@ -1426,12 +1419,10 @@ function renderOutboundBriefPrompt(
     askedAt,
     toPutRight,
     ownerSaid,
-    lookedUp = "",
   }: {
     askedAt?: string | undefined;
     toPutRight?: string | undefined;
     ownerSaid?: string | undefined;
-    lookedUp?: string | undefined;
   } = {},
 ): string {
   const say = (lines: CallLanguageCatalog<string>) => lines[brief.targetLanguage];
@@ -1529,29 +1520,15 @@ function renderOutboundBriefPrompt(
   const footerText = footerLines.join("\n");
   const request = requestLines.join("\n");
   const research = researchLines.join("\n");
-  const cut = `\n- ${labels.cut}`;
-  const room =
-    fence(lookedUp).length +
-    Math.max(
-      120,
-      MAX_BRIEF_RENDER_CHARS - headerText.length - footerText.length - request.length - 3,
-    );
-  const boundedResearch =
-    research.length <= room ? research : truncateChars(research, room - cut.length) + cut;
-  const boundedResearchBody = [
+  const body = [
     request,
     toPutRight && `- ${fence(toPutRight)}`,
     ownerSaid && `- ${fence(ownerSaid)}`,
-    boundedResearch,
+    research,
   ]
     .filter(Boolean)
     .join("\n");
-  // After the cut, so that the words for a code never cost the brief a fact.
-  const spelledBody = withMarkedCodes(
-    boundedResearchBody,
-    brief.mandate?.codes ?? [],
-    brief.targetLanguage,
-  );
+  const spelledBody = withMarkedCodes(body, brief.mandate?.codes ?? [], brief.targetLanguage);
   return `${headerText}\n${spelledBody}\n${footerText}`;
 }
 
@@ -2384,7 +2361,7 @@ function briefToSnapshot(
     personaId: brief.personaId,
     personaDisplayName: truncateChars(brief.personaDisplayName, 128),
     voice: brief.voice ? truncateChars(brief.voice, 64) : null,
-    orderOrDetails: truncateChars(baseOrderOrDetails, 1_000),
+    orderOrDetails: baseOrderOrDetails,
     ...(brief.theUsual ? { theUsual: truncateChars(brief.theUsual, 600) } : {}),
     ...(brief.preferredTime ? { preferredTime: truncateChars(brief.preferredTime, 160) } : {}),
     ...(brief.openingHours
@@ -2396,9 +2373,7 @@ function briefToSnapshot(
     sourcesConsulted: [...brief.sourcesConsulted].slice(0, 8),
     ...(options?.ownerInstructions && options.ownerInstructions.length > 0
       ? {
-          ownerInstructions: options.ownerInstructions
-            .slice(-16)
-            .map((line) => truncateChars(line, 400)),
+          ownerInstructions: [...options.ownerInstructions],
         }
       : {}),
     ...(options?.checkStatusFirst ? { checkStatusFirst: true } : {}),
@@ -3401,7 +3376,10 @@ export class OutboundErrandOrchestrator {
     const change = { to: this.#allowedOnCallBack(errand, about.language).terms.join("\n") };
     if (change.to === about.terms && !about.change) return;
     about.change = change;
-    void scrubStrict(`${errand.goal}\n${change.to}`, this.#options).then((brief) => {
+    void scrubStrict(`${errand.goal}\n${change.to}`, {
+      ...this.#options,
+      matterCodes: this.#matterCodes(id),
+    }).then((brief) => {
       if (about.change !== change) return;
       about.said = brief;
       this.#options.injectLiveCallContext?.({
@@ -5093,7 +5071,7 @@ export class OutboundErrandOrchestrator {
           ownerSaid: told.ownerSaid,
         },
       ),
-      { extraSecrets, extraScrubber, asyncScrubber },
+      { extraSecrets, extraScrubber, asyncScrubber, matterCodes: this.#matterCodes(errandId) },
     );
   }
 
@@ -6477,7 +6455,7 @@ export class OutboundErrandOrchestrator {
     if (active) active.isEndedByOwner = true;
   }
 
-  /** Keep the keypad results without the keys themselves or free text that could repeat them. */
+  /** Only the number marked for the log can outlast the call. */
   recordCallAction(event: PhoneCallToolEvent): void {
     const { sessionId, name, outcome, digits, purpose, sentAs } = event;
     const active = this.#endingOrActive().find((call) => call.phoneSessionId === sessionId);
@@ -6495,7 +6473,13 @@ export class OutboundErrandOrchestrator {
     if (result === "sent") active.keysPressed = (active.keysPressed ?? 0) + count;
     active.keypad = [
       ...(active.keypad ?? []),
-      { count, purpose, result, ...(result === "sent" && { sentAs: sentAs ?? "unknown" }) },
+      {
+        count,
+        purpose,
+        result,
+        ...(event.enteredNumber && { enteredNumber: event.enteredNumber }),
+        ...(result === "sent" && { sentAs: sentAs ?? "unknown" }),
+      },
     ];
   }
 
@@ -6603,7 +6587,7 @@ export class OutboundErrandOrchestrator {
 
     const referencesTheUsual = input.mandate?.useUsual === true;
     const query: OutboundResearchQuery = {
-      goal: scrubbedGoal || input.goal,
+      goal: scrubbedGoal,
       ...(scrubbedVenueName ? { venueName: scrubbedVenueName } : {}),
       ...(input.phoneNumber ? { phoneNumber: input.phoneNumber } : {}),
       ...(scrubbedContextNotes ? { contextNotes: scrubbedContextNotes } : {}),
@@ -6640,7 +6624,17 @@ export class OutboundErrandOrchestrator {
       sourcesConsulted.push(sourceId);
       const sourceSignal = AbortSignal.any([totalSignal, AbortSignal.timeout(perSourceTimeoutMs)]);
       try {
-        const rawHits = await fn(effectiveQuery, sourceSignal);
+        const rawHits = await fn(
+          sourceId === "places_web"
+            ? {
+                goal: scrubbedGoal,
+                venueName: effectiveQuery.venueName,
+                referencesTheUsual,
+                emailReceiptKeywords: EMAIL_RECEIPT_KEYWORDS,
+              }
+            : effectiveQuery,
+          sourceSignal,
+        );
         let acceptedForSource = 0;
         for (const raw of rawHits.slice(0, 64)) {
           if (totalSignal.aborted || acceptedForSource >= MAX_RESEARCH_SNIPPETS_PER_SOURCE) break;
@@ -6835,7 +6829,7 @@ export class OutboundErrandOrchestrator {
         policy.businessHoursWindow?.timezone,
       ];
       for (const value of fields) {
-        if (value && (await scrubStrict(value, scrubOpts)) !== value) {
+        if (value && (await scrubStrict(value, { ...scrubOpts, matterCodes: [] })) !== value) {
           return {
             status: "unavailable",
             errandId,
@@ -6875,8 +6869,7 @@ export class OutboundErrandOrchestrator {
       explicitPhoneNumber = normalized;
     }
 
-    // Scrub raw user inputs BEFORE pre-call research so sensitive tokens never leave the host. The
-    // research takes the codes of this matter out as well. They are for the call.
+    // The call keeps identifiers. Research scrubs its own queries separately.
     const { goal, contextNotes, confirmedOrderDetails } = rawInput;
     const callOpts = {
       ...scrubOpts,
@@ -6885,7 +6878,7 @@ export class OutboundErrandOrchestrator {
       isNearCard: hasCardDetails([goal, contextNotes, confirmedOrderDetails].join("\n")),
     };
     const explicitVenue = rawInput.venueName
-      ? collapseWhitespace(await scrubStrict(rawInput.venueName, scrubOpts))
+      ? collapseWhitespace(await scrubStrict(rawInput.venueName, callOpts))
       : undefined;
     const scrubbedGoal = collapseWhitespace(await scrubStrict(rawInput.goal, callOpts));
     const scrubbedContextNotes = rawInput.contextNotes
@@ -6895,7 +6888,7 @@ export class OutboundErrandOrchestrator {
       ? collapseWhitespace(await scrubStrict(rawInput.confirmedOrderDetails, callOpts))
       : undefined;
     const scrubbedPreferredTime = rawInput.preferredTime
-      ? collapseWhitespace(await scrubStrict(rawInput.preferredTime, scrubOpts))
+      ? collapseWhitespace(await scrubStrict(rawInput.preferredTime, callOpts))
       : undefined;
 
     if (!isStillAllowed()) {
@@ -7711,7 +7704,7 @@ export class OutboundErrandOrchestrator {
             status: "delivered",
             channel: "overseer_owner_chat",
             isPending: false,
-            note: `Owner replied in Overseer chat: ${truncateChars(clean, 300)}`,
+            note: `Owner replied in Overseer chat: ${clean}`,
           };
         }
         // Urgent chat escalation timed out with no reply -> fall through to Channel 2 callback!
@@ -10578,10 +10571,7 @@ export class OutboundErrandOrchestrator {
     const existing = this.#store.getErrand(errandId);
     if (!existing) return undefined;
     const prevInstructions = existing.brief?.ownerInstructions ?? [];
-    const nextInstructions = [
-      ...prevInstructions,
-      ...splitOwnerInstruction(cleanAnswer, 380),
-    ].slice(-16);
+    const nextInstructions = [...prevInstructions, ...splitOwnerInstruction(cleanAnswer, 380)];
     const nextBrief = existing.brief
       ? {
           ...existing.brief,
@@ -11105,7 +11095,6 @@ export class OutboundErrandOrchestrator {
               askedAt: callClock(errand.createdAt, this.#ownerZone(), target.targetLanguage),
               toPutRight: onTheCall.toPutRight,
               ownerSaid: onTheCall.ownerSaid,
-              lookedUp: freshNotes,
             },
           ),
           // All of it was scrubbed when it came in, a card's own codes too.

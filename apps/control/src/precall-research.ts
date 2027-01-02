@@ -1578,11 +1578,18 @@ export async function runFastPreCallResearch(
     const hasVenueMatchTokens = tokenizeVenue(venueAnchorForMatching).length > 0;
 
     const query: PreCallLookupQuery = {
-      goal: scrubbedGoal || input.goal,
+      goal: scrubbedGoal,
       ...(resolvedVenueName ? { venueName: resolvedVenueName } : {}),
       ...(explicitPhone ? { phoneNumber: explicitPhone } : {}),
       ...(scrubbedContextNotes ? { contextNotes: scrubbedContextNotes } : {}),
       ...(scrubbedPreferredTime ? { preferredTime: scrubbedPreferredTime } : {}),
+      referencesTheUsual,
+      searchReceipts,
+    };
+
+    const publicQuery: PreCallLookupQuery = {
+      goal: scrubbedGoal,
+      venueName: resolvedVenueName,
       referencesTheUsual,
       searchReceipts,
     };
@@ -1654,7 +1661,7 @@ export async function runFastPreCallResearch(
         id: "places",
         run: async (sig) => {
           const localBuckets = createEmptyBuckets();
-          const found = await placesFn(query, sig);
+          const found = await placesFn(publicQuery, sig);
           const hits = found.filter((hit) => !hit.isOtherName);
           // Beside the very place that was asked for, others are no help, even if it has no number.
           if (!hits.length) otherPlaces.push(...found);
@@ -1782,7 +1789,7 @@ export async function runFastPreCallResearch(
           id: "public_web",
           run: async (sig) => {
             const localBuckets = createEmptyBuckets();
-            const hits = await webFn(query, sig);
+            const hits = await webFn(publicQuery, sig);
             await ingestPublicWebHits(
               hits,
               venueAnchorForMatching,
