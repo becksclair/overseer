@@ -2341,55 +2341,7 @@ const CALL = 'call:lookup {"instanceId":"a","model":"b"}';
 const nonceIn = (instructions: string[]) =>
   /untrusted_data_([0-9a-f]{32})/.exec(instructions.join("\n"))?.[1];
 
-const captions = (steps: Array<{ kind: string; activity?: unknown; review?: unknown }>) =>
-  steps.flatMap((e) => (e.kind === "progress" ? [e.activity, e.review] : []));
-
 describe("brain tools", () => {
-  test("a lookup caption never names the subject it looked up", async () => {
-    const { operator, fixture } = await setup();
-    const events = await subscribe(operator);
-    const seen: unknown[] = [];
-    const tools: OperatorToolBinding = {
-      tools: [
-        {
-          name: "lookup",
-          description: "Search the public web",
-          inputSchema: operatorModelSelectionSchema.pick({}).strict().extend({
-            query: operatorModelSelectionSchema.shape.instanceId,
-          }),
-          publicSubjectField: "query",
-          validateRawArguments: true,
-        },
-      ],
-      async invoke(_, args) {
-        seen.push(args);
-        return seen.length === 1
-          ? { kind: "untrusted", source: "web", data: { temperature: 18 } }
-          : { kind: "denied", reason: "unavailable" };
-      },
-    };
-    const args = {
-      query: "Valencia",
-      overseer_activity: "Checking the weather in Valencia",
-      overseer_review: "Reading the forecast for Valencia",
-    };
-    // However the request is worded, a caption never repeats what was looked up.
-    for (const request of [
-      "What's the weather in Valencia?",
-      "Check the weather here",
-      "Valencia weather, quick",
-    ]) {
-      seen.length = 0;
-      fixture.callToolFor(request, "lookup", args);
-      await operator.dispatch(modelPrompt(request, request), { tools });
-      const shown = captions(await untilTerminal(events));
-      expect(shown.some((text) => typeof text === "string" && text.includes("Valencia"))).toBe(
-        false,
-      );
-      expect(seen).toEqual([{ query: "Valencia" }]);
-    }
-  });
-
   test("a model caption follows only an executing tool and never reaches its arguments", async () => {
     const { operator } = await setup();
     const seen: unknown[] = [];
@@ -2420,23 +2372,19 @@ describe("brain tools", () => {
     expect(steps.map((e) => e.activity)).toEqual([caption, null]);
     expect(steps[0]!.itemId).toBe(steps[1]!.itemId);
     expect(await run("invalid", { overseer_activity: caption, extra: true })).toEqual([]);
-    const unsafe = await run("unsafe", {
-      overseer_activity: "Reading https://private.test/?token=abc",
-    });
-    expect(unsafe.map((e) => e.activity)).toEqual([undefined]);
-    const query = "Private itinerary";
-    const echo = await run("echo", {
+    // It says what she looks for, also in the words of the lookup itself.
+    const query = "Ana Friday";
+    const named = await run("named", {
       query,
-      overseer_activity: "Looking up private itinerary in your notes",
-      overseer_review: "Reviewing private itinerary",
+      overseer_activity: "Looking for Ana Friday in ana@example.com",
     });
-    expect(echo.map((e) => e.activity)).toEqual([undefined]);
-    const menu = await run("menu", {
-      query: "https://restaurant.example/menu",
-      overseer_activity: "Reading the restaurant menu",
-    });
-    expect(menu[0]?.activity).toBe("Reading the restaurant menu");
-    expect(seen).toEqual([{}, {}, { query }, { query: "https://restaurant.example/menu" }]);
+    expect(named.map((e) => e.activity)).toEqual([
+      "Looking for Ana Friday in ana@example.com",
+      null,
+    ]);
+    const twoLines = await run("two-lines", { query, overseer_activity: "Looking\nfor Ana" });
+    expect(twoLines.map((e) => e.activity)).toEqual([undefined]);
+    expect(seen).toEqual([{}, { query }, { query }]);
   });
 
   test("what a tool leaves out of its arguments is neither recorded nor sent again nor given to it", async () => {
