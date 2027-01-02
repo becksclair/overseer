@@ -173,6 +173,8 @@ import {
 } from "./phone-places.ts";
 import { isEnrolledOwnerNumber, normalizeE164PhoneNumber } from "./phone-trust-gate.ts";
 import {
+  canAuthorizeStandingPreference,
+  canVerifyVenueFact,
   extractIndependentRegistrableDomain,
   runFastPreCallResearch,
   type PreCallResearchOptions,
@@ -6915,14 +6917,18 @@ export class OutboundErrandOrchestrator {
     let resolvedPhoneNumber = explicitPhoneNumber;
     let resolvedUsual: string | undefined = scrubbedConfirmedOrderDetails;
     const orders = new Map<string, string>();
-    const considerOrder = (order?: string) => {
-      if (referencesTheUsual && order) orders.set(collapseWhitespace(order).toLowerCase(), order);
+    const savedOrders = new Map<string, string>();
+    const considerOrder = (order?: string, saved = false) => {
+      if (referencesTheUsual && order)
+        (saved ? savedOrders : orders).set(collapseWhitespace(order).toLowerCase(), order);
     };
     let resolvedOpeningHours: string | undefined;
     let resolvedAddress: string | undefined;
     let languageHint: OutboundTargetLanguage | undefined;
     let disputedVenue = false;
-    const candidateNumbers = new Set<string>();
+    const verifiedNumbers = new Set<string>();
+    const otherNumbers = new Set<string>();
+    const numbers = () => (verifiedNumbers.size ? verifiedNumbers : otherNumbers);
     const evidenceSummary: string[] = [];
     if (facts?.sourcesUnread.length) options?.onUnread?.(facts.sourcesUnread);
     if (facts?.businessLookupBlocked)
@@ -6943,22 +6949,24 @@ export class OutboundErrandOrchestrator {
         );
       const trustedPhone = facts.phoneNumber;
       if (!explicitPhoneNumber) {
-        if (trustedPhone) candidateNumbers.add(trustedPhone.value);
-        for (const candidate of facts.unverifiedPhoneCandidates)
-          candidateNumbers.add(candidate.value);
-        for (const conflict of facts.conflicts)
-          if (conflict.field === "phone_number") candidateNumbers.add(conflict.challenger.value);
+        if (trustedPhone) {
+          verifiedNumbers.add(trustedPhone.value);
+          for (const { field, challenger } of facts.conflicts)
+            if (field === "phone_number" && canVerifyVenueFact(challenger.provenance))
+              verifiedNumbers.add(challenger.value);
+        } else {
+          for (const candidate of facts.unverifiedPhoneCandidates)
+            otherNumbers.add(candidate.value);
+        }
         disputedVenue = Boolean(
           facts.partialBusinessMatch ||
           facts.listedUnderAnotherNumber ||
           (rawInput.targetLanguage === "it-IT" &&
             trustedPhone?.provenance.sourceKind !== "obsidian_verified_note" &&
-            [...candidateNumbers].some(
-              (number) => inferLanguageFromPhoneNumber(number) !== "it-IT",
-            )),
+            [...numbers()].some((number) => inferLanguageFromPhoneNumber(number) !== "it-IT")),
         );
       }
-      const phoneDisputed = disputedVenue || candidateNumbers.size > 1;
+      const phoneDisputed = disputedVenue || numbers().size > 1;
       if (!facts.partialBusinessMatch && !phoneDisputed) {
         if (
           facts.venueName?.provenance.provenanceClass === "independent_verification" ||
@@ -6970,7 +6978,7 @@ export class OutboundErrandOrchestrator {
         if (!disputed("address") && facts.address?.provenance.freshness === "fresh")
           resolvedAddress = facts.address.value;
       }
-      considerOrder(facts.usualOrder?.value);
+      considerOrder(facts.usualOrder?.value, true);
       for (const candidate of facts.unverifiedOrderCandidates)
         if (
           candidate.provenance.sourceKind === "email_external_claim" ||
@@ -6982,7 +6990,10 @@ export class OutboundErrandOrchestrator {
           conflict.field === "usual_order" &&
           conflict.challenger.provenance.sourceKind !== "single_web_external_claim"
         )
-          considerOrder(conflict.challenger.value);
+          considerOrder(
+            conflict.challenger.value,
+            canAuthorizeStandingPreference(conflict.challenger.provenance),
+          );
       for (const fact of [trustedPhone, facts.usualOrder, facts.address, facts.openingHours])
         if (fact) evidenceSummary.push(fact.provenance.sourceKind);
     }
@@ -6991,7 +7002,7 @@ export class OutboundErrandOrchestrator {
       if (!resolvedVenueName && hit.venueName) {
         resolvedVenueName = hit.venueName;
       }
-      if (hit.source !== "places_web") considerOrder(hit.orderDetails);
+      if (hit.source !== "places_web") considerOrder(hit.orderDetails, hit.source === "obsidian");
       if (!resolvedOpeningHours && hit.openingHours) {
         resolvedOpeningHours = hit.openingHours;
       }
@@ -7008,19 +7019,24 @@ export class OutboundErrandOrchestrator {
           ownerNumbers,
           rawInput.targetLanguage === "auto" ? languageHint : rawInput.targetLanguage,
         );
-      if (phone && !isEnrolledOwnerNumber(phone, ownerNumbers)) candidateNumbers.add(phone);
+      if (phone && !isEnrolledOwnerNumber(phone, ownerNumbers)) {
+        const verified = hit.source === "obsidian" || hit.source === "places_web";
+        (verified ? verifiedNumbers : otherNumbers).add(phone);
+      }
       if (hit.snippet && evidenceSummary.length < MAX_EVIDENCE_ITEMS) {
         evidenceSummary.push(`[${hit.source}] ${hit.snippet}`);
       }
     }
 
+    const candidateNumbers = numbers();
     resolvedPhoneNumber ??= candidateNumbers.values().next().value;
-    if (orders.size === 1) resolvedUsual ??= orders.values().next().value;
+    const usuals = savedOrders.size ? savedOrders : orders;
+    if (usuals.size === 1) resolvedUsual ??= usuals.values().next().value;
     const ambiguousVenueNumbers = !explicitPhoneNumber && candidateNumbers.size > 1;
     const missingUsual =
       referencesTheUsual &&
       !resolvedUsual &&
-      (orders.size > 1 || facts !== undefined || !scrubbedContextNotes);
+      (usuals.size > 1 || facts !== undefined || !scrubbedContextNotes);
 
     const { question: ask } = errandTexts(this.#chatLocale({ originatingSessionId }));
 
@@ -7119,7 +7135,7 @@ export class OutboundErrandOrchestrator {
         );
       }
       if (missingFields.includes("the_usual_order_details")) {
-        missingDescriptions.push([ask.usualAt(venueLabel), ...orders.values()].join(" — "));
+        missingDescriptions.push([ask.usualAt(venueLabel), ...usuals.values()].join(" — "));
       }
 
       const escalation: OwnerPhoneEscalation = {

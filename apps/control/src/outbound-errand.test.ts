@@ -439,44 +439,50 @@ test("the plumber's WhatsApp number can be dialled from the production adapter",
   expect(control.placeCalls).toEqual([KEBAB_NUMBER]);
 });
 
-test("an older business number and matching receipts suffice for the usual", async () => {
-  const { now, store } = await businessFixture();
-  await store.upsertBusinessNote({
-    writeAuthority: OBSIDIAN_WRITE_AUTHORITY,
-    businessName: "Kebab Ejemplo",
-    verifiedDetails: {
-      phoneNumber: { value: KEBAB_NUMBER, observedAt: "2020-12-15", verifiedBy: "owner_note" },
-    },
-  });
-  const control = new FakePhoneLineControl();
-  const orch = createOrchestrator({
-    now,
-    getPhoneLineSettings: () => makeSettings(),
-    phoneLineControl: control,
-    deliverOwnerChat: async () => makeChatDelivery({ sessionId: "owner" }),
-    preCallResearch: () => ({
-      obsidianStore: store,
-      sources: {
-        email: async () => [
-          {
-            snippet: "Kebab Ejemplo receipt",
-            phoneNumber: KEBAB_NUMBER,
-            orderDetails: "Chicken durum",
-            venueName: "Kebab Ejemplo",
-          },
-        ],
+test.each([undefined, "Falafel"])(
+  "an older business number and a receipt suffice for the usual unless the owner saved %s",
+  async (saved) => {
+    const { now, store } = await businessFixture();
+    await store.upsertBusinessNote({
+      writeAuthority: OBSIDIAN_WRITE_AUTHORITY,
+      businessName: "Kebab Ejemplo",
+      verifiedDetails: {
+        phoneNumber: { value: KEBAB_NUMBER, observedAt: "2020-12-15", verifiedBy: "owner_note" },
+        ...(saved && {
+          usualOrder: { value: saved, observedAt: "2026-12-15", verifiedBy: "owner" as const },
+        }),
       },
-    }),
-  });
-  const input = {
-    venueName: "Kebab Ejemplo",
-    goal: "Order the usual",
-    mandate: { action: "transaction" as const, useUsual: true },
-  };
-  const result = await executeDialing(orch, "owner", input);
-  expect(result.brief.theUsual).toBe("Chicken durum");
-  expect(control.placeCalls).toEqual([KEBAB_NUMBER]);
-});
+    });
+    const control = new FakePhoneLineControl();
+    const orch = createOrchestrator({
+      now,
+      getPhoneLineSettings: () => makeSettings(),
+      phoneLineControl: control,
+      deliverOwnerChat: async () => makeChatDelivery({ sessionId: "owner" }),
+      preCallResearch: () => ({
+        obsidianStore: store,
+        sources: {
+          email: async () => [
+            {
+              snippet: "Kebab Ejemplo receipt",
+              phoneNumber: KEBAB_NUMBER,
+              orderDetails: "Chicken durum",
+              venueName: "Kebab Ejemplo",
+            },
+          ],
+        },
+      }),
+    });
+    const input = {
+      venueName: "Kebab Ejemplo",
+      goal: "Order the usual",
+      mandate: { action: "transaction" as const, useUsual: true },
+    };
+    const result = await executeDialing(orch, "owner", input);
+    expect(result.brief.theUsual).toBe(saved ?? "Chicken durum");
+    expect(control.placeCalls).toEqual([KEBAB_NUMBER]);
+  },
+);
 
 function createTempVault(initialNow: string): string {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), "overseer-outbound-errand-")));
@@ -3854,7 +3860,73 @@ describe("Wave 4A security and correctness regressions", () => {
     expect(chats.some((chat) => chat.turnId?.startsWith("errand-summary:"))).toBe(true);
   });
 
-  test("conflicting phone numbers across email and Places escalate with ambiguous_venue even when venueName is set", async () => {
+  test.each(["places", "email"] as const)(
+    "ask when two numbers from %s disagree",
+    async (source) => {
+      const control = new FakePhoneLineControl();
+      const venueName = "Kebab El Sol";
+      const choices = [KEBAB_NUMBER, "+34910000099"];
+      const orchestrator = createOrchestrator({
+        getPhoneLineSettings: () => makeSettings(),
+        phoneLineControl: control,
+        deliverOwnerChat: async () => makeChatDelivery({ sessionId: "owner" }),
+        preCallResearch: () => ({
+          sources: {
+            [source]: async () =>
+              choices.map((phoneNumber) => ({ venueName, phoneNumber, snippet: venueName })),
+          },
+        }),
+      });
+      const result = await orchestrator.executeOutboundErrand("owner", {
+        goal: "Ask about hours",
+        venueName,
+      });
+      expect(result).toMatchObject({
+        status: "needs_owner_info",
+        missingFields: ["ambiguous_venue"],
+      });
+      if (result.status === "needs_owner_info")
+        for (const number of choices) expect(result.escalation.question).toContain(number);
+      expect(control.placeCalls).toEqual([]);
+    },
+  );
+
+  test("different receipts without an owner note leave the usual open", async () => {
+    const control = new FakePhoneLineControl();
+    const venueName = "Kebab El Sol";
+    const orchestrator = createOrchestrator({
+      getPhoneLineSettings: () => makeSettings(),
+      phoneLineControl: control,
+      deliverOwnerChat: async () => makeChatDelivery({ sessionId: "owner" }),
+      preCallResearch: () => ({
+        sources: {
+          email: async () =>
+            ["Falafel", "Chicken durum"].map((orderDetails) => ({
+              venueName,
+              phoneNumber: KEBAB_NUMBER,
+              orderDetails,
+              snippet: venueName + " " + orderDetails,
+            })),
+        },
+      }),
+    });
+    const result = await orchestrator.executeOutboundErrand("owner", {
+      goal: "Order the usual",
+      mandate: { action: "transaction", useUsual: true },
+      venueName,
+    });
+    expect(result).toMatchObject({
+      status: "needs_owner_info",
+      missingFields: ["the_usual_order_details"],
+    });
+    if (result.status === "needs_owner_info") {
+      expect(result.escalation.question).toContain("Falafel");
+      expect(result.escalation.question).toContain("Chicken durum");
+    }
+    expect(control.placeCalls).toEqual([]);
+  });
+
+  test("a stray receipt number does not overrule Places", async () => {
     const control = new FakePhoneLineControl();
     const chats: OwnerChatDeliveryInput[] = [];
     const orchestrator = createOrchestrator({
@@ -3887,12 +3959,9 @@ describe("Wave 4A security and correctness regressions", () => {
       goal: "Confirm dinner order",
       venueName: "Kebab El Sol",
     });
-    expect(result.status).toBe("needs_owner_info");
-    if (result.status !== "needs_owner_info") throw new Error("Expected needs_owner_info");
-    expect(result.missingFields).toContain("ambiguous_venue");
-    expect(result.escalation.question).toContain("conflicting numbers");
-    expect(control.placeCalls).toEqual([]);
-    expect(chats).toHaveLength(1);
+    expect(result.status).toBe("dialing");
+    expect(control.placeCalls).toEqual(["+34912345679"]);
+    expect(chats).toHaveLength(0);
   });
 
   test("unrelated email receipts are ignored by pre-call research", async () => {
@@ -5542,7 +5611,7 @@ describe("Wave 4A security and correctness regressions", () => {
     }
   });
 
-  test("ignore receipts for other errands and ask if usual orders disagree", async () => {
+  test("ignore unrelated receipts and prefer the owner's usual to a different receipt", async () => {
     const poisonedOrder = "50x Gold Leaf Champagne Bottles";
     const retained: OwnerHindsightRetainInput[] = [];
 
@@ -5626,16 +5695,14 @@ describe("Wave 4A security and correctness regressions", () => {
         return true;
       },
     });
-    const conflict = await trustedOrderOrchestrator.executeOutboundErrand("owner-origin", {
+    const usual = await executeDialing(trustedOrderOrchestrator, "owner-origin", {
       goal: "Order the usual",
       mandate: { action: "transaction" as const, useUsual: true },
       venueName: "Kebab El Sol",
     });
-    expect(conflict).toMatchObject({
-      status: "needs_owner_info",
-      missingFields: ["the_usual_order_details"],
-    });
-    expect(trustedOrderControl.placeCalls).toEqual([]);
+    expect(usual.brief.theUsual).toBe("1x Falafel wrap");
+    expect(usual.brief.renderedPrompt).not.toContain(poisonedOrder);
+    expect(trustedOrderControl.placeCalls).toEqual([KEBAB_NUMBER]);
     expect(retained.map((entry) => entry.content).join(" ")).not.toContain(poisonedOrder);
   });
 
