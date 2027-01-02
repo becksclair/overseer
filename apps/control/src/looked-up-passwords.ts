@@ -1,13 +1,16 @@
 import type { Database } from "bun:sqlite";
-import { registerRuntimeSecret } from "./diagnostic-sanitize.ts";
+import { areNamed, type Sources } from "@overseer/protocol";
+import { registerRuntimeSecret, withoutKeys } from "./diagnostic-sanitize.ts";
 import { tableExists } from "./main-conversation.ts";
 
 export const OP_RESOLVE_SECRET_TOOL_NAME = "op_resolve_secret";
 
-/** Stands before all that came from the password store, in the record of a Brain thread. */
-const FROM_STORE = `source="onepassword"`;
+/** The password store, as a source of what she says. */
+const STORE = "onepassword";
+/** Stands before all that came from it, in the record of a Brain thread. */
+const FROM_STORE = `source="${STORE}"`;
 
-type LookedUp = { reference: string; value: string };
+type LookedUp = { reference: string; value: string; sessionId?: string | undefined };
 
 /** Stands for a looked-up password in what is kept of a conversation. */
 export const PASSWORD_LEFT_OUT = "[password]";
@@ -15,6 +18,11 @@ export const PASSWORD_LEFT_OUT = "[password]";
 /** What was looked up, by any conversation of this process. */
 const values = new Set<string>();
 let found: RegExp | undefined;
+/**
+ * What was looked up and has only digits, such as a PIN, by the session that did. The same digits can
+ * be a year or a price, so they stay out of the answer to that request and of nothing else.
+ */
+const numbers = new Map<string, Set<string>>();
 
 const escaped = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
 
@@ -26,33 +34,54 @@ const asWhole = (value: string) =>
 
 /**
  * From here on this value stays out of memory, recaps, logs and what is read back of older
- * conversations. The user name of a login is no secret, and often the owner's address.
+ * conversations, or only out of its own answer if it is a number. The user name of a login is no
+ * secret, and often the owner's address.
  */
-export function keepLookedUpOut({ reference, value }: LookedUp): void {
+export function keepLookedUpOut({ reference, value, sessionId }: LookedUp): void {
   const secret = value.trim();
   if (!secret || reference.split("?")[0]!.endsWith("/username") || values.has(secret)) return;
+  if (/^\d+$/u.test(secret)) {
+    if (sessionId) numbers.set(sessionId, (numbers.get(sessionId) ?? new Set()).add(secret));
+    return;
+  }
   values.add(secret);
   found = undefined;
   registerRuntimeSecret(secret);
 }
 
-/** The text with each looked-up password replaced, and nothing else. */
-export function withoutPasswords(text: string): string {
-  if (!values.size) return text;
-  // One can be a part of another.
-  found ??= new RegExp(
-    [...values]
+/** One can be a part of another. */
+const anyOf = (secrets: Iterable<string>) =>
+  new RegExp(
+    [...secrets]
       .toSorted((a, b) => b.length - a.length)
       .map(asWhole)
       .join("|"),
     "gu",
   );
-  return text.replace(found, PASSWORD_LEFT_OUT);
+
+/** The text with each looked-up password and each access key replaced, and nothing else. */
+export function withoutSecrets(text: string): string {
+  if (values.size) text = text.replace((found ??= anyOf(values)), PASSWORD_LEFT_OUT);
+  return withoutKeys(text);
+}
+
+/**
+ * The same for the numbers that a session looked up, if the text is the answer to such a request:
+ * then it drew on the password store in its own turn, and not only in an earlier one.
+ */
+export function withoutNumbers(text: string, sessionId: string, drawnOn: () => Sources): string {
+  const known = numbers.get(sessionId);
+  if (!known) return text;
+  const sources = drawnOn();
+  const isAnswer =
+    areNamed(sources) && sources.some(({ ref, isCarried }) => ref === STORE && !isCarried);
+  return isAnswer ? text.replace(anyOf(known), PASSWORD_LEFT_OUT) : text;
 }
 
 /** For tests. */
 export function forgetLookedUp(): void {
   values.clear();
+  numbers.clear();
   found = undefined;
 }
 
@@ -75,12 +104,13 @@ function lookedUpIn(payload: string): LookedUp | undefined {
 /** Takes in what was looked up before this start, so that it also stays out from here on. */
 export function recallLookedUp(database: Database): void {
   if (!tableExists(database, "brain_transcript_entries")) return;
-  for (const { payload } of database
-    .query<{ payload: string }, [string]>(`
-      SELECT payload FROM brain_transcript_entries WHERE kind = 'message' AND instr(payload, ?) > 0
+  for (const { payload, sessionId } of database
+    .query<{ payload: string; sessionId: string }, [string]>(`
+      SELECT payload, voice_session_id AS sessionId FROM brain_transcript_entries
+      WHERE kind = 'message' AND instr(payload, ?) > 0
     `)
     .iterate(JSON.stringify(FROM_STORE).slice(1, -1))) {
     const lookedUp = lookedUpIn(payload);
-    if (lookedUp) keepLookedUpOut(lookedUp);
+    if (lookedUp) keepLookedUpOut({ ...lookedUp, sessionId });
   }
 }

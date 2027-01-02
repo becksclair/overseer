@@ -57,6 +57,7 @@ import {
   isHiddenReply,
   isHiddenTask,
   untitledTasks,
+  withoutLookedUp,
   lentSources,
   recordedSources,
   LATER_WORDS_NOT_SHOWN,
@@ -1534,7 +1535,14 @@ export function createSqliteContextPointerResolvers(options: {
           return ofTask(
             {
               role,
-              text: isHidden ? REPLY_NOT_SHOWN : text.trim(),
+              text: isHidden
+                ? REPLY_NOT_SHOWN
+                : withoutLookedUp(
+                    options.database,
+                    sessionId,
+                    envelope.taskId ?? row.eventId,
+                    text.trim(),
+                  ),
               createdAt: row.createdAt,
               ...(isMarked && { laterWordsNotShown: true as const }),
             },
@@ -1612,7 +1620,11 @@ export function createSqliteContextPointerResolvers(options: {
                       ? "cancelled"
                       : "accepted",
               ...(typeof payload.title === "string" && !isUntitled ? { title: payload.title } : {}),
-              ...(typeof summary === "string" ? { summary } : {}),
+              ...(typeof summary === "string" && {
+                summary: envelope.taskId
+                  ? withoutLookedUp(options.database, sessionId, envelope.taskId, summary)
+                  : summary,
+              }),
             },
             isHidden ? undefined : envelope.taskId,
           );

@@ -37,7 +37,7 @@ export function mayUsePrivateMemory(
 
 /**
  * Whether nothing of a conversation may be kept: it is being deleted, or its events cannot be read.
- * A looked-up password does not end its memory. Only the value is left out, by `withoutPasswords`.
+ * A looked-up password does not end its memory. Only the value is left out, by `withoutSecrets`.
  */
 export const isWithheldFromMemory = ({ conversation }: Ledger, sessionId: string): boolean =>
   conversation.isWithheld(sessionId) === true;

@@ -13,7 +13,7 @@ import {
   KEEPS_TASK_OUT,
 } from "./main-conversation.ts";
 import { IS_IN_LANE } from "./operator-lanes.ts";
-import { hiddenReplies } from "./source-labels.ts";
+import { hiddenReplies, withoutLookedUp } from "./source-labels.ts";
 import { ownerTurnsBeforeHidden, turnsAfterHidden } from "./spoken-order.ts";
 
 /** Who asks. A client connection is not enough: a phone names itself and is looked up each time. */
@@ -250,6 +250,12 @@ export function readSharedTurns(
   const turns = events.flatMap((event) => {
     const message: SharedMessage | undefined = messages.get(event.sequence);
     if (!message) return [];
+    message.text = withoutLookedUp(
+      database,
+      sessionId,
+      event.taskId ?? event.eventId,
+      message.text,
+    );
     if (isHidden(event)) message.isHidden = true;
     if (marked.has(event.eventId)) message.laterWordsNotShown = true;
     if (isAfterHidden.has(event)) message.hiddenReplyBefore = true;

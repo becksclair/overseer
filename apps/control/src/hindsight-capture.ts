@@ -17,7 +17,7 @@ import {
   type RetainOutcome,
 } from "./hindsight-receipts.ts";
 import { outdatedRules } from "./hindsight-rules.ts";
-import { withoutPasswords } from "./looked-up-passwords.ts";
+import { withoutNumbers, withoutSecrets } from "./looked-up-passwords.ts";
 import { isMemorable, type MemorableTurn, type Turn } from "./private-memory.ts";
 
 export type HindsightCaptureRow = { sequence: number; capture: Turn | null };
@@ -454,11 +454,12 @@ export class HindsightIntegration {
     },
   ): Promise<RetainResult | undefined> {
     let reserved = capture === undefined;
+    const answer = withoutNumbers(content, request.scope.sessionId, () => capture?.sources ?? []);
     let wasReached = false;
     const pending = this.memory
       .retain(
         request.id,
-        { content: withoutPasswords(content) },
+        { content: withoutSecrets(answer) },
         {
           captureRole: capture?.role,
           sources: capture?.sources,

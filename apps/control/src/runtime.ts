@@ -472,6 +472,7 @@ import {
   isHelperOfCall,
   isHiddenTask,
   untitledTasks,
+  withoutLookedUp,
   askedSources,
   recapLinks,
   REPLY_NOT_SHOWN,
@@ -4022,7 +4023,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         const isHidden = isHiddenTurn({ ...event, taskId: event.taskId ?? null });
         const turn: CallEpisodeTurnInput = {
           role,
-          text: event.payload.text,
+          text: withoutLookedUp(ledger.database, sessionId, event.eventId, event.payload.text),
           createdAt: event.createdAt,
           ...(isHidden && { isHidden }),
         };
@@ -4053,8 +4054,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         } else if (event.type === "TaskApprovalRequired") {
           existing.status = "waiting_for_approval";
         } else if (event.type === "TaskCompleted") {
+          const { summary } = event.payload;
           existing.status = "completed";
-          existing.summary = event.payload.summary;
+          existing.summary =
+            summary && withoutLookedUp(ledger.database, sessionId, event.taskId, summary);
         } else if (event.type === "TaskFailed") {
           existing.status = "failed";
         } else if (event.type === "TaskCancelled") {

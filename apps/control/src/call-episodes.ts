@@ -6,7 +6,7 @@ import { REDACTED_PASSPHRASE_MARKER, type VoiceLocale } from "@overseer/protocol
 import { z } from "zod";
 import { brainReply, replyJson, type OneShotBrain } from "./brain-reply.ts";
 import type { EndedWork } from "./ended-work.ts";
-import { withoutPasswords } from "./looked-up-passwords.ts";
+import { withoutSecrets } from "./looked-up-passwords.ts";
 import { SAID_IN_PRIVATE } from "./source-labels.ts";
 
 const MAX_RECAP_CHARS = 420;
@@ -438,9 +438,9 @@ export class CallEpisodeStore {
   save(episode: CallEpisodeSummary, now = new Date().toISOString()): CallEpisodeSummary {
     const validated = callEpisodeSummarySchema.parse({
       ...episode,
-      summary: withoutPasswords(episode.summary),
-      openLoops: episode.openLoops.map(withoutPasswords),
-      topics: episode.topics.map(withoutPasswords),
+      summary: withoutSecrets(episode.summary),
+      openLoops: episode.openLoops.map(withoutSecrets),
+      topics: episode.topics.map(withoutSecrets),
     });
     this.#database
       .query(`

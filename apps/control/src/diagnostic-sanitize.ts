@@ -13,7 +13,8 @@ export const TOO_DEEP = "[omitted: nested too deeply]";
 const sensitiveKey =
   /^(?:(?:proxy[-_]?)?authorization|(?:set[-_]?)?cookies?|ticket|pairing[-_]?code|dtmf[-_]?digits|digits|blendshapes|owner[-_]?embedding|observable[-_]?cues|facial[-_]?cues|cue[-_]?text|perceived[-_]?state|[\w-]*(?:(?:api|access|private)[-_]?key|password|passwd|passphrase|secret|credentials?|capability|sdp|token))$/iu;
 
-const credentialShapes: [RegExp, string][] = [
+/** What is an access key or a login by its form alone, whatever stands around it. */
+const keyShapes: [RegExp, string][] = [
   [/\bBearer\s+[\w.~+/=-]{8,}/giu, "Bearer [redacted]"],
   [/\bBasic\s+[A-Za-z0-9+/]{16,}={0,2}/gu, "Basic [redacted]"],
   [/\beyJ[\w-]{8,}\.[\w-]{8,}(?:\.[\w-]*)?/gu, "[redacted token]"],
@@ -25,8 +26,29 @@ const credentialShapes: [RegExp, string][] = [
   [/\bya29\.[\w-]{20,}/gu, "[redacted key]"],
   [/\b(?:hf_|npm_|glpat-|pypi-)[\w-]{16,}/gu, "[redacted key]"],
   [/\bops_[A-Za-z0-9+/=_-]{20,}/gu, "[redacted key]"],
-  // What a browser or a terminal shows: addresses, headers and assignments that name a secret.
+  [
+    /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)/gu,
+    "[redacted key]",
+  ],
   [/(\b[a-z][\w+.-]{0,30}:\/\/)[^\s/@"'`]{1,512}@/giu, "$1[redacted]@"],
+];
+
+/**
+ * A key without a form of its own, by the name before it. A word, a code or a PIN is shorter, and a
+ * link that somebody sent stays one that opens.
+ */
+const NAMED_KEY =
+  /(?<![?&#\w-])([\w-]{0,64}(?:secret|token|(?:api|access|private)[-_ ]?key)["']?[ \t]*[=:][ \t]*["']?)[^\s"',;&]{16,}/giu;
+
+/** For what is kept of a conversation: only its access keys are left out. */
+export const withoutKeys = (text: string): string =>
+  keyShapes
+    .reduce((kept, [shape, label]) => kept.replace(shape, label), text)
+    .replace(NAMED_KEY, "$1[redacted]");
+
+const credentialShapes: [RegExp, string][] = [
+  ...keyShapes,
+  // What a browser or a terminal shows: addresses, headers and assignments that name a secret.
   [
     /([?&#](?:[\w-]{0,64}(?:token|secret|password|passwd|passphrase|signature|credential|key|auth)|code|sig)=)[^&#\s"'`<>]+/giu,
     "$1[redacted]",
@@ -40,10 +62,6 @@ const credentialShapes: [RegExp, string][] = [
     "$1[redacted]",
   ],
   [/\bop:\/\/[^\s"'`]+/gu, "[redacted op reference]"],
-  [
-    /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)/gu,
-    "[redacted key]",
-  ],
   // The part of a WebRTC description that lets another client join the call.
   [/\ba=(?:ice-pwd|ice-ufrag|fingerprint|crypto):[^\r\n"\\]*/gu, "a=[redacted]"],
 ];

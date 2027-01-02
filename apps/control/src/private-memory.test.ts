@@ -2,6 +2,7 @@ import { afterEach, beforeEach, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { SourceLabel } from "@overseer/protocol";
 import { until } from "@overseer/test-support";
 import { developmentCollective } from "./brain-driver-fixture.ts";
 import { brainThreadId } from "./brain-transcript-store.ts";
@@ -139,6 +140,29 @@ test("turns that wait over a restart are sent or dropped by what the ledger reco
       `Typed in ${PHONE_LINE}`,
     ].toSorted(),
   );
+  expect(errors).toEqual([]);
+});
+
+test("memory has neither an access key nor the number that an answer looked up", async () => {
+  startSession(ledger, "mac");
+  stop = startLedgerCapture(ledger, configure(), fail);
+  keepLookedUpOut({ reference: "op://Agents/Alarm/PIN", value: "2027", sessionId: "mac" });
+  const lookup = { kind: "connector", ref: "onepassword" } as const;
+  const answer = (text: string, sources: readonly SourceLabel[]) =>
+    ledger.brainTranscripts.transcripts.commit(brainThreadId("mac", generation("mac")), {
+      kind: "message",
+      payload: JSON.stringify({ message: { role: "assistant", content: text } }),
+      capture: { role: "assistant", text, sources },
+    });
+  typed("mac", "My key is github_pat_aB3dE5fG7hJ9kL1mN3pQ since 2027");
+  answer("The PIN is 2027", [lookup]);
+  answer("In 2027 it costs 2027 euros", [{ ...lookup, isCarried: true }]);
+  await until(() => bank.records.length === 3);
+  expect(bank.records.map(({ text }) => text.split("\n").at(-1)!)).toEqual([
+    "My key is [redacted key] since 2027",
+    "The PIN is [password]",
+    "In 2027 it costs 2027 euros",
+  ]);
   expect(errors).toEqual([]);
 });
 

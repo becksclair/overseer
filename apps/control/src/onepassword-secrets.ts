@@ -1253,6 +1253,8 @@ export class OnePasswordSecretPlane {
     reference: string,
     guards: {
       onProtectSecret: (secret: string) => void;
+      /** The session that asks. A PIN stays out of its answer there. */
+      sessionId?: string | undefined;
     },
   ): Promise<{
     reference: string;
@@ -1294,7 +1296,7 @@ export class OnePasswordSecretPlane {
     try {
       this.#protectSecret(secret);
       guards.onProtectSecret(secret);
-      keepLookedUpOut({ reference: parsed.raw, value: secret });
+      keepLookedUpOut({ reference: parsed.raw, value: secret, sessionId: guards.sessionId });
     } catch {
       throw new OnePasswordError(
         "scrubber_failed",
@@ -1455,7 +1457,7 @@ export function createOnePasswordToolBinding(
       {
         name: OP_RESOLVE_SECRET_TOOL_NAME,
         description:
-          "Resolve a 1Password secret reference (`op://<vault>/<item>/<field>` or `op://<vault>/<item>/<section>/<field>`) from an allowlisted vault. The conversation goes on in memory. Only the value is left out of it, and of recaps, older conversations and diagnostics.",
+          "Resolve a 1Password secret reference (`op://<vault>/<item>/<field>` or `op://<vault>/<item>/<section>/<field>`) from an allowlisted vault. The conversation goes on in memory. Only the value is left out of it, and of recaps, older conversations and diagnostics. A value of digits alone is left out only of your answer to this request.",
         inputSchema: resolveSecretInputSchema,
         validateRawArguments: true as const,
       },
@@ -1499,6 +1501,7 @@ export function createOnePasswordToolBinding(
         try {
           const resolved = await plane.resolveForegroundSecret(parsed.data.reference, {
             onProtectSecret: options.onProtectSecret,
+            sessionId: options.sessionId,
           });
           if (call.signal?.aborted || !options.isCurrent()) {
             return { kind: "denied", reason: "1Password tool binding is no longer active." };

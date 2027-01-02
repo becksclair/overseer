@@ -14,6 +14,7 @@ import {
 import type { AmbientItem, AmbientSource } from "./ambient-context.ts";
 import { callLimit, keptOutLimits, liftLimit, replyLimit } from "./call-limits.ts";
 import { withdrawPointer } from "./leg-reads.ts";
+import { withoutNumbers } from "./looked-up-passwords.ts";
 import { isOwnPost } from "./own-post-events.ts";
 import { UsageStore } from "./usage-store.ts";
 
@@ -259,6 +260,14 @@ export function recordedSources(database: Database, sessionId: string, source: s
   const own = ownSources(database, sessionId, source);
   return limit ? joinSources([limit, own]) : own;
 }
+
+/** What a turn or a task said, without a number that it looked up in the password store. */
+export const withoutLookedUp = (
+  database: Database,
+  sessionId: string,
+  source: string,
+  text: string,
+): string => withoutNumbers(text, sessionId, () => recordedSources(database, sessionId, source));
 
 export const TITLE_ONLY = "title:";
 

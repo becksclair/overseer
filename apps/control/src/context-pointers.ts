@@ -13,7 +13,7 @@ import { currentThread } from "./operator-lanes.ts";
 import { CALL_EPISODE_MAX_SUMMARY_CHARS, formatRelativeAge } from "./call-episodes.ts";
 import { endedSince, recappedCall, type EndedWork } from "./ended-work.ts";
 import { recordLegReads } from "./leg-reads.ts";
-import { withoutPasswords } from "./looked-up-passwords.ts";
+import { withoutSecrets } from "./looked-up-passwords.ts";
 import {
   hasLegs,
   isPrivatePointer,
@@ -95,17 +95,12 @@ const TERMINAL_STATES: ReadonlySet<ContextPointerState> = new Set([
 
 const PINNED_STATES: ReadonlySet<ContextPointerState> = new Set(["active", "waiting"]);
 
-const TOKEN_SECRET_RE =
-  /\b(?:Bearer\s+[A-Za-z0-9._~+/-]+=*|(?:sk-|ek_|ghp_|gho_|xox[baprs]-)[A-Za-z0-9_-]{8,})/gi;
-
 const FENCE_TAG_RE =
   /<\/?(?:untrusted_data_[0-9a-f]{8,64}|untrusted_pointer_[0-9a-f]{8,64})[^>]*>/gi;
 
 /** Leaves out keys, tokens and looked-up passwords, and nothing else. The layout stays. */
 export const withoutTokens = (text: string) =>
-  withoutPasswords(text)
-    .replaceAll(REDACTED_PASSPHRASE_MARKER, REDACTED_PLACEHOLDER)
-    .replaceAll(TOKEN_SECRET_RE, REDACTED_PLACEHOLDER);
+  withoutSecrets(text).replaceAll(REDACTED_PASSPHRASE_MARKER, REDACTED_PLACEHOLDER);
 
 /** The owner's own words, or a text about them, for a judge. */
 export const withoutCredentials = (text: string) =>

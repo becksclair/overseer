@@ -17,7 +17,7 @@ import { clearRuntimeSecrets, sanitize } from "./diagnostic-sanitize.ts";
 import {
   forgetLookedUp,
   OP_RESOLVE_SECRET_TOOL_NAME,
-  withoutPasswords,
+  withoutSecrets,
 } from "./looked-up-passwords.ts";
 import {
   createOnePasswordToolBinding,
@@ -421,7 +421,7 @@ test("Foreground op_resolve_secret keeps the value out of memory and scrubs plai
       { reference: "op://Agents/Service/api_key" },
       { toolCallId: "tc-2" },
     );
-    expect(withoutPasswords(`It was ${secretValue}, for the lamps`)).toBe(
+    expect(withoutSecrets(`It was ${secretValue}, for the lamps`)).toBe(
       "It was [password], for the lamps",
     );
     expect(okResult).toEqual({
