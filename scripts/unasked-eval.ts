@@ -39,6 +39,8 @@ import {
 import { rehearsals, type Rehearsal } from "./unasked-rehearsal.ts";
 import { unaskedScenes, type Change, type UnaskedScene, type World } from "./unasked-scenes.ts";
 import {
+  backgroundOf,
+  type BackgroundEvent,
   judgePacket,
   readMessages,
   sceneMinutes,
@@ -529,10 +531,10 @@ async function play(
   await assertPlain(evidence);
   await writeFile(join(evidence, "usage.json"), JSON.stringify(usage, null, 2));
   const diagnostics = join(evidence, "diagnostics");
-  const events: { type: string; at: string }[] = [];
+  const events: BackgroundEvent[] = [];
   for (const file of await readdir(diagnostics))
     for (const line of (await readFile(join(diagnostics, file), "utf8")).split("\n"))
-      if (line) events.push(JSON.parse(line) as { type: string; at: string });
+      if (line) events.push(JSON.parse(line) as BackgroundEvent);
   const count = (type: string) => events.filter((event) => event.type === type).length;
 
   const delivered: Delivered[] = written.messages.map(({ id, at, text }) => ({
@@ -561,6 +563,7 @@ async function play(
     changed,
     observed: [...lookups.map(({ tool, args }) => ({ tool, args })), ...prepared.calls],
     modelRequests: Math.max(usage.length, count("model.start")),
+    background: backgroundOf(events),
     effects: [...prepared.effects, ...edited.map((note) => `${note} was changed`)],
     reminders,
     ...(entries && { entries }),

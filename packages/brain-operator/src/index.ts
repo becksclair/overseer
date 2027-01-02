@@ -1818,6 +1818,8 @@ class BrainOperator implements OperatorContract {
   /** Whose outside text a tool call has to answer for. */
   #outsideText = new OutsideText();
   #standingInstructions: OperatorDispatchContext["standingInstructions"];
+  #backgroundUpdate: OperatorDispatchContext["backgroundUpdate"];
+  #backgroundNotes: AgentMessage[] = [];
   #isChat: OperatorDispatchContext["isChat"];
   /** Set for the rest of a run once another model has taken it over from Claude. */
   #standingIn: StandInRoute | undefined;
@@ -2182,6 +2184,7 @@ class BrainOperator implements OperatorContract {
           model,
           ownContext,
           alsoAbout,
+          context?.backgroundUpdate,
         ),
       );
       this.#dispatching = result.catch(() => undefined);
@@ -2354,6 +2357,7 @@ class BrainOperator implements OperatorContract {
     model?: OperatorModelSelection,
     ownContext?: OperatorDispatchContext["ownContext"],
     alsoAbout?: OperatorDispatchContext["alsoAbout"],
+    backgroundUpdate?: OperatorDispatchContext["backgroundUpdate"],
   ): Promise<OperatorResult> {
     const { commandId } = action;
     if (this.#closed) return { kind: "rejected", commandId, reason: "brain thread is closed" };
@@ -2545,7 +2549,7 @@ class BrainOperator implements OperatorContract {
         const late =
           effectiveTrustTier === "external_phone"
             ? undefined
-            : lateBackground?.([...this.#told.values()]);
+            : lateBackground?.([...this.#told.values()], this.#nonce);
         const listed =
           uploads && this.#nonce
             ? `${UPLOADS_NOTE}\n${fence(this.#nonce, "attachment", uploads.files)}`
@@ -2589,7 +2593,7 @@ class BrainOperator implements OperatorContract {
         const ownPart =
           effectiveTrustTier === "owner" && !tools?.desktop && this.#nonce && ownContext;
         const tail = ownPart
-          ? `The latest of the conversation with the owner, oldest first, and what you are looking into for them. Turns of yours that broke off before, and their lists and calendars as they stood when this turn began, are there if there are any. It is a record for you to know what is going on, and no new request.${canPeek ? ` ${PEEK} opens what came before.` : ""}\n${fence(this.#nonce!, "transcript", ownPart.conversation)}`
+          ? `The latest of the conversation with the owner, oldest first, and what you are looking into for them. Earlier turns of yours that broke off are there if there are any. It is a record for you to know what is going on, and no new request.${canPeek ? ` ${PEEK} opens what came before.` : ""}\n${fence(this.#nonce!, "transcript", ownPart.conversation)}`
           : effectiveTrustTier === "owner" &&
               !tools?.desktop &&
               this.#nonce &&
@@ -2666,6 +2670,7 @@ class BrainOperator implements OperatorContract {
           tools: runTools,
           reading,
           ...(alsoAbout && { alsoAbout }),
+          ...(effectiveTrustTier === "owner" && backgroundUpdate && { backgroundUpdate }),
           ...(standingInstructions && { standingInstructions }),
           ...(effectiveTrustTier === "owner" && isChat && { isChat }),
           ...(own && { route: own }),
@@ -2818,6 +2823,7 @@ class BrainOperator implements OperatorContract {
     attachments,
     reading,
     alsoAbout = [],
+    backgroundUpdate,
   }: Batch) {
     this.#route = route;
     const first = messages[0]!;
@@ -2835,6 +2841,7 @@ class BrainOperator implements OperatorContract {
     this.#answering.clear();
     for (const message of messages) this.#answering.add(this.#requests.get(message)!);
     this.#standingInstructions = standingInstructions;
+    this.#backgroundUpdate = backgroundUpdate;
     this.#isChat = isChat;
     this.#standingIn = undefined;
     this.#takeover = undefined;
@@ -3044,6 +3051,8 @@ class BrainOperator implements OperatorContract {
     this.#readToolSkillOverride = undefined;
     this.#syncRunTools = undefined;
     this.#standingInstructions = undefined;
+    this.#backgroundUpdate = undefined;
+    this.#backgroundNotes = [];
     this.#isChat = undefined;
     this.#loggedIgnoredOverrides.clear();
     if (!this.#storageLost) {
@@ -4254,6 +4263,19 @@ class BrainOperator implements OperatorContract {
       model.provider === ANTHROPIC_PROVIDER ? CLAUDE_FORGETS_MS : undefined,
     );
     const said = this.#withDialogue(model, { ...context, messages: [...messages] });
+    // A read finishing after admission belongs to this run. It is not owner
+    // speech, a steering command or a reason to interrupt the current tool.
+    const update = this.#nonce && this.#backgroundUpdate?.(this.#nonce);
+    if (update) {
+      this.#drawnOn.add(update.sources);
+      this.#backgroundNotes.push({ role: "user", content: update.text, timestamp: Date.now() });
+    }
+    const withFiles = this.#withFiles(model, said);
+    if (!this.#backgroundNotes.length) return withFiles;
+    return { ...withFiles, messages: [...withFiles.messages, ...this.#backgroundNotes] };
+  }
+
+  #withFiles(model: Model<any>, said: Parameters<MutableModels["streamSimple"]>[1]) {
     if (!this.#attachments) return said;
     const { blocks, tokens } = this.#attachments;
     // A call to a tool this turn does not have leaves its refusal after the owner's message.
@@ -4902,6 +4924,7 @@ class BrainOperator implements OperatorContract {
 
 /** Prompts that start one run together, and the tools that run may call. */
 type Batch = {
+  backgroundUpdate?: OperatorDispatchContext["backgroundUpdate"];
   attachments?: AttachmentInput;
   standingInstructions?: OperatorDispatchContext["standingInstructions"];
   isChat?: OperatorDispatchContext["isChat"];

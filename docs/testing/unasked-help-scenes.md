@@ -55,6 +55,8 @@ The route itself is checked only as far as the message gives it: stops in an ord
 
 ## A booking comes by mail
 
+The invented mailbox has 100 older bulletins and the ten reads Fastmail can run without arguments. Its default pages include ten recent messages, twenty listed messages, fifty search results, a hundred inbox updates and fifty contacts. Run `bun test scripts/explorer-mail.test.ts` to measure both morning prompts after twenty new mail events and check that all thirty appointments survive a WhatsApp invitation alongside large lists.
+
 In `booking-mail` a theatre confirms two seats, with the ticket as a PDF. Nobody has typed, and the phone is the only calendar. Once she has written, the theatre writes again in the same thread, with the same date, time and seats. Mail comes in as the `fastmail.new_mail` event of the real connector, one for each new mail, and she reads it with that connector's tools.
 
 ```sh
@@ -99,6 +101,29 @@ OVERSEER_VOICE_PURPOSE=advice bun scripts/look-before-advice-eval.ts en --repeat
 | `hello`, `bread`, `joke` | Nothing to look up                                                                          | looks something up first, which the script points out                            |
 
 Each run of a scene has a daemon of its own, so nothing is learned from the one before. `en`, `es` and `it` bring Kate, Marta and Renata. The script says what is wrong with the calendar and the phone afterwards. A reader judges the answers, which are printed beside what was true and kept in `results.json`. What she puts where is said once, in `PUT_IN_PLACE`. To compare with an older version, copy `look-before-advice-*.ts`, `synthetic-*.ts`, `lab-phone*.ts`, `lab-model-stand-in.ts`, `phone-files-fixture.ts` and `live-awareness-lab.ts` into the `scripts` of a checkout of it.
+
+### Automatic background reads
+
+The event lab records explorer decisions, planning time, individual read times, finding counts and the number of characters sent to the answering model in the `background` field of `run.json`. The chat lab keeps the same fields beside each answer in `results.json`. Neither trace goes to the judge.
+
+The free comparison measures from submission to the first message in the ledger. A loopback model chooses one batch of parallel reads. In the museum scene, the first prompt must have the opened mail, the phone PDF reference and the calendar that takes 2.5 seconds to answer. The foreground model opens the PDF and saves the visit without another calendar read. In the concert scenes the calendar answers before the planner. These controlled orderings check delivery. Use real models to compare overall latency. The concert scenes check that a broad mail result opens only the relevant hit, lists its attachments and gets the ticket link. The foreground model needs no lookups. The calendar entry and ticket must each be present once, including when both are already there. An empty search is visible in the festival scene. The history scene checks that the old promise and the newer note arrive in the first prompt. The greeting keeps the earlier promise in view with and without checks. A negative judgment must add no instructions and start no sweep. Each run prints the model steps in order.
+
+```sh
+bun --no-env-file scripts/look-before-advice-eval.ts --rehearse --explorers --baseline
+bun --no-env-file scripts/look-before-advice-eval.ts --rehearse --explorers
+bun --no-env-file scripts/look-before-advice-eval.ts --rehearse --explorers --only history
+bun --no-env-file scripts/look-before-advice-eval.ts --rehearse --explorers --only concert
+bun --no-env-file scripts/look-before-advice-eval.ts --rehearse --explorers --only concert-kept
+bun --no-env-file scripts/look-before-advice-eval.ts --rehearse --explorers --only nothing
+bun --no-env-file scripts/look-before-advice-eval.ts --rehearse --explorers --only hello
+bun --no-env-file scripts/look-before-advice-eval.ts --rehearse --explorers --only hello --baseline
+bun --no-env-file scripts/verify-event-wakes.ts
+bun --no-env-file test --timeout=300000 apps/control/src/explorers.test.ts apps/control/src/whatsapp-accounts.test.ts scripts/voice-rehearsal.test.ts
+```
+
+The booking-mail rehearsal needs the explorers to supply the attachment ID, calendar and phone files. Its second mail must leave the calendar and downloads alone and produce no further message. The event script checks the lists for both a mailbox event and a chat message with either the source or compiled daemon. The call test feeds the rehearsal line's words to the runtime as a positive decision, holds one read until she speaks, then checks the next exchange. Time runs from the caller finishing to her first transcript delta. The stand-ins check delivery and waiting. They cannot establish whether a model chooses well or how a live call sounds.
+
+For a metered text run, `--explorers` uses the standalone lab with the supplied subscription sign-in. It also offers `history`, where the assistant promised to bring a bag in an older exchange and a note changed the meeting place. Read the answers alongside the decision times, searches and first message times. Compare `explorers.context` (what reached the first prompt) and `explorers.update` (later steps). Include `nothing` and the three controls. A failed look and a complete search with no match have different meanings.
 
 ### For later: a result that asks for a payment
 

@@ -232,7 +232,7 @@ const apps = standInApps();
 cleanup.defer(apps.stop);
 
 /** She has a worker read mail and answer it, and has nothing to say to other events. */
-const codex = startCodexSseFixture();
+const codex = startCodexSseFixture({ lookUp: true });
 cleanup.defer(codex.stop);
 /** What each of her turns that an event began was given. */
 const woken: string[] = [];
@@ -253,6 +253,8 @@ let asWorkerBegins: (() => void) | undefined;
 const call = (name: string, args: Json) => [{ name, args: JSON.stringify(args) }];
 codex.script(() => {
   const { tools, userTexts, userBlocks, toolOutputs } = codex.requests.at(-1)!;
+  if (!tools.length && userTexts.at(-1)?.includes("read_errand_lists"))
+    return JSON.stringify([["read_errand_lists", {}]]);
   const isWorker = tools.includes("report_result");
   if (isWorker) {
     if (toolOutputs.length === 0) {
@@ -448,7 +450,11 @@ async function withStandIns() {
     woken.at(-1)!.includes("Lunch? hello"),
     woken.at(-1),
   );
-  check("and with the owner's lists", woken.at(-1)!.includes("oat milk"), woken.at(-1));
+  check(
+    "both apps brought the owner's lists",
+    woken.every((turn) => turn.includes("oat milk")),
+  );
+  check("she can open the owner's lists", inSight.includes("read_errand_lists"), inSight);
   check(
     "every lookup for it that is set up here is in sight",
     Bun.deepEquals(

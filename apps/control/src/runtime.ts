@@ -253,7 +253,7 @@ import { desktopTelemetry } from "./desktop-telemetry.ts";
 import { note } from "./diagnostic-note.ts";
 import { withToolDiagnostics } from "./diagnostic-tools.ts";
 import type { SkyDesktop } from "./sky-desktop.ts";
-import { readFacts } from "./event-facts.ts";
+import { Explorers, type ExplorerRoute } from "./explorers.ts";
 import { readFailedEvents } from "./failed-events.ts";
 import { readFailedRequests } from "./failed-requests.ts";
 import type { FinderScope } from "./finder-files.ts";
@@ -493,11 +493,7 @@ import { itemAlert, itemOfAlert, JobAlerts } from "./job-alerts.ts";
 import type { ObjectiveLine } from "./objective-purchase.ts";
 import { ObjectiveTool, objectiveBrief } from "./objective-tool.ts";
 import { ThreadObjectives } from "./objective-access.ts";
-import {
-  brainObjectiveRunner,
-  type ObjectiveBrain,
-  UNATTENDED_TIME_MS,
-} from "./objective-runner.ts";
+import { brainObjectiveRunner, type ObjectiveBrain } from "./objective-runner.ts";
 import type { SettleWhatsApp } from "./connector-event-dispatcher.ts";
 import { describeWake, EventWakes, wakePrompt, wakeRequest } from "./event-wakes.ts";
 import { freshCallNotes } from "./fresh-call-notes.ts";
@@ -762,8 +758,6 @@ type ActiveTask = TaskDispatch & {
   effort?: OperatorDispatchContext["effort"];
   /** The model of the chat with its effort, for a turn that an event began. */
   model?: OperatorDispatchContext["model"];
-  /** The owner's lists and calendars, read once as a turn begins that people's messages began. */
-  facts?: Awaited<ReturnType<typeof readFacts>>;
   /** Only a locally owned, fresh typed request can teach a procedure. */
   learningOwner?: DaemonToolScope;
   /** The owner's Cancel. Until it is saved as the end of the task, nothing more is sent for it. */
@@ -1749,6 +1743,7 @@ export type OperatorRuntimeOptions = Omit<
   readWhatsAppAudio?: (itemId: string) => Promise<Buffer>;
   whatsappFiles?: Pick<import("./whatsapp-audio.ts").WhatsAppAudioReader, "file" | "transcript">;
   backgroundChecksEnabled?: boolean;
+  explorers?: ExplorerRoute;
   /** How long one background check may take before it is aborted. */
   quietPrepTimeoutMs?: number;
   /** Toolless Brain child for grounded conversation excerpts. */
@@ -2154,6 +2149,8 @@ type AskedFor = Pick<TaskDispatch, "sessionId" | "taskId" | "commandId" | "inges
 
 /** What a request starts with. `background` reaches only the operator, never the task. */
 type DispatchStart = {
+  /** The call already started readers for the words it handed over. */
+  explored?: boolean;
   background?: LabelledText;
   /** What the voice had told the owner that gets done, for a call that asked for it. */
   promised?: readonly ToldPromise[] | undefined;
@@ -2486,6 +2483,9 @@ type QuietTalk = {
   memoryBriefs: { brief: string; sources: Sources; isAllowed: () => boolean }[];
   /** Normalized conversation fingerprints already completed on this call. */
   completedContextKeys: Set<string>;
+  /** Spoken turns with readers, including on the unlocked owner line. */
+  explored: Set<string>;
+  heardFindings: Set<string>;
   /** Provider call IDs already completed on this call, catching redeliveries. */
   completedCallIds: Set<string>;
   /** Latest distinct caller context request waiting while another context check runs. */
@@ -2508,6 +2508,8 @@ const newTalk = (): QuietTalk => ({
   foundIn: new Map(),
   memoryBriefs: [],
   completedContextKeys: new Set(),
+  explored: new Set(),
+  heardFindings: new Set(),
   completedCallIds: new Set(),
   visitsFound: [],
   visitNotes: 0,
@@ -8004,7 +8006,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       : undefined;
 
   /** What a turn that an event began knows of the conversation, instead of all that its thread holds. */
-  const conversationNow = ({ sessionId, facts }: ActiveTask) => {
+  const conversationNow = ({ sessionId }: ActiveTask) => {
     const { lines, sources, since } = readConversation(ledger.database, sessionId);
     const checks = service.checkingNow();
     const failed = readFailedEvents(ledger.database, sessionId, {
@@ -8016,13 +8018,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         lines,
         checkingNow: checks.map(({ title, goal }) => ({ title, goal })),
         ...(failed && { failedBefore: failed.text }),
-        ...(facts && { facts: facts.facts }),
       },
       sources: joinSources([
         sources(),
         ...checks.map((check) => check.sources),
         failed?.sources ?? [],
-        facts?.sources ?? [],
       ]),
     };
   };
@@ -8622,11 +8622,21 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     options.phoneCalendar?.(id, ledger.phoneLineSettings(), current);
   const operatorAvailabilitySnapshot = () => options.operators.availabilitySnapshot?.();
   /** What she can look up in work that nobody waits for. */
-  const unattendedReads = (sessionId: string, signal: AbortSignal) =>
+  const unattendedReads = (sessionId: string, signal: AbortSignal, forOwner = false) =>
     ownerReads({ ...options, operatorAvailabilitySnapshot, watchRules, t3Watcher }, ledger, {
       sessionId,
       signal,
+      forOwner,
     });
+  const explorers =
+    options.explorers && options.backgroundChecksEnabled !== false
+      ? new Explorers(
+          ledger,
+          options.explorers,
+          (id, signal) => unattendedReads(id, signal, true),
+          (error) => options.onError?.(error),
+        )
+      : undefined;
   const unattendedRules = () =>
     ledger.standingInstructions.prompt(clockIn(options.ownerClock?.timeZone));
   const objectiveRunner =
@@ -9305,6 +9315,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     pending: TaskDispatch,
     {
       background,
+      explored,
       promised,
       stoppedMac,
       foregroundTools,
@@ -9387,6 +9398,38 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         reason: desktopLookups[lookup].error,
       };
     const initialTrustTier = taskTrustTier(claimed);
+    // Start beside operator setup. The owner's messages to her number are typed requests too.
+    const delegated = ledger.delegationForTask(claimed.sessionId, claimed.taskId);
+    const ownerMayRead = () =>
+      isPrivateTask(claimed) ||
+      (taskTrustTier(claimed) === "owner" &&
+        !!foregroundTools?.phoneRequest &&
+        (!!unlockedLine(claimed.sessionId) || foregroundTools.phoneRequest.afterHangUp()));
+    const exploration =
+      explorers &&
+      !result &&
+      !goesOn &&
+      ownerMayRead() &&
+      (wake || ledger.isTyped(claimed.commandId) || delegated)
+        ? explorers.start(
+            {
+              sessionId: claimed.sessionId,
+              lane: claimed.lane,
+              words: wake?.text ?? claimed.instruction,
+              eventId: wake ? claimed.commandId : undefined,
+              sources: background?.sources ?? [],
+              current: () => !closing && !claimed.cancelledBy && ownerMayRead(),
+              usageCall: taskUsageCall(claimed),
+              ...(delegated && {
+                ...shareWithCall({
+                  voiceSessionId: claimed.sessionId,
+                  providerSessionId: delegated.providerSessionId,
+                }),
+              }),
+            },
+            explored,
+          )
+        : undefined;
     if (!result && initialTrustTier !== "owner" && (lookup || foregroundTools?.lookup)) {
       result = {
         kind: "rejected",
@@ -9480,10 +9523,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         if (!sendable && closing) return;
         if (!sendable) result = { ...NOT_SENT, commandId: claimed.commandId };
       }
-      if (operator && !result && effectiveTrustTier === "owner" && claimed.wake) {
-        const signal = AbortSignal.timeout(UNATTENDED_TIME_MS);
-        claimed.facts = await readFacts(unattendedReads(claimed.sessionId, signal), signal);
-      }
+      if (operator && !result && exploration && !delegated && effectiveTrustTier === "owner")
+        await exploration.wait;
       // A file the owner sends with her own words is named to the Brain, which can pass it on or
       // open it. Its content is text from outside, and only the owner's own words ask for work.
       const byReference =
@@ -9537,6 +9578,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           // From here on a Cancel waits for T3's answer, then interrupts the thread.
           answered = slot.beginSend(claimed);
           const isTyped = ledger.isTyped(claimed.commandId);
+          const givenBackground =
+            driverOf(operator.target) === "brain"
+              ? background
+              : joinLate(background, exploration?.read());
           const baseAction = promptAction(
             goesOn
               ? {
@@ -9560,7 +9605,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                   : claimed,
             currentTrustTier === "owner" ? deviceContext(claimed, operator) : undefined,
             preparedAttachments,
-            currentTrustTier === "owner" ? background : undefined,
+            currentTrustTier === "owner" ? givenBackground : undefined,
             driverOf(operator.target) === "brain",
             isTyped,
           );
@@ -9842,7 +9887,6 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                   // The tools of a selected lookup see to their own.
                   rights: rights ?? (() => "held"),
                 };
-              const delegated = ledger.delegationForTask(claimed.sessionId, claimed.taskId);
               const isOutsideCaller = currentTrustTier === "external_phone";
               const has = isOutsideCaller ? new Set(binding?.tools.map(({ name }) => name)) : bound;
               const facts =
@@ -9915,14 +9959,15 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                   : [],
                 sent?.transcriptTail?.sources ?? [],
                 attachments.length ? [{ kind: "files" }] : [],
-                currentTrustTier === "owner" ? (background?.sources ?? []) : [],
+                currentTrustTier === "owner" ? (givenBackground?.sources ?? []) : [],
                 sent?.deviceContext ? deviceSources(claimed.sessionId) : [],
               ]);
               isSent = true;
               result = await operator.dispatch(action, {
                 ...taskContext(claimed, operator, currentTrustTier),
-                ...((objectives || readSaid || readFailed || readNews) && {
-                  background: (told) => {
+                ...(exploration && { backgroundUpdate: exploration.update }),
+                ...((objectives || readSaid || readFailed || readNews || exploration) && {
+                  background: (told, nonce) => {
                     // Read here, so that also the first step already goes by it.
                     const held = isTold ? ledger.giveHeldAdditions(claimed.commandId) : [];
                     const typed = held.filter(isTypedAddition);
@@ -9958,7 +10003,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                       typedWords(claimed, spoken, HEARD_TOO),
                     );
                     noteAdded(claimed, late);
-                    return late;
+                    // Automatic reads inform the answer without counting as tools this
+                    // request used. An event sees only its own prompt, even on a busy thread.
+                    return joinLate(late, exploration?.read(told, nonce));
                   },
                 }),
                 ...(currentTrustTier === "owner" &&
@@ -18531,8 +18578,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     lane: QuietLane,
     current: () => boolean,
     { text: brief, sources }: LabelledText,
-    /** It only quotes what the call has already, so what it repeats was not found anew. */
-    isQuoted: boolean,
+    kind: "transcript" | "lookup" | "explorers",
   ) => {
     if (!current()) return;
     const connection = openAiConnections.get(call.voiceSessionId);
@@ -18554,7 +18600,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       found.add(fp);
       const isKnown = seen.has(fp);
       // Nothing links a finding to an earlier one, so what was told since may have replaced it.
-      if (isKnown && (isQuoted || (foundIn.get(fp) ?? -1) === briefs.length - 1)) continue;
+      if (isKnown && (kind !== "lookup" || (foundIn.get(fp) ?? -1) === briefs.length - 1)) continue;
       told.set(fp, nowMs);
       kept.push(
         isKnown ? `${line} ${FOUND_AGAIN[sessionLocale(call.voiceSessionId) ?? "en"]}` : line,
@@ -18569,8 +18615,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     });
     if (kept.length === 0) return;
     const filteredBrief = kept.join("\n");
-    // Transcript excerpts are already available to delegated work, even before compaction.
-    if (!isQuoted) {
+    // Work receives transcript excerpts and explorer findings separately.
+    if (kind === "lookup") {
       for (const fp of found) foundIn.set(fp, briefs.length);
       briefs.push({ text: filteredBrief, sources });
     }
@@ -18579,7 +18625,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       voiceSessionId: call.voiceSessionId,
       providerSessionId: call.providerSessionId,
       brief: filteredBrief,
-      ...(isQuoted && { trust: "transcript" as const }),
+      ...(kind === "transcript" && { trust: "transcript" as const }),
       sources,
       // It read mail, calendars and the like, and the words of the call itself.
       restsOn: NOTHING,
@@ -19617,7 +19663,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     for (const quote of transcriptFor(call.voiceSessionId, lane.talk)?.quotes ?? []) {
       if (quote.toldOn === call.providerSessionId) continue;
       quote.toldOn = call.providerSessionId;
-      deliverContextBrief(call, lane, current, quote, true);
+      deliverContextBrief(call, lane, current, quote, "transcript");
     }
   };
 
@@ -19950,15 +19996,46 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     return look();
   };
 
+  const shareWithCall = (call: CallIdentity) => {
+    const lane = quietLaneFor(call.voiceSessionId);
+    const current = quietTalkCurrent(call, lane);
+    // Explorers give their own evidence to work at admission. Keep it out of
+    // the call briefs that are also copied into every subsequent delegation.
+    return {
+      heard: lane.talk.heardFindings,
+      tell: (finding: LabelledText) =>
+        deliverContextBrief(call, lane, current, finding, "explorers"),
+    };
+  };
   const prepareContext = async (call: FunctionCall, connectionEpoch: number) => {
-    if (!isPrivateConversation(call.voiceSessionId)) return;
+    const ownerLine = unlockedLine(call.voiceSessionId);
+    if (!ownerLine && !isPrivateConversation(call.voiceSessionId)) return;
     const initialConversation = call.instruction?.trim();
     if (!initialConversation) return;
     if (!options.openAiRealtime?.addBackground || options.backgroundChecksEnabled === false) return;
     const lane = quietLaneFor(call.voiceSessionId);
     const initialCurrent = quietTalkCurrent(call, lane);
     if (!initialCurrent()) return;
-    peekOwnerContext(call, initialConversation);
+    if (!ownerLine) peekOwnerContext(call, initialConversation);
+    const key = quietContextKey(initialConversation);
+    const { explored } = lane.talk;
+    const repeated = explored.has(key) || explored.has(call.providerCallId);
+    explored.add(key);
+    explored.add(call.providerCallId);
+    if (explorers && !repeated) {
+      explorers.start({
+        sessionId: call.voiceSessionId,
+        lane: "work",
+        words: initialConversation,
+        sources: asCarried(openAiConnections.get(call.voiceSessionId)?.spoken.current ?? "unknown"),
+        current: () =>
+          initialCurrent() && (!ownerLine || ownerLine === unlockedLine(call.voiceSessionId)),
+        usageCall: usageForLeg(call.voiceSessionId, call.providerSessionId),
+        judged: true,
+        ...shareWithCall(call),
+      });
+    }
+    if (ownerLine) return;
     const hasMemoryRecall =
       options.liveContextEnabled !== false &&
       Boolean(
@@ -19978,7 +20055,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       call,
       connectionEpoch,
       conversation: initialConversation,
-      contextKey: quietContextKey(initialConversation),
+      contextKey: key,
       callId: call.providerCallId.trim() || undefined,
       current: initialCurrent,
     };
@@ -20065,7 +20142,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         ]);
         const found = { text: result.brief, sources };
         if (!quietPrep) {
-          deliverContextBrief(request.call, lane, request.current, found, false);
+          deliverContextBrief(request.call, lane, request.current, found, "lookup");
         } else if (connection && request.current()) {
           const compacted = request.compaction !== lane.talk.compaction;
           lane.talk.transcript = transcript ?? {
@@ -20076,7 +20153,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             ...found,
             ...(compacted && { toldOn: request.call.providerSessionId }),
           });
-          if (compacted) deliverContextBrief(request.call, lane, request.current, found, true);
+          if (compacted)
+            deliverContextBrief(request.call, lane, request.current, found, "transcript");
         }
       } else if (request.current()) {
         contextLedger?.lookup(request.call.voiceSessionId, "background_lookup", {
@@ -21627,6 +21705,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         ].filter((part) => part !== undefined);
     const chat = lane === "chat" ? ledger.operatorGeneration(voiceSessionId, lane) : undefined;
     const start = (): DispatchStart => ({
+      explored: call.endsLook
+        ? looking?.talk.explored.has(call.endsLook)
+        : !!call.instruction &&
+          quietLanes.get(voiceSessionId)?.talk.explored.has(quietContextKey(call.instruction)),
       promised: call.promised,
       stoppedMac: call.stoppedMac,
       externalPhone,
@@ -23060,6 +23142,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       beginLooks();
       t3WatchNews.close();
       eventWakes.close();
+      explorers?.close();
       whatsappChat?.close();
       ownPosts.close();
       clearTimeout(cutShortTimer);

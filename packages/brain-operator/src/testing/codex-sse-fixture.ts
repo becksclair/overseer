@@ -54,7 +54,8 @@ export type FixtureRequest = {
   unspoken: string;
 };
 
-export function startCodexSseFixture() {
+export function startCodexSseFixture({ lookUp = false } = {}) {
+  const backgroundDecisions: string[] = [];
   const requests: FixtureRequest[] = [];
   const firstCancellation = Promise.withResolvers<void>();
   const pause = answerPause();
@@ -84,6 +85,19 @@ export function startCodexSseFixture() {
     // A paused answer waits as long as the test does.
     idleTimeout: 0,
     async fetch(req) {
+      if (new URL(req.url).pathname === "/v1/decisions" && req.method === "POST") {
+        const { questions, input } = (await req.json()) as {
+          questions: { name: string }[];
+          input: unknown;
+        };
+        if (questions.length !== 1 || questions[0]?.name !== "background")
+          return new Response("Unexpected decision", { status: 400 });
+        backgroundDecisions.push(JSON.stringify(input));
+        const choice = lookUp ? "look_up" : "no";
+        return Response.json({
+          answers: [{ choice, confidence: 1, probabilities: [{ value: choice, probability: 1 }] }],
+        });
+      }
       // Test-only progress probe, so a compiled client can wait for its request to land.
       if (new URL(req.url).pathname === "/backend-api/__state") {
         return Response.json({ requests: requests.length, cancelled });
@@ -247,6 +261,7 @@ export function startCodexSseFixture() {
     /** Loopback OAuth token endpoint, answering every refresh with `ROTATED_TOKEN`. */
     tokenUrl: `http://127.0.0.1:${server.port}/oauth/token`,
     requests,
+    backgroundDecisions,
     /** Refresh requests the token endpoint received, oldest first. */
     refreshes,
     /** Resolves on the first disconnect before a response's final event. */

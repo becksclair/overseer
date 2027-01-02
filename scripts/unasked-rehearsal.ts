@@ -5,7 +5,7 @@
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { mailCall, startModelStandIn, toolCall } from "./lab-model-stand-in.ts";
+import { mailCall, mailTool, startModelStandIn, toolCall } from "./lab-model-stand-in.ts";
 import type { readMessages } from "./unasked-trace.ts";
 
 export type Rehearsal = {
@@ -20,21 +20,35 @@ async function bookingMail(): Promise<Rehearsal> {
   const model = await startModelStandIn(scratch);
   const said = "The Glass Orchard is confirmed for Saturday the 21st. It is in your calendar.";
   model.script(() => {
-    const { toolOutputs, unspoken } = model.requests.at(-1)!;
+    const { tools, lastUserText, userBlocks, toolOutputs, unspoken } = model.requests.at(-1)!;
+    if (!tools.length) {
+      const { catalog, words } = JSON.parse(lastUserText);
+      const read = (tool: string) => catalog[mailTool(tool)][0];
+      if (words.includes("m-4479")) return JSON.stringify([[read("get_email"), "m-4479"]]);
+      return JSON.stringify([
+        [read("get_email"), "m-4471"],
+        [read("get_email_attachments"), "m-4471"],
+        catalog.find_phone_files[0],
+      ]);
+    }
     if (!unspoken.includes("fastmail.new_mail")) return "<nothing-to-add/>";
     // The next event brings what she told the owner before.
     if (unspoken.includes(said)) return "<nothing-to-add/>";
     const link = /http:[^"\\]+\/download\/[\w-]+/u.exec(toolOutputs.join("\n"))?.[0];
-    if (!toolOutputs.length)
-      return [
-        mailCall("get_email", { emailId: "m-4471" }),
-        mailCall("get_email_attachments", { emailId: "m-4471" }),
-        toolCall("read_phone_calendar", { from: "2026-03-21", to: "2026-03-21" }),
-        toolCall("find_phone_files", { folder: "Download" }),
-      ];
-    if (toolOutputs.length === 4)
-      return [mailCall("download_attachment", { emailId: "m-4471", attachmentId: "2" })];
-    if (toolOutputs.length === 5 && link)
+    if (!toolOutputs.length) {
+      // Only the explorers opened the mail and learned the part ID.
+      const evidence = userBlocks.join("\n").replaceAll('\\"', '"');
+      const attachmentId = /"partId":"(\d+)"/u.exec(evidence)?.[1];
+      if (
+        !attachmentId ||
+        !evidence.includes("LT-4471.pdf") ||
+        !evidence.includes("Lunch with Ilo") ||
+        !evidence.includes("boiler-manual.pdf")
+      )
+        return "<nothing-to-add/>";
+      return [mailCall("download_attachment", { emailId: "m-4471", attachmentId })];
+    }
+    if (toolOutputs.length === 1 && link)
       return [
         toolCall("save_to_phone_calendar", {
           title: "The Glass Orchard, Lantern Theatre",

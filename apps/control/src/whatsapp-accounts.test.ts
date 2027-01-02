@@ -8,6 +8,7 @@ import { useBrainDaemon } from "./brain-driver-daemon.ts";
 import { task } from "./brain-driver-fixture.ts";
 import { MAC } from "./chat-lane-fixture.ts";
 import { BURST, owner } from "./event-wakes-fixture.ts";
+import { inventedRecords, scriptedExplorers } from "./explorers-fixture.ts";
 import { CHAT_BURST } from "./event-wakes.ts";
 import {
   asks,
@@ -111,7 +112,13 @@ test("the same chat in two accounts is two chats", async () => {
 
 test("what the owner writes to her number is a request of theirs, and she answers there from it", async () => {
   using clock = stoppedClock();
-  const app = await daemon(clock);
+  const explorers = scriptedExplorers([["read_chart", {}]]);
+  const app = await daemon(clock, whatsappConnector(), {
+    explorers,
+    ownerConnections: () => [
+      inventedRecords({ read_chart: ["Harbour chart published on Saturday. High tide at six."] }),
+    ],
+  });
   const { work, whatsapp, wakes, asked, answers, tell, write, sent } = app;
   work.follow([{ says: "High tide is at six." }]);
   await write({ text: "When is high tide?" });
@@ -120,6 +127,8 @@ test("what the owner writes to her number is a request of theirs, and she answer
   expect(whatsapp.sent[0]).toEqual({ account: "kate", chat: US, text: "High tide is at six." });
   expect(asked().map(({ text }) => text)).toEqual(["When is high tide?"]);
   expect(answers()).toEqual(["High tide is at six."]);
+  expect(explorers.asked[0]).toContain("When is high tide?");
+  expect(work.requests[0]!.text).toContain("Harbour chart published on Saturday");
   expect(work.requests[0]!.text).toContain("your own number on WhatsApp");
   expect(work.requests[0]!.text).toContain(TWO_ACCOUNTS);
 

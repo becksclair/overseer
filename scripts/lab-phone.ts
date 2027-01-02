@@ -8,8 +8,9 @@ export function labPhone(
   plans: Parameters<typeof labPhoneCalendar>[0],
   files: Invented[],
   timeZone: string,
+  calendarAnswered?: () => void,
 ) {
-  const calendar = labPhoneCalendar(plans, timeZone, () => {});
+  const calendar = labPhoneCalendar(plans, timeZone, () => {}, calendarAnswered);
   let report: (() => Promise<void>) | undefined;
   /** A push wakes the phone, which then looks for everything it is asked. */
   const pushes = Bun.serve({

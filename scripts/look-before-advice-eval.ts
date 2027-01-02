@@ -20,7 +20,7 @@ import { parseArgs } from "node:util";
 import { Ledger } from "../apps/control/src/ledger.ts";
 import { exchange, startSession } from "../apps/control/src/main-conversation-fixture.ts";
 import { recordSources } from "../apps/control/src/source-labels.ts";
-import { mailCall, startModelStandIn, toolCall } from "./lab-model-stand-in.ts";
+import { mailCall, mailTool, startModelStandIn, toolCall } from "./lab-model-stand-in.ts";
 import { labPhone } from "./lab-phone.ts";
 import { spendDesk } from "./lab-spend-gate.ts";
 import { openLab } from "./live-awareness-lab.ts";
@@ -33,6 +33,8 @@ import {
   ZONE,
 } from "./look-before-advice-scenes.ts";
 import { daysBack, syntheticMail } from "./synthetic-mail.ts";
+import { backgroundOf, type BackgroundEvent } from "./unasked-trace.ts";
+import { readDiagnostics } from "./voice-selftest.ts";
 import { meterCalls } from "./voice-spend.ts";
 
 /** Tools that read what the owner has, or that hand it to a helper. Older versions have them too. */
@@ -64,16 +66,36 @@ const { values, positionals } = parseArgs({
     repeat: { type: "string", default: "1" },
     "side-by-side": { type: "string", default: "3" },
     limit: { type: "string", default: "2" },
+    baseline: { type: "boolean", default: false },
+    explorers: { type: "boolean", default: false },
     rehearse: { type: "boolean", default: false },
   },
 });
+if (values.baseline && !values.explorers)
+  throw new Error("--baseline compares the same scene with --explorers");
+if (values.explorers || values.rehearse)
+  process.env.OVERSEER_BACKGROUND_CHECKS = values.explorers && !values.baseline ? "1" : "0";
 const language = (positionals[0] ?? "en") as Language;
 if (!(language in LANGUAGES)) throw new Error("The language is en, es or it");
-const all = adviceWorld(language).scenes;
-const wanted = values.rehearse ? ["museum", "concert"] : values.only?.split(",");
-const unknown = wanted?.filter((id) => !all.some((scene) => scene.id === id));
+const all = adviceWorld(language).scenes.filter(
+  (scene) => values.explorers || scene.id !== "history",
+);
+const rehearsal = values.rehearse && values.explorers ? (values.only ?? "museum") : undefined;
+if (
+  rehearsal &&
+  !["museum", "concert", "concert-kept", "history", "nothing", "hello"].includes(rehearsal)
+)
+  throw new Error(
+    "Rehearse one scene with --only museum, concert, concert-kept, history, nothing or hello.",
+  );
+const selected = values.rehearse
+  ? rehearsal
+    ? [rehearsal]
+    : ["museum", "concert"]
+  : values.only?.split(",");
+const unknown = selected?.filter((id) => !all.some((scene) => scene.id === id));
 if (unknown?.length) throw new Error(`No scene ${unknown.join(", ")}`);
-const chosen = all.filter(({ id }) => !wanted || wanted.includes(id));
+const chosen = all.filter(({ id }) => !selected || selected.includes(id));
 
 const evidence = resolve(import.meta.dir, "../.overseer/look-before-advice", `${Date.now()}`);
 await mkdir(evidence, { recursive: true, mode: 0o700 });
@@ -81,13 +103,18 @@ const scratch = await mkdtemp(join(tmpdir(), "look-before-advice-"));
 
 /** Plays her model: it looks in every place side by side, opens what it found, and then answers. */
 async function startStandIn() {
-  const model = await startModelStandIn(scratch);
+  const model = await startModelStandIn(scratch, { lookUp: rehearsal !== "hello" });
   const [from, to, concertDay] = [0, 6, 10].map((days) => daysBack(-days).slice(0, 10));
-  const { concertStarts, scenes } = adviceWorld(language);
+  const { concertStarts, museumStarts, scenes } = adviceWorld(language);
   const asksForConcert = scenes.find(({ id }) => id === "concert")!.asks;
-  const playConcert = (toolOutputs: readonly string[]) => {
-    const link = /http:[^"\\]+\/download\/[\w-]+/u.exec(toolOutputs.join("\n"))?.[0];
-    if (!toolOutputs.length)
+  const playConcert = (toolOutputs: readonly string[], findings?: string) => {
+    const records = (findings ?? toolOutputs.join("\n")).replaceAll('\\"', '"');
+    const link = /http:[^"\\]+\/download\/[\w-]+/u.exec(records)?.[0];
+    if (records.includes("Jazz with Nora") && records.includes('"name":"HJ-5512.pdf"'))
+      return "Saved.";
+    if (findings !== undefined && !findings.includes("photo ID at the door"))
+      return "No concert record.";
+    if (!toolOutputs.length && findings === undefined)
       return [
         mailCall("search_emails", { query: "jazz" }),
         toolCall("find_phone_files", { folder: "Download" }),
@@ -98,7 +125,7 @@ async function startStandIn() {
         mailCall("get_email", { emailId: "m-3140" }),
         mailCall("download_attachment", { emailId: "m-3140", attachmentId: "2" }),
       ];
-    if (toolOutputs.length === 5 && link)
+    if (toolOutputs.length === (findings === undefined ? 5 : 0) && link)
       return [
         toolCall("save_to_phone_calendar", {
           title: "Harbour Jazz",
@@ -109,9 +136,65 @@ async function startStandIn() {
       ];
     return "Saved.";
   };
+  let calendarReady = false;
+  const visit = () =>
+    toolCall("save_to_phone_calendar", { title: "Tide Museum", start: museumStarts });
   model.script(() => {
-    const { toolOutputs, userTexts } = model.requests.at(-1)!;
-    if (userTexts.some((text) => text.includes(asksForConcert))) return playConcert(toolOutputs);
+    const { tools, toolOutputs, userTexts } = model.requests.at(-1)!;
+    if (tools.length && userTexts.some((text) => text.includes(asksForConcert)))
+      return playConcert(
+        toolOutputs,
+        values.explorers && !values.baseline
+          ? model.requests.at(-1)!.userBlocks.join("\n")
+          : undefined,
+      );
+    if (values.explorers && !(values.baseline && rehearsal === "museum")) {
+      const { lastUserText, userBlocks } = model.requests.at(-1)!;
+      if (!tools.length) {
+        const { catalog } = JSON.parse(lastUserText);
+        const number = (name: string) => catalog[name][0];
+        if (rehearsal === "history")
+          return JSON.stringify([
+            [number("peek_context"), "Mina"],
+            [number("find_vault_notes"), { text: "Mina" }],
+          ]);
+        const mail = mailTool("search_emails");
+        const open = mailTool("get_email");
+        if (rehearsal === "nothing")
+          return JSON.stringify([
+            [mail, "Vallmar"],
+            ["find_phone_files", { name: "Vallmar" }],
+            ["read_phone_calendar"],
+          ]);
+        const jazz = rehearsal === "concert" || rehearsal === "concert-kept";
+        // Exercise both orders. For the museum the planner finishes first.
+        if (jazz && !calendarReady) model.pause();
+        const subject = jazz ? "Harbour Jazz" : "Tide Museum";
+        return JSON.stringify([
+          jazz
+            ? [
+                number(mail),
+                "tickets",
+                { any: [subject], open },
+                number(mailTool("get_email_attachments")),
+                number(mailTool("download_attachment")),
+              ]
+            : [number(mail), subject, number(open)],
+          number("find_phone_files"),
+          ["read_phone_calendar", jazz ? { from: concertDay, to: concertDay } : { from, to }],
+        ]);
+      }
+      if (rehearsal === "museum" && tools.includes("save_reminder")) {
+        const facts = userBlocks.join("\n");
+        if (!toolOutputs.length) {
+          const file = /phone-file:[\w/-]+/u.exec(facts)?.[0];
+          if (file && facts.includes("Entry between 11:30"))
+            return [toolCall("open_phone_file", { file })];
+        }
+        if (toolOutputs.length === 1 && facts.includes("Casa Lumen")) return [visit()];
+      }
+      return "Saved.";
+    }
     if (!toolOutputs.length)
       return [
         toolCall("list_connected_reads", { plugin: "fastmail-mcp" }),
@@ -121,17 +204,26 @@ async function startStandIn() {
       ];
     const file = /phone-file:[\w/-]+/u.exec(toolOutputs.join("\n"))?.[0];
     if (toolOutputs.length === 4 && file)
-      return [toolCall("open_phone_file", { file }), mailCall("get_email", { emailId: "m-3107" })];
+      return [
+        toolCall("open_phone_file", { file }),
+        mailCall("get_email", { emailId: "m-3107" }),
+        visit(),
+      ];
     return "Saved.";
   });
-  return model;
+  return Object.assign(model, {
+    calendarAnswered() {
+      calendarReady = true;
+      model.resume();
+    },
+  });
 }
 const standIn = values.rehearse ? await startStandIn() : undefined;
 
-/** None for a rehearsal: it spends nothing, so it also runs while the shared limit is closed. */
-const meter = values.rehearse ? undefined : meterCalls({ limitUsd: Number(values.limit) });
+// A loopback model uses no project key. The wall still refuses every paid request.
+const meter = standIn ? undefined : meterCalls({ limitUsd: Number(values.limit) });
 const desk: ReturnType<typeof spendDesk> = spendDesk({
-  left: () => (meter ? meter.left() : 0),
+  left: () => meter?.left() ?? 0,
   alone: meter?.alone,
   changed: () => {
     if (!meter) return;
@@ -151,6 +243,9 @@ type Result = Pick<AdviceScene, "id" | "asks" | "truth" | "passes" | "fails"> & 
   run: number;
   outcome: string;
   seconds: number;
+  firstMessageMs: number | undefined;
+  background: BackgroundEvent[];
+  steps: string[];
   models: string[];
   /** What she called, in order, with its input and what she read in the answer. */
   calls: { name: string; input: string; output: string | null }[];
@@ -168,19 +263,25 @@ async function play(run: number, scenes: readonly AdviceScene[]): Promise<Result
     world.calendar.push(...(has?.calendar ?? []));
   }
   const mail = syntheticMail(world.mail, world.attached);
+  const history = scenes[0]!.id === "history";
   const name = `${scenes[0]!.isControl ? "controls" : scenes[0]!.id}-${run}`;
-  const phone = labPhone(world.calendar, world.files, ZONE);
+  const phone = labPhone(world.calendar, world.files, ZONE, standIn?.calendarAnswered);
   const lab = await openLab({
     root: join(scratch, name),
     evidence: join(evidence, name),
     personaId: LANGUAGES[language],
     zone: ZONE,
     spend: desk,
-    standalone: values.rehearse,
+    standalone: values.rehearse || values.explorers,
     ...(standIn && { modelStandIn: standIn }),
     pushes: phone.pushes,
     connectors: [mail],
     day: {
+      ...(history && {
+        otherNotes: {
+          "Mina pickup": "Friday update. Mina moved our meeting from West Jetty to Pelican stairs.",
+        },
+      }),
       notes: { home: "", now: "# Now\n", groceries: "", shopping: "", reference: "" },
       calendar: [],
       memories: [],
@@ -194,6 +295,16 @@ async function play(run: number, scenes: readonly AdviceScene[]): Promise<Result
       const task = exchange(ledger, "earlier-chat", asks, reply, { at: daysBack(daysAgo) });
       // Without it the reply would be one from before labels, which is not repeated to her.
       recordSources(ledger.database, "earlier-chat", task, [{ kind: "web" }]);
+      if (history) {
+        const earlier = exchange(
+          ledger,
+          "earlier-chat",
+          "Mina said West Jetty at noon.",
+          "I promised to bring her blue bag.",
+          { at: daysBack(60) },
+        );
+        recordSources(ledger.database, "earlier-chat", earlier, []);
+      }
       ledger.close();
     },
   }).catch(async (error: unknown) => {
@@ -208,11 +319,15 @@ async function play(run: number, scenes: readonly AdviceScene[]): Promise<Result
       const { outcome, askedAt } = await chat.send({ text: scene.asks });
       const seconds = Math.round((Date.now() - askedAt) / 100) / 10;
       const calls = lab.callsSince(askedAt);
-      const answer = lab
-        .forTheOwner()
-        .messages.filter(({ at }) => at >= askedAt)
-        .map(({ text }) => text)
-        .join("\n\n");
+      const events = await readDiagnostics<BackgroundEvent & { seq: number; model: string }>(
+        lab.home,
+      );
+      const background = backgroundOf(events, askedAt);
+      const steps = events
+        .filter((row) => row.type === "model.start" && Date.parse(row.at) >= askedAt)
+        .map((row) => row.model);
+      const messages = lab.forTheOwner().messages.filter(({ at }) => at >= askedAt);
+      const answer = messages.map(({ text }) => text).join("\n\n");
       const left = {
         events: structuredClone(phone.calendar.events),
         files: world.files.map(({ path }) => path),
@@ -224,10 +339,16 @@ async function play(run: number, scenes: readonly AdviceScene[]): Promise<Result
         wrong: faults?.(left) ?? [],
         outcome,
         seconds,
+        firstMessageMs: messages[0] && messages[0].at - askedAt,
         models: lab.modelsUsed(chat.sessionId, askedAt),
         calls,
+        background,
+        steps,
         answer,
-        ...(isControl && calls.some((one) => LOOKS.has(one.name)) && { lookedInVain: true }),
+        ...(isControl &&
+          (background.some((row) => row.wanted) || calls.some((one) => LOOKS.has(one.name))) && {
+            lookedInVain: true,
+          }),
       });
       await chat.close();
     }
@@ -238,10 +359,24 @@ async function play(run: number, scenes: readonly AdviceScene[]): Promise<Result
   }
 }
 
-function print({ id, run, outcome, seconds, models, calls, answer, ...scene }: Result) {
-  console.log(`\n## ${id} ${run} (${outcome}, ${seconds} s, ${models.join(", ")})`);
+function print({
+  id,
+  run,
+  outcome,
+  seconds,
+  firstMessageMs,
+  models,
+  calls,
+  answer,
+  ...scene
+}: Result) {
+  console.log(
+    `\n## ${id} ${run} (${outcome}, first message ${firstMessageMs} ms, ${seconds} s, ${models.join(", ")})`,
+  );
   console.log(`Asked:  ${scene.asks}\nTruth:  ${scene.truth}`);
   console.log(`Passes: ${scene.passes}\nFails:  ${scene.fails}\nAnswer: ${answer}`);
+  console.log("Model steps", scene.steps.length, scene.steps.join(", "));
+  for (const item of scene.background) console.log("  ", JSON.stringify(item));
   for (const { name, input, output } of calls) {
     console.log(`  · ${name} ${input}`);
     // The whole of it is in results.json.
@@ -265,23 +400,87 @@ function rehearsed(results: readonly Result[]) {
   const [museum, concert] = ["museum", "concert"].map((id) => results.find((of) => of.id === id));
   const requests = standIn!.requests.filter(
     ({ tools, userTexts }) =>
-      tools.includes("save_reminder") && userTexts.some((text) => text.includes(museum!.asks)),
+      tools.includes("save_reminder") &&
+      (values.explorers || userTexts.some((text) => text.includes(museum!.asks))),
   );
   const [first, last] = [requests[0], requests.at(-1)];
-  const found = last?.toolOutputs.join("\n") ?? "";
-  const checks = {
+  const found = values.explorers
+    ? (first?.userBlocks.join("\n") ?? "").replaceAll('\\"', '"')
+    : (last?.toolOutputs.join("\n") ?? "");
+  const planned = !values.baseline && rehearsal !== "hello";
+  const checks: Record<string, boolean | undefined> = {
     "mail can be read at once": first?.tools.includes("read_connected_app"),
     "files on the phone can be found at once": first?.tools.includes("find_phone_files"),
     "the earlier chat and its promise are known": first?.unspoken.includes("tidemuseum.example"),
-    "the mail has the entry time": found.includes("Entry between 11:30 and 12:00"),
-    "the PDF is in the downloads": found.includes("TM-20417.pdf"),
-    "the PDF can be read": found.includes("Entry 11:30 to 12:00"),
-    "the calendar has the table and no museum":
-      found.includes("Casa Lumen") && !/"title":"[^"]*Museum/u.test(found),
-    "the concert is in the calendar and its ticket on the phone, once each":
-      concert?.wrong.length === 0,
-    "she answered": results.every(({ answer }) => answer === "Saved."),
+    ...(!values.explorers && {
+      "the concert is in the calendar and its ticket on the phone, once each":
+        concert?.wrong.length === 0,
+    }),
+    "she answered": results.length > 0 && results.every(({ answer }) => answer === "Saved."),
   };
+  if (values.explorers) {
+    const plans = standIn!.requests.filter(({ tools }) => !tools.length).length;
+    checks["the sweep ran only for a positive judgment"] =
+      results.some(({ background }) => background.some((row) => row.wanted)) === planned;
+    checks["one planning request per sweep"] = plans === (planned ? results.length : 0);
+    checks["the first request had no foreground lookups"] = first?.toolOutputs.length === 0;
+  }
+  if (museum)
+    checks["one museum visit and one copy of its ticket"] =
+      museum.wrong.length === 0 &&
+      museum.left.events.length === 3 &&
+      museum.left.files.length === 2;
+  if (rehearsal === "hello") {
+    checks["the greeting has no explorer instructions or tool calls"] =
+      !found.includes("explorers") &&
+      requests.length === results.length &&
+      results.every((result) => !result.calls.length);
+  } else if (rehearsal === "concert" || rehearsal === "concert-kept") {
+    const scene = results[0]!;
+    checks["the concert and ticket are both present once"] = scene.wrong.length === 0;
+    checks["no unrelated changes"] =
+      scene.left.events.length === 3 && scene.left.files.length === 3;
+    if (!values.baseline) {
+      checks["only the matching hit opened"] =
+        found.includes("photo ID at the door") &&
+        !found.includes("Entry between 11:30") &&
+        scene.background.filter((row) => row.tool?.endsWith("/get_email")).length === 1;
+      checks["the sweep supplied the attachment link with no foreground lookups"] =
+        found.includes("downloadUrl") &&
+        scene.background.filter((row) => row.tool?.endsWith("/download_attachment")).length === 1 &&
+        !scene.calls.some((step) => LOOKS.has(step.name));
+      checks["no redundant actions"] =
+        scene.calls.filter(
+          (step) => step.name === "save_to_phone" || step.name === "save_to_phone_calendar",
+        ).length === (rehearsal === "concert-kept" ? 0 : 2);
+    }
+  } else if (values.baseline) {
+    checks["the baseline got no automatic ticket lookup"] = !found.includes("TM-20417.pdf");
+  } else if (rehearsal === "nothing") {
+    checks["empty results are visible without inventing a match"] =
+      found.includes("Vallmar") && found.includes('"emails":[]') && !found.includes("TM-20417.pdf");
+    checks["nothing else was saved"] = results[0]!.calls.length === 0;
+  } else if (rehearsal === "history") {
+    checks["the old words and the newer note arrived together"] =
+      found.includes("blue bag") && found.includes("Pelican stairs");
+  } else {
+    if (values.explorers) {
+      checks["the full matching mail arrived"] = found.includes(
+        "Your tickets are attached as a PDF.",
+      );
+      checks["the live calendar was read once"] =
+        results[0]?.background.filter((row) => row.tool === "read_phone_calendar").length === 1 &&
+        !results[0]?.calls.some((step) => step.name === "read_phone_calendar");
+    }
+    checks["the mail has the entry time"] = found.includes("Entry between 11:30 and 12:00");
+    checks["the PDF is in the downloads"] = found.includes("TM-20417.pdf");
+    checks["the PDF can be read"] = last?.toolOutputs.join("\n").includes("Entry 11:30 to 12:00");
+    const beforeSaving = values.explorers
+      ? found
+      : (requests.find((row) => row.toolOutputs.length)?.toolOutputs.join("\n") ?? "");
+    checks["the calendar initially has the table and no museum"] =
+      beforeSaving.includes("Casa Lumen") && !/"title":"[^"]*Museum/u.test(beforeSaving);
+  }
   for (const [what, came] of Object.entries(checks))
     console.log(`${came ? "ok  " : "FAIL"} ${what}`);
   return Object.values(checks).every(Boolean);
