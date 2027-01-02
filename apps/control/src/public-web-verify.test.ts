@@ -462,6 +462,12 @@ const KEYS = [
   `sk-ant-api03-${"qW7_rT".repeat(3)}${"mN4pL8".repeat(4)}`,
   `ghp_${"a1B2c3".repeat(6)}`,
   `AIza${"Sy4Dk9".repeat(6)}`,
+  `AKIA${"IOSF0DNN7EXA2MPL"}`,
+  `pk_live_${"aB3xK9".repeat(4)}`,
+  `Authorization: Bearer ${"aB3xK9".repeat(4)}`,
+  `bearer ${"q7_x-T.".repeat(3)}`,
+  `curl -H "Authorization: Basic ${btoa("owner:hunter2")}"`,
+  encodeURIComponent(encodeURIComponent(`Basic ${btoa("admin:correct horse")}`)),
 ];
 /** What the owner's reader, or that of a call with somebody else, did with a search or an address. */
 async function lookUp(tool: "public_web_search" | "public_web_fetch", text: string, others = {}) {
@@ -505,15 +511,29 @@ const OWNERS_LOOKUPS = [
     "https://news.example/read?token=eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.c2ln",
   ],
   ["public_web_fetch", "https://shop.example/basket?session=7f3e1a"],
-  ["public_web_fetch", "https://shop.example/sk-hynix-platinum-p41-2tb-nvme-ssd"],
   ["public_web_fetch", WIKI + "a".repeat(2_000)],
 ] as const;
 
-test.each(OWNERS_LOOKUPS)("the owner has it looked up (%#, %s)", async (tool, text) => {
-  const { sent, result } = await lookUp(tool, text);
-  expect(result).toMatchObject({ kind: "untrusted" });
-  expect(sent).toEqual([text]);
-});
+/** Ordinary words and links that look a little like a key. */
+const ALIKE = [
+  ["public_web_fetch", "https://shop.example/sk-hynix-platinum-p41-2tb-nvme-ssd"],
+  ["public_web_search", "Basic responsibilities of a landlord, and bearer bonds of 2024"],
+  ["public_web_search", "bearer 2024 and Basic internationalization"],
+  ["public_web_fetch", "https://search.example/?q=basic+understanding+of+bearer+bonds+2024"],
+  [
+    "public_web_fetch",
+    `https://files.example/plan.pdf?X-Amz-Credential=AKIA${"IOSF0DNN7EXA2MPL"}%2F20270102&X-Amz-Signature=${"9f".repeat(32)}`,
+  ],
+] as const;
+
+test.each([...OWNERS_LOOKUPS, ...ALIKE])(
+  "the owner has it looked up (%#, %s)",
+  async (tool, text) => {
+    const { sent, result } = await lookUp(tool, text);
+    expect(result).toMatchObject({ kind: "untrusted" });
+    expect(sent).toEqual([text]);
+  },
+);
 
 test("a search for the owner gives a long link whole", async () => {
   const long = WIKI + "a".repeat(2_000);
@@ -532,10 +552,18 @@ test.each(KEYS)("a real access key goes out in no search or address (%#)", async
   }
 });
 
+test("a login in an address reaches no search provider", async () => {
+  const { sent, result } = await lookUp(
+    "public_web_search",
+    "why does https://owner:hunter2@nas.example/files fail",
+  );
+  expect(result).toMatchObject({ kind: "denied", reason: expect.stringContaining("login") });
+  expect(sent).toEqual([]);
+});
+
 test("a call with somebody else keeps its own limits on searches and addresses", async () => {
   const isWithOthers = true;
   for (const [tool, text] of OWNERS_LOOKUPS) {
-    if (text.includes("hynix")) continue;
     const { sent, result } = await lookUp(tool, text, { isWithOthers });
     expect(result).toMatchObject({ kind: "denied" });
     expect(sent).toEqual([]);

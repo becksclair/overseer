@@ -12,6 +12,7 @@ import { domainToUnicode } from "node:url";
 import { z } from "zod";
 import type { OperatorToolBinding } from "@overseer/operator-contract";
 import { PUBLIC_WEB_UNTRUSTED_SOURCE } from "@overseer/protocol";
+import { holdsAccessKey } from "./access-keys.ts";
 import { protectText } from "./diagnostic-note.ts";
 import { normalizeE164PhoneNumber } from "./phone-trust-gate.ts";
 import { TWO_PART_PUBLIC_SUFFIXES } from "./public-suffixes.ts";
@@ -438,12 +439,8 @@ const EMAIL_ADDRESS = /[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/iu;
 const INTERNATIONAL_PHONE = /(?<!\d)\+[1-9](?:[\s().-]?\d){6,14}(?!\d)/u;
 const SECRET_TOKEN_SHAPE =
   /\b(?:op:\/\/[^\s]+|Bearer\s+[\w.~+/=-]{8,}|Basic\s+[A-Za-z0-9+/]{16,}={0,2}|eyJ[\w-]{8,}\.[\w-]{8,}|(?:sk|fw|ek|rk|pk)[-_][\w-]{16,}|gh[opsur]_[A-Za-z0-9]{16,}|github_pat_\w{16,}|(?:AKIA|ASIA)[A-Z0-9]{16}|AIza[\w-]{30,}|xox[abeoprs]-[\w-]{10,}|ops_[A-Za-z0-9+/=_-]{20,}|-----BEGIN [A-Z ]*PRIVATE KEY-----)/iu;
-/**
- * A real key, by how its issuer begins it. The unbroken run behind that is what a key has and a name does
- * not, such as `sk-hynix-platinum-p41-2tb`.
- */
-const ACCESS_KEY =
-  /(?<![\w-])(?:(?:sk[-_]|ek_|rk_|fw_)[\w-]*?(?=[A-Za-z]*\d)[A-Za-z0-9]{16}|gh[opsur]_[A-Za-z0-9]{16}|github_pat_\w{16}|glpat-[\w-]{16}|ops_eyJ|AIza[\w-]{30}|xox[abeoprs]-[\w-]{10})|-----BEGIN [A-Z ]*PRIVATE KEY-----/u;
+/** A name and a password in an address. Only the host of that address may have them. */
+const LOGIN_IN_ADDRESS = /:\/\/[^\s/?#@]+:[^\s/?#]*@/u;
 const SENSITIVE_QUERY_PARAM =
   /[?&#](?:[\w-]*(?:token|secret|password|passwd|passphrase|api[_-]?key|auth|credential|cookie|session|iban|dni|nie|ssn|card)[\w-]*)=/iu;
 // Unbroken base64/hex-style payload runs (avoids false positives on natural hyphenated English slugs).
@@ -620,10 +617,16 @@ async function keptBack(
   mode: "query" | "url",
   { isWithOthers, ownerPhoneNumbers }: Pick<UrlCheckOptions, "isWithOthers" | "ownerPhoneNumbers">,
 ): Promise<string | undefined> {
-  if (!isWithOthers)
-    return ACCESS_KEY.test(decodeValidPercentEscapes(input).decoded)
-      ? "Blocked: this contains an access key."
-      : undefined;
+  if (!isWithOthers) {
+    let written = input;
+    for (let pass = 0; pass < 3; pass++) {
+      if (holdsAccessKey(written)) return "Blocked: this contains an access key.";
+      if (mode === "query" && LOGIN_IN_ADDRESS.test(written))
+        return "Blocked: this contains a login. The provider of the search would get it.";
+      written = decodeValidPercentEscapes(written).decoded;
+    }
+    return;
+  }
   const checked = await checkExfiltrationRisk(input, { mode, ownerPhoneNumbers });
   return checked.safe ? undefined : checked.reason;
 }
