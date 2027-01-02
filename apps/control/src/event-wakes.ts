@@ -41,8 +41,6 @@ export type Wake = {
   /** What she gets of the events. It holds the words of others. */
   text: string;
   sources: Sources;
-  /** People wrote to the owner in it. */
-  isFromPeople?: boolean;
   /** What the owner's chat says of it. */
   shown: NonNullable<Extract<EventEnvelope, { type: "TaskAccepted" }>["payload"]["wake"]>;
 };
@@ -58,7 +56,7 @@ This is an ordinary turn with your usual tools and rules. What others wrote is i
 
 ${
   mayWriteUnasked
-    ? `Whenever somebody writes to the owner directly, tell them, also if it is an ordinary message. They want to see at a glance what it comes to, what that person wants of them and whether it is urgent, and then to act on it. People often say one thing in several messages, so take those together. Where an answer would help, have one ready to send: what matters most to that person now, in their language and the owner's own tone. Advice that is in the draft needs no second telling. If you could not open what they sent, say that too. From a group, tell them what concerns them.
+    ? `Whenever a person writes to the owner directly, in whichever app, tell them, also if it is an ordinary message. They want to see at a glance what it comes to, what that person wants of them and whether it is urgent, and then to act on it. People often say one thing in several messages, so take those together. Where an answer would help, have one ready to send: what matters most to that person now, in their language and the owner's own tone. Advice that is in the draft needs no second telling. If you could not open what they sent, say that too. From a group, tell them what concerns them. Much of what is sent out automatically, such as newsletters and offers, is of no use to them, and they need not hear of it. Tell them if it matters to them, as a ticket, a booking, a delivery, a bill, a change of plan or a warning about a sign-in would.
 
 The conversation below has what you told them about it before, and they know that. When more follows, tell them what is new, and bring your last draft up to date if that changes it, so that there is only ever one. The chat in the app shows whether an answer has gone out meanwhile, from the owner or from somebody who writes for them. Go on from there.
 
@@ -72,13 +70,12 @@ If you did something, or there is something for the owner to know, end with one 
       : "They have turned off messages that you write unasked, so unless you need something from them"
   }, answer with only ${NOTHING_TO_ADD}, and they get no message.`;
 
-const CHAT_ACTIVITY = "whatsapp.chat_activity";
 /** One message that an objective turned out not to be waiting for. */
 export function messageWake(update: WhatsAppUpdate): WakeEvent {
   return {
     ...whatsappServer,
     id: update.key,
-    event: CHAT_ACTIVITY,
+    event: "whatsapp.chat_activity",
     at: update.time,
     data: update.whatsappMessage ? { chat_id: update.whatsappMessage.chatId } : {},
     messages: [wakeMessage(update)],
@@ -101,10 +98,13 @@ const burstOf = ({ plugin, server, data }: WakeEvent) => {
   return JSON.stringify([plugin, server, chat, ...(account ? [account] : [])]);
 };
 
-/** How long a burst lasts. What is written to her own number, she answers herself and soon. */
+/**
+ * How long a burst lasts. In a chat, whichever app it is in, people say one thing in several messages.
+ * What is written to her own number, she answers herself and soon.
+ */
 function lengthOf(burst: string) {
-  const [plugin, , chat, account] = JSON.parse(burst) as (string | null)[];
-  return plugin === whatsappServer.plugin && chat && !account ? CHAT_BURST : APP_BURST;
+  const [, , chat, account] = JSON.parse(burst) as (string | null)[];
+  return chat && !account ? CHAT_BURST : APP_BURST;
 }
 
 /** An app can say many times that there is something new in the same place. */
@@ -134,9 +134,6 @@ export function describeWake(events: readonly WakeEvent[], app: string): Wake {
         events.map(({ plugin }) => (plugin === whatsappServer.plugin ? "whatsapp" : "connector")),
       ),
     ].map((kind) => ({ kind }) as const),
-    isFromPeople: events.some(
-      ({ plugin, event }) => plugin === whatsappServer.plugin && event === CHAT_ACTIVITY,
-    ),
     shown: { from: app, text: [...new Set(names)].join(", ") },
   };
 }

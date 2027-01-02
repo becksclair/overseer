@@ -66,19 +66,22 @@ import {
 } from "./standing-instructions.ts";
 import { IS_POST_OF_A_RUN } from "./own-post-events.ts";
 import { type Clock, clockIn } from "./owner-clock.ts";
+import type { EarlierSaid } from "./owner-asked.ts";
 import type { OwnerCard } from "./plugin-approvals.ts";
 import { saidPiece } from "./said-reads.ts";
 import {
+  areOnly,
   eventSources,
   hiddenReplies,
   orOutside,
+  OWNERS_OWN,
   LATER_WORDS_NOT_SHOWN,
   lentSources,
   recordedSources,
   REPLY_NOT_SHOWN,
   SAID_IN_PRIVATE,
 } from "./source-labels.ts";
-import { shownTurns } from "./spoken-order.ts";
+import { inSpokenOrder, shownTurns } from "./spoken-order.ts";
 import { IS_WORKED_ON, isUntouched, workOnRecord } from "./work-on-record.ts";
 
 /*
@@ -2034,6 +2037,50 @@ export function dialogueThrough(database: Database, turn: TurnRef) {
         line: { role, text, at, ...(outside.length && { sources: outside }) },
       },
     ];
+  });
+}
+
+/**
+ * The talk that these words of the owner end, oldest first, wherever they and she said each part of
+ * it: typed on any device, on a call, or told by her after an event. Empty if they may not be shown.
+ */
+export function talkThrough(
+  database: Database,
+  end: { sessionId: string; sequence: number; createdAt: string },
+): EarlierSaid[] {
+  const conversationId = conversationOf(database, end.sessionId);
+  if (conversationId === undefined) return [];
+  const { newest } = recentDialogue(database, conversationId, {
+    sessionId: end.sessionId,
+    sequence: end.sequence,
+    at: end.createdAt,
+  });
+  const isEnd = ({ sessionId, event }: (typeof newest)[number]) =>
+    sessionId === end.sessionId && event.sequence === end.sequence;
+  if (!newest.some(isEnd)) return [];
+  // Words of a call that were recorded late go back to their place in it, and take its time.
+  const latestFirst = newest.toReversed();
+  const spoken = new Map(
+    [...new Set(newest.map(({ sessionId }) => sessionId))].map((id) => {
+      const turns = latestFirst.filter(({ sessionId }) => sessionId === id);
+      const events = turns.map((turn) => {
+        const { eventId, sequence } = turn.event;
+        return { eventId, sequence, createdAt: turn.at, turn };
+      });
+      return [id, inSpokenOrder(database, id, events)];
+    }),
+  );
+  const inOrder = latestFirst
+    .map(({ sessionId, at }) => {
+      const { event, role, text } = spoken.get(sessionId)!.next().value!.turn;
+      return { sessionId, event, role, text, at };
+    })
+    .toReversed();
+  return inOrder.map(({ sessionId, event, role, text, at }): EarlierSaid => {
+    if (role === "user") return { by: "owner", text, at };
+    const reply: EarlierSaid = { by: "assistant", text, at };
+    if (!areOnly(eventSources(database, sessionId, [event]), OWNERS_OWN)) reply.isOutside = true;
+    return reply;
   });
 }
 

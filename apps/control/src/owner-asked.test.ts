@@ -27,6 +27,7 @@ import {
   type OwnerAsked,
   type StatedAction,
   type StatedMessage,
+  talkOfDraft,
 } from "./owner-asked.ts";
 import { PluginApprovals } from "./plugin-approvals.ts";
 import { PortableMcpGrants } from "./portable-mcp-grants.ts";
@@ -1699,6 +1700,26 @@ test("a check after the last reply never sends one by itself", async () => {
   expect((await at.refusedOnCard(asked())).exact).toContain("You have not said anything since.");
 });
 
+test("a draft is found however it was shown and however long ago, with what came after it", () => {
+  const at = "2027-01-12T10:15:00Z";
+  const by = (who: "owner" | "assistant", text: string) => ({ by: who, text, at });
+  const shown = by(
+    "assistant",
+    "For Ilse:\n\n> Tuesday works.\n> \n> See you\n> there.\n\nShall I?",
+  );
+  const since = Array.from({ length: 30 }, (_, n) => by(n % 2 ? "assistant" : "owner", `${n}`));
+  const said = [by("owner", "Old"), by("owner", "What do I tell Ilse?"), shown, ...since];
+  const found = talkOfDraft(said, { text: "Tuesday works.\n\nSee you there." });
+  expect(found.isDraft).toBe(true);
+  expect(found.talk).toEqual([said[1]!, { ...shown, hasMessage: true }, ...since]);
+  // The owner's own words show no draft.
+  const after = [...said, by("owner", "Noon works.")];
+  expect(talkOfDraft(after, { text: "Noon works." }).isDraft).toBe(false);
+  // With a change in it, it stands nowhere, so nothing tells how far back it was shown.
+  const other = { text: "Wednesday works.", accepted_draft: { change: "Wednesday" } };
+  expect(talkOfDraft(said, other)).toEqual({ talk: said, isDraft: true });
+});
+
 test("a job for a worker that is already there can carry one", async () => {
   const at = await owner();
   at.state.script = `return JSON.parse(await tools.chat.list_chats({ query: "Ilse" })).length;`;
@@ -2006,6 +2027,17 @@ test.each([["ilse@example.com"], [[{ email: "ilse@example.com" }]]])(
     expect(at.match(mail({ subject: "Re: Wednesday?" }), "mail").differs).toBeDefined();
   },
 );
+
+test.each([
+  ["Tuesday?", true],
+  ["Re: Tuesday?", true],
+  ["The soup", false],
+])("an answer that was shown under the subject %j goes to that mail alone", (subject, isIt) => {
+  const at = asks({ to: "ilse@example.com", text: "Tuesday works.", subject });
+  at.saw("mail", "get_email", {}, { from: "ilse@example.com", subject: "Tuesday?" });
+  const { differs } = at.match(mail({ subject: "Re: Tuesday?" }), "mail");
+  expect(differs === undefined).toBe(isIt);
+});
 
 test("the worker reports no card while the message is being checked", async () => {
   const at = await onCall(request);

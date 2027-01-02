@@ -78,8 +78,8 @@ export const DEFAULT_CORE_BRAIN_TOOLS: ReadonlySet<string> = new Set([
 ]);
 
 /**
- * Also in sight as people write to the owner. What to look for is hers to see then, and a search
- * finds only what she already has in mind.
+ * Also in sight after an event, whichever app it is from. What to look for is hers to see then, and a
+ * search finds only what she already has in mind.
  */
 export const MESSAGE_LOOKUPS: readonly string[] = [
   "list_connected_reads",
