@@ -25,6 +25,7 @@ import { CHAT_BURST, wakePrompt } from "./event-wakes.ts";
 import { saveCall } from "./main-conversation-fixture.ts";
 import { googleCalendarRead } from "./google-calendar-read.ts";
 import { configureObsidianRead } from "./obsidian-read.ts";
+import { FakePhoneLines } from "./phone-runtime-fixture.ts";
 import { everyTool } from "./every-tool-fixture.ts";
 import { recordedSources, recordSources, REPLY_NOT_SHOWN } from "./source-labels.ts";
 import { CARDS, type Step, waitsAgain, write } from "./typed-work-fixture.ts";
@@ -216,20 +217,22 @@ test.each([true, false])(
   },
 );
 
-test.each(["call request", "event"])(
-  "requests from one call keep their order when the %s ends first",
-  async (first) => {
+test.each(["request finishes first", "event finishes first", "owner calls back"])(
+  "spoken requests keep their order when the %s",
+  async (scenario) => {
     using clock = stoppedClock();
-    const { work, begin, subscribe, deliver, ends } = await owner(clock);
+    const { work, begin, subscribe, deliver, ends } = await owner(clock, {
+      realtime: new FakePhoneLines(),
+    });
     const finishEvent = work.holdWorkers();
     work.follow([working("Mail"), { says: reply }]);
     await deliver(subscribe(), "one", { mailbox: "kate" });
     await clock.pass(BURST);
     await clock.until(() => work.workers.length === 1);
-    await clock.through(begin());
+    const { hangUp } = await clock.through(begin());
 
     const finishRequest = work.holdWorkers();
-    const providerSessionId = `rtc_${MAC}`;
+    let providerSessionId = "line-1";
     const order: string[] = [];
     const ask = async (instruction: string) => {
       const providerCallId = crypto.randomUUID();
@@ -257,7 +260,7 @@ test.each(["call request", "event"])(
     try {
       await ask("Book a table");
       await clock.until(() => work.workers.length === 2);
-      if (first === "call request") {
+      if (scenario === "request finishes first") {
         await ask("Tell Ilo I am late");
         finishRequest();
         await clock.until(() => completed().length > 0);
@@ -265,6 +268,11 @@ test.each(["call request", "event"])(
       } else {
         finishEvent();
         await clock.until(() => ends().length === 1);
+        if (scenario === "owner calls back") {
+          await clock.through(hangUp());
+          await clock.through(begin());
+          providerSessionId = "line-2";
+        }
         await ask("Text Ilo the time of the table");
         expect(work.ledger.queuedTaskDispatches().map(({ taskId }) => taskId)).toEqual([order[1]!]);
         finishRequest();

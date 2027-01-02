@@ -21478,18 +21478,14 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         includeTranscriptTail: !externalPhoneSession,
       },
     };
-    // Keep the call on one lane until its last request finishes, even if the event ends first.
-    const fromThisCall = (task: TaskDispatch) => {
-      if (task.sessionId !== voiceSessionId) return false;
-      const leg = ledger.delegationForTask(voiceSessionId, task.taskId)?.providerSessionId;
-      return (
-        leg !== undefined && (leg === providerSessionId || connection.providerSessionIds?.has(leg))
-      );
-    };
+    // Keep spoken requests in order even if the event ends or the owner calls back.
+    // A request waiting for the owner's answer leaves the lane free.
+    const spokenHere = (task: TaskDispatch) =>
+      task.sessionId === voiceSessionId && ledger.isFromCall(task) && !parked(task);
     const ahead = externalPhoneSession
       ? undefined
-      : (runningIn(voiceSessionId).find(fromThisCall) ??
-        ledger.queuedTaskDispatches().find(fromThisCall));
+      : (runningIn(voiceSessionId).find(spokenHere) ??
+        ledger.queuedTaskDispatches().find(spokenHere));
     const besideEvent = workSlot.task?.wake && isOwnerThere(voiceSessionId);
     const lane =
       ahead?.lane ??
@@ -21515,7 +21511,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     // is asked for along with an answer takes its turn after the work that gets the answer.
     const isHeld =
       answers !== undefined ||
-      (!holder && (ahead?.lane === "chat" || ahead?.state === "queued")) ||
+      (!holder && ahead?.lane === "chat") ||
       isAtEvent ||
       (closing && !externalPhoneSession) ||
       (!line.slot.free && !isBehindEarlierCall && (comesAfter || isEndingStopped || isAfterCard));
