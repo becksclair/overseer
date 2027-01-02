@@ -7752,6 +7752,9 @@ export class OutboundErrandOrchestrator {
       effectivePolicy?.businessHoursWindow?.timezone ?? this.#timeZone(),
     );
     const card = this.#store.createDecisionCard({
+      // The opaque ID is the one field both the strict inbox and the push snapshot already carry.
+      // Older daemons, purchases and separate conversation cards keep opening in the app.
+      ...(cleanEscalation.proposal?.action !== "purchase" && { cardId: `quick_${randomUUID()}` }),
       errandId: activeErrand.errandId,
       sessionId: activeErrand.originatingSessionId,
       title: truncateChars(inbox.decisionFor(activeErrand.brief.venueName), 160),

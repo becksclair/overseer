@@ -556,13 +556,14 @@ describe("phone inbox delivery to a closed app", () => {
 
 const TAKEN_DOWN_AFTER_MS = 50;
 
-function start() {
+function start(answerPhoneDecision?: OutboundErrandOrchestrator["answerDecisionCard"]) {
   const ledger = openLedger();
   const device = phone(ledger, "Phone");
   const other = phone(ledger, "Other");
   const pushes: string[] = [];
   const service = createControlService({
     ledger,
+    answerPhoneDecision,
     phoneInboxPush: async (token) => void pushes.push(token),
     phoneInboxTakeDownDelayMs: TAKEN_DOWN_AFTER_MS,
     prepareSession: async () => ({ commit() {}, rollback() {} }),
@@ -693,7 +694,7 @@ describe("errand results in the owner's chats", () => {
 
 /** An errand on the line, asked for in a chat on the phone that is now making the call. */
 async function onTheLine(phones: { companion: boolean }) {
-  const started = start();
+  const started = start((reply, current) => errands.answerDecisionCard(reply, current));
   const { ledger, service, device, other, call, setPhones, openChat } = started;
   await setPhones({
     fullLineDeviceId: other,
@@ -809,6 +810,58 @@ describe("a question from a call in progress", () => {
     });
     expect(answer.status).toBe("accepted");
     expect(heard).toEqual([expect.stringContaining("Yes, proceed")]);
+  });
+
+  test("a notification answers a live errand once and returns the winning answer on retry", async () => {
+    const { ledger, errands, heard, device, other, call } = await onTheLine({ companion: true });
+    await ask(errands);
+    const { cardId, revision } = ledger.phoneErrands.getPendingDecisionCardForErrand("errand-1")!;
+    const reply = (who: string, choice: string, version = revision) =>
+      call(who, "/v1/android/devices/self/inbox-notifications/reply", "POST", {
+        cardId,
+        revision: version,
+        choice,
+        clientRequestId: crypto.randomUUID(),
+      });
+    expect((await reply(other, "yes")).status).toBe(403);
+    expect((await reply(device, "other")).status).toBe(400);
+    expect(await (await reply(device, "yes", revision + 1)).json()).toEqual({ status: "stale" });
+    expect(heard).toEqual([]);
+    expect(await (await reply(device, "yes")).json()).toEqual({
+      status: "accepted",
+      answer: "yes",
+    });
+    expect(await (await reply(device, "no")).json()).toEqual({
+      status: "already_answered",
+      answer: "yes",
+    });
+    expect(heard).toEqual([expect.stringContaining("Yes, proceed")]);
+  });
+
+  test("a purchase proposal always opens its card in the app", async () => {
+    const { ledger, errands, heard, device, call } = await onTheLine({ companion: true });
+    await errands.handleOwnerEscalation({
+      escalationId: "purchase",
+      sessionId: "venue-call",
+      summary: PRIVATE,
+      question: PRIVATE,
+      urgency: "high",
+      createdAt: inHours(0),
+      proposal: { action: "purchase", totalEur: 25, fees: [], substitutions: [], otherTerms: [] },
+    });
+    const { cardId, revision } = ledger.phoneErrands.getPendingDecisionCardForErrand("errand-1")!;
+    expect(cardId.startsWith("quick_")).toBeFalse();
+    expect(
+      (
+        await call(device, "/v1/android/devices/self/inbox-notifications/reply", "POST", {
+          cardId,
+          revision,
+          choice: "yes",
+          clientRequestId: crypto.randomUUID(),
+        })
+      ).status,
+    ).toBe(400);
+    expect(heard).toEqual([]);
   });
 
   test("goes to the Mac's chat when one is open", async () => {

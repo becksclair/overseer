@@ -129,6 +129,7 @@
         <receiver
             android:name=".PhoneInboxDismissReceiver"
             android:exported="false" />
+        <receiver android:name=".PhoneInboxReplyReceiver" android:exported="false" />
 
         <receiver
             android:name=".PhoneCommands$Answer"
