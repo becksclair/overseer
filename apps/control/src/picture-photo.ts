@@ -1,3 +1,4 @@
+import { heicGainMap } from "./heic.ts";
 import { correct, type corrections, upright } from "./picture-pixels.ts";
 import type { z } from "zod";
 
@@ -40,10 +41,13 @@ function withoutRecords(jpeg: Buffer) {
 export async function samePhotoMetadata(jpeg: Buffer, decoded: Buffer) {
   const before = await new Bun.Image(jpeg).metadata();
   const after = await new Bun.Image(decoded).metadata();
+  const parts = records(jpeg);
+  const clip = motionVideo(jpeg, parts);
   return (
     before.width === after.width &&
     before.height === after.height &&
-    records(jpeg).every((part) => decoded.includes(part))
+    (!clip || decoded.subarray(-clip.length).equals(clip)) &&
+    parts.every((part) => decoded.includes(part))
   );
 }
 
@@ -120,7 +124,32 @@ async function updateExif(part: Buffer, { width, height }: Size, edited: Buffer)
   }
 }
 
-function updateXmp(part: Buffer, { width, height }: Size, gainLength?: number) {
+// Android motion photos store an MP4 at the end, located backwards by its XMP length.
+// Its bytes and timestamp are independent of resizing the still or its gain map.
+function motionVideo(original: Buffer, parts: Buffer[]) {
+  const packet = parts.find(
+    (part) => starts(part, XMP) && (part.includes("MotionPhoto") || part.includes("MicroVideo")),
+  );
+  if (!packet) return;
+  const xml = packet.toString("utf8");
+  const item = xml.match(/<Container:Item\b[^>]*Item:Semantic=["']MotionPhoto["'][^>]*>/)?.[0];
+  if (!item && !/:(?:MotionPhoto|MicroVideo)=["']1["']/.test(xml)) return;
+  const length = Number(
+    item?.match(/Item:Length=["'](\d+)/)?.[1] ?? xml.match(/:MicroVideoOffset=["'](\d+)/)?.[1],
+  );
+  if (length >= 12 && length < original.length) {
+    const video = original.subarray(-length);
+    if (video.toString("ascii", 4, 8) === "ftyp") return video;
+  }
+  return null;
+}
+
+function updateXmp(
+  part: Buffer,
+  { width, height }: Size,
+  video: Buffer | null | undefined,
+  gainLength?: number,
+) {
   const start = 4 + XMP.length;
   let xml = part.toString("utf8", start);
   for (const [tag, value] of [
@@ -135,6 +164,15 @@ function updateXmp(part: Buffer, { width, height }: Size, gainLength?: number) {
       (_, label: string) => label + value,
     );
   }
+  // The new JPEG, map and video are contiguous.
+  if (video !== undefined) xml = xml.replace(/\s+Item:Padding=["']\d+["']/g, "");
+  if (video === null)
+    xml = xml
+      .replace(
+        /<rdf:li\b[^>]*>\s*<Container:Item\b[^>]*Item:Semantic=["']MotionPhoto["'][^>]*>\s*<\/rdf:li>/g,
+        "",
+      )
+      .replace(/\s+[\w.-]+:(?:MotionPhoto|MicroVideo)\w*=["'][^"']*["']/g, "");
   if (gainLength !== undefined) {
     if (gainLength)
       xml = xml.replace(/<Container:Item\b[^>]*\bItem:Semantic=["']GainMap["'][^>]*>/g, (item) =>
@@ -154,8 +192,13 @@ function updateXmp(part: Buffer, { width, height }: Size, gainLength?: number) {
   return updated;
 }
 
-const wrap = (jpeg: Buffer, parts: Buffer[]) =>
-  Buffer.concat([jpeg.subarray(0, 2), ...parts, jpeg.subarray(2)]);
+// Keep the encoder's JFIF marker first. A gain map starting with a private marker
+// can make readers miss both the gain map and the video that follows it.
+const headerLength = (jpeg: Buffer) => (jpeg[3] === 0xe0 ? 4 + jpeg.readUInt16BE(4) : 2);
+function wrap(jpeg: Buffer, parts: Buffer[], trailers: Buffer[] = []) {
+  const at = headerLength(jpeg);
+  return Buffer.concat([jpeg.subarray(0, at), ...parts, jpeg.subarray(at), ...trailers]);
+}
 
 // A two-image Ultra HDR JPEG indexes the secondary JPEG from the MPF TIFF header.
 // Recalculate both the absolute primary length and the relative offset after encoding.
@@ -198,15 +241,22 @@ export async function editedJpeg(
   edited: Buffer,
   geometry: Adjustments | undefined,
   notes: string[],
+  heic?: Buffer,
 ) {
   const image = new Bun.Image(edited);
   const size = await image.metadata();
   const jpeg = withoutRecords(await image.jpeg({ quality: 95 }).buffer());
   let parts: Buffer[] = records(original).map((part) => Buffer.from(part));
+  let video = motionVideo(original, parts);
+  if (!video && heic?.includes("mpvd")) video = null;
+  if (video === null)
+    notes.push("The motion photo video was unavailable. This copy is a still photo.");
   const index = parts.find((part) => starts(part, MPF));
   const hasGain = parts.some(
     (part) => starts(part, ISO_GAIN) || (starts(part, XMP) && part.includes("GainMap")),
   );
+  if (!hasGain && heic && heicGainMap(heic))
+    notes.push("The HEIC decoder did not carry over the HDR gain map. This copy is SDR.");
   const mp = index && gainIndex(index);
   let gain: Buffer | undefined;
   if (hasGain && index && mp && geometry) {
@@ -234,14 +284,19 @@ export async function editedJpeg(
   for (const [i, part] of parts.entries()) {
     if (starts(part, EXIF)) await updateExif(part, size, edited);
     if (starts(part, XMP))
-      parts[i] = updateXmp(part, size, hasGain ? (gain?.length ?? 0) : undefined);
+      parts[i] = updateXmp(part, size, video, hasGain ? (gain?.length ?? 0) : undefined);
   }
-  if (!gain || !mp || !index) return wrap(jpeg, parts);
-  let base = 2 + 8;
-  for (const part of parts) {
-    if (part === index) break;
-    base += part.length;
+  if (gain && mp && index) {
+    // The MPF offsets are relative to its TIFF header.
+    let base = headerLength(jpeg) + 8;
+    for (const part of parts) {
+      if (part === index) break;
+      base += part.length;
+    }
+    mp.update(jpeg.length + parts.reduce((sum, part) => sum + part.length, 0), base, gain.length);
   }
-  mp.update(jpeg.length + parts.reduce((sum, part) => sum + part.length, 0), base, gain.length);
-  return Buffer.concat([wrap(jpeg, parts), gain]);
+  const trailers: Buffer[] = [];
+  if (gain) trailers.push(gain);
+  if (video) trailers.push(video);
+  return wrap(jpeg, parts, trailers);
 }

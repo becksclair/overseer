@@ -12,9 +12,17 @@ function record(type: number, name: string, value: Buffer) {
 }
 
 // A two-picture MPF index. Keep this independent of the production TIFF reader.
-async function ultraHdr() {
+async function ultraHdr(video?: Buffer) {
   const photo = await new Bun.Image(png(480, 640)).jpeg().buffer();
-  const map = await new Bun.Image(png(120, 160)).jpeg().buffer();
+  const jpeg = await new Bun.Image(png(120, 160)).jpeg().buffer();
+  // Some cameras add an application record after JFIF. Motion-photo readers identify
+  // a gain map by its first marker and skip the video if that marker is unrecognised.
+  const jfif = 4 + jpeg.readUInt16BE(4);
+  const map = Buffer.concat([
+    jpeg.subarray(0, jfif),
+    record(0xec, "Ducky", Buffer.alloc(10)),
+    jpeg.subarray(jfif),
+  ]);
   const table = Buffer.alloc(82);
   table.write("MM");
   table.writeUInt16BE(42, 2);
@@ -37,12 +45,13 @@ async function ultraHdr() {
     Buffer.from(
       `<x:xmpmeta xmlns:x="adobe:ns:meta/">
         <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
-          <rdf:Description xmlns:tiff="http://ns.adobe.com/tiff/1.0/" xmlns:dc="http://purl.org/dc/elements/1.1/"
+          <rdf:Description xmlns:tiff="http://ns.adobe.com/tiff/1.0/" xmlns:GCamera="http://ns.google.com/photos/1.0/camera/" xmlns:dc="http://purl.org/dc/elements/1.1/"
             xmlns:hdrgm="http://ns.adobe.com/hdr-gain-map/1.0/" xmlns:Container="http://ns.google.com/photos/1.0/container/" xmlns:Item="http://ns.google.com/photos/1.0/container/item/"
-            tiff:ImageWidth="480" tiff:ImageLength="640" dc:creator="Artist" hdrgm:Version="1.0">
+            tiff:ImageWidth="480" tiff:ImageLength="640" dc:creator="Artist" hdrgm:Version="1.0" ${video ? 'GCamera:MotionPhoto="1" GCamera:MotionPhotoVersion="1"' : ""}>
           <Container:Directory><rdf:Seq>
             <rdf:li rdf:parseType="Resource"><Container:Item Item:Semantic="Primary" Item:Mime="image/jpeg"/></rdf:li>
             <rdf:li rdf:parseType="Resource"><Container:Item Item:Semantic="GainMap" Item:Mime="image/jpeg" Item:Length="${map.length}"/></rdf:li>
+            ${video ? `<rdf:li rdf:parseType="Resource"><Container:Item Item:Semantic="MotionPhoto" Item:Mime="video/mp4" Item:Length="${video.length}"/></rdf:li>` : ""}
           </rdf:Seq></Container:Directory>
           </rdf:Description>
         </rdf:RDF>
@@ -76,6 +85,7 @@ async function ultraHdr() {
     iso,
     photo.subarray(2),
     map,
+    video ?? Buffer.alloc(0),
   ]);
   return { original, map, iptc, icc, iso, xmp };
 }
@@ -110,6 +120,7 @@ test("crop and straighten the gain map with the photo and update both dimensions
   const { width, height } = await new Bun.Image(edited).metadata();
   expect(edited.includes('tiff:ImageWidth="' + width + '"')).toBe(true);
   expect(edited.includes('tiff:ImageLength="' + height + '"')).toBe(true);
+  expect(gain(edited)[3]).toBe(0xe0);
   const resized = await new Bun.Image(gain(edited)).metadata();
   expect(Math.abs(resized.width - width / 4)).toBeLessThanOrEqual(1);
   expect(Math.abs(resized.height - height / 4)).toBeLessThanOrEqual(1);
@@ -200,4 +211,26 @@ test("camera, lens, exposure, date, MakerNote and GPS survive together with a re
   expect(edited.subarray(start, start + 512).equals(expected.subarray(0, 512))).toBe(true);
   expect(edited.includes(icc) && edited.includes(iptc)).toBe(true);
   expect(gain(edited).length).toBeGreaterThan(0);
+});
+
+test("an Ultra HDR motion photo keeps its video when the gain map changes or is removed", async () => {
+  const video = Buffer.concat([
+    Buffer.from([0, 0, 0, 24]),
+    Buffer.from("ftypmp42"),
+    Buffer.alloc(64),
+  ]);
+  const { original } = await ultraHdr(video);
+  const crop = { crop: { left: 0.1, top: 0.1, width: 0.8, height: 0.8 } };
+  const adjusted = correct(await upright(original), crop);
+  for (const geometry of [crop, undefined]) {
+    const edited = await editedJpeg(original, adjusted, geometry, []);
+    expect(edited.subarray(-video.length).equals(video)).toBe(true);
+    expect(edited.includes('GCamera:MotionPhoto="1"')).toBe(true);
+    if (geometry) expect(gain(edited.subarray(0, -video.length)).length).toBeGreaterThan(0);
+  }
+  const notes: string[] = [];
+  const still = await editedJpeg(original.subarray(0, -video.length), adjusted, crop, notes);
+  expect(still.includes("MotionPhoto")).toBe(false);
+  expect(notes).toHaveLength(1);
+  expect(notes[0]).toContain("video");
 });

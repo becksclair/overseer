@@ -8,7 +8,7 @@ import { PNG } from "pngjs";
 import { toolService } from "./control-service-fixture.ts";
 import { picturePath, pictureFile } from "./picture-files.ts";
 import { decodesHeic, HEIC_PHOTO, phonePhoto, sharp } from "./photo-fixture.ts";
-import { compareFaces } from "./picture-faces.ts";
+import { compareFaces, paddedFace } from "./picture-faces.ts";
 import { blend, correct, maskedInput, upright } from "./picture-pixels.ts";
 import { pictureModels, renderPicture, undersized, type Render } from "./picture-provider.ts";
 import { makePicture } from "./picture-render.ts";
@@ -664,4 +664,88 @@ test.skipIf(!sharp)("a batch restores the metadata of each original separately",
     saved.push(camera);
   }
   expect(saved.toSorted()).toEqual(["Alice", "Bruno"]);
+});
+
+test("large phone originals wait for each other while a regular photo can run", async () => {
+  const root = directory();
+  const huge = Buffer.from(HEIC_PHOTO);
+  const at = huge.indexOf("ispe");
+  expect(at).toBeGreaterThan(0);
+  huge.writeUInt32BE(8160, at + 8);
+  huge.writeUInt32BE(6120, at + 12);
+  const small = Promise.withResolvers<void>();
+  const done = Promise.withResolvers<void>();
+  let big = 0,
+    peak = 0,
+    total = 0;
+  const studio = new PictureStudio({
+    store: new PictureSettingsStore(root, ""),
+    ledger: join(root, "ledger"),
+    models: [],
+    attachments: {
+      root,
+      submitted: async (_, id) => ({
+        filename: id,
+        mime: "image/heic",
+        bytes: id === "regular" ? HEIC_PHOTO : huge,
+      }),
+    },
+    publish: () => {},
+    current: () => true,
+    completed: () => done.resolve(),
+    run: async ({ sourceName }) => {
+      if (sourceName === "regular") small.resolve();
+      else {
+        peak = Math.max(peak, ++big);
+        await small.promise;
+        big--;
+      }
+      total++;
+      return { width: 64, height: 96, notes: [] };
+    },
+  });
+  await studio.invoke({ sessionId: "batch", generation: 1, taskId: "one" }, "edit_pictures", {
+    files: ["overseer-file:huge-one", "overseer-file:huge-two", "overseer-file:regular"],
+    adjustments: { denoise: 0.1 },
+  });
+  await done.promise;
+  expect(total).toBe(3);
+  expect(peak).toBe(1);
+});
+
+test.skipIf(!decodesHeic)(
+  "a HEIC gain map lost by the system decoder is reported exactly once",
+  async () => {
+    const tag = Buffer.from("\0\0\0\0urn:com:apple:photo:2020:aux:hdrgainmap\0");
+    const header = Buffer.alloc(8);
+    header.writeUInt32BE(tag.length + 8);
+    header.write("auxC", 4);
+    const source = Buffer.concat([HEIC_PHOTO, header, tag]);
+    const result = await makePicture({
+      path: join(directory(), "hdr.png"),
+      provider: "openai",
+      prompt: "",
+      key: "",
+      models: [],
+      references: [],
+      source,
+      sourceName: "phone.heic",
+      adjustments: { exposure: 0.1 },
+    });
+    expect(result.notes.filter((note) => note.includes("gain map"))).toHaveLength(1);
+  },
+);
+
+test("face masks reach past the jaw, stop at photo edges and share the gap between nearby faces", () => {
+  const face = { xMin: 0.25, xMax: 0.5, yMin: 0.25, yMax: 0.75 };
+  const alone = paddedFace(face, [face]);
+  expect(alone).toEqual({ left: 0.1875, top: 0.125, width: 0.375, height: 0.75 });
+  const neighbor = { xMin: 0.54, xMax: 0.98, yMin: 0.03, yMax: 0.7 };
+  const both = [face, neighbor];
+  const left = paddedFace(face, both),
+    right = paddedFace(neighbor, both);
+  expect(left.left + left.width).toBeCloseTo(0.52);
+  expect(right.left).toBeCloseTo(0.52);
+  expect(right.top).toBe(0);
+  expect(right.left + right.width).toBeCloseTo(1);
 });

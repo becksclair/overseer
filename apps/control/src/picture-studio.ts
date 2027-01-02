@@ -8,6 +8,7 @@ import retouch from "../plugins/picture-studio/skills/retouch/SKILL.md" with { t
 import batches from "../plugins/picture-studio/skills/batches/SKILL.md" with { type: "text" };
 import modelGuide from "../plugins/picture-studio/skills/models/SKILL.md" with { type: "text" };
 import type { AttachmentStore } from "./attachments.ts";
+import { isHeic, heicPixels } from "./heic.ts";
 import { isPhoneFile, type PhoneFiles } from "./phone-files.ts";
 import { picturePath, pictureAsset, picturePreview } from "./picture-files.ts";
 import { corrections, rectangle } from "./picture-pixels.ts";
@@ -95,13 +96,19 @@ export const pictureTools = [
   },
 ] as const;
 
-type Scope = { sessionId: string; taskId: string; generation: number };
+type Scope = { sessionId: string; taskId: string; generation: number; retryOf?: string };
 type Done = Awaited<ReturnType<typeof makePicture>>;
 type Result = { number: number; source?: string } & (
   | { error: string }
   | (Done & { file: string; name: string })
 );
-export type PictureReport = { sessionId: string; job: string; results: Result[]; prompt?: string };
+export type PictureReport = {
+  sessionId: string;
+  retryOf?: string;
+  job: string;
+  results: Result[];
+  prompt?: string;
+};
 type Job = Scope & {
   id: string;
   request: z.infer<typeof creation> | z.infer<typeof editing>;
@@ -135,6 +142,8 @@ export function renderOffThread(input: PictureInput, signal: AbortSignal) {
 }
 
 export class PictureStudio {
+  // A 50 MP edit holds several RGBA frames. Share one slot across jobs for such originals.
+  #large = Promise.resolve();
   #running = new Map<string, AbortController>();
   #closing = false;
   #jobs: string;
@@ -154,6 +163,22 @@ export class PictureStudio {
   ) {
     this.#jobs = join(options.attachments.root, "picture-jobs");
   }
+
+  async #reserve(source: Buffer) {
+    let pixels;
+    if (isHeic(source)) pixels = heicPixels(source);
+    else {
+      const { width, height } = await new Bun.Image(source).metadata();
+      pixels = width * height;
+    }
+    if (pixels && pixels <= 24_000_000) return;
+    const previous = this.#large;
+    const next = Promise.withResolvers<void>();
+    this.#large = next.promise;
+    await previous;
+    return next.resolve;
+  }
+
   #path(id: string) {
     return join(this.#jobs, id + ".json");
   }
@@ -304,6 +329,7 @@ export class PictureStudio {
         const id = "picture-" + job.id + "-" + number;
         const path = picturePath(attachments.root, sessionId, id)!;
         const source = "files" in request ? request.files[number - 1] : undefined;
+        let release: (() => void) | undefined;
         let asset: DisplayAsset | undefined;
         const text = ["Picture " + number];
         try {
@@ -322,6 +348,8 @@ export class PictureStudio {
             const { key, provider } = request.prompt
               ? await store.resolve("files" in request ? "edit" : "create", request.provider)
               : { key: "", provider: "openai" as const };
+            if (photo) release = await this.#reserve(photo.bytes);
+            if (!active()) return;
             job.pending.push(number);
             await checkpoint();
             if (!active()) return;
@@ -359,6 +387,8 @@ export class PictureStudio {
           const message = error instanceof Error ? error.message : "Picture failed.";
           job.results.push({ number, source, error: message });
           text.push(message);
+        } finally {
+          release?.();
         }
         if (this.#closing) return;
         job.pending = job.pending.filter((n) => n !== number);
@@ -376,6 +406,7 @@ export class PictureStudio {
       this.options.completed?.({
         job: job.id,
         sessionId,
+        retryOf: job.retryOf,
         prompt: request.prompt,
         results: job.results,
       });

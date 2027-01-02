@@ -10814,7 +10814,12 @@ export function createControlService(options: ControlServiceOptions = {}) {
             if (!target || !generation || !runs()) return denied;
             try {
               const data = await studio.invoke(
-                { sessionId: target, taskId: expected.taskId, generation },
+                {
+                  sessionId: target,
+                  taskId: expected.taskId,
+                  generation,
+                  retryOf: wake?.pictureJob,
+                },
                 name,
                 args,
               );

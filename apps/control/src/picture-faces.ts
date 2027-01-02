@@ -1,4 +1,4 @@
-import { cosineSimilarity, warpFaceCrop112 } from "@overseer/camera-vision";
+import { cosineSimilarity, warpFaceCrop112, type OwnerFaceBox } from "@overseer/camera-vision";
 import { brighten, finderInput, FINDER_SIZE, readFaces } from "@overseer/camera-vision/face-finder";
 import * as ort from "onnxruntime-web/wasm";
 import wasm from "onnxruntime-web/ort-wasm-simd-threaded.wasm" with { type: "file" };
@@ -112,10 +112,30 @@ export async function faceRegions(bytes: Buffer, paths: string[], which: "all" |
             throw new Error("Only " + ordered.length + " faces found, counting from the left.");
           return face;
         });
-  return selected.map(({ xMin, yMin, xMax, yMax }) => ({
-    left: xMin,
-    top: yMin,
-    width: xMax - xMin,
-    height: yMax - yMin,
-  }));
+  return selected.map((face) => paddedFace(face, ordered));
+}
+
+// Put the seam beyond the jaw. Split the gap to the nearest neighbour, including an
+// unselected person, so a second render cannot paint over the first face.
+export function paddedFace(face: OwnerFaceBox, others: OwnerFaceBox[]) {
+  const { xMin, yMin, xMax, yMax } = face;
+  const dx = (xMax - xMin) / 4,
+    dy = (yMax - yMin) / 4;
+  let left = Math.max(0, xMin - dx),
+    right = Math.min(1, xMax + dx);
+  let top = Math.max(0, yMin - dy),
+    bottom = Math.min(1, yMax + dy);
+  for (const other of others) {
+    if (other === face) continue;
+    const overlapX = Math.min(xMax, other.xMax) - Math.max(xMin, other.xMin);
+    const overlapY = Math.min(yMax, other.yMax) - Math.max(yMin, other.yMin);
+    if (overlapX < overlapY) {
+      if (other.xMin > xMin) right = Math.min(right, (xMax + other.xMin) / 2);
+      else left = Math.max(left, (xMin + other.xMax) / 2);
+    } else {
+      if (other.yMin > yMin) bottom = Math.min(bottom, (yMax + other.yMin) / 2);
+      else top = Math.max(top, (yMin + other.yMax) / 2);
+    }
+  }
+  return { left, top, width: right - left, height: bottom - top };
 }

@@ -38,8 +38,8 @@ export async function makePicture(
   locate = faceRegions,
 ) {
   const { references, mask, adjustments, models, path, provider } = input;
-  const heic = input.source && isHeic(input.source);
-  const source = heic ? Buffer.from(await heicToJpeg(input.source!)) : input.source;
+  const heic = input.source && isHeic(input.source) ? input.source : undefined;
+  const source = heic ? Buffer.from(await heicToJpeg(heic)) : input.source;
   const before = source && (await upright(source));
   const base = before && adjustments ? correct(before, adjustments) : before;
   const google = provider === "google";
@@ -89,6 +89,7 @@ export async function makePicture(
       result,
       input.prompt && !mask ? undefined : (adjustments ?? {}),
       notes,
+      heic,
     );
   }
   const dimensions = await savePicture(path, result, input.sourceName);

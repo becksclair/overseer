@@ -8705,13 +8705,14 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
    */
   const eventWakes = new EventWakes(ledger.database, {
     onError: (error) => options.onError?.(error),
-    place() {
+    place(preferred) {
       if (closing || isOwnerOnCall() || requestsOnCalls) return;
       if (allLines.some((line) => !line.slot.free && !heldByApproval(line))) return;
       // One that could not begin yet, as while the model is out of reach. The others come after it.
       if (ledger.queuedTaskDispatches().some((task) => task.wake && !isOnCard(task.commandId)))
         return;
-      const sessionId = ownerSession() ?? ownerSessions(ledger.database).find(isOwnerThere);
+      const sessionId =
+        ownerSession(preferred) ?? ownerSessions(ledger.database).find(isOwnerThere);
       if (!sessionId) return;
       if (workSlot.free) return { sessionId, lane: "work" };
       const hasChat =
@@ -8721,6 +8722,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     begin(events, { sessionId, lane }) {
       const app = shownApp(events[0]!.plugin, appName);
       const wake = describeWake(events, app);
+      if (events[0]!.plugin === "picture-studio") wake.pictureJob = events[0]!.server;
       const { provider, connectionEpoch } = ledger.currentSessionConnection(sessionId)!;
       const command: Extract<CommandEnvelope, { type: "TaskSteer" }> = {
         type: "TaskSteer",
@@ -12362,16 +12364,19 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   try {
     service = createControlService({
       ...options,
-      onPicturesCompleted({ job, sessionId, results, prompt }) {
+      onPicturesCompleted({ job, sessionId, results, prompt, retryOf }) {
         const id = "pictures:" + job;
-        const data = { job, results, prompt };
+        const data = { job, results, prompt, ...(retryOf && { retryOf }) };
         eventWakes.offer({
           id,
+          sessionId,
           plugin: "picture-studio",
           server: job,
           event: "pictures.completed",
           at: new Date().toISOString(),
-          title: "Picture job finished",
+          title: retryOf
+            ? "Picture job finished (retry of job " + retryOf + ")"
+            : "Picture job finished",
           description:
             "The pictures are in chat. Inspect with picture_settings using job and open, check failures and finish the owner's request.",
           data,

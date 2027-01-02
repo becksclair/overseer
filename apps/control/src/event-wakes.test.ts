@@ -1508,3 +1508,55 @@ test("one picture completion reaches a running call, then one turn gets both the
     ),
   ).toBe(true);
 });
+
+test("a phone picture job finishes on its own leg after the owner speaks on desktop", async () => {
+  using clock = stoppedClock();
+  const root = mkdtempSync(join(tmpdir(), "photo-legs-"));
+  onCleanup(() => rmSync(root, { recursive: true, force: true }));
+  const { PictureSettingsStore } = await import("./picture-settings.ts");
+  const { png } = await import("./png-fixture.ts");
+  const path = join(root, "source.png");
+  writeFileSync(path, png(128, 128));
+  const { work, typed, wakes } = await owner(clock, {
+    pictureSettings: new PictureSettingsStore(root, ""),
+    attachmentRoot: join(root, "files"),
+  });
+  enrollPhone(work.ledger, "pocket");
+  const phone = await clock.through(work.owner("phone", "pocket"));
+  await clock.through(
+    phone.say(
+      crypto.randomUUID(),
+      "Brighten this",
+      [],
+      [["edit_pictures", { files: [path], adjustments: { exposure: 0.1 } }], { says: "Started." }],
+    ),
+  );
+  const pending = () =>
+    work.ledger.database
+      .query<{ job: string }, []>(
+        "SELECT json_extract(event_json,'$.data.job') AS job FROM pending_event_wakes",
+      )
+      .get();
+  await clock.until(() => !!pending());
+  const job = pending()!.job;
+  await clock.pass(100);
+  await clock.through(typed("Good morning", "Hello."));
+  const beforeWake = work.requests.length;
+  work.follow([
+    ["picture_settings", { job, open: [1] }],
+    ["edit_pictures", { files: [path], adjustments: { exposure: 0.2 } }],
+    { says: "The photo is ready." },
+  ]);
+  await clock.pass(BURST);
+  await clock.until(() => work.requests.length >= beforeWake + 3);
+  expect(wakes()).toHaveLength(0);
+  expect(
+    work.ledger.replay("phone", 0).events.some((e) => e.type === "TaskAccepted" && e.payload.wake),
+  ).toBe(true);
+  expect(work.requests[beforeWake + 1]!.text).not.toContain("No such job in this conversation");
+  await clock.until(() => !!pending());
+  work.follow([NOTHING]);
+  await clock.pass(BURST);
+  await clock.until(() => work.requests.length >= beforeWake + 4);
+  expect(work.requests.at(-1)!.text).toContain("retry of job " + job);
+});
