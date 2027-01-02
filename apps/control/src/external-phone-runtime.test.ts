@@ -1,4 +1,5 @@
 import { PluginApprovals } from "./plugin-approvals.ts";
+import { scriptedExplorers } from "./explorers-fixture.ts";
 import { DeferredToolRegistry } from "./brain-tool-search.ts";
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -937,8 +938,39 @@ describe("external phone runtime integration", () => {
       }
     });
 
+    test("the owner gets readers on the unlocked phone line", async () => {
+      const explorers = scriptedExplorers(async (tools) => {
+        await tools.invoke("read_open_matters", {}, { toolCallId: crypto.randomUUID() });
+        return "Meeting at Pelican stairs.";
+      });
+      const fixture = await createRuntimeFixture({ explorers });
+      const gate = await lockedGate(makeVerifier().verifier, "owner-look");
+      const voiceSessionId = "owner-look-voice";
+      const { socket, providerSessionId } = await openExternalSession(
+        fixture,
+        voiceSessionId,
+        gate,
+      );
+      try {
+        expect((await gate.handleCallerUtterance(PASSPHRASE)).outcome).toBe("unlocked");
+        await fixture.runtime.handleOpenAiFunctionCall({
+          voiceSessionId,
+          providerSessionId,
+          providerCallId: "lookup",
+          name: "prepare_context",
+          instruction: "Where are we meeting Mina?",
+        });
+        await until(() =>
+          fixture.realtime.backgrounds.some((b) => b.brief.includes("Pelican stairs")),
+        );
+      } finally {
+        socket.close();
+        await fixture.close();
+      }
+    });
     test("handleOpenAiFunctionCall locks owner actions and fences external_public delegation", async () => {
-      const fixture = await createRuntimeFixture();
+      const explorers = scriptedExplorers(async () => "Not for a caller.");
+      const fixture = await createRuntimeFixture({ explorers });
       const lockedVerifier = makeVerifier().verifier;
       const publicVerifier = makeVerifier().verifier;
       const locked = await lockedGate(lockedVerifier, "locked-fn");
@@ -1016,6 +1048,7 @@ describe("external phone runtime integration", () => {
         );
         await Bun.sleep(20);
         expect(fixture.realtime.backgrounds).toEqual([]);
+        expect(explorers.runs).toBe(0);
 
         // Someone the owner knows, with a name like the one that the caller gives.
         fixture.ledger.reminders.create(

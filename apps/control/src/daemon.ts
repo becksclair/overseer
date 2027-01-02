@@ -173,6 +173,7 @@ import {
   brainFromEnvironment,
   chatFromEnvironment,
   chatLaneFromEnvironment,
+  DEFAULT_BRAIN_MODEL,
   fireworksKeyFromEnvironment,
   fireworksServiceTierFromEnvironment,
   OperatorDrivers,
@@ -2150,6 +2151,15 @@ async function startDaemon(
       return ledger.revokeAndroidDevice(deviceId);
     },
     backgroundChecksEnabled: process.env.OVERSEER_BACKGROUND_CHECKS !== "0",
+    explorers: {
+      ...unattended,
+      judge: createBackgroundJudge(decisions),
+      model: () => ({
+        instanceId: BRAIN_PROVIDER,
+        model: DEFAULT_BRAIN_MODEL,
+        options: [{ id: "reasoningEffort", value: "low" }],
+      }),
+    },
     backgroundReads: brainBackgroundReads(
       brain.manager,
       defaultGeneralSubagentModel,

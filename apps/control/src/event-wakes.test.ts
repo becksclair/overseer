@@ -23,6 +23,7 @@ import { count, MAC, working } from "./chat-lane-fixture.ts";
 import { BURST, dm, friendWrites, now, owner } from "./event-wakes-fixture.ts";
 import { CHAT_BURST, wakePrompt } from "./event-wakes.ts";
 import { saveCall } from "./main-conversation-fixture.ts";
+import { scriptedExplorers } from "./explorers-fixture.ts";
 import { googleCalendarRead } from "./google-calendar-read.ts";
 import { configureObsidianRead } from "./obsidian-read.ts";
 import { FakePhoneLines } from "./phone-runtime-fixture.ts";
@@ -1103,9 +1104,21 @@ test("she opens a link that a message brought along, and none that she made up",
   expect(opened).toEqual([sent]);
 });
 
-test("an event of any app comes with the owner's lists and calendar as they are then", async () => {
+test("readers can check the same lists and calendars for messages, groups and other events", async () => {
   using clock = stoppedClock();
   const vault = mkdtempSync(join(tmpdir(), "event-facts-"));
+  const explorers = scriptedExplorers(async (tools, index) => {
+    const read = async (name: string) => ({
+      name,
+      result: await tools
+        .invoke(name, {}, { toolCallId: crypto.randomUUID() })
+        .catch(() => ({ kind: "unavailable" })),
+    });
+    if (index % 2) return JSON.stringify(await read("read_errand_lists"));
+    return JSON.stringify(
+      await Promise.all([read("calendar_list_upcoming"), read("read_phone_calendar")]),
+    );
+  });
   onCleanup(() => rmSync(vault, { recursive: true }));
   const list = (text: string) => writeFileSync(join(vault, "Groceries.md"), text);
   list("- [ ] fennel");
@@ -1114,6 +1127,7 @@ test("an event of any app comes with the owner's lists and calendar as they are 
   const friend = friendWrites();
   const { work, subscribe, deliver, settle } = await owner(clock, {
     whatsappRead: friend.whatsappRead,
+    explorers,
     dashboardRead: () => notes,
     googleCalendarRead: googleCalendarRead("team@example.invalid", async () => ({
       structuredContent: { summary: "Pottery", events: [] },
@@ -1149,6 +1163,7 @@ test("an event of any app comes with the owner's lists and calendar as they are 
   expect(other.text).toContain("mailbox");
   expect(other.text).toContain("oat milk");
   expect(other.text).toContain("Pottery");
+  expect(explorers.asked.at(-1)).toContain("mailbox");
   expect(other.tools).toContain("calendar_list_upcoming");
 });
 
@@ -1187,9 +1202,6 @@ test("what people write has her look with all that a message brought before, and
       "Opening hours come from Google Maps.",
       "Local date and time when this context was prepared:",
       "The latest of the conversation with the owner",
-      ...["read_errand_lists", "calendar_list_upcoming", "read_phone_calendar"].map(
-        (name) => `\\"name\\":\\"${name}\\"`,
-      ),
     ])
       expect(text).toContain(part);
   }

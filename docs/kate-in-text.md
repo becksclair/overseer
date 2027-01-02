@@ -4,6 +4,14 @@ Design for the rest of stage 3 of [ADR 0005](adr/0005-one-continuous-conversatio
 
 In the whole daemon one foreground task may be unfinished in each lane. One `OperatorSlot` and one event subscription per lane enforce that. So a job left over from a call holds up the next work of a call, and no chat.
 
+## Before she answers
+
+A model judges whether looking further could change the response, even for a detail mentioned in passing. It sees the conversation and the latest words or event. The chat, the owner's messages to her number, work from a call and turns started by any app share this check. On a call the voice gateway can already have asked it.
+
+For a positive decision, two temporary readers work in parallel on the subscription Brain route (GPT-6.1 Terra, low effort). One starts with earlier words, promises and open matters. The other starts with independent records. Both get the same read tools, including long-term memory, mail, calendar, notes and lists, files on the computer and phone, messages, location, web and the read tools of connected apps. The history handle opens earlier words in the same conversation, including in the present thread. Neither reader can act for the owner.
+
+Text waits up to 900 ms for a decision, overlapping setup, and up to six seconds in total if a search starts in time. A reader still at work can already have evidence to pass on. The latest search stays with the conversation in memory, so a follow-up can use late answers and avoid repeating recent work. Reset clears it. Calls keep speaking. Each finding goes into the live background as it arrives, separately from the transcript excerpts kept for reconnects. Calls with others retain their existing limits.
+
 ## Two lanes
 
 | Lane   | Takes                                                         | Thread                                               |

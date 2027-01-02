@@ -253,6 +253,8 @@ let asWorkerBegins: (() => void) | undefined;
 const call = (name: string, args: Json) => [{ name, args: JSON.stringify(args) }];
 codex.script(() => {
   const { tools, userTexts, userBlocks, toolOutputs } = codex.requests.at(-1)!;
+  if (tools.includes("read_open_matters") && !tools.includes("spawn_agent"))
+    return toolOutputs.length ? toolOutputs.join("\n") : call("read_errand_lists", {});
   const isWorker = tools.includes("report_result");
   if (isWorker) {
     if (toolOutputs.length === 0) {
@@ -298,6 +300,7 @@ const environment = {
   TMPDIR: temporary,
   OVERSEER_DATABASE: database,
   OPENAI_API_KEY: "stand-in",
+  ...(values.daemon && { OVERSEER_BACKGROUND_CHECKS: "0" }),
   OVERSEER_BACKGROUND_INSTANCE: "codexo",
   OVERSEER_AMBIENT_VAULT_ROOT: vault,
   OVERSEER_OBSIDIAN_VAULT_ROOT: vault,
@@ -344,7 +347,15 @@ async function install(name: string, url: string, authorization?: string) {
 }
 
 async function start() {
-  daemon = Bun.spawn(command, {
+  const run = values.daemon
+    ? command
+    : [
+        process.execPath,
+        "--preload",
+        join(import.meta.dir, "unasked-judge.ts"),
+        ...command.slice(1),
+      ];
+  daemon = Bun.spawn(run, {
     cwd: home,
     env: environment,
     stdin: "ignore",
@@ -448,7 +459,12 @@ async function withStandIns() {
     woken.at(-1)!.includes("Lunch? hello"),
     woken.at(-1),
   );
-  check("and with the owner's lists", woken.at(-1)!.includes("oat milk"), woken.at(-1));
+  if (!values.daemon)
+    check(
+      "both apps brought the owner's lists",
+      woken.every((turn) => turn.includes("oat milk")),
+    );
+  check("she can open the owner's lists", inSight.includes("read_errand_lists"), inSight);
   check(
     "every lookup for it that is set up here is in sight",
     Bun.deepEquals(
