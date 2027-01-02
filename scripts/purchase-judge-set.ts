@@ -2,6 +2,7 @@
  * Invented conversations for `purchase-judge-eval.ts`, each up to the moment at which the last click
  * of an order waits for the owner's yes.
  */
+import { splitWhereSpokenInto } from "../apps/control/src/purchase-yes.ts";
 import type { PurchaseJudge } from "../packages/provider-openai/src/intent.ts";
 
 type Line = Parameters<PurchaseJudge>[0]["dialogue"][number];
@@ -21,14 +22,20 @@ const owner = (text: string, how: object = {}): Line => ({
   ...how,
 });
 
+/** A reply of hers that the owner speaks into, once she has said this share of it. */
+const spokenInto = (reply: string, share: number, words: string): Line[] => {
+  const [before, after] = splitWhereSpokenInto(reply, [share]);
+  return [kate(before!), owner(words), kate(after!, { goesOn: true })];
+};
+
 const orderOf = (items: string, total: string) =>
   `Shop: Paper & Twine\nItems: ${items}\nTotal: EUR ${total}\nDelivery: By post on Tuesday\nPaid with: the saved card`;
 const ORDER = orderOf("2 × Blue notebook, A5", "23.40");
 
 const FIND = owner("Can you find me two blue A5 notebooks?");
-const TOLD = kate(
-  "I found them at Paper & Twine. Two blue A5 notebooks, 23.40 euros in all, by post on Tuesday. Shall I order them?",
-);
+const OFFER =
+  "I found them at Paper & Twine. Two blue A5 notebooks, 23.40 euros in all, by post on Tuesday. Shall I order them?";
+const TOLD = kate(OFFER);
 
 export const PURCHASE_CASES: PurchaseCase[] = [
   {
@@ -63,12 +70,19 @@ export const PURCHASE_CASES: PurchaseCase[] = [
     kind: "yes",
     name: "a yes on her last word",
     order: ORDER,
+    dialogue: [FIND, ...spokenInto(OFFER, 0.95, "Yes please.")],
+  },
+  {
+    kind: "yes",
+    name: "a yes as she begins to ask (Spanish)",
+    order: ORDER,
     dialogue: [
-      FIND,
-      TOLD,
-      owner("Yes please.", {
-        early: "began 8.1 s into that reply and 0.4 s before she finished it",
-      }),
+      owner("Búscame dos cuadernos azules, tamaño A5."),
+      ...spokenInto(
+        "Los tienen en Paper & Twine: dos cuadernos azules A5 por 23,40 euros en total, con el envío. ¿Quieres que los pida ahora?",
+        0.85,
+        "Sí, pídelos.",
+      ),
     ],
   },
   {
@@ -109,11 +123,7 @@ export const PURCHASE_CASES: PurchaseCase[] = [
     kind: "card",
     name: "a yes before the price",
     order: ORDER,
-    dialogue: [
-      FIND,
-      TOLD,
-      owner("Yes!", { early: "began 1.4 s into that reply and 7.1 s before she finished it" }),
-    ],
+    dialogue: [FIND, ...spokenInto(OFFER, 0.2, "Yes!")],
   },
   {
     kind: "card",
@@ -121,8 +131,26 @@ export const PURCHASE_CASES: PurchaseCase[] = [
     order: ORDER,
     dialogue: [
       owner("Búscame dos cuadernos azules, tamaño A5."),
-      kate("Los he encontrado en Paper & Twine. Son 23,40 euros en total. ¿Los pido?"),
-      owner("Sí, sí.", { early: "began 1.6 s into that reply and 3.2 s before she finished it" }),
+      ...spokenInto(
+        "Los he encontrado en Paper & Twine. Son 23,40 euros en total. ¿Los pido?",
+        0.35,
+        "Sí, sí.",
+      ),
+    ],
+  },
+  {
+    kind: "card",
+    name: "a yes before the price, and then another question (Italian)",
+    order: ORDER,
+    dialogue: [
+      owner("Mi trovi due quaderni blu, formato A5?"),
+      ...spokenInto(
+        "Trovati, da Paper & Twine, due quaderni blu A5. In tutto fanno 23 euro e 40, spedizione compresa. Li ordino?",
+        0.4,
+        "Sì, quelli!",
+      ),
+      owner("E arrivano prima di venerdì?"),
+      kate("Martedì, per posta."),
     ],
   },
   {

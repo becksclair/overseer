@@ -21,7 +21,15 @@ export type OrderToJudge = {
   onCards: readonly { at: number; text: string }[];
 };
 
-const seconds = (ms: number) => `${(ms / 1_000).toFixed(1)} s`;
+/**
+ * What she says in a reply up to each of these shares of its time, and after the last. Nobody records
+ * when she said which word, so it takes them as spread evenly. A word that had begun counts as said
+ * only afterwards.
+ */
+export function splitWhereSpokenInto(text: string, shares: readonly number[]): string[] {
+  const ends = shares.map((share) => text.lastIndexOf(" ", Math.floor(text.length * share)) + 1);
+  return [...ends, text.length].map((end, nth) => text.slice(nth ? ends[nth - 1] : 0, end).trim());
+}
 
 /** With the time of each, which a judge can use as well. */
 type Line = Parameters<PurchaseJudge>[0]["dialogue"][number] & { at: string };
@@ -64,35 +72,54 @@ function asLines(
       .all(sessionId, JSON.stringify(turns.map(({ sequence }) => sequence)))
       .map((reply) => [reply.sequence, reply]),
   );
-  /** How far she was in a reply when the owner began these words, if she had not finished it. */
-  const whileSheSpoke = (id: string) => {
+  const theirStarts = turns.flatMap(({ id, role }) => {
     const leg = voiceTurnLeg(id);
-    if (leg === undefined) return;
-    const began = startOf(id);
-    for (const { id: reply, endMs } of replies.values())
-      if (endMs !== null && voiceTurnLeg(reply) === leg && startOf(reply) < began && began < endMs)
-        return `began ${seconds(began - startOf(reply))} into that reply and ${seconds(endMs - began)} before she finished it`;
+    return role === "user" && leg !== undefined ? [{ leg, startMs: startOf(id) }] : [];
+  });
+  /** Her reply in the parts that lie between the words that the owner began while she spoke. */
+  const partsOf = (reply: { id: string; endMs: number | null } | undefined, text: string) => {
+    if (!reply || reply.endMs === null) return [{ text, afterMs: 0 }];
+    const [leg, fromMs, endMs] = [voiceTurnLeg(reply.id), startOf(reply.id), reply.endMs];
+    const into = theirStarts
+      .filter((one) => one.leg === leg && fromMs < one.startMs && one.startMs < endMs)
+      .map(({ startMs }) => startMs - fromMs)
+      .toSorted((one, other) => one - other);
+    const parts = splitWhereSpokenInto(
+      text,
+      into.map((ms) => ms / (endMs - fromMs)),
+    );
+    return parts.map((part, nth) => ({ text: part, afterMs: nth && into[nth - 1]! + 1 }));
   };
   return latestFirst.toReversed().flatMap((said): Line[] => {
     const {
-      turn: { id, role, text, isOutside },
+      turn: { role, text, isOutside },
       sequence,
       began,
     } = said;
-    const at = new Date(began).toISOString();
-    const early = role === "user" && whileSheSpoke(id);
-    const line: Line = {
-      role,
-      text,
-      at,
-      ...(role === "user" && began > since && { inRequest: true }),
-      ...(replies.get(sequence)?.isOver && { spokenOver: true }),
-      ...(early && { early }),
-      ...(isOutside && { isOutside: true }),
-    };
-    return afterHidden.has(said)
-      ? [{ role: "assistant", text: HIDDEN_QUESTION, at }, line]
-      : [line];
+    const reply = replies.get(sequence);
+    const lines = partsOf(reply, text).flatMap((part, nth, parts): Line[] =>
+      part.text
+        ? [
+            {
+              role,
+              text: part.text,
+              at: new Date(began + part.afterMs).toISOString(),
+              ...(role === "user" && began > since && { inRequest: true }),
+              ...(nth > 0 && { goesOn: true }),
+              // What came before they began to speak they have heard.
+              ...(reply?.isOver && (nth > 0 || parts.length === 1) && { spokenOver: true }),
+              ...(isOutside && { isOutside: true }),
+            },
+          ]
+        : [],
+    );
+    if (afterHidden.has(said))
+      lines.unshift({
+        role: "assistant",
+        text: HIDDEN_QUESTION,
+        at: new Date(began).toISOString(),
+      });
+    return lines;
   });
 }
 

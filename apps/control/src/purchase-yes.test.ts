@@ -132,10 +132,25 @@ describe.each([
   ["on the unlocked line", false],
 ])("the judge knows how much of her offer they had heard %s", (_, onApp) => {
   test.each([
-    ["before the price", 3_400, "began 1.4 s into that reply and 2.6 s before she finished it"],
-    ["on her last word", 5_700, "began 3.7 s into that reply and 0.3 s before she finished it"],
-    ["after it", 6_100, undefined],
-  ])("when they began %s", async (_when, began, early) => {
+    [
+      "before the price",
+      3_400,
+      "I found them at Paper &",
+      "Twine. Two blue notebooks are 23.40 euros in all. Shall I?",
+    ],
+    [
+      "on her last word",
+      5_700,
+      "I found them at Paper & Twine. Two blue notebooks are 23.40 euros in all.",
+      "Shall I?",
+    ],
+    [
+      "after it",
+      6_100,
+      "I found them at Paper & Twine. Two blue notebooks are 23.40 euros in all. Shall I?",
+      undefined,
+    ],
+  ])("when they began %s", async (_when, began, before, after) => {
     const { ledger, sessionId, hear, says, unlocks } = await incoming(undefined, onApp, undefined, {
       timing: { userTurnGapMs: 1, missedDelegationMs: 1, assistantTurnGapMs: 1 },
     });
@@ -160,10 +175,10 @@ describe.each([
     await until(async () => !!(await isYes()) && has("Yes.") && has("23.40"));
     // Her work answers the app in writing, which is no part of this.
     const spoken = judged.at(-1)!.dialogue.filter((line) => "text" in line && line.text !== "Done");
-    expect(spoken.slice(-2)).toMatchObject([
-      { role: "assistant", text: expect.stringContaining("23.40 euros") },
+    expect(spoken.slice(after ? -3 : -2)).toMatchObject([
+      { role: "assistant", text: before },
       { role: "user", text: "Yes." },
+      ...(after ? [{ role: "assistant", text: after, goesOn: true }] : []),
     ]);
-    expect(spoken.at(-1)!.early).toBe(early);
   });
 });

@@ -2571,12 +2571,14 @@ test("a yes to one order is judged against just that order, and is none without 
     timeZone: "UTC",
     at: "2099-01-01T10:00:00Z",
   };
-  for (const [choice, expected] of [
-    ["yes", true],
-    ["no", false],
-    ["bad answer", undefined],
+  for (const [choice, confidence, expected] of [
+    ["yes", 1, true],
+    // She asks once more rather than buy on a yes that the judge itself doubts.
+    ["yes", 0.4, false],
+    ["no", 1, false],
+    ["bad answer", 1, undefined],
   ] as const) {
-    const mock = answering([{ choice, confidence: 1 }]);
+    const mock = answering([{ choice, confidence }]);
     const judge = createPurchaseJudge({ apiKey: "dummy-key", fetch: mock.fetcher });
     expect(await judge(question)).toBe(expected);
     const input = JSON.stringify(mock.bodies);
