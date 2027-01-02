@@ -236,5 +236,8 @@ describe("a second task of the same kind skips the dead ends", () => {
 
     const second = await ask("lucca", report({}), []);
     expect(second.done).toEqual(["planner", "learnt"]);
+    // It is told of each skill once.
+    const worker = second.asked.find(({ tools }) => tools.includes("report_result"))!;
+    expect(worker.text.split(trains.description)).toHaveLength(2);
   });
 });
