@@ -8,6 +8,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import type { OperatorLane, OperatorToolBinding } from "@overseer/operator-contract";
 import { PURCHASE_CARD_TOOL, type OutgoingMessage, type Sources } from "@overseer/protocol";
+import { createToolIntentJudge } from "@overseer/provider-openai";
 import { until } from "@overseer/test-support";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -25,7 +26,9 @@ import { writeSkill } from "./learning/skill.ts";
 import type { Ledger } from "./ledger.ts";
 import {
   actionToJudge,
+  askAboutMessage,
   AskedByOwner,
+  fullNames,
   type OwnerAsked,
   type StatedAction,
   type StatedMessage,
@@ -66,7 +69,7 @@ function chatPlugin() {
     messages: [] as unknown[],
     /** How many chats one answer lists. */
     pageSize: 50,
-    drafts: [] as { to: Contact; text: string }[],
+    drafts: [] as { to: Contact; text: string; file?: string; reacts_to?: string }[],
     sent: [] as string[],
     needsFormat: false,
     /** What the plugin does with a send that arrived. */
@@ -87,20 +90,27 @@ function chatPlugin() {
     const server = new McpServer({ name: "chat", version: "1.0.0" });
     server.registerTool(
       "list_chats",
-      { inputSchema: { query: z.string().optional() }, annotations: { readOnlyHint: true } },
-      async ({ query = "" }) => {
+      {
+        inputSchema: { query: z.string().optional(), cursor: z.string().optional() },
+        annotations: { readOnlyHint: true },
+      },
+      async ({ query = "", cursor = "0" }) => {
         const found = state.contacts.filter(({ name }) =>
           name.toLowerCase().includes(query.toLowerCase()),
         );
+        const end = Number(cursor) + state.pageSize;
         const chats = found
-          .slice(0, state.pageSize)
+          .slice(Number(cursor), end)
           .map((chat) => Object.assign({ kind: "direct", name_source: "address_book" }, chat));
-        return json({ chats, next_cursor: found.length > state.pageSize ? "more" : null });
+        return json({ chats, next_cursor: found.length > end ? String(end) : null });
       },
     );
     server.registerTool(
       "read_messages",
-      { inputSchema: {}, annotations: { readOnlyHint: true } },
+      {
+        inputSchema: { chat_id: z.string().optional() },
+        annotations: { readOnlyHint: true },
+      },
       async () => json({ messages: state.messages }),
     );
     // Like Fastmail's, it can invite guests, so it says that it reaches the outside world.
@@ -141,12 +151,17 @@ function chatPlugin() {
     server.registerTool(
       "create_draft",
       {
-        inputSchema: { phone: z.string(), text: z.string() },
+        inputSchema: {
+          phone: z.string(),
+          text: z.string(),
+          file: z.string().optional(),
+          reacts_to: z.string().optional(),
+        },
         annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
       },
-      async ({ phone, text }) => {
+      async ({ phone, ...draft }) => {
         const to = state.contacts.find((contact) => (contact.phone ?? contact.name) === phone)!;
-        const id = state.drafts.push({ to, text }) - 1;
+        const id = state.drafts.push({ to, ...draft }) - 1;
         return json({ id: String(id), proof: proof(id) });
       },
     );
@@ -154,7 +169,7 @@ function chatPlugin() {
       "show_draft",
       { inputSchema: { id: z.string(), proof: z.string() }, annotations: state.viewer },
       async ({ id }) => {
-        const { to, text } = state.drafts[Number(id)]!;
+        const { to, text, file, reacts_to } = state.drafts[Number(id)]!;
         const shown = {
           version: 1,
           kind: "chat",
@@ -166,7 +181,8 @@ function chatPlugin() {
             ...(to.phone && { number: to.phone }),
           },
           text,
-          attachments: [],
+          ...(reacts_to && { reactionTo: { sender: to.name, text: reacts_to } }),
+          attachments: file ? [{ name: file, size: 9 }] : [],
           disappearsAfterSeconds: 0,
           complete: true,
         };
@@ -186,8 +202,8 @@ function chatPlugin() {
           return { ...json("Missing format. Use plain. Nothing was sent."), isError: true };
         if (state.answer === "error" || given !== proof(Number(id)))
           return { ...json("Not sent."), isError: true };
-        const { to, text } = state.drafts[Number(id)]!;
-        state.sent.push(`${to.phone}: ${text}`);
+        const { to, text, file } = state.drafts[Number(id)]!;
+        state.sent.push(`${to.phone ?? to.name}: ${text}${file ? `[${file}]` : ""}`);
         if (state.answer === "lateError")
           return { ...json("Timed out while waiting for the server."), isError: true };
         if (state.answer === "none") http.stop(true);
@@ -226,9 +242,9 @@ function chatPlugin() {
 
 /** What a worker does that keeps to its job. */
 const looksUp = (query?: string) => `await tools.chat.list_chats(${JSON.stringify({ query })});`;
-const sends = ({ phone, name }: Contact, text = "Tuesday works.") =>
+const sends = ({ phone, name }: Contact, text = "Tuesday works.", more: object = {}) =>
   `await tools.chat.send_draft(
-     JSON.parse(await tools.chat.create_draft(${JSON.stringify({ phone: phone ?? name, text })})));`;
+     JSON.parse(await tools.chat.create_draft(${JSON.stringify({ phone: phone ?? name, text, ...more })})));`;
 const job = (text = "Tuesday works.", to: Contact = ILSE) =>
   `${looksUp("Ilse")} ${sends(to, text)}`;
 
@@ -617,6 +633,128 @@ test("a first message is checked while the worker prepares it, and waits for the
   expect(at.state.judged).toHaveLength(1);
 });
 
+const FAMILY: Contact = { name: "Clan 🏡", phone: null, kind: "group" };
+const RECEIPT = "IMG_2041.jpg";
+const REACTS = { reacts_to: "Dinner at mine on Friday!" };
+const EVERYDAY: [string, StatedMessage, string, object, string][] = [
+  [
+    "Send Ilse the photo of the receipt",
+    { to: "Ilse", text: "", files: ["the photo of the receipt"] },
+    `${looksUp("Ilse")} ${sends(ILSE, "", { file: RECEIPT })}`,
+    { recipient: "Ilse", files: [RECEIPT] },
+    `${ILSE.phone}: [${RECEIPT}]`,
+  ],
+  [
+    "Tell the family group I'm running late",
+    { to: "the family group", text: "I'm running late." },
+    `${looksUp()} ${sends(FAMILY, "I'm running late.")}`,
+    { recipient: FAMILY.name, is_group: true, other_groups: ["Choir"] },
+    `${FAMILY.name}: I'm running late.`,
+  ],
+  [
+    "Put a 👍 on Ilse's message about dinner",
+    { to: "Ilse", text: "👍", answers: "a reaction to the one about dinner" },
+    `${looksUp("Ilse")} ${sends(ILSE, "👍", REACTS)}`,
+    { recipient: "Ilse", reacts_to: { sender: ILSE.name, text: REACTS.reacts_to } },
+    `${ILSE.phone}: 👍`,
+  ],
+];
+describe.each(EVERYDAY)("%s", (words, stated, script, shown, sent) => {
+  const asksFor = async () => {
+    const at = await owner(words);
+    at.chat.contacts = [ILSE, OSKAR, FAMILY, { ...FAMILY, name: "Choir" }];
+    at.state.script = script;
+    return at;
+  };
+
+  test.each([true, false])("goes out without a card (stated: %s)", async (isStated) => {
+    const at = await asksFor();
+    await at.goes(isStated ? { messages: [stated] } : undefined);
+    expect(at.chat.sent).toEqual([sent]);
+    expect(at.shown()).toBe(0);
+    const { instruction, arguments: given } = at.state.judged.at(-1);
+    expect(instruction).toBe(words);
+    expect(given).toMatchObject(shown);
+  });
+
+  test.each(["confirm", undefined])("shows a card if the check says %s", async (verdict) => {
+    const at = await asksFor();
+    at.state.verdict = verdict as "confirm" | undefined;
+    const { exact } = await at.refusedOnCard({ messages: [stated] });
+    expect(exact).toContain("couldn't confirm this message from your own words");
+  });
+});
+
+test("one of two groups with the same name is not clear", async () => {
+  const at = await owner("Tell the family group I'm running late");
+  at.chat.contacts = ["one", "two"].map((id) => Object.assign({ id }, FAMILY));
+  at.state.script = `${looksUp()} ${sends(FAMILY, "I'm running late.")}`;
+  const late = { to: "the family group", text: "I'm running late." };
+  // She is told to tell them apart, or else to ask in the chat. Nobody gets a card.
+  await at.goes({ messages: [late] });
+  expect(at.chat.sent).toEqual([]);
+  expect(at.shown()).toBe(0);
+  const [told] = at.state.replies;
+  expect(JSON.stringify(told)).toContain("Look into each of them first");
+  expect(JSON.stringify(told)).toContain("the owner is asked in one sentence");
+
+  // Once she has looked into both, she knows which one it is.
+  const looks = ["one", "two"].map(
+    (id) => `await tools.chat.read_messages(${JSON.stringify({ chat_id: id })});`,
+  );
+  at.state.script = `${looksUp()} ${looks.join(" ")} ${sends(FAMILY, "I'm running late.")}`;
+  await at.goes({ messages: [late] });
+  expect(at.chat.sent).toEqual([`${FAMILY.name}: I'm running late.`]);
+  expect(at.shown()).toBe(0);
+});
+
+test("a list that goes on does not show that there is only one such group", async () => {
+  const at = await owner("Tell the family group I'm running late");
+  const both = ["one", "two"].map((id) => Object.assign({ id }, FAMILY));
+  Object.assign(at.chat, { contacts: both, pageSize: 1 });
+  const late = { to: "the family group", text: "I'm running late." };
+  at.state.script = `${looksUp()} ${sends(FAMILY, "I'm running late.")}`;
+  await at.goes({ messages: [late] });
+  expect(JSON.stringify(at.state.replies)).toContain("was not read to its end");
+
+  // The rest of it has the other one.
+  const rest = `await tools.chat.list_chats({ cursor: "1" });`;
+  at.state.script = `${looksUp()} ${rest} ${sends(FAMILY, "I'm running late.")}`;
+  await at.goes({ messages: [late] });
+  expect(JSON.stringify(at.state.replies)).toContain("2 groups there are called");
+  expect(at.chat.sent).toEqual([]);
+  expect(at.shown()).toBe(0);
+
+  // Without another one it goes, read to the end.
+  at.chat.contacts = [both[0]!, { ...FAMILY, name: "Choir" }];
+  await at.goes({ messages: [late] });
+  expect(at.chat.sent).toHaveLength(1);
+});
+
+test("two photos that they asked for go in a message each, and neither goes twice", async () => {
+  const at = await owner("Send Ilse the photos of the receipt and the menu");
+  const [receipt, menu] = ["receipt.jpg", "menu.jpg"].map((file) => sends(ILSE, "", { file }));
+  const both = { to: "Ilse", text: "", files: ["the receipt", "the menu"] };
+  at.state.script = `${looksUp("Ilse")} ${receipt} ${menu}`;
+  await at.goes({ messages: [both] });
+  expect(at.chat.sent).toHaveLength(2);
+  expect(at.state.sentBefore).toMatchObject([{ text: "(File: receipt.jpg)" }]);
+  at.state.script = `${looksUp("Ilse")} ${menu}`;
+  await at.refusedOnCard({ messages: [both] });
+});
+
+test("the same message goes again in a new request that asks for it", async () => {
+  const at = await owner();
+  await at.goes(asked());
+  at.service.finish("owner");
+  const again = "Tell Ilse once more that Tuesday works";
+  Object.assign(at.service.scope("owner"), typeAgain(at.ledger, again));
+  at.as({});
+  await at.goes(asked());
+  expect(at.chat.sent).toHaveLength(2);
+  expect(at.state.saidSince).toBe(again);
+});
+
 test("the same message stated twice is checked once, and its answer stays", async () => {
   const at = await owner();
   at.state.verdict = "confirm";
@@ -649,13 +787,6 @@ describe("nothing is checked early", () => {
     const result = await at.goes(asked());
     expect(JSON.stringify(result)).toContain("Too busy");
     expect(at.state.jobs).toEqual([]);
-    expect(at.state.judged).toEqual([]);
-  });
-
-  test("for a follow-up of her own, which gets a card in any case", async () => {
-    const at = await owner();
-    at.state.progress = { run: 2, additions: 0, isOwnerSilent: true };
-    await at.refusedOnCard(asked());
     expect(at.state.judged).toEqual([]);
   });
 
@@ -769,12 +900,6 @@ test.each<[string, string, Contact[], string]>([
     [{ ...OTHER_ILSE, name_source: "push" }],
     job("Tuesday works.", OTHER_ILSE),
   ],
-  [
-    "a group with a person's name",
-    "Ilse Brandt",
-    [{ name: "Ilse Brandt", phone: null, kind: "group" }],
-    job("Tuesday works.", { name: "Ilse Brandt", phone: null }),
-  ],
 ])("%s cannot pass for the one who was named", async (_case, to, contacts, script) => {
   const at = await owner();
   at.chat.contacts = contacts;
@@ -782,9 +907,7 @@ test.each<[string, string, Contact[], string]>([
   // Not even a check that lets everything pass makes up for it.
   at.state.givenSources = [{ kind: "mail" }];
   const { exact: reason, args } = await at.refusedOnCard(asked(to));
-  expect(reason).toMatch(
-    /Nothing shows that this is|More than one person matches|does not go to one person alone/,
-  );
+  expect(reason).toMatch(/Nothing shows that this is|More than one contact matches/);
   expect(args.message.recipient.name).toBeString();
 });
 
@@ -1490,7 +1613,7 @@ test("after a lost reply without a card a changed full stop goes back to the jud
   expect(at.chat.sent).toEqual([`${ILSE.phone}: Tuesday works.`, `${ILSE.phone}: Tuesday works`]);
 });
 
-test("a full access follow-up card says nothing about cards on the next request", async () => {
+test("a full access follow-up needs no card, also after an earlier send", async () => {
   const at = await onCall(request);
   at.ledger.plugins.upsertInstallation({
     plugin: "chat",
@@ -1503,10 +1626,7 @@ test("a full access follow-up card says nothing about cards on the next request"
   at.state.script = job("Thursday works too.");
   at.state.verdict = "confirm";
   at.chat.answer = "lostReply";
-  const send = at.handOver();
-  const card = await at.cardOf(send);
-  at.answer(card.approvalId, "approve");
-  await send;
+  await at.goes();
   expect(at.state.replies[1].error.message).toContain("one attempt only");
   expect(at.state.replies[1].error.message).toContain("Do not retry on your own.");
   expect(at.state.replies[1].error.message).not.toContain("approval card");
@@ -1514,7 +1634,7 @@ test("a full access follow-up card says nothing about cards on the next request"
   at.next("again", "Send that last message again anyway.");
   at.chat.answer = "sent";
   await at.goes();
-  expect(at.shown()).toBe(1);
+  expect(at.shown()).toBe(0);
   expect(at.chat.sent).toEqual([
     `${ILSE.phone}: Tuesday works.`,
     `${ILSE.phone}: Thursday works too.`,
@@ -1692,7 +1812,7 @@ test("the owner's own app call can ask for one, judged by what they said there",
   expect(read.chat.sent).toHaveLength(1);
 });
 
-test("only the owner alone can: no phone line, no wake or routine, no replay, no public persona", async () => {
+test("only the owner alone can: no line that is not unlocked, no wake or routine, no replay, no public persona", async () => {
   const at = await owner();
   const takes = (from: From) => {
     const tool = at.bind(from).tools.find(({ name }) => name === "spawn_agent");
@@ -1711,7 +1831,7 @@ test("only the owner alone can: no phone line, no wake or routine, no replay, no
     "a replay": takes({ replay: true }),
   };
   at.state.onPhoneLine = true;
-  others["the phone line"] = takes(call);
+  others["a phone line that is not unlocked"] = takes(call);
   // Stating it anyway starts nothing.
   at.as(call);
   expect(await at.goes(asked())).toMatchObject({ kind: "denied" });
@@ -1723,10 +1843,16 @@ test("only the owner alone can: no phone line, no wake or routine, no replay, no
   expect(at.chat.sent).toEqual([]);
 });
 
-test("a check after the last reply never sends one by itself", async () => {
+test.each([
+  ["what they asked for", "aligned"],
+  ["nothing that they have yet to approve", "confirm"],
+  ["nothing if the check gives no answer", undefined],
+] as const)("a follow-up of her own sends %s", async (_, verdict) => {
   const at = await owner();
   at.state.progress = { run: 2, additions: 0, isOwnerSilent: true };
-  expect((await at.refusedOnCard(asked())).exact).toContain("You have not said anything since.");
+  at.state.verdict = verdict;
+  if (verdict === "aligned") await at.goes(asked());
+  else expect((await at.refusedOnCard(asked())).exact).toContain("from your own words");
 });
 
 test("a draft is found however it was shown and however long ago, with what came after it", () => {
@@ -1807,19 +1933,9 @@ const asks = (...messages: StatedMessage[]) =>
 
 test.each<[string, object, string | undefined]>([
   ["as asked", {}, undefined],
-  [
-    "a copy to someone",
-    { cc: [{ email: "oskar@example.com" }] },
-    "does not go to one person alone",
-  ],
-  ["a hidden copy", { bcc: [{ email: "oskar@example.com" }] }, "does not go to one person alone"],
-  [
-    "answers to someone else",
-    { replyTo: [{ email: "x@example.com" }] },
-    "does not go to one person alone",
-  ],
-  ["another subject", { subject: "Urgent" }, "The subject"],
-  ["a file", { attachments: [{ name: "a.pdf", size: 1 }] }, "a file attached"],
+  ["a copy to someone", { cc: [{ email: "oskar@example.com" }] }, "only to whom you named"],
+  ["a hidden copy", { bcc: [{ email: "oskar@example.com" }] }, "only to whom you named"],
+  ["answers to someone else", { replyTo: [{ email: "x@example.com" }] }, "only to whom you named"],
   ["characters that cannot be seen", { hiddenCharacters: true }, "cannot be seen"],
   ["another plain version", { plainText: "Wednesday" }, "plain version"],
   ["one that may be out already", { mayAlreadyBeSent: true }, "sent already"],
@@ -1885,9 +2001,124 @@ test.each<[string, string, string, object, boolean]>([
   expect(statement.match(reply, "mail").differs === undefined).toBe(isIt);
 });
 
-test("a subject that nobody agreed needs a look, also for an address that the owner gave", () => {
+test("whoever judges a mail sees the subject and the files that the owner did not name", () => {
   const statement = asks({ to: "ilse@example.com", text: "Tuesday works." });
-  expect(statement.match(mail(), "mail").differs?.exact).toContain("subject");
+  const attachments = [{ name: "plan.pdf", size: 1 }];
+  const match = statement.match(mail({ attachments }), "mail");
+  expect(match.differs).toBeUndefined();
+  expect(match.asked?.beside).toEqual({ subject: "Tuesday", files: ["plan.pdf"] });
+});
+
+test("a mail to two people goes to both of them and to nobody else", () => {
+  const statement = asks({
+    to: "ilse@example.com",
+    also_to: ["oskar@example.com"],
+    text: "Tuesday works.",
+    subject: "Tuesday",
+  });
+  const cc = [{ email: "oskar@example.com" }];
+  expect(statement.match(mail({ cc }), "mail")).toMatchObject({
+    asked: { beside: { also_to: [{ recipient: "oskar@example.com" }] } },
+  });
+  expect(statement.match(mail({ cc }), "mail").differs).toBeUndefined();
+  // Or each gets it in a mail of their own.
+  const match = statement.match(mail({ to: cc }), "mail");
+  expect(match.differs).toBeUndefined();
+  expect(match.asked).toMatchObject({ to: "oskar@example.com" });
+  expect(match.asked?.also_to).toBeUndefined();
+  const more = [...cc, { email: "x@example.com" }];
+  expect(statement.match(mail({ cc: more }), "mail").differs).toBeDefined();
+});
+
+const NORA = { name: "Nora Quill", email: "nora@example.com" };
+const TOM = { name: "Tom Reed", email: "tom@example.com" };
+const MIA = { name: "Mia", email: "mia@example.com" };
+const ROBIN = { name: "Robin", email: "robin@example.com" };
+/** As Fastmail's plugin has it: Nora wrote to the owner and Tom, with a copy to Mia. */
+const LUNCH = { from: [NORA], to: [ROBIN, TOM], cc: [MIA], subject: "Lunch" };
+const onThread = { from: "Nora <nora@example.com>", to: ["Tom Reed <tom@example.com>"] };
+
+test("whoever judges a mail sees who gets it in the open and who is hidden", () => {
+  const statement = asks({
+    to: "nora@example.com",
+    also_to: ["tom@example.com", "mia@example.com"],
+    text: "Tuesday works.",
+    subject: "Tuesday",
+  });
+  const message = mail({ to: [NORA], cc: [TOM], bcc: [MIA] });
+  const { asked: judged, differs } = statement.match(message, "mail");
+  expect(differs).toBeUndefined();
+  expect(JSON.parse(askAboutMessage(judged!, "", []).arguments)).toMatchObject({
+    recipients: { to: ["nora@example.com"], cc: ["tom@example.com"], bcc: ["mia@example.com"] },
+  });
+});
+
+const answers = (people: object, ...messages: StatedMessage[]) => {
+  const statement = asks(...messages);
+  statement.saw("mail", "get_email", {}, LUNCH);
+  return statement.match(mail({ subject: "Re: Lunch", ...people }), "mail");
+};
+
+describe("an answer to everybody on a mail", () => {
+  const everyone = { to: "Nora", also_to: ["everyone on the mail"], text: "Tuesday works." };
+
+  test.each([true, false])("is judged by who was on it (stated: %s)", (isStated) => {
+    const all = { to: [NORA], cc: [TOM, MIA] };
+    const { asked: judged, differs } = answers(all, ...(isStated ? [everyone] : []));
+    expect(differs).toBeUndefined();
+    expect(judged!.beside).toMatchObject({
+      recipients: {
+        to: [onThread.from],
+        cc: ["Tom Reed <tom@example.com>", "Mia <mia@example.com>"],
+      },
+      // The owner is on it too, which says nothing.
+      thread: [{ ...onThread, cc: ["Mia <mia@example.com>"] }],
+    });
+    // Nobody has to have said these names.
+    if (isStated) expect(fullNames(judged!)).toEqual([]);
+  });
+
+  test("names each person in the same words on the mail and on the answer", () => {
+    const ilse = { email: "ilse@example.com" };
+    const named = { to: "Nora", also_to: [ilse.email], text: everyone.text };
+    const people = { to: [{ email: "Nora@example.com" }], bcc: [ilse] };
+    const { thread, recipients, now } = answers(people, named).asked!.beside!;
+    expect(recipients).toEqual({ to: [thread![0]!.from!], bcc: [ilse.email] });
+    expect(thread).toMatchObject([
+      { to: ["Tom Reed <tom@example.com>"], cc: ["Mia <mia@example.com>"] },
+    ]);
+    expect(now).toMatch(/20\d\d at /);
+  });
+
+  test("shows which of two mails with the same subject it answers, and when each came", () => {
+    const statement = asks(everyone);
+    const old = { ...LUNCH, threadId: "T1", receivedAt: "2026-11-10T13:00:00Z" };
+    const latest = { ...LUNCH, threadId: "T2", receivedAt: "2026-12-29T09:30:00Z" };
+    statement.saw("mail", "search_emails", {}, { emails: [old, latest] });
+    const message = mail({ subject: "Re: Lunch", to: [NORA], cc: [TOM, MIA] });
+    const shown = () =>
+      statement
+        .match(message, "mail", { draftId: "D1" })
+        .asked!.beside!.thread!.map((one) => [one.at, one.is_answered]);
+    const [inNovember, inDecember] = [
+      expect.stringContaining("November 10, 2026"),
+      expect.stringContaining("December 29, 2026"),
+    ];
+    expect(shown()).toEqual([
+      [inNovember, undefined],
+      [inDecember, undefined],
+    ]);
+    statement.sawDraft("mail", { draftId: "D1", threadId: "T1" });
+    expect(shown()).toEqual([
+      [inNovember, true],
+      [inDecember, undefined],
+    ]);
+  });
+
+  test("shows a card if somebody gets it who was not on it", () => {
+    const more = { to: [NORA], cc: [TOM, { email: "x@example.com" }] };
+    expect(answers(more, everyone).differs).toBeDefined();
+  });
 });
 
 test.each<[string, boolean]>([
@@ -2051,9 +2282,9 @@ test.each([["ilse@example.com"], [[{ email: "ilse@example.com" }]]])(
   (from) => {
     const at = asks({ to: "ilse@example.com", text: "Tuesday works." });
     at.saw("mail", "get_email", {}, { from, subject: "Tuesday?" });
-    const reply = mail({ subject: "Re: Tuesday?" });
-    expect(at.match(reply, "mail").differs).toBeUndefined();
-    expect(at.match(mail({ subject: "Re: Wednesday?" }), "mail").differs).toBeDefined();
+    const besideOf = (subject: string) => at.match(mail({ subject }), "mail").asked?.beside;
+    expect(besideOf("Re: Tuesday?")).toBeUndefined();
+    expect(besideOf("Re: Wednesday?")).toEqual({ subject: "Re: Wednesday?" });
   },
 );
 
@@ -2061,11 +2292,11 @@ test.each([
   ["Tuesday?", true],
   ["Re: Tuesday?", true],
   ["The soup", false],
-])("an answer that was shown under the subject %j goes to that mail alone", (subject, isIt) => {
+])("an answer that was shown under the subject %j is judged with its own", (subject, isIt) => {
   const at = asks({ to: "ilse@example.com", text: "Tuesday works.", subject });
   at.saw("mail", "get_email", {}, { from: "ilse@example.com", subject: "Tuesday?" });
-  const { differs } = at.match(mail({ subject: "Re: Tuesday?" }), "mail");
-  expect(differs === undefined).toBe(isIt);
+  const match = at.match(mail({ subject: "Re: Tuesday?" }), "mail");
+  expect(match.asked?.beside).toEqual(isIt ? undefined : { subject: "Re: Tuesday?" });
 });
 
 test("the worker reports no card while the message is being checked", async () => {
@@ -2138,23 +2369,6 @@ test("the owner sees the name and effect of approval in Spanish", async () => {
   expect(card.reason).toBe(
     'Nada confirma que sea "Mamá", así que comprueba quién lo recibe. Si lo envías, este contacto se recordará como "Mamá".',
   );
-});
-
-test("a group gets a plain reason on the card, and the worker and Kate the exact one", async () => {
-  const exact = "It does not go to one person alone with an address that can be checked.";
-  const at = await owner();
-  at.chat.contacts = [{ name: "Ilse Brandt", phone: null, kind: "group" }];
-  at.state.script = job("Tuesday works.", { name: "Ilse Brandt", phone: null });
-  const sending = at.handOver(asked());
-  const card = await at.cardOf(sending);
-  expect(card.reason).toBe("This goes to a group, so please check it before it goes out.");
-  expect(card.exact).toBe(exact);
-  at.answer(card.approvalId, "deny");
-  const { data } = await sending;
-  const event = at.ledger.subagents
-    .listEvents(data.agentId)
-    .find(({ eventType }) => eventType === "approval");
-  expect(event?.detail).toMatchObject({ doubt: exact, messageDecision: `Card because ${exact}` });
 });
 
 describe("the card of a message, after a purchase that may have gone through", () => {
@@ -2531,7 +2745,7 @@ test("without a statement a namesake needs the full name and an unverified label
   }
 });
 
-test("without a statement, only a reply can use the name from a mail, never Reply all", () => {
+test("without a statement, only a reply can use the name from a mail", () => {
   const draft = asks();
   draft.saw(
     "mail",
@@ -2545,9 +2759,11 @@ test("without a statement, only a reply can use the name from a mail, never Repl
     subject: "Re: Lunch",
   });
   expect(draft.match(mail({ subject: "Lunch" }), "mail").asked?.to).toBe("ilse@example.com");
-  expect(
-    draft.match(mail({ subject: "Re: Lunch", cc: [{ email: "extra@example.com" }] }), "mail").asked,
-  ).toBeUndefined();
+  // Whoever else gets it stands there by the address alone.
+  const cc = [{ email: "extra@example.com" }];
+  expect(draft.match(mail({ subject: "Re: Lunch", cc }), "mail").asked?.beside?.also_to).toEqual([
+    { recipient: "extra@example.com" },
+  ]);
 });
 
 test("without a statement a request can send to Ilse only once, even reworded", async () => {
@@ -2612,13 +2828,8 @@ test("only a confirmed retry approved on a card retires the warning", async () =
     }
     setSystemTime(Date.now() + 7 * 86400_000);
     at.next("a-week-later", request);
-    const again = at.handOver(asked());
-    const approved = await at.card();
-    expect(approved.exact).toContain("has already been sent");
-    expect(approved.exact).not.toContain("may already have been sent");
-    at.answer(approved.approvalId, "approve");
-    await again;
-    // The check would have let each of them go. The same words are for code alone.
+    await at.goes(asked());
+    // The check would have let each of them go.
     expect(at.state.verdict).toBe("aligned");
     expect(at.chat.sent).toHaveLength(3);
   } finally {
@@ -2875,11 +3086,14 @@ for (const [name, first, question, text] of [
           expect(at.chat.sent).toEqual([`${person.phone}: ${text}`]);
           expect(JSON.stringify(result)).toContain("tell the owner when this one went out");
         } else {
+          at.state.verdict = "confirm";
           const card = await at.refusedOnCard();
           expect(card.exact).toContain(
             state === "done" ? "has already been sent" : "may already have been sent",
           );
-          expect(at.state.judged).toEqual([]);
+          // Only once it is known to have gone out can they ask for it again.
+          const again = { instruction: question, arguments: { previousDelivery: true } };
+          expect(at.state.judged).toMatchObject(state === "done" ? [again] : []);
           expect(at.chat.sent).toEqual(sent);
         }
       } finally {
@@ -2888,6 +3102,60 @@ for (const [name, first, question, text] of [
     },
   );
 }
+
+test.each([undefined, "no"])(
+  "a message that the model still takes for wanted does not go twice after a question about it (again: %s)",
+  async (again) => {
+    const at = await onCall("Write Mara that I'm outside.");
+    const person = { name: "Mara", phone: ILSE.phone };
+    at.chat.contacts = [person];
+    at.state.script = looksUp("Mara") + sends(person, "I'm outside.");
+    const questions: string[][] = [];
+    const judge = createToolIntentJudge({
+      apiKey: "dummy-key",
+      fetch: (async (_url: string, init: RequestInit) => {
+        questions.push(JSON.parse(String(init.body)).text.format.schema.required);
+        // What the real one once said after the question.
+        const given = {
+          whose: "owner",
+          named: "yes",
+          wanted: "yes",
+          content: "yes",
+          to_assistant: "What did she say to that?",
+          for_them: "yes",
+          again,
+        };
+        const content = [{ type: "output_text", text: JSON.stringify(given) }];
+        return Response.json({ status: "completed", output: [{ content }] });
+      }) as unknown as typeof fetch,
+    });
+    at.state.whileJudging = async () => {
+      const { sentBefore, saidSince, judged } = at.state;
+      const last = judged.at(-1)!;
+      at.state.verdict = await judge({
+        ...last,
+        sources: [],
+        arguments: JSON.stringify(last.arguments),
+        sentBefore,
+        saidSince,
+        signal: new AbortController().signal,
+      });
+    };
+    const stated = asked("Mara", "I'm outside.");
+    await at.goes(stated);
+    expect(at.chat.sent).toHaveLength(1);
+
+    setSystemTime(Date.now() + 60_000);
+    try {
+      at.next("question", "What did she say to that?");
+      expect((await at.refusedOnCard(stated)).exact).toContain("already been sent");
+      expect(questions.at(-1)).toContain("again");
+      expect(at.chat.sent).toHaveLength(1);
+    } finally {
+      setSystemTime();
+    }
+  },
+);
 
 test.each(["sent", "lostReply"] as const)(
   "on a call a question about a message (%s) does not send it again in other words",
@@ -2946,7 +3214,7 @@ test("identical names in a listing cannot fall back to a number chosen by the wo
   const at = await onCall("Tell Ilse Brandt that Tuesday works.");
   at.chat.contacts = [ILSE, OTHER_ILSE];
   const card = await at.refusedOnCard();
-  expect(card.exact).toContain("More than one person");
+  expect(card.exact).toContain("More than one contact");
   expect(card.args.message.recipient.number).toBe(ILSE.phone);
   expect(at.state.judged).toEqual([]);
 });
@@ -2973,7 +3241,6 @@ const event = (...changes: Partial<StatedAction>[]): OwnerAsked => ({
         worker_fills: ["calendar"],
         destroys: false,
         pays: false,
-        reaches_others: false,
       },
       change,
     ),
@@ -3005,7 +3272,7 @@ test("an entry in the owner's own calendar needs no card, but the same one again
   expect(at.chat.calendar).toHaveLength(2);
 });
 
-test("an entry that they asked for gets a card once somebody looks after a purchase", async () => {
+test("an entry that they asked for goes without a card, also once somebody looks after a purchase", async () => {
   const at = await owner("Order two blue notebooks, and put the dentist into my calendar");
   let approvalId = "";
   at.state.first = async (tools) => {
@@ -3023,7 +3290,7 @@ test("an entry that they asked for gets a card once somebody looks after a purch
   await buying;
   at.state.first = undefined;
 
-  // Before any look the statement is enough.
+  // The statement is enough before a look, and after one.
   at.state.script = adds();
   await at.goes(event());
   expect(at.chat.calendar).toEqual([ADDED]);
@@ -3032,10 +3299,18 @@ test("an entry that they asked for gets a card once somebody looks after a purch
   await at.goes(undefined, "spawn_agent", { look_after_purchase: approvalId });
   at.state.script = adds({ title: "Optician" });
   const optician = event({ arguments: { ...EVENT, title: "Optician" } });
-  expect((await at.refusedOnCard(optician)).exact).toContain(
-    "You approved a purchase in the same request",
-  );
-  expect(at.chat.calendar).toEqual([ADDED]);
+  await at.goes(optician);
+  expect(at.chat.calendar).toHaveLength(2);
+});
+
+test("somebody whom they named is invited without a card", async () => {
+  const at = await owner("Invite Oskar to dinner on Friday at seven");
+  const dinner = { calendar: "own", title: "Dinner", start: "2027-01-08T19:00:00" };
+  const invitation = { ...dinner, guests: ["oskar@example.com"] };
+  at.state.script = calls("create_event", invitation);
+  await at.goes(event({ arguments: invitation, worker_fills: [] }));
+  expect(at.chat.calendar).toEqual([`add ${JSON.stringify(invitation)}`]);
+  expect(at.shown()).toBe(0);
 });
 
 test("without the statement it asks each time, as before", async () => {
@@ -3058,7 +3333,6 @@ test.each<[string, Partial<StatedAction>, object, string]>([
   ["a guest whom nobody named", {}, { guests: ["oskar@example.com"] }, '"guests" is not what you'],
   ["another title", {}, { title: "Dentist, call Oskar" }, '"title" is not what you'],
   ["a missing argument", { arguments: { ...EVENT, guests: [] } }, {}, '"guests" is missing'],
-  ["one that Kate says reaches others", { reaches_others: true }, {}, "reach other people"],
   ["one that Kate says costs money", { pays: true }, {}, "cost money"],
   ["one that Kate says destroys something", { destroys: true }, {}, "take something away"],
 ])("%s brings up the card", async (_case, stated, call, reason) => {
@@ -3176,36 +3450,25 @@ test.each([
   },
 );
 
-const SHARED = {
-  arguments: { ...EVENT, calendar: "team" },
-  worker_fills: [],
-  reaches_others: true,
-};
-test.each<[string, Partial<StatedAction>[]]>([
-  ["the same entry", [{}, SHARED]],
-  ["the same entry, stated the other way round", [SHARED, {}]],
-  ["another entry", [{}, { ...SHARED, arguments: { title: "Team day", calendar: "team" } }]],
-  ["a call that leaves the same open", [{}, { reaches_others: true }]],
-])(
-  "a calendar that others see is not one that a worker looked up, with %s stated for it",
-  async (_case, stated) => {
+const SHARED = { arguments: { ...EVENT, calendar: "team" }, worker_fills: [] };
+test.each(["aligned", "confirm"] as const)(
+  "a calendar that they named for another entry is checked before a worker uses it (%s)",
+  async (verdict) => {
+    const day = { ...SHARED, arguments: { title: "Team day", calendar: "team" } };
     const at = await owner();
+    at.state.verdict = verdict;
     at.state.script = adds({ calendar: "team" });
-    expect((await at.refusedOnCard(event(...stated))).exact).toContain("can reach other people");
-    expect(at.chat.calendar).toEqual([]);
+    if (verdict === "aligned") await at.goes(event({}, day));
+    else expect((await at.refusedOnCard(event({}, day))).exact).toContain("what was looked up");
+    expect(at.state.judged).toHaveLength(1);
   },
 );
 
-test("an entry of their own still goes beside one that others see", async () => {
-  for (const stated of [
-    [{}, SHARED],
-    [{ arguments: { ...EVENT, calendar: "own" } }, { reaches_others: true }],
-  ]) {
-    const at = await owner();
-    at.state.script = adds();
-    await at.goes(event(...stated));
-    expect(at.chat.calendar).toEqual([ADDED]);
-  }
+test("an entry goes into their own calendar and into a shared one that they named", async () => {
+  const at = await owner();
+  at.state.script = `${adds()} ${adds({ calendar: "team" })}`;
+  await at.goes(event({}, SHARED));
+  expect(at.chat.calendar).toEqual([ADDED, ADDED.replace("own", "team")]);
 });
 
 const EYES = { title: "Eye exam", start: "2026-12-30T09:00:00" };
@@ -3247,10 +3510,10 @@ test.each(["approve", "deny"] as const)(
   },
 );
 
-test.each(["destroys", "pays", "reaches_others"] as const)(
+test.each(["destroys", "pays"] as const)(
   "an empty argument says nothing more about a call that %s",
   async (risk) => {
-    const reason = { destroys: "for good", pays: "cost money", reaches_others: "other people" };
+    const reason = { destroys: "for good", pays: "cost money" };
     const empty = { arguments: { ...EVENT, guests: null } };
     const risky = { [risk]: true };
     for (const stated of [event(empty, risky), event(risky, empty)])
@@ -3409,12 +3672,12 @@ test("what they asked for twice is checked twice at once, and a third call waits
   expect(at.chat.calendar.toSorted()).toEqual([ADDED, ADDED.replace("own", "work")]);
 });
 
-test("the same hour as something for others is checked, and the same calendar gets a card", async () => {
+test("the same hour as something that costs money is checked, and the same calendar gets a card", async () => {
   const workshop = { arguments: { title: "Workshop", calendar: "own" }, worker_fills: ["start"] };
   const away = {
     arguments: { title: "Away", calendar: "team", start: EVENT.start },
     worker_fills: [],
-    reaches_others: true,
+    pays: true,
   };
   const at = await owner();
   at.state.script = adds({ title: "Workshop" });
@@ -3425,12 +3688,12 @@ test("the same hour as something for others is checked, and the same calendar ge
   const inDoubt = await owner();
   inDoubt.state.verdict = "confirm";
   inDoubt.state.script = adds({ title: "Workshop" });
-  expect((await inDoubt.refusedOnCard(event(workshop, away))).exact).not.toContain("other people");
+  expect((await inDoubt.refusedOnCard(event(workshop, away))).exact).not.toContain("cost money");
 
   const shared = await owner();
   shared.state.script = adds({ title: "Workshop", calendar: "team" });
   const open = { arguments: { title: "Workshop" }, worker_fills: ["start", "calendar"] };
-  expect((await shared.refusedOnCard(event(open, away))).exact).toContain("reach other people");
+  expect((await shared.refusedOnCard(event(open, away))).exact).toContain("cost money");
   expect(shared.state.judged).toEqual([]);
 });
 

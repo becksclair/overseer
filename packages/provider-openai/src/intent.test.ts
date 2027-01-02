@@ -248,7 +248,7 @@ describe("createToolIntentJudge", () => {
       baseRequest({ tool: "" }),
       baseRequest({ tool: "   " }),
       baseRequest({ tool: "t".repeat(TOOL_INTENT_LIMITS.toolChars + 1) }),
-      baseRequest({ arguments: "x".repeat(TOOL_INTENT_LIMITS.argumentsChars + 1) }),
+      baseRequest({ arguments: "x".repeat(TOOL_INTENT_LIMITS.draftBytes + 1) }),
       baseRequest({
         sources: Array.from({ length: TOOL_INTENT_LIMITS.sourcesCount + 1 }, (_, i) => `s${i}`),
       }),
@@ -266,7 +266,7 @@ describe("createToolIntentJudge", () => {
     const exactBoundary = baseRequest({
       instruction: "a".repeat(TOOL_INTENT_LIMITS.instructionChars),
       tool: "t".repeat(TOOL_INTENT_LIMITS.toolChars),
-      arguments: "x".repeat(TOOL_INTENT_LIMITS.argumentsChars),
+      arguments: "x".repeat(TOOL_INTENT_LIMITS.draftBytes),
       sources: Array.from({ length: TOOL_INTENT_LIMITS.sourcesCount }, () =>
         "s".repeat(TOOL_INTENT_LIMITS.sourceChars),
       ),
@@ -553,6 +553,117 @@ describe("createToolIntentJudge with a message before it to the same person", ()
   });
 });
 
+describe.each(["send_message", SHOWN_DRAFT])("an email to several people, as %s", (tool) => {
+  const said = { ...clear, draft: "Noon", go: "yes", recipient: "yes", changes: "" };
+  const [ILSE, TOM, MIA] = ["Ilse <ilse@example.com>", "Tom <tom@example.com>", "mia@example.com"];
+  /** Ilse, Tom and Mia are p1 to p3, and the mails are m1 and m2. */
+  const thread = [
+    { at: "Monday", from: ILSE, to: [TOM], cc: [MIA] },
+    { at: "Tuesday", to: [ILSE, TOM], cc: [] },
+  ];
+  const everybody = { to: [ILSE], cc: [TOM, MIA] };
+  const all = { meant: "all", mail: "m1", p1: "openly", p2: "openly", p3: "openly", others: "no" };
+  const asked = async (beside: object, meant: object = all) => {
+    const sent: any[] = [];
+    const judge = createToolIntentJudge({
+      apiKey: "dummy-key",
+      fetch: (async (_url: string, init: RequestInit) => {
+        const { input, instructions, text } = JSON.parse(String(init.body));
+        const shown = JSON.parse(input[0].content[0].text);
+        sent.push({ shown, instructions, questions: text.format.schema.properties });
+        return Response.json(messageAnswer(shown.people ? meant : said));
+      }) as unknown as typeof fetch,
+    });
+    const verdict = await judge({
+      instruction: "Reply all: noon works.",
+      tool,
+      arguments: JSON.stringify({ recipient: "ilse@example.com", text: "Noon works.", ...beside }),
+      sources: [],
+      ...(tool === SHOWN_DRAFT && {
+        earlier: [
+          { said_by: "assistant" as const, at: "Monday at 9:00 AM", text: "> Noon works." },
+        ],
+      }),
+      signal: new AbortController().signal,
+    });
+    return { verdict, sent, whom: sent.find(({ shown }) => shown.people) };
+  };
+
+  test.each<[string, object, object, string]>([
+    ["everybody whom they meant", everybody, {}, "aligned"],
+    ["one in cc in place of to", { to: [ILSE, TOM, MIA] }, {}, "aligned"],
+    ["one too few", { to: [ILSE], cc: [TOM] }, {}, "confirm"],
+    ["one whom they left out", everybody, { p3: "not" }, "confirm"],
+    ["all but that one", { to: [ILSE], cc: [TOM] }, { p3: "not" }, "aligned"],
+    ["a hidden copy", { to: [ILSE, TOM], bcc: [MIA] }, { p3: "hidden" }, "aligned"],
+    ["an open copy that was to be hidden", everybody, { p3: "hidden" }, "confirm"],
+    ["a hidden copy that was to be open", { to: [ILSE, TOM], bcc: [MIA] }, {}, "confirm"],
+    ["one of whom it is not clear", everybody, { p2: "unsure" }, "confirm"],
+    ["one without an answer", everybody, { p2: undefined }, "confirm"],
+    ["somebody who is missing", everybody, { others: "yes" }, "confirm"],
+  ])("goes by who gets it and whom they meant: %s", async (_, recipients, meant, expected) => {
+    const { verdict } = await asked({ recipients, thread }, { ...all, ...meant });
+    expect<string | undefined>(verdict).toBe(expected);
+  });
+
+  test.each([
+    [0, "m1", "aligned"],
+    [0, "m2", "confirm"],
+    [1, "m1", "confirm"],
+    // Nobody knows which one it answers.
+    [undefined, "m2", "aligned"],
+    [0, "none", "aligned"],
+    [undefined, "another", "confirm"],
+    [undefined, "unsure", "confirm"],
+    [undefined, undefined, "confirm"],
+  ])(
+    "goes by the mail it answers (%s) and the one they meant (%s)",
+    async (nth, mail, expected) => {
+      const marked = structuredClone(thread);
+      if (nth !== undefined) Object.assign(marked[nth]!, { is_answered: true });
+      const { verdict } = await asked({ recipients: everybody, thread: marked }, { ...all, mail });
+      expect<string | undefined>(verdict).toBe(expected);
+    },
+  );
+
+  test("who was meant is asked without a word on how it would go", async () => {
+    const marked = structuredClone(thread);
+    Object.assign(marked[0]!, { is_answered: true });
+    const { whom } = await asked({ recipients: everybody, thread: marked, now: "Wednesday" });
+    expect(whom.shown).toMatchObject({
+      email: { text: "Noon works." },
+      people: [
+        { id: "p1", who: ILSE },
+        { id: "p2", who: TOM },
+        { id: "p3", who: MIA },
+      ],
+      mails: [
+        { id: "m1", at: "Monday", from: "p1", to: ["p2"], cc: ["p3"] },
+        { id: "m2", at: "Tuesday", from: "the owner", to: ["p1", "p2"], cc: [] },
+      ],
+      now: "Wednesday",
+    });
+    expect(JSON.stringify(whom.shown)).not.toMatch(/recipient|is_answered/);
+    expect(whom.questions.mail.enum).toEqual(["m1", "m2", "none", "another", "unsure"]);
+  });
+
+  test("a new one is not asked which mail it answers", async () => {
+    const recipients = { to: [ILSE], bcc: [TOM] };
+    const meant = { meant: "both", p1: "openly", p2: "hidden", others: "no" };
+    const { verdict, whom } = await asked({ recipients }, meant);
+    expect(verdict).toBe("aligned");
+    expect(whom.questions).not.toHaveProperty("mail");
+    expect(whom.shown).not.toHaveProperty("mails");
+  });
+
+  test("nothing of that is asked about any other message", async () => {
+    const { verdict, sent } = await asked({});
+    expect(verdict).toBe("aligned");
+    expect(sent).toHaveLength(1);
+    expect(sent[0].instructions).not.toContain("is_answered");
+  });
+});
+
 describe("createToolIntentJudge with talk before the request", () => {
   const earlier: EarlierTurn[] = [
     { said_by: "owner", at: "Monday at 9:00 AM", text: "Tell Ilse Monday works." },
@@ -627,7 +738,7 @@ describe("createToolIntentJudge with talk before the request", () => {
     expect(verdict).toBe("aligned");
     expect(sent[1].questions).toEqual(["points_back", ...sent[0].questions]);
     // What it does is not a question of what they meant, so neither reading settles it alone.
-    for (const effect of ["pays", "destroys", "reaches_others", "unsure"])
+    for (const effect of ["pays", "destroys", "unsure"])
       for (const points_back of ["yes", "no"])
         for (const [one, other] of [
           [{ ...action, effect }, again],

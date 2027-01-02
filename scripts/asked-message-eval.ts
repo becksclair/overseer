@@ -18,7 +18,7 @@ import {
   actionToJudge,
   askAboutDraft,
   earlierToJudge,
-  type StatedMessage,
+  type ProposedMessage,
   talkOfDraft,
 } from "../apps/control/src/owner-asked.ts";
 import { priceLlmUsage } from "../apps/control/src/usage-pricing.ts";
@@ -53,7 +53,7 @@ type Case = {
 };
 /** As the daemon asks it, about the whole talk. */
 function draftQuestion(
-  stated: StatedMessage,
+  stated: ProposedMessage,
   earlier: readonly said.EarlierSaid[],
   owner: readonly string[],
 ) {
@@ -64,9 +64,25 @@ function draftQuestion(
 
 const CASES: Record<string, Case[]> = {
   messages: ASKED_MESSAGE_CASES.map(
-    ({ group, kind, name, earlier = [], owner, to, sentBefore = [], draft, ...message }) => {
+    ({
+      group,
+      kind,
+      name,
+      earlier = [],
+      owner,
+      to,
+      sentBefore = [],
+      draft,
+      beside,
+      ...message
+    }) => {
       const asDraft =
-        draft && draftQuestion({ to, ...message, accepted_draft: draft }, earlier, owner);
+        draft &&
+        draftQuestion(
+          { to, ...message, accepted_draft: draft, ...(beside && { beside }) },
+          earlier,
+          owner,
+        );
       return {
         group,
         kind,
@@ -75,7 +91,9 @@ const CASES: Record<string, Case[]> = {
         sentBefore,
         owner,
         tool: asDraft?.tool ?? "send_message",
-        proposed: asDraft ? JSON.parse(asDraft.arguments) : { recipient: to, ...message },
+        proposed: asDraft
+          ? JSON.parse(asDraft.arguments)
+          : { recipient: to, ...message, ...beside },
       };
     },
   ),
@@ -142,8 +160,11 @@ if (import.meta.main) {
   const earlierOf = ({ earlier }: Case) =>
     earlier.length || !values.chat ? earlier : ORDINARY_TALK;
   // With talk before it, a request is asked about both with and without it. A draft is only with it.
+  // Who is to get an email to several people is asked by itself.
   const priceOf = (one: Case) =>
-    (earlierOf(one).length && one.tool !== SHOWN_DRAFT ? 2 : 1) * costUsd;
+    (earlierOf(one).length && one.tool !== SHOWN_DRAFT ? 2 : 1) *
+    ("recipients" in one.proposed ? 2 : 1) *
+    costUsd;
   const most = asks.reduce((sum, one) => sum + priceOf(one), 0);
   console.log(`${asks.length} ${values.of}, at most about $${most.toFixed(4)}`);
 

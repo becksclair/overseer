@@ -852,8 +852,11 @@ function summarizeAgent(record: BrainSubagentRecord, result?: WorkerResult) {
 }
 
 /** What a worker may do is settled by the run that starts or prompts it. */
-const forWorker = (authorize: PortableMcpCallAuthorization | undefined, asked?: JobAsked) =>
-  authorize?.forThisRun?.(asked) ?? authorize;
+const forWorker = (
+  authorize: PortableMcpCallAuthorization | undefined,
+  asked: JobAsked | undefined,
+  job: string,
+) => authorize?.forThisRun?.(asked, job) ?? authorize;
 
 /** It goes with each job that only reads. The worker can be given another one later. */
 const JOB_ONLY_READS =
@@ -964,7 +967,7 @@ function asWorkerInput<T extends { message: string; owner_asked?: OwnerAsked | u
   const rule = asked && askedRule(asked);
   return {
     input: { ...input, message: rule ? `${input.message}\n\n${rule}` : input.message },
-    authorize: forWorker(authorize, asked),
+    authorize: forWorker(authorize, asked, input.message),
     seesFirst: !!asked?.see_first,
   };
 }
@@ -2905,7 +2908,7 @@ export class BrainSubagentCoordinator {
       "If the owner only wants a draft, saving it is enough." +
       " Each request covers one send. If the outcome is unknown, tell the owner it may have arrived. If they ask again knowing that, have the worker send it without waiting for proof. Pass along what they were told and what they asked for, including any conditions." +
       (takesAsked
-        ? " State each message that the owner clearly asked for in owner_asked.messages as soon as the person and the exact text are clear, also in a job with another one that you compose. Keep their wording rather than polishing it. A draft that you showed them and that they told you to send is one of these, with accepted_draft. Their yes settles that it goes out, whatever you already knew when you wrote it, such as an earlier message that said much the same. Hand it over with no condition of your own. Only if something that came after the draft changes what should be said, tell them that first and let them decide. If several people fit, ask which one: a recent message from one of them does not settle it. What they asked a plugin to do for themselves alone, such as an entry in their calendar, goes into owner_asked.actions."
+        ? " State each message that the owner clearly asked for in owner_asked.messages as soon as the person and the exact text are clear, also in a job with another one that you compose. Keep their wording rather than polishing it. A draft that you showed them and that they told you to send is one of these, with accepted_draft. Their yes settles that it goes out, whatever you already knew when you wrote it, such as an earlier message that said much the same. Hand it over with no condition of your own. Only if something that came after the draft changes what should be said, tell them that first and let them decide. If several people fit, ask which one: a recent message from one of them does not settle it. Anything else that they asked a plugin to do, such as an entry in their calendar or an invitation, goes into owner_asked.actions."
         : "");
     const profiles = this.#filesResults(sessionId)
       ? `\n\nprofile picks the model for the job, for plugin workers too. Name one for every job that you hand over. Judge what the hardest part of the job is and name the profile for that, from what each is for and what has been seen of it. Without one, the job runs on a general default that was not chosen for it. Keep small reads yourself. Give one worker the whole job, reading and decision together: a plugin worker can compute over its records in code, and a general worker can find and read the files and notes on this computer, but has no calendar or mail. Tell it what to look for and where, if you know, instead of pasting it in. Every worker has a JavaScript session of its own, apart from one that only reads. A profile that cannot run is refused, and nothing else is tried in its place.\n${this.profiles.menu()}`

@@ -113,6 +113,16 @@ export function hintsWithoutSending(
   return sends ? undefined : review.otherwise;
 }
 
+/** What a call that sends a message says, without the digest, or undefined for any other call. */
+export function sentFields(
+  meta: Record<string, unknown> | undefined,
+  args: Record<string, unknown>,
+): Record<string, unknown> | undefined {
+  const review = reviewedSend.safeParse(meta?.[META_KEY]).data;
+  if (!review || hintsWithoutSending(meta, args)) return;
+  return Object.fromEntries(Object.entries(args).filter(([name]) => name !== review.digest));
+}
+
 export function sendReviewOf(meta: Record<string, unknown> | undefined): SendReview | undefined {
   if (!canSendMessage(meta)) return undefined;
   const parsed = sendReview.safeParse(meta?.[META_KEY]);

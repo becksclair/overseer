@@ -3018,7 +3018,8 @@ describe("strict owner-only security invariant", () => {
     },
   );
 
-  test("a follow-up calls nobody without a card while the owner has said nothing", async () => {
+  // "Find a garage that is open today and call them", and the garage turns up only in a follow-up.
+  test("a follow-up places the call that the request asked for, and no second one", async () => {
     const control = new FakePhoneLineControl();
     const orchestrator = createOrchestrator({
       getPhoneLineSettings: () => makeSettings({}),
@@ -3026,60 +3027,31 @@ describe("strict owner-only security invariant", () => {
       researchSources: {},
     });
     const progress = { run: 1, additions: 0, isOwnerSilent: true };
-    const shown: unknown[] = [];
-    let answer: string | undefined = "The owner chose not to go ahead.";
-    const bind = (isCardOffered = true) =>
-      orchestrator.bindOwnerTool({
-        sessionId: "owner-session",
-        isCurrent: () => true,
-        getPolicyContext: () => ({ trustTier: "owner" }),
-        progress: () => ({ ...progress }),
-        ...(isCardOffered && {
-          refusedOnCard: async (details) => {
-            shown.push(details("en"));
-            return answer;
-          },
-        }),
-      });
-    const call = (binding: ReturnType<typeof bind>) =>
-      binding.invoke(
+    const request = orchestrator.bindOwnerTool({
+      sessionId: "owner-session",
+      isCurrent: () => true,
+      getPolicyContext: () => ({ trustTier: "owner" }),
+      progress: () => ({ ...progress }),
+    });
+    const call = () =>
+      request.invoke(
         placeOutboundPhoneErrandToolName,
         {
           mandate: { action: "status" },
-          goal: "Confirm dinner",
+          goal: "Ask whether they can look at the car today",
           venueName: "Kebab El Sol",
           phoneNumber: KEBAB_NUMBER,
-          contextNotes: "Ask for Ana",
-          policy: { maxRetryAttempts: 3 },
         },
         { toolCallId: crypto.randomUUID() },
       );
-    const request = bind();
-    // Whatever they say while it is on its way has not been read when it was decided on.
-    const placing = call(request);
-    progress.isOwnerSilent = false;
-    expect(await placing).toEqual({ kind: "unavailable", reason: answer });
-    progress.isOwnerSilent = true;
-    expect(await call(bind(false))).toMatchObject({ kind: "unavailable" });
-    expect(control.placeCalls).toEqual([]);
-
-    answer = undefined;
-    await call(request);
+    await call();
     expect(control.placeCalls).toEqual([KEBAB_NUMBER]);
-    const card = expect.arrayContaining([
-      { label: "Calls", value: `Kebab El Sol, ${KEBAB_NUMBER}` },
-      { label: "Goal", value: "Confirm dinner" },
-      { label: "Order and notes", value: "Ask for Ana" },
-      { label: "If nobody answers", value: expect.stringContaining("Up to 3 more calls") },
-    ]);
-    expect(shown).toEqual([card, card]);
 
-    // A call that the request already placed is refused without asking them.
     progress.run += 1;
-    expect(await call(request)).toMatchObject({
+    expect(await call()).toMatchObject({
       reason: expect.stringContaining("No second call was placed"),
     });
-    expect(shown).toHaveLength(2);
+    expect(control.placeCalls).toEqual([KEBAB_NUMBER]);
   });
 
   test("bindOwnerTool hard-denies invocation in external_phone and owner_locked contexts even without policy wrapping", async () => {

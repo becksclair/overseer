@@ -3,7 +3,6 @@ import { PictureStudio, pictureTools, type PictureReport } from "./picture-studi
 import { newestOwnerSession } from "./owner-sessions.ts";
 import { cardRefusals } from "./card-reasons.ts";
 import { Refused } from "./closed-places.ts";
-import { AsyncLocalStorage } from "node:async_hooks";
 import { deviceCalendar, type DeviceCalendar } from "./device-calendar.ts";
 import {
   chosenBrain,
@@ -271,12 +270,12 @@ import {
   actionToJudge,
   judgedDispatch,
   sourceLabels,
-  needsNameCheck,
   ownerGaveFullName,
   statementKey,
   type AskedCheck,
   type JobAsked,
   earlierToJudge,
+  fullNames,
   sentToJudge,
   type EarlierSaid,
   askAboutDraft,
@@ -581,14 +580,16 @@ import {
   brokenOff,
   NEEDS_OWNERS_WORDS,
   ownOutcome,
+  aboutReminder,
   OWN_CARD_LABELS,
+  sameTitle,
   refusedOnCard,
   SILENT_OWNER_RULES,
   silentOwnerRule,
   UnjudgedToolError,
 } from "./silent-owner-cards.ts";
 import { ContextPointerStore } from "./context-pointers.ts";
-import { type RequestWords, talkThrough } from "./said-elsewhere.ts";
+import { type RequestWords, talkOnLine, talkThrough } from "./said-elsewhere.ts";
 import {
   askedReminderTool,
   type SavedReminder,
@@ -2389,6 +2390,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
     },
     onError: options.onError,
   });
+  const allReminders = () => {
+    const { reminders: scheduled, pausedReminders } = reminders.list();
+    return [...scheduled, ...pausedReminders];
+  };
   // Only the fired strip and paused list are visible here. Compare what the phone actually
   // read, including edits from another ledger connection. Never cache authority or contents.
   const reminderFingerprint = ({
@@ -10364,8 +10369,12 @@ export function createControlService(options: ControlServiceOptions = {}) {
         const earlierTurns = (said = readEarlier()) => earlierToJudge(said, ownerClock.timeZone);
         type Words = NonNullable<ReturnType<typeof wordsToJudge>>;
         /** All that was said on any device up to their last words, after what went out before. */
-        const readTalk = ({ last }: Words, after = 0) =>
-          last ? talkThrough(ledger.database, last).filter(({ at }) => Date.parse(at) > after) : [];
+        const readTalk = ({ last }: Words, after = 0) => {
+          if (!last) return [];
+          const isOnLine = unlocked && last.sessionId === sessionId;
+          const said = isOnLine ? talkOnLine(ledger, last) : talkThrough(ledger.database, last);
+          return said.filter(({ at }) => Date.parse(at) > after);
+        };
         /**
          * What is asked about a message. The owner either gave the words themselves or agreed to a draft
          * that she showed. She says which. Without her word for it, a text that stands in one of her
@@ -10380,8 +10389,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
           const said = readTalk(words, after);
           const { talk, isDraft } = talkOfDraft(said, proposed);
           const isNamedIn = (texts: string[]) =>
-            !needsNameCheck(proposed.to) ||
-            texts.some((text) => ownerGaveFullName(proposed.to, text));
+            fullNames(proposed).every((name) =>
+              texts.some((text) => ownerGaveFullName(name, text)),
+            );
           const ownWords = earlier.flatMap(({ by, text }) => (by === "owner" ? text : []));
           const questions: AskedQuestion[] = [];
           if (!proposed.accepted_draft && isNamedIn([...ownWords, words.instruction]))
@@ -10409,7 +10419,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
           // Without the full name of a recipient nothing is asked, and a card comes in any case.
           const asksOf = (stated: StatedMessage) =>
             questionsAbout(stated, words, readEarlier()).questions;
-          for (const question of messages.flatMap(asksOf)) {
+          // What the draft has beside the words of one person is known only once it is there.
+          const known = messages.filter((one) => !one.also_to && !one.files && !one.answers);
+          for (const question of known.flatMap(asksOf)) {
             const key = JSON.stringify([words.revision, question]);
             if (begun.has(key)) continue;
             const answer = judge(question, new AbortController().signal);
@@ -10419,11 +10431,18 @@ export function createControlService(options: ControlServiceOptions = {}) {
             answer.catch(() => {});
           }
         };
-        const doubt: AskedCheck["doubt"] = async (proposed, signal, after, before = []) => {
+        const doubt: AskedCheck["doubt"] = async (proposed, signal, doneAt, before = []) => {
+          // What she asked them in that reply is still open, so her word for it is not enough.
+          const isSilent = progress?.().isOwnerSilent === true;
           const isAction = "action" in proposed;
           const stated = isAction ? proposed.action : proposed;
           const isStated = isAction || messages.length > 0;
-          const namesInFull = !isAction && needsNameCheck(proposed.to);
+          // Of a stated message the check is told all that went to them, and what was said since.
+          const isAgain = isStated && !isAction && doneAt !== undefined;
+          if (isAgain && !wordsToJudge(doneAt)) return DOUBTS.thisToo;
+          const after = isAgain ? undefined : doneAt;
+          const namesInFull = !isAction && fullNames(proposed).length > 0;
+          const hasMore = isAction ? proposed.needsCheck : proposed.beside;
           const readSent = () =>
             sentToJudge(
               before,
@@ -10462,12 +10481,13 @@ export function createControlService(options: ControlServiceOptions = {}) {
             /** Kate said this before she had the words of anyone else, and it is the first of its kind. */
             const isFirst =
               isStated &&
-              after === undefined &&
+              !isSilent &&
+              doneAt === undefined &&
               !before.length &&
               !attempt &&
               !hasAdded &&
               !namesInFull &&
-              !(isAction && proposed.needsCheck) &&
+              !hasMore &&
               (isAction ? proposed.nth : 0) < (clean.get(statementKey(stated)) ?? 0);
             if (isFirst && isAction) return stillCurrent;
             earlier = readEarlier();
@@ -10523,19 +10543,30 @@ export function createControlService(options: ControlServiceOptions = {}) {
             if (verdict === "aligned" || (mayGoUnanswered && !verdict)) return stillCurrent;
             if (hasAdded || attempt) return changed;
             if (acceptedDraft) return DOUBTS.notAgreed;
-            if (isFirst || !isStated || after !== undefined) return DOUBTS.ownWords;
+            if (isFirst || isSilent || !isStated || after !== undefined) return DOUBTS.ownWords;
             if (namesInFull) return DOUBTS.fullName;
             if (before.length) return DOUBTS.thisToo;
-            if (isAction && proposed.needsCheck) return DOUBTS.lookedUp;
+            if (hasMore) return isAction ? DOUBTS.lookedUp : DOUBTS.ownWords;
             return DOUBTS.readOthers;
           }
           return changed;
         };
         return { doubt, begin };
       };
+      /** Whether the owner's own words ask for this already, in a follow-up that brings none. */
+      const isInRequest = async (tool: string, shown: unknown, signal?: AbortSignal) => {
+        const words = wordsToJudge();
+        if (!words || hasUnknown(words)) return false;
+        const { instruction, revision } = words;
+        const question = { instruction, tool, arguments: JSON.stringify(shown) };
+        const verdict = await judge(question, signal ?? new AbortController().signal)?.catch(
+          () => undefined,
+        );
+        return verdict === "aligned" && wordsToJudge()?.revision === revision;
+      };
       const approve = ephemeralReplay
         ? undefined
-        : bindApprovals(isOwnerAlone ? { ownerAsks } : {});
+        : bindApprovals({ ...((isOwnerAlone || unlocked) && { ownerAsks }), isInRequest });
       const authorizePluginCall =
         ownerVisuals && approve
           ? authorizeSceneTools(
@@ -10633,8 +10664,6 @@ export function createControlService(options: ControlServiceOptions = {}) {
         const own = bindOptions?.ownRequest?.();
         return own !== undefined && pluginApprovals.ownApproval(own, tool, args) !== undefined;
       };
-      /** What an errand was asked for with, which its card does not show as it was. */
-      const errandArgs = new AsyncLocalStorage<unknown>();
       const openMattersBinding =
         !lookup && !ephemeralReplay && ownerRequest && isPrivate
           ? openMatters(ledger, { sessionId, lane: ledger.laneOf(dispatchId) }, { readOnly: true })
@@ -10649,24 +10678,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
               sessionId,
               taskId: expected.taskId,
               isCurrent: stillBound,
-              // The owner may have added something since they approved it, and the yes still counts.
-              ...(progress && {
-                progress: () => {
-                  const now = progress();
-                  const args = errandArgs.getStore();
-                  const asks =
-                    now.isOwnerSilent || isApprovedOwn(placeOutboundPhoneErrandToolName, args);
-                  return { ...now, isOwnerSilent: asks };
-                },
-              }),
-              refusedOnCard: (details, signal) =>
-                refusedOnCard(approve, {
-                  tool: placeOutboundPhoneErrandToolName,
-                  args: { details: details("en") },
-                  given: errandArgs.getStore(),
-                  details: { details, covers: ["details"] },
-                  signal,
-                }),
+              ...(progress && { progress }),
               getPolicyContext: () =>
                 readPhoneContext?.() ??
                 (options.isPhoneCallSession?.(sessionId) === true ||
@@ -10698,10 +10710,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
         const { reminderId, id, text } = given;
         switch (tool) {
           case deleteReminderTool.name: {
-            const { reminders: scheduled, pausedReminders } = reminders.list();
-            const all = [...scheduled, ...pausedReminders];
-            const reminder = all.find((one) => one.id === reminderId)?.title;
-            return aboutCall(["reminderId", "revision"], { reminder }, OWN_CARD_LABELS);
+            const reminder = allReminders().find((one) => one.id === reminderId);
+            return reminder && aboutReminder(reminder);
           }
           case "update_standing_instruction":
           case "delete_standing_instruction": {
@@ -10727,7 +10737,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
               bindOptions.requestChanges,
               cardsLive,
               (...use) => registry.invoke(...use),
-              isOwnerAlone,
+              isOwnerAlone || unlocked,
             )
           : undefined;
       const askOwner = bindOptions?.askOwner && bindAskOwner(bindOptions.askOwner);
@@ -10816,8 +10826,14 @@ export function createControlService(options: ControlServiceOptions = {}) {
           if (!(await admissionAccepted) || call.signal?.aborted || !runs()) return denied;
           const isSilent = progress?.().isOwnerSilent === true;
           const rule = isSilent || isApprovedOwn(name, args) ? ruleOf(name) : "free";
-          if (rule === "refused") return { kind: "denied", reason: NEEDS_OWNERS_WORDS };
-          const asks = rule === "card" || rule === "destroys";
+          const needsOwner = rule === "refused" || rule === "card" || rule === "destroys";
+          const shown = () => {
+            const details = cardDetails(name, args)?.details("en");
+            return details ? [...details, ...sameTitle(allReminders(), args)] : args;
+          };
+          const asks = needsOwner && !(isSilent && (await isInRequest(name, shown(), call.signal)));
+          if (call.signal?.aborted || !runs()) return denied;
+          if (asks && rule === "refused") return { kind: "denied", reason: NEEDS_OWNERS_WORDS };
           if (standing.tools.some((tool) => tool.name === name) && isSetSince(args, words))
             return { kind: "denied", reason: RULE_SET_BY_HAND };
           if (asks) {
@@ -11115,9 +11131,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           if (outboundErrandBinding?.tools.some((tool) => tool.name === name)) {
             if (!stillBound()) return denied;
             if (readPhoneContext && isSandboxedPhoneContext(readPhoneContext())) return denied;
-            const result = await errandArgs.run(args, () =>
-              outboundErrandBinding.invoke(name, args, call),
-            );
+            const result = await outboundErrandBinding.invoke(name, args, call);
             return call.signal?.aborted || !stillBound() ? denied : result;
           }
           if (openMattersBinding?.tools.some((tool) => tool.name === name)) {

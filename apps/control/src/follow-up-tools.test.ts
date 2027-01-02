@@ -19,7 +19,6 @@ import {
 } from "./brain-driver-daemon.ts";
 import { task } from "./brain-driver-fixture.ts";
 import { cardScreen } from "./card-screen-fixture.ts";
-import { ownerSilent } from "./card-reasons.ts";
 import { addDiagnosticSink, type DiagnosticFields } from "./diagnostic-note.ts";
 import { settlesOn } from "./outbound-errand-fixture.ts";
 import { openCall } from "./phone-runtime-fixture.ts";
@@ -68,6 +67,8 @@ async function conversation() {
   /** The web pages that were asked for. */
   const opened: string[] = [];
   const verdicts: ("complete" | "partial")[] = [];
+  /** What the check says of a call in a follow-up, and what it was asked. */
+  const check = { says: "confirm" as "aligned" | "confirm", asked: [] as object[] };
   const work = await startTypedWork((ledger) => ({
     codingWorkers: codingLane(ledger, jobs),
     revokeAndroidDevice: (deviceId) => ledger.revokeAndroidDevice(deviceId),
@@ -81,6 +82,10 @@ async function conversation() {
         }) as typeof fetch,
       }),
     judgeReply: async () => verdicts.shift() ?? "complete",
+    judgeAskedMessage: async ({ instruction, tool, arguments: given }) => {
+      check.asked.push({ instruction, tool, given: JSON.parse(given) });
+      return check.says;
+    },
     phoneCalendar: () => ({
       tools: [{ name: APPOINTMENT[0], description: "Save it", inputSchema: z.looseObject({}) }],
       invoke: async (_name, args) => ({ kind: "saved", number: appointments.push(args) }),
@@ -110,6 +115,7 @@ async function conversation() {
     epoch,
     jobs,
     sentDrafts,
+    check,
     appointments,
     opened,
     screen,
@@ -212,6 +218,11 @@ async function conversation() {
         },
         Date.now(),
       ),
+    saveTulipsDaily: () =>
+      ledger.reminders.create(
+        { title: tulips.title, cron: "0 7 * * *", timezone: "Atlantic/Canary" },
+        Date.now(),
+      ),
     /** What was recorded of each call that a worker needed approval for. */
     approvals: () =>
       ledger.database
@@ -291,7 +302,13 @@ describe.each(ENDS)("a first run that %s", (_, ending) => {
       const menu = await at.menu();
       at.letSend();
       await at.ask(ending, [send("Ana", menu)], [send("Ana", menu), send("Ana Ruiz", menu), waits]);
-      // The same is refused. What may be the same in other words is for the owner to decide.
+      // The same is refused. Another one goes as in any run, unless she had replied before it and
+      // the check does not find it in their request.
+      if (ending === "fails") {
+        await at.over();
+        expect(at.received).toEqual([FILE, FILE]);
+        return expect(at.approvals()).toEqual([]);
+      }
       const card = await at.screen.sees();
       expect(card).toMatchObject({ kind: "action", card: { tool: "plugin_mcp_call" } });
       expect(at.received).toEqual([FILE]);
@@ -384,6 +401,7 @@ describe.each(ENDS)("a first run that %s", (_, ending) => {
     const at = await conversation();
     const menu = await at.menu();
     at.letSend();
+    at.check.says = "aligned";
     let release: (() => void) | undefined;
     const [name, args] = send("Ben", menu);
     await at.ask(
@@ -404,12 +422,9 @@ describe.each(ENDS)("a first run that %s", (_, ending) => {
         waits,
       ],
     );
-    const card = await at.screen.sees();
-    expect(JSON.stringify(card)).toContain("Cleo");
-    expect(at.received).toEqual([FILE, FILE]);
-    at.screen.elsewhere(at.screen.approval(card, "deny"));
     await at.over();
-    expect(at.received).toHaveLength(2);
+    expect(at.received).toEqual([FILE, FILE, FILE]);
+    expect(JSON.stringify(at.check.asked)).not.toContain("Ben");
   });
 
   test("gives an outside caller's part no tools, and tells them nothing of the owner", async () => {
@@ -626,7 +641,6 @@ describe("while the owner has said nothing since the reply", () => {
       await at.ask(ASKS, [], [send("Amparo", menu), waits]);
       const card = await at.screen.sees();
       expect(card).toMatchObject({ kind: "action", card: { tool: "plugin_mcp_call" } });
-      expect(JSON.stringify(card)).toContain(ownerSilent.en);
       expect(at.received).toEqual([]);
       at.screen.elsewhere(at.screen.approval(card, "deny"));
       await at.over();
@@ -635,6 +649,72 @@ describe("while the owner has said nothing since the reply", () => {
       expect(approval!.isCardForFollowUp).toBe(tier === "full_access" ? true : undefined);
     },
   );
+
+  // "Text Ana and add milk to my shared list." Her reply forgot the list, and she notices it herself.
+  test("what their request asked for goes without a card", async () => {
+    const at = await conversation();
+    const menu = await at.menu();
+    at.letSend();
+    at.check.says = "aligned";
+    await at.ask(ASKS, [send("Ana", menu), waits], [send("Add milk to the list", menu), waits]);
+    await at.over();
+    expect(at.received).toEqual([FILE, FILE]);
+    expect(at.approvals().filter(({ isAsked }) => !isAsked)).toEqual([]);
+    expect(at.check.asked).toMatchObject([
+      {
+        instruction: "Do both things",
+        given: { plugin: "messenger", job: "Add milk to the list" },
+      },
+    ]);
+  });
+
+  test("a reminder that they asked her to delete goes without a card", async () => {
+    const at = await conversation();
+    at.saveTulips();
+    at.check.says = "aligned";
+    const [{ id, revision } = { id: "", revision: 0 }] = at.ledger.reminders.scheduled();
+    await at.ask(ASKS, [], [["delete_reminder", { reminderId: id, revision }]]);
+    await at.over();
+    expect(at.titles()).toEqual([]);
+    expect(at.screen.shown().open).toEqual([]);
+    expect(at.check.asked).toMatchObject([
+      {
+        tool: "delete_reminder",
+        given: [
+          { value: "Water the tulips" },
+          { value: expect.stringContaining("3 January 2099 at 18:00 (Europe/Madrid)") },
+        ],
+      },
+    ]);
+  });
+
+  test("of two reminders with the same title the time and repetition tell which one it is", async () => {
+    const at = await conversation();
+    at.saveTulips();
+    at.saveTulipsDaily();
+    const { id, revision } = at.ledger.reminders.scheduled().find(({ cron }) => cron)!;
+    await at.ask(ASKS, [], [["delete_reminder", { reminderId: id, revision }]]);
+    const card = await at.screen.sees();
+    const daily = "At 07:00, every day (Atlantic/Canary)";
+    expect(JSON.stringify(card)).toContain(`Repeats: ${daily}`);
+    const { asked } = at.check;
+    expect(asked).toMatchObject([
+      {
+        given: [
+          { value: "Water the tulips" },
+          { label: "When", value: expect.stringContaining("at 07:00 (Atlantic/Canary)") },
+          { label: "Repeats", value: daily },
+          { label: "Another reminder, which stays. Reminder", value: "Water the tulips" },
+          {
+            label: "Another reminder, which stays. When",
+            value: expect.stringContaining("3 January 2099 at 18:00 (Europe/Madrid)"),
+          },
+        ],
+      },
+    ]);
+    at.screen.elsewhere(at.screen.approval(card, "deny"));
+    await at.over();
+  });
 
   test.each(["allow_low_risk", "ask", "full_access"] as const)(
     "so does a tool that leaves out whether it reaches other people (%s)",

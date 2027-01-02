@@ -109,7 +109,7 @@ describe.each(WHERE)("after a call %s", (_where, onApp) => {
     });
     const { sendApprovalBrief } = controlPrompts(onApp ? "en" : "es-ES");
     const hears = (screen: "ready" | "later") => {
-      const brief = sendApprovalBrief(senders, screen, onApp);
+      const brief = sendApprovalBrief(senders, screen, true);
       return until(() => at.noted.at(-1)?.brief === brief, `the note that it is ${screen}`);
     };
     changed({ fingerprint: "fixture" }, "WhatsApp is enabled");

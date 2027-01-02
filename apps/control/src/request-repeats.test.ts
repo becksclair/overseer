@@ -100,6 +100,7 @@ async function request(permissionTier: (typeof TIERS)[number]) {
     authorize,
     /** What reached the plugin. */
     calls: messenger.calls,
+    loseAnswers: messenger.loseAnswers,
     received: messenger.received,
     cards: () => cards,
     reason: () => reason,
@@ -128,6 +129,7 @@ async function request(permissionTier: (typeof TIERS)[number]) {
       if (typeof look !== "string") look.joins();
     },
     installBrowser: messenger.installBrowser,
+    installLists: messenger.installLists,
     turnEnds: (worker: string, isClear: boolean) => authorize.turnEnded!({ worker, isClear }),
     /** A call that was allowed and then never reached the plugin. */
     comesToNothing: (by: string, outcome = Promise.resolve<"not_run">("not_run")) =>
@@ -188,22 +190,19 @@ async function request(permissionTier: (typeof TIERS)[number]) {
 const NOTE = { text: "Dentist at six" };
 const idOf = (answer: unknown) => JSON.stringify(answer).match(/daemon:plugin:[\w-]+/u)![0];
 
-test("with full access, a follow-up says that the tool was used before, and not that it reaches out", async () => {
+test("with full access, a follow-up uses the tool again without a card, but asks about a repeat", async () => {
   const at = await request("full_access");
   await at.use("add_entry", NOTE);
   expect(at.cards()).toBe(0);
   at.sentBack();
   await at.use("add_entry", { text: "Choir at one" });
-  expect(at.cards()).toBe(1);
-  expect(at.shown()).toBe(
-    'Kate is ready to use "add_entry" in "messenger". It was already used for the same request, so it needs your OK this time.',
-  );
+  expect(at.cards()).toBe(0);
 
   // Of the very same call the card says that it was made before.
   at.ownerAdds();
   at.sentBack();
   await at.use("add_entry", NOTE);
-  expect(at.cards()).toBe(2);
+  expect(at.cards()).toBe(1);
   expect(at.shown()).toBe(
     `Kate is ready to use "add_entry" in "messenger". It needs your OK this time. ${doneBefore.en}`,
   );
@@ -256,6 +255,80 @@ describe.each(TIERS)("in a follow-up under %s", (tier) => {
     await at.use("remember", NOTE);
     at.sentBack();
     expect(await at.use("remember", { text: "Dentist appointment 18:00" })).toBeUndefined();
+    expect(at.cards()).toBe(0);
+  });
+});
+
+describe("with full access, after a message whose answer got lost", () => {
+  const SIX = { text: "Dentist at six.", proof: "v1" };
+  /** The same message, as a later run writes it. */
+  const AGAIN = { text: "Dentist at six!", proof: "v2" };
+  async function lost() {
+    const at = await request("full_access");
+    at.loseAnswers();
+    expect(await at.use("send_message", SIX)).toContain("may or may not have been sent");
+    at.loseAnswers("");
+    at.sentBack();
+    return at;
+  }
+  const sends = (at: Awaited<ReturnType<typeof lost>>) =>
+    at.calls.filter((call) => call.startsWith("send_message"));
+
+  test.each([
+    ["with another punctuation", AGAIN],
+    ["as it was", SIX],
+  ])("a later run looks whether it arrived before it sends it %s", async (_, message) => {
+    const at = await lost();
+    const told = await at.use("send_message", message);
+    expect(told).toContain("Dentist at six.");
+    expect(told).toContain("first look in the app");
+    expect(sends(at)).toHaveLength(1);
+
+    // She has seen that it is not there.
+    await at.use("look", { text: "sent" });
+    expect(await at.use("send_message", message)).toBeUndefined();
+    expect(sends(at)).toHaveLength(2);
+    expect(at.cards()).toBe(0);
+    // That one was answered, so nothing is open any more.
+    at.sentBack();
+    expect(await at.use("send_message", message)).toContain("already made exactly this call");
+  });
+
+  test("the owner decides if nobody has looked", async () => {
+    const at = await lost();
+    await at.use("send_message", AGAIN);
+    at.declines();
+    expect(await at.use("send_message", AGAIN)).toContain("chose not to go ahead");
+    expect(at.cards()).toBe(1);
+    expect(at.reason()).toContain("This message may already have been sent to this person.");
+    expect(sends(at)).toHaveLength(1);
+  });
+
+  test("an error of the plugin is read once more before the message goes again", async () => {
+    const at = await request("full_access");
+    // It arrived, and then the plugin gave up waiting.
+    const late = { text: "Late dentist at six", proof: "v1" };
+    expect(await at.use("send_message", late)).toBeUndefined();
+    at.sentBack();
+    const told = await at.use("send_message", late);
+    expect(told).toContain("Timed out while waiting");
+    expect(told).toContain("first look in the app");
+    expect(sends(at)).toHaveLength(1);
+
+    // One that says that nothing went out needs no look, and no card, to be put right.
+    const refused = await request("full_access");
+    await refused.use("send_message", { text: "Refused at six", proof: "v1" });
+    refused.sentBack();
+    const corrected = { text: "Dentist at six", proof: "v1" };
+    expect(await refused.use("send_message", corrected)).toContain("No such chat");
+    expect(await refused.use("send_message", corrected)).toBeUndefined();
+    expect(refused.cards()).toBe(0);
+    expect(sends(refused)).toHaveLength(2);
+  });
+
+  test("anything else goes on as before", async () => {
+    const at = await lost();
+    expect(await at.use("add_entry", NOTE)).toBeUndefined();
     expect(at.cards()).toBe(0);
   });
 });
@@ -845,7 +918,7 @@ describe("once the job with the approval has ended its turn after a possible cli
     expect(await step(at, "other")).toEqual(["went", 1]);
     expect(at.reason()).toContain(NAMED);
     expect(await step(at, "other")).toEqual(["went", 0]);
-    // From a look on every other plugin counts too, and each has its own card.
+    // From a look on every other browser counts too, and each has its own card.
     expect(await step(at, "other", "browser")).toEqual(["went", 1]);
     expect(at.reason()).toContain(`the same job goes on with "browser" ${ONE_CARD}`);
     expect(await step(at, "other", "browser")).toEqual(["went", 0]);
@@ -853,19 +926,43 @@ describe("once the job with the approval has ended its turn after a possible cli
     expect(await step(at, "other")).toEqual(["stayed", 0]);
   });
 
+  // "Buy the notebooks and add them to my expenses." The shop's page hangs after the click.
+  test("what has nothing to do with the shop goes on, also during a look and after the request", async () => {
+    const at = await request("full_access");
+    await at.installLists();
+    const adds = (text: string) => step(at, "other", "lists", "add_row", { text });
+    const approvalId = await buys(at, "buyer", false);
+    expect(await adds("Notebooks")).toEqual(["went", 0]);
+    expect(at.lookAfter(approvalId)).toBeFunction();
+    expect(await adds("Pens")).toEqual(["went", 0]);
+    at.declines();
+    expect(await step(at, "other")).toEqual(["stayed", 1]);
+    at.ends();
+    expect(await adds("Ink")).toEqual(["went", 0]);
+    expect(await step(at, "other")).toEqual(["stayed", 0]);
+  });
+
   test("no yes covers more than its step if a card comes up at each step anyway", async () => {
-    for (const isAlone of [true, false]) {
-      const at = await request(isAlone ? "full_access" : "allow_low_risk");
-      await at.asksToBuy(23.4, { worker: "buyer" });
-      await at.use("next", {}, "buyer");
-      at.turnEnds("buyer", false);
-      if (isAlone) at.goesOnAlone();
-      for (const text of ["one", "two"]) {
-        expect(await step(at, "other", undefined, "click", { text })).toEqual(["went", 1]);
-        expect(at.reason()).toContain(NAMED);
-        expect(at.reason()).not.toContain(ONE_CARD);
-      }
+    const at = await request("allow_low_risk");
+    await at.asksToBuy(23.4, { worker: "buyer" });
+    await at.use("next", {}, "buyer");
+    at.turnEnds("buyer", false);
+    for (const text of ["one", "two"]) {
+      expect(await step(at, "other", undefined, "click", { text })).toEqual(["went", 1]);
+      expect(at.reason()).toContain(NAMED);
+      expect(at.reason()).not.toContain(ONE_CARD);
     }
+  });
+
+  test("a yes lets the job go on in a follow-up of her own too", async () => {
+    const at = await request("full_access");
+    await at.asksToBuy(23.4, { worker: "buyer" });
+    await at.use("next", {}, "buyer");
+    at.turnEnds("buyer", false);
+    at.goesOnAlone();
+    expect(await step(at, "other", undefined, "click", { text: "one" })).toEqual(["went", 1]);
+    expect(at.reason()).toContain(ONE_CARD);
+    expect(await step(at, "other", undefined, "click", { text: "two" })).toEqual(["went", 0]);
   });
 
   describe("a card promises what its yes gives", () => {

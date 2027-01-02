@@ -12,7 +12,6 @@ import { command } from "./brain-driver-fixture.ts";
 import { toolService } from "./control-service-fixture.ts";
 import { sessionHere } from "./node-repl-fixture.ts";
 import type { ExternalPhoneBindOptions } from "./external-phone-policy.ts";
-import type { OutboundErrandToolBindingFactory } from "./outbound-errand.ts";
 import { createPublicWebVerifyBinding } from "./public-web-verify.ts";
 import type { RequestProgress } from "./request-progress.ts";
 import type { ControlServiceOptions } from "./service.ts";
@@ -21,11 +20,6 @@ import { OWN_CARD_LABELS, ownOutcome } from "./silent-owner-cards.ts";
 const CARDS = { actionApprovalCards: 1, pluginApprovalCards: 1, longApprovalCards: 1 };
 const PHONE = { ...CARDS, phoneActions: 1, intentActions: 1 };
 type Card = { approvalId: string; taskId: string; args: { summary: string } };
-const errand = [
-  { label: "Calls", value: "Bakery, +34910000000" },
-  { label: "Goal", value: "Order a cake" },
-  { label: "Order and notes", value: "Chocolate\nNo nuts" },
-];
 
 /** Made-up tools that note what reached them. */
 function tools(names: string[], reached: string[]): OperatorToolBinding {
@@ -38,20 +32,15 @@ function tools(names: string[], reached: string[]): OperatorToolBinding {
 async function owner(
   from: "desktop" | "android",
   isPhoneCall = false,
-  options: Pick<ControlServiceOptions, "nodeRepl" | "ownerWeb"> = {},
+  options: Pick<ControlServiceOptions, "nodeRepl" | "ownerWeb" | "judgeAskedMessage"> = {},
   line: ExternalPhoneBindOptions = { trustTier: "owner" },
 ) {
   const reached: string[] = [];
-  let askOnCard: Parameters<OutboundErrandToolBindingFactory>[0]["refusedOnCard"];
   const fixture = toolService(
     {
       nodeRepl: inBothLanes({ available: true, bind: () => tools(["js"], reached) }) as never,
       isPhoneCallSession: () => isPhoneCall,
       phoneCallBinding: () => tools(["send_dtmf"], reached),
-      outboundErrandTool: (input) => {
-        askOnCard = input.refusedOnCard;
-        return tools([], reached);
-      },
       ...options,
     },
     "Do both things",
@@ -89,7 +78,6 @@ async function owner(
           ...(untrustedSources && { untrustedSources }),
         }),
       ),
-    askOnCard: () => askOnCard!(() => errand),
     /** A standing instruction that holds already. */
     rule(text: string) {
       fixture.ledger.standingInstructions.change({ action: "add", text }, "assistant");
@@ -301,21 +289,6 @@ test("keypad tones on a phone call need no card", async () => {
   await using at = await owner("desktop", true);
   await at.invoke("send_dtmf", { digits: "1" });
   expect(at.reached).toEqual(["send_dtmf"]);
-});
-
-test("a phone errand asks on a card with all that the call may do", async () => {
-  await using at = await owner("desktop");
-  const refused = at.askOnCard();
-  const card = await at.card();
-  expect(await at.summary()).toEqual([
-    "Calls: Bakery, +34910000000",
-    "Goal: Order a cake",
-    "Order and notes:",
-    "  Chocolate",
-    "  No nuts",
-  ]);
-  at.answer(card, "approve");
-  expect(await refused).toBeUndefined();
 });
 
 const PAGES: Record<string, string> = {

@@ -215,9 +215,11 @@ Code holds the limits, whatever access the plugin has:
 - It cannot click, type, scroll, run a script or put up a card. A tool that the plugin asks the
   owner about before each call stays closed too.
 - Once a look begins, every approval of a purchase in that request is closed: of any order, for any job
-  and whether its click was made or not. None can be handed over any more. From then on every other
-  call of that request needs a new card, whichever worker makes it and although the owner asked for
-  it. Whether one yes then covers the rest of a job is the same as
+  and whether its click was made or not. None can be handed over any more. From then on a call of that
+  request needs a new card, whichever worker makes it, if it goes to a browser or to a plugin that the
+  purchase can have been made with. A plugin counts as a browser if it has one of the tools above that
+  load an address. What has nothing to do with the shop goes on without one (owner decision, 2 January
+  2027). Whether one yes then covers the rest of a job is the same as
   [before a look](#one-approval-one-purchase). Reading goes on, and so does a tool that says of itself that it destroys nothing and reaches
   nobody else. Overseer's own tools have their own rules. They are closed before the look is prepared,
   so that no click comes in between, and hold as before if it could not start.
@@ -283,10 +285,9 @@ the same plugin then needs a card, whichever job makes it, before any look and w
   card of its own.
 - The card promises that only if the next step then has no card for the same reason, and one function
   decides both. If each step has a card anyway, a yes covers that step alone and the card promises no
-  more: in a plugin that does not have full access, once the request has ended, in a check after the last
-  reply, or during a look if nobody can tell what became of an approval that no worker used.
-- A later look makes the outcome of its purchase open, whatever a job had said of it. Every plugin counts
-  from then on. A purchase that is settled and that nobody looks after is no reason to ask again.
+  more: in a plugin that does not have full access, once the request has ended, or during a look if nobody can tell what became of an approval that no worker used.
+- A later look makes the outcome of its purchase open, whatever a job had said of it. Every browser counts
+  from then on, beside the plugins that the click can have been made with. A purchase that is settled and that nobody looks after is no reason to ask again.
 - A yes allows the rest only if the card said so. A yes to the card of a message sends that one message
   and never allows a payment, so that card says nothing of the purchase.
 - The plugins are those that the job used before that turn ended. What it does with others later was not

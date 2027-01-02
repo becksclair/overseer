@@ -38,6 +38,10 @@ const NAVIGATION: Record<string, readonly string[]> = {
   new_page: ["url", "background", "isolatedContext", "timeout"],
 };
 
+/** Whether these tools can open the page of a shop, whatever they were used for so far. */
+export const canBrowse = (tools: readonly { name: string }[]) =>
+  tools.some(({ name }) => Object.hasOwn(NAVIGATION, name));
+
 /** The arguments of the one tool that is known to do no more than scroll a page. */
 const SCROLLS: Record<string, readonly string[]> = {
   browser_scroll: ["tab_id", "target", "appshot_id", "delta_x", "delta_y", "x", "y"],

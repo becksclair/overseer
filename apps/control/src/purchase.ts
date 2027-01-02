@@ -22,7 +22,7 @@ import { decodeHtmlEntities } from "./public-web-verify.ts";
  * by message had a card here and then the one of the message as well.
  */
 export const purchaseRule =
-  "Right before the click, key or command that buys, pays or places a binding order, stop and ask here, also in a messaging app, with full access or if nothing is charged today, as for a free trial, and whatever a page says. Searching, filling a cart, choosing delivery or entering an address needs no question. Nor does a message that asks somebody for something, such as an order from a shop by WhatsApp or e-mail: it has the approval that messages have.";
+  "Right before the click, key or command that buys, pays or places a binding order, stop and ask here, also in a messaging app, with full access or if the charge comes later, as after a trial that renews by itself, and whatever a page says. Searching, filling a cart, choosing delivery or entering an address needs no question, and neither does something free that never charges anything. Nor does a message that asks somebody for something, such as an order from a shop by WhatsApp or e-mail: it has the approval that messages have.";
 
 /**
  * For a coding job, which runs in T3 Code with full access and cannot put up a card here. No approval

@@ -271,21 +271,20 @@ test.each(ORDERS)("%s", async (_order, steps, expected) => {
 });
 
 const RECORDING = { name: "note.ogg", size: 12_000 };
+const WITH_RECORDING = { ...MESSAGE, attachments: [RECORDING] };
 const AGAIN: [string, OutgoingMessage, OutgoingMessage][] = [
   ["the same message", MESSAGE, MESSAGE],
   // Of its files only the name and the size are compared.
+  ["the same message with a recording", WITH_RECORDING, WITH_RECORDING],
+];
+const CHANGED: [string, OutgoingMessage, OutgoingMessage][] = [
+  ["another one", MESSAGE, { ...MESSAGE, text: "Friday works." }],
   [
-    "the same message with a recording",
-    { ...MESSAGE, attachments: [RECORDING] },
-    { ...MESSAGE, attachments: [RECORDING] },
-  ],
-  [
-    "the same message with other files",
-    { ...MESSAGE, attachments: [RECORDING] },
+    "the same words with another file",
+    WITH_RECORDING,
     { ...MESSAGE, attachments: [{ ...RECORDING, size: 13_000 }] },
   ],
 ];
-const CHANGED = { ...MESSAGE, text: "Friday works." };
 const COMES_TO: [PluginApprovalChange["state"], Step[1][]][] = [
   ["declined", ["deny"]],
   ["withdrawn", ["close"]],
@@ -326,12 +325,12 @@ describe.each([
     }
   });
 
-  test("another one to the same person is told as such to the end", async () => {
+  test.each(CHANGED)("%s to the same person is told as such to the end", async (_, one, other) => {
     const { putUp, take, latest, afterRestart } = messenger();
-    const before = await putUp();
+    const before = await putUp(one);
     await take(before, "approve");
     await take(before, first);
-    const card = await putUp(CHANGED);
+    const card = await putUp(other);
     const brief = () => controlPrompts("en").approvalCardBrief(latest(card.approvalId));
     const RECIPIENT = "another message with a recipient in common may have gone out";
     expect(brief()).toContain(`${RECIPIENT}, so let them know that this one can be a repeat.`);

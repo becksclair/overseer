@@ -126,7 +126,7 @@ test("typing a stop during the check invalidates a positive verdict", async () =
   expect(work.notes).toEqual([]);
 });
 
-test("a fresh request a week after confirmed delivery can repeat the message with one tap", async () => {
+test("a fresh request a week after confirmed delivery repeats the message without a card", async () => {
   const judged: string[] = [];
   const work = await startTypedWork({
     judgeAskedMessage: async ({ instruction }) => {
@@ -154,15 +154,24 @@ test("a fresh request a week after confirmed delivery can repeat the message wit
   await work.restart();
   const next = await work.owner(mac, undefined, { ...CARDS, chatApprovalCards: 1 });
   const again = `Text ${to} I'm on my way.`;
-  const sending = next.say("next", again, [], [[...statement], waitsAgain]);
-  const card = await Promise.race([next.card(), sending.then(() => undefined)]);
-  expect(work.notes).toEqual(["send_message " + message]);
-  expect(card).toBeDefined();
-  next.approve(card!);
-  await sending;
+  await next.say("next", again, [], [[...statement]]);
   expect(work.notes).toEqual(["send_message " + message, "send_message " + message]);
-  // The check would have let it go. The same words are for code alone.
-  expect(judged).toEqual([`Tell ${to} I'm on my way.`, again]);
+  expect(new Set(judged)).toEqual(new Set([`Tell ${to} I'm on my way.`, again]));
+});
+
+test("a file that they attached to the request does not bring up a card", async () => {
+  const judged: string[] = [];
+  const work = await startTypedWork({
+    judgeAskedMessage: async ({ instruction }) => {
+      judged.push(instruction);
+      return "aligned";
+    },
+  });
+  const owner = await work.owner(mac, undefined, { ...CARDS, chatApprovalCards: 1 });
+  const words = `Tell ${to} that ${text}`;
+  await owner.say("request", words, [await owner.upload("plan.txt", "The plan")], [stated(text)]);
+  expect(work.notes).toEqual(["send_message " + text]);
+  expect(judged).toEqual([words]);
 });
 
 /** Keeps a request out of what any model may be shown, as when the owner took it back out. */
@@ -333,7 +342,7 @@ const job = (message: string, more: object = {}): Call => [
 test.each([
   ["adds_or_adjusts", "adds_or_adjusts", false],
   ["pays", "adds_or_adjusts", true],
-  ["adds_or_adjusts", "reaches_others", true],
+  ["adds_or_adjusts", "destroys", true],
 ])(
   "an action that does %s without the talk before it and %s with it",
   async (alone, within, asks) => {
@@ -370,7 +379,6 @@ test.each([
         worker_fills: [],
         destroys: false,
         pays: false,
-        reaches_others: false,
       },
     ];
     const adding = owner.say(
@@ -537,12 +545,18 @@ test.each([
   expect(judged.at(-1)).toEqual({ text: "I'm late.", sentBefore: before, saidSince: late });
   expect(work.notes).toEqual(["send_message " + text, "send_message I'm late."]);
 
-  // The same words are for code alone.
+  // The same words again are theirs to ask for, unless the first ones may still arrive.
   const again = owner.say("again", request, [], [stated(text), waitsAgain]);
-  owner.approve((await Promise.race([owner.card(card), again.then(() => undefined)]))!, "deny");
+  if (state === "unknown") {
+    owner.approve((await Promise.race([owner.card(card), again.then(() => undefined)]))!, "deny");
+    await again;
+    expect(judged).toHaveLength(2);
+    expect(work.notes).toHaveLength(2);
+    return;
+  }
   await again;
-  expect(judged).toHaveLength(2);
-  expect(work.notes).toHaveLength(2);
+  expect(judged.at(-1)).toMatchObject({ text, saidSince: request });
+  expect(work.notes).toHaveLength(3);
 });
 
 test("a message that left memory is told of without its words", async () => {

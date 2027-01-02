@@ -28,7 +28,10 @@ type Shown = { talk: EarlierTurn[]; message: { text: string; asked_change?: stri
  * Stands for the model behind the check. Of a draft it says that the message is the latest one if it
  * stands in the last reply that shows one, or if that reply's draft with `change` made is the message.
  */
-function checking(change = (draft: string) => draft, answers = { alone: true, draft: true }) {
+function checking(
+  change = (draft: string) => draft,
+  answers = { alone: true, draft: true, again: true },
+) {
   const shown: Shown[] = [];
   /** Requests that were judged from the owner's words alone. */
   const alone: string[] = [];
@@ -50,7 +53,7 @@ function checking(change = (draft: string) => draft, answers = { alone: true, dr
       const { input, text: format } = JSON.parse(String(init.body));
       const given = JSON.parse(input[0].content[0].text);
       const isAgain = format.format.schema.required.includes("again");
-      const reply = { ...answer(given), ...(isAgain && { again: "yes" }) };
+      const reply = { ...answer(given), ...(isAgain && { again: answers.again ? "yes" : "no" }) };
       if (!answers["talk" in given ? "draft" : "alone"]) return new Response(null, { status: 503 });
       return Response.json({
         status: "completed",
@@ -138,13 +141,17 @@ test.each([true, false])(
 );
 
 test("a no to the draft holds even if the check of the owner's own words gives no answer", async () => {
-  const at = await chat((draft) => `${draft} Not this one.`, { alone: false, draft: true });
+  const at = await chat((draft) => `${draft} Not this one.`, {
+    alone: false,
+    draft: true,
+    again: true,
+  });
   await at.says("What could I answer Nora?", [{ says: draftOf(text) }]);
   await at.getsCard("Hm, maybe", [sends(text, { accepted_draft: undefined })]);
 });
 
 test("a part of a draft does not go out because the check gives no answer", async () => {
-  const at = await chat(undefined, { alone: true, draft: false });
+  const at = await chat(undefined, { alone: true, draft: false, again: true });
   await at.says("What could I answer Nora?", [{ says: draftOf(text) }]);
   await at.getsCard("Send it", [sends("Friday at one works.")]);
 });
@@ -226,13 +233,18 @@ test("of two drafts only the newest goes out", async () => {
   expect(at.work.notes).toEqual([`send_message ${newest}`]);
 });
 
-test("a draft that went out does not go again without a card", async () => {
-  const at = await chat();
-  await at.says("What could I answer Nora?", [{ says: draftOf(text) }]);
-  await at.says("Send it", [sends(text), { says: "Sent." }]);
-  await at.getsCard("Send it", [sends(text)]);
-  expect(at.work.notes).toEqual([`send_message ${text}`]);
-});
+test.each([true, false])(
+  "a draft that went out goes again if they ask for that: %s",
+  async (again) => {
+    const at = await chat(undefined, { alone: true, draft: true, again });
+    await at.says("What could I answer Nora?", [{ says: draftOf(text) }]);
+    await at.says("Send it", [sends(text), { says: "Sent." }]);
+    const sent = `send_message ${text}`;
+    if (again) await at.says("She lost it. Send it to her once more", [sends(text)]);
+    else await at.getsCard("Did it arrive?", [sends(text)]);
+    expect(at.work.notes).toEqual(again ? [sent, sent] : [sent]);
+  },
+);
 
 test("she may name in full whom her draft was for, and not somebody whom nobody named", async () => {
   for (const [named, goes] of [

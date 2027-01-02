@@ -1206,6 +1206,7 @@ export async function createPluginSubagentRuntime(
               for (const key of news) options.draftsChanged?.(key);
             }
             noteUse?.(pkg.name, !outcome.isError);
+            asked?.sawDraft(pkg.name, outcome.data);
             if (matched.annotations?.readOnlyHint === true)
               asked?.saw(pkg.name, matched.name, args, outcome.data);
 

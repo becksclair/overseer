@@ -62,8 +62,6 @@ import {
   isSandboxedPhoneContext,
   type ExternalPhonePolicyContext,
 } from "./external-phone-policy.ts";
-import type { ActionDetails } from "./action-review.ts";
-import { errandCard } from "./errand-card.ts";
 import type { FastmailReadBinding } from "./fastmail-read.ts";
 import { type CallbackHints, ITALIAN_CALLBACK_HINTS, italianConstraints } from "./italian-calls.ts";
 import type { HindsightIntegration } from "./hindsight-capture.ts";
@@ -346,12 +344,6 @@ export const placeOutboundPhoneErrandArgsSchema = z.strictObject({
   preferredTime: boundedText(160).optional(),
   policy: phoneErrandPolicySchema.optional(),
 });
-
-type AskOnCard = (
-  /** All that the call may do, in plain words. */
-  details: ActionDetails["details"],
-  signal?: AbortSignal,
-) => Promise<string | undefined>;
 
 const ownerErrandArgsSchema = placeOutboundPhoneErrandArgsSchema
   .required({ mandate: true })
@@ -6738,8 +6730,6 @@ export class OutboundErrandOrchestrator {
       canCommit?: () => boolean;
       /** Told just before the call is placed or promised. Returns why it must not be, if so. */
       claim?: (call: { errandId: string; phoneNumber: string }) => string | undefined;
-      /** Told whom the call goes to before that, and may wait for the owner. Returns the same. */
-      confirm?: (brief: OutboundCallBrief) => Promise<string | undefined>;
       /** The request that it is placed for. */
       taskId?: string | undefined;
       /** Told which sources were asked before the call and gave no answer. */
@@ -7240,9 +7230,6 @@ export class OutboundErrandOrchestrator {
       ...briefBase,
       renderedPrompt,
     };
-
-    const unwanted = await options?.confirm?.(brief);
-    if (unwanted) return { status: "unavailable", errandId, reason: unwanted, brief };
 
     // Asked before a later call is promised too. That call reads the setting again when it is due.
     // It can wait on the provider, so the last checks below come after it.
@@ -10300,8 +10287,6 @@ export class OutboundErrandOrchestrator {
     getPolicyContext: () => ExternalPhonePolicyContext;
     /** How far the request has come. A follow-up of Overseer's own may repeat a call it placed. */
     progress?: () => RequestProgress;
-    /** Asks the owner on a card. Returns why the call must not be placed, if so. */
-    refusedOnCard?: AskOnCard;
   }): OperatorToolBinding {
     /** The calls of this request that were placed or promised. */
     const placed = new RequestRecord<{ errandId: string; phoneNumber: string }>(input.progress);
@@ -10424,41 +10409,19 @@ export class OutboundErrandOrchestrator {
         const parsed = ownerErrandArgsSchema.safeParse(rawArgs);
         if (!parsed.success) return invalid;
         const { asksFor, ...errand } = parsed.data;
-        // As it stands now: what the owner says while the venue is looked up has not been read yet.
-        const { isOwnerSilent } = placed;
-        // This holds although the owner has said something since: no card asks them then.
-        const isRepeat = (phoneNumber: string) => {
-          const before = placed
-            .earlier()
-            .find(
-              ({ what }) => what.phoneNumber === phoneNumber && !cameToNothing.has(what.errandId),
-            );
-          if (before && asksFor !== "another")
-            return `No second call was placed. This request already has the errand ${before.what.errandId} for ${phoneNumber}. If the owner asked for one more call to that number, place it with asksFor 'another'.`;
-        };
 
         let couldNotRead: PreCallResearchResult["sourcesUnread"] | undefined;
         const result = await this.executeOutboundErrand(input.sessionId, errand, signal, {
           taskId: input.taskId,
           canCommit: () => current() && isOwnerAuthorized(),
-          async confirm(brief) {
-            if (!isOwnerSilent) return;
-            const repeat = isRepeat(brief.phoneNumber);
-            if (repeat) return repeat;
-            if (!input.refusedOnCard)
-              return "The owner has said nothing since the last reply, and no card can ask them.";
-            const retries = {
-              most: errand.policy?.maxRetryAttempts ?? DEFAULT_MAX_RETRY_ATTEMPTS,
-              minutesApart: DEFAULT_IN_HOURS_RETRY_DELAY_MS / 60_000,
-            };
-            return input.refusedOnCard(
-              (language) => errandCard(brief, retries, errand.policy ?? {}, language),
-              signal,
-            );
-          },
           claim({ errandId, phoneNumber }) {
-            const repeat = isRepeat(phoneNumber);
-            if (repeat) return repeat;
+            const before = placed
+              .earlier()
+              .find(
+                ({ what }) => what.phoneNumber === phoneNumber && !cameToNothing.has(what.errandId),
+              );
+            if (before && asksFor !== "another")
+              return `No second call was placed. This request already has the errand ${before.what.errandId} for ${phoneNumber}. If the owner asked for one more call to that number, place it with asksFor 'another'.`;
             placed.add({ errandId, phoneNumber });
           },
           onUnread(sources) {
@@ -12613,7 +12576,6 @@ export type OutboundErrandToolBindingFactory = (input: {
   isCurrent: () => boolean;
   getPolicyContext: () => ExternalPhonePolicyContext;
   progress?: () => RequestProgress;
-  refusedOnCard?: AskOnCard;
 }) => OperatorToolBinding;
 
 export function assertOutboundErrandOwnerTier(trustTier: TrustTier): boolean {

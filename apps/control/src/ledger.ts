@@ -9354,8 +9354,7 @@ export class Ledger {
           CASE WHEN e.envelope_json ->> '$.ingestionPolicy' IS NOT 'exclude'
             AND (e.session_id = ?1 OR ${isSharedEvent("e", "l", (hidden) => KEEPS_TASK_OUT_OF_RECAPS(db, hidden))})
             THEN CASE WHEN e.event_type = 'UserTurnFinal' THEN e.envelope_json ->> '$.payload.text'
-              WHEN ${isTypedMessage(db, "e")} AND json_array_length(e.envelope_json, '$.payload.submission.attachments') = 0
-                THEN e.envelope_json ->> '$.payload.submission.text' END
+              WHEN ${isTypedMessage(db, "e")} THEN e.envelope_json ->> '$.payload.submission.text' END
           END AS text
         FROM session_events e LEFT JOIN conversation_legs l ON l.session_id = e.session_id
         WHERE e.event_type IN (${HISTORY_EVENT_TYPES}) AND e.created_at >= ?3

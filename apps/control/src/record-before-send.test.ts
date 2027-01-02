@@ -33,7 +33,6 @@ const adds: Call = [
           worker_fills: [],
           destroys: false,
           pays: false,
-          reaches_others: false,
         },
       ],
     },
@@ -43,7 +42,8 @@ const adds: Call = [
 /** Asks for the same in one lane and, after a kill, in the other one. */
 async function killedBetween(first: (typeof lanes)[number], asks: Call, words: string) {
   const lane = { isOn: first === "chat" };
-  const work = await startTypedWork({ judgeAskedMessage: async () => "aligned" }, lane);
+  let verdict: "aligned" | "confirm" = "aligned";
+  const work = await startTypedWork({ judgeAskedMessage: async () => verdict }, lane);
   const open = () => work.owner(mac, undefined, { ...CARDS, chatApprovalCards: 1 });
   type Owner = Awaited<ReturnType<typeof open>>;
   const ask = async (owner: Owner, id: string) => {
@@ -67,6 +67,7 @@ async function killedBetween(first: (typeof lanes)[number], asks: Call, words: s
     works: () => work.ledger.database.run("DROP TRIGGER broken"),
     /** The same request to the other lane of a new daemon, and what the card says that comes up. */
     async askAgain() {
+      verdict = "confirm";
       lane.isOn = !lane.isOn;
       await work.kill();
       const owner = await open();

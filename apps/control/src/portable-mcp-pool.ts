@@ -36,6 +36,7 @@ import {
   outgoingMessage,
   REVIEW_WITH_FILES,
   sendReviewOf,
+  sentFields,
   type ReviewedFiles,
 } from "./message-review.ts";
 import type { AskedByOwner, JobAsked } from "./owner-asked.ts";
@@ -102,7 +103,7 @@ import {
   type PortableMcpServerId,
   type PortableMcpTarget,
 } from "./portable-mcp-target.ts";
-import type { Reopening } from "./purchase-look.ts";
+import { canBrowse, type Reopening } from "./purchase-look.ts";
 import type { PurchaseOrder } from "./purchase-order.ts";
 import { pictureForResult, type ResultPicture } from "./image-fit.ts";
 import { isPlainRecord } from "./node-repl-worker.ts";
@@ -533,6 +534,10 @@ export type PortableMcpCallAuthorization = ((invocation: {
   details?: ActionDetails;
   /** The plugin has other servers, which can offer a tool of the same name. */
   isOneOfSeveral?: boolean;
+  /** The tool belongs to a browser, which can open the page of any shop. */
+  browses?: boolean;
+  /** What the call says if it sends a message, without the digest. */
+  sends?: Record<string, unknown>;
   /** Overseer's own tool. Its card leaves out credentials alone, and no other long data. */
   isOwnTool?: boolean;
   /**
@@ -574,18 +579,22 @@ export type PortableMcpCallAuthorization = ((invocation: {
   onQueued?: (card: CardToAnswer) => void;
   /** Settles when the call is over, and never rejects. */
   outcome?: Promise<AllowedCallOutcome>;
+  /** What the plugin said, once the outcome is that it answered with an error. */
+  errorSaid?: () => string | undefined;
   /** The same for a call whose result the operator reads itself, so it hears of it only if cut off. */
   ownOutcome?: Promise<OwnCallOutcome>;
   signal?: AbortSignal;
 }) => Promise<boolean> | boolean) & {
   /**
-   * For a follow-up in which Overseer asks for the rest of a request. `harmless`: the owner has
-   * said nothing since the last reply, so only a tool that says it is harmless goes without a card,
-   * whatever their settings. `low_risk`: an earlier run acted with this tool, so full access does
-   * not cover what would need approval without it. `ask`: an earlier run made exactly this call, and
-   * the owner has said something since, so only they know whether they want it again. `harmless` also
-   * holds where a call could pay once more for a purchase that the owner approved, until they let
-   * that helper go on with that plugin. `by` is the helper that makes the call, if one does.
+   * Why a call needs more than its plugin's own access. `ask`: it sends a message after one of an
+   * earlier run that may have arrived, and nobody has looked since. Or an earlier run made exactly
+   * this call and nobody knows whether it went through, or the owner has said something since, so only they
+   * know whether they want it again. `harmless`: only a tool that says it is harmless goes without a
+   * card, whatever their settings. That holds where a call could pay once more for a purchase that the
+   * owner approved, until they let that helper go on with that plugin. `browses`: it can open any shop. It also holds in a follow-up
+   * while they have said nothing since the last reply, for what their request does not ask for.
+   * `low_risk`: they want to see it first, so full access does not cover what would need approval
+   * without it. `by` is the helper that makes the call, if one does.
    */
   followUpLimit?:
     | ((call: {
@@ -594,6 +603,8 @@ export type PortableMcpCallAuthorization = ((invocation: {
         tool: CachedMcpTool;
         arguments: Record<string, unknown>;
         by?: string;
+        browses?: boolean;
+        sends?: Record<string, unknown> | undefined;
       }) => "ask" | "harmless" | "low_risk" | undefined)
     | undefined;
   /**
@@ -606,9 +617,9 @@ export type PortableMcpCallAuthorization = ((invocation: {
     | undefined;
   /**
    * The same for a worker that starts now. It works for this run also once Overseer asks for the
-   * rest of the request, so that alone never makes a call of it a repeat.
+   * rest of the request, so that alone never makes a call of it a repeat. `job` is what it was told.
    */
-  forThisRun?: ((asked?: JobAsked) => PortableMcpCallAuthorization) | undefined;
+  forThisRun?: ((asked?: JobAsked, job?: string) => PortableMcpCallAuthorization) | undefined;
   /** Tells that a worker has taken the job that this is for, and which plugins it may use. */
   jobBegan?: ((plugins: readonly string[]) => void) | undefined;
   /** Whether what the owner asked for themselves can go without a card, if a worker is told so. */
@@ -1700,6 +1711,7 @@ export class PortableMcpPool {
 
     const ended = Promise.withResolvers<AllowedCallOutcome>();
     let cameTo: AllowedCallOutcome = "not_run";
+    let errorSaid: string | undefined;
     using _ = { [Symbol.dispose]: () => ended.resolve(cameTo) };
 
     const epoch = this.#currentEpoch(id);
@@ -1804,9 +1816,11 @@ export class PortableMcpPool {
         return "require_approval";
       return evaluatePluginToolPermission(tier, tool.annotations);
     };
+    const browses = canBrowse(conn.tools);
+    const sends = sentFields(rawTool["_meta"], args.shown);
     const limit = thread
       ? undefined
-      : options.authorize?.followUpLimit?.({ ...id, tool, arguments: args.shown });
+      : options.authorize?.followUpLimit?.({ ...id, tool, arguments: args.shown, browses, sends });
     const decision =
       (!thread && requestChanged) ||
       limit === "ask" ||
@@ -1858,6 +1872,8 @@ export class PortableMcpPool {
             tool,
             account: signInOf(conn),
             arguments: structuredClone(args.shown),
+            browses,
+            ...(sends && { sends }),
             ...(args.used.length && {
               attached: args.used.map(({ ref, from, photo, base64 }) => ({
                 file: { ref: photo?.of ?? ref, from },
@@ -1885,6 +1901,7 @@ export class PortableMcpPool {
               isAsked = true;
             },
             outcome: ended.promise,
+            errorSaid: () => errorSaid,
             ...(options.signal && { signal: options.signal }),
           });
           // A withdrawn card ends the send, but the connector still holds the draft. Cancel
@@ -2151,6 +2168,7 @@ export class PortableMcpPool {
       cameTo = result.isError ? "refused" : "done";
       await awaitWithAbort(noteAnswer(result), signal).catch(() => undefined);
       const said = extractToolText(result as { content?: unknown[]; structuredContent?: unknown });
+      if (result.isError) errorSaid = withoutHandedBytes(said, files);
       // The review tool's own answer says that the owner is looking at the message.
       const unseen =
         result.isError || canSendMessage(rawTool["_meta"])
@@ -2228,6 +2246,7 @@ export class PortableMcpPool {
       }
       if (answer === "error") {
         cameTo = "refused";
+        errorSaid = reason;
         throw new PortableMcpError(
           `Plugin MCP call "${toolName}" was answered with an error: ${reason}.${onError && ` ${onError}`}`,
         );

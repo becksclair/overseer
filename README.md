@@ -1515,10 +1515,10 @@ and validated arguments.
 A plugin that saves a draft and shows it for review, such as WhatsApp or Fastmail, sends a message
 without a card if you said who gets it and what it says: "Tell Ilse that Tuesday works." Kate then
 says what went to whom. "Tell Ilse Tuesday works and Oskar noon is fine" sends both. You see the exact
-message on a card first if she worded any of it, or if it is unclear who or what you meant. A group, a
-file, a copy, a quoted message or a reaction also shows the card. Sending without a card works
-in chat and on your own calls in the app. On your own call to the phone line, review the card in your
-app before the message goes out. If you choose **Ask every time** for the plugin, you get a
+message on a card first if she worded any of it and you have not seen it, or if it is unclear who or
+what you meant. A group, a file, a copy, an answer to a certain message and a reaction go out in the
+same way when they match what you said or the draft you saw. Sending without a card works
+in chat and on your own calls, in the app or on the phone line once it is yours. If you choose **Ask every time** for the plugin, you get a
 card even for a clear message.
 
 Overseer checks the recipient against the plugin's own data. It sends without a card to a phone number
@@ -1528,8 +1528,8 @@ else, such as "Mum", the card tells you when sending will also save that address
 that plugin. Older apps that cannot show the notice approve only the one send.
 
 If a message might already have gone out, even when the plugin returned an error, you get a
-card before it goes again. This holds across calls, typed requests and restarts. Sending the
-same words to the same person again always takes a tap, even if you ask again later. If Kate
+card before it goes again. This holds across calls, typed requests and restarts. If you ask again
+after it went out, the same words go to the same person again. If Kate
 omitted the statement of who and what, only one message per person in that request can go out
 without a card, even if the next draft uses different words. A card for a different message
 warns you about an uncertain earlier send to the same person. Approving it and having it go
@@ -1566,7 +1566,8 @@ you get a card. On speakerphone, Overseer cannot tell who spoke into the microph
 This check is on by default and uses OpenAI's metered Responses API with `gpt-6-luna` and
 `store: false`. It sends your typed request or the latest whole turns you spoke on this call,
 including later words from the same conversation (up to 1,000 characters in total), plus the
-proposed recipient, text and subject. When a draft supplies a unique short name, the check also
+proposed recipient, text and subject, the names of its files, the group it goes to and the message it
+answers. When a draft supplies a unique short name, the check also
 receives the full name from the listing to catch a different surname. When an earlier delivery
 limits the words it can use, it learns that a message already went to that person. It omits the
 kinds of sources Kate read and their contents, except for what is included in those fields.
@@ -1579,16 +1580,16 @@ about. They never give permission.
 If the check says no or is unsure, the card appears. If it fails or takes longer than four seconds,
 the card appears too, except for a first message that Kate stated before she read anything from
 others. Some
-requests skip the check and show the card: a typed one or a message of more than about 1,000
-characters, one with a file, or one about what your screen or camera shows. Set
+requests skip the check and show the card: a typed one of more than about 1,000
+characters, or one about what your screen or camera shows. Set
 `OVERSEER_MESSAGE_CHECK=0` to turn the check off. That has the same effect as a check that fails. The rules are in
 [ADR 0003](docs/adr/0003-tool-plane-mcp-and-portable-plugins.md).
 
 ### Other things a plugin does for you
 
 "Put the dentist into my calendar, Tuesday at ten" needs no card if the plugin is set to **Allow
-low-risk**. A card is for what deletes something, costs money or reaches other people, so an
-invitation to guests still shows one. So does any tool that says it can destroy something. Kate states
+low-risk**. Neither does an invitation to the guests you named. A card is for what deletes something or
+costs money, and for any tool that says it can destroy something. Kate states
 the exact call before the work starts and says whether it does any of that. If the call has an
 argument that she did not name, such as a guest whom a mail asked for, or an empty one that would
 erase something, the card says so. Each call that she states goes once in a request. The same call

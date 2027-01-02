@@ -15147,9 +15147,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       sessionLocale(sessionId),
     );
     const screen = service.messageApprovalScreen(sessionId);
-    // The same as for the jobs of this call: neither a phone line nor a public persona.
-    const takesAsked =
-      !isPhoneCallSessionId(sessionId) && mayUsePrivateMemory(ledger, sessionId, false);
+    // The same as for the jobs of this call: not before the line is unlocked, and no public persona.
+    const takesAsked = isPhoneCallSessionId(sessionId)
+      ? unlockedLine(sessionId) !== undefined
+      : mayUsePrivateMemory(ledger, sessionId, false);
     const brief = sendApprovalBrief(senders, screen, takesAsked);
     noteOnce("send-approval", sessionId, connection, brief, {
       ...(senders.length &&
