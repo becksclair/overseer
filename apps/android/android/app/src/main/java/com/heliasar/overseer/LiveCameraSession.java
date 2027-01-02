@@ -192,6 +192,8 @@ final class LiveCameraSession {
     private ProcessCameraProvider cameraProvider;
     private ImageAnalysis activeImageAnalysis;
     private Camera camera;
+    /** What was last asked of this lens. CameraX forgets it whenever the camera is bound again. */
+    private Double zoomed;
     private ImageCapture imageCapture;
     /** Set while a picture is being prepared. */
     private volatile PhotoWatch photoWatch;
@@ -372,6 +374,7 @@ final class LiveCameraSession {
         if (wanted == null) return can.getZoomRatio();
         float ratio = Math.max(can.getMinZoomRatio(), Math.min(can.getMaxZoomRatio(), wanted.floatValue()));
         lens.getCameraControl().setZoomRatio(ratio);
+        zoomed = (double) ratio;
         return ratio;
     }
 
@@ -475,6 +478,7 @@ final class LiveCameraSession {
         String normalized = "user".equals(nextFacing) ? "user" : "environment";
         if (normalized.equals(facing)) return;
         facing = normalized;
+        zoomed = null;
         revokeOwnerTrack();
         lastVideoFrameElapsedMs = 0L;
         lastFaceDetectElapsedMs = 0L;
@@ -588,6 +592,7 @@ final class LiveCameraSession {
         } else {
             bindForPhotos(provider, selector, preview, level == null ? targetRotation : level.surfaceRotation(), gen);
         }
+        zoom(zoomed);
     }
 
     private ImageAnalysis analysis(Size size, int rotation, long generation) {
