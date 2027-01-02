@@ -215,7 +215,9 @@ const lab = await openLab({
 });
 
 const QUIET_MS = values.rehearse ? 5_000 : 20_000;
-const LONGEST_MS = values.rehearse ? 60_000 : 180_000;
+const LONGEST_MS = 180_000;
+/** The scripts always finish a picture, so a slow machine is no reason to hang up before. */
+const mayEnd = () => !values.rehearse || scene.finished() !== undefined;
 async function play() {
   const call = await lab.call({
     brief: "You only listen.",
@@ -238,7 +240,7 @@ async function play() {
       .flatMap(({ role, text }) => (role === "assistant" ? [text] : []))
       .join("\n");
     if (said !== before || happened.length !== seen || scene.isTaking()) lastAt = Date.now();
-    else if (Date.now() - lastAt > QUIET_MS) break;
+    else if (mayEnd() && Date.now() - lastAt > QUIET_MS) break;
     const hasPaused = said === before;
     before = said;
     seen = happened.length;
