@@ -11,7 +11,7 @@ import {
   createContextPointerToolBinding,
   createSqliteContextPointerResolvers,
 } from "./context-pointer-peek.ts";
-import { memoryRead } from "./memory-read.ts";
+import { memoryRead, type MemoryDelivery } from "./memory-read.ts";
 import { note } from "./diagnostic-note.ts";
 import { combineOperatorToolBindings } from "./external-phone-policy.ts";
 import type { Ledger } from "./ledger.ts";
@@ -38,7 +38,7 @@ export type ExplorerRoute = Pick<ObjectiveBrain, "brain" | "model" | "web" | "se
   available?: () => Promise<boolean>;
 };
 
-type Finding = { text: string; sources: Sources; delivered?: () => void };
+type Finding = { text: string; sources: Sources; delivered?: MemoryDelivery };
 type Evidence = Finding & {
   id: string;
   seenByEvent?: boolean;
@@ -102,12 +102,14 @@ function brief(
     told,
     nonce,
     received,
+    included,
     excerpts,
   }: {
     recipient?: Turn;
     told?: readonly unknown[];
     nonce?: string;
     received?: Set<string>;
+    included?: (delivery: MemoryDelivery, search: Search) => void;
     excerpts?: Map<string, Evidence>;
   } = {},
 ): LateBackground | undefined {
@@ -149,6 +151,7 @@ function brief(
       if (eventId && eventId === recipient?.eventId) fact.seenByEvent = true;
       if (findings.has(id)) continue;
       findings.add(id);
+      if (fact.delivered) included?.(fact.delivered, search);
       sources.push(fact.sources);
       facts.push(fact);
     }
@@ -259,17 +262,27 @@ export class Explorers {
     turn.tracking = tracking;
     const blocking = new Map<string, string>();
     if (!turn.tell) turn.waiting = { reads: blocking, ready: ready.resolve };
+    // Planning can inspect the same findings, and a prepared prompt can be rejected.
+    // Acknowledge only what the operator actually accepted or adds at a model step.
+    const admitting = new Map<MemoryDelivery, Search>();
+    const accepted = () => {
+      for (const [deliver, search] of admitting)
+        deliver(search === turn.search ? "initial" : "reuse");
+      admitting.clear();
+    };
     const read = (told?: readonly unknown[], nonce?: string) => {
       if (state.stop.signal.aborted || !turn.current()) return;
       for (const search of state.searches)
         if (!search.done && (!turn.eventId || turn.eventId === search.eventId))
           tracking.set(search, search.results.length);
         else tracking.delete(search);
+      admitting.clear();
       const result = brief(state, {
         recipient: turn,
         told: turn.eventId ? undefined : told,
         nonce,
         received,
+        included: (deliver, search) => admitting.set(deliver, search),
       });
       if (result)
         note("explorers.context", {
@@ -289,7 +302,10 @@ export class Explorers {
         if (results.length) searches.push({ ...search, results });
       }
       if (!searches.length) return;
-      const added = brief({ searches }, { recipient: turn, nonce, received });
+      const added = brief(
+        { searches },
+        { recipient: turn, nonce, received, included: (deliver) => deliver("update") },
+      );
       if (added)
         note("explorers.update", {
           session: sessionId,
@@ -298,7 +314,7 @@ export class Explorers {
         });
       return added;
     };
-    if (reuse) return { read, update };
+    if (reuse) return { read, update, accepted };
 
     const verdict = this.#judge(turn, state).catch((error) => {
       this.onError(error);
@@ -313,7 +329,7 @@ export class Explorers {
           : this.#spoken(turn, state, began, spoken);
       })
       .catch(this.onError);
-    if (turn.tell) return { read, update };
+    if (turn.tell) return { read, update, accepted };
     const deadline = AbortSignal.timeout(WAIT_MS);
     const wait = untilAborted(verdict, AbortSignal.timeout(DECISION_WAIT_MS))
       .then((wanted) =>
@@ -343,7 +359,7 @@ export class Explorers {
       for (const fact of fresh) received.add(fact.id);
       offer({ text, sources: joinSources(fresh.map((f) => f.sources)) }, stillNeeded);
     };
-    return { wait, read, update, afterAnswer };
+    return { wait, read, update, accepted, afterAnswer };
   }
 
   async #spoken(turn: Turn, state: Conversation, began: number, order: number) {
@@ -538,8 +554,11 @@ export class Explorers {
         if (failed === undefined || startedAt - failed >= RETRY_IN_BACKGROUND_MS)
           turn.waiting?.reads.set(pending, read.name);
         const finish =
-          turn.tell && read.name === "memory_recall"
-            ? memoryRead(sessionId, "explorer")
+          read.name === "memory_recall"
+            ? memoryRead(sessionId, "explorer", {
+                channel: turn.tell ? "call" : turn.eventId ? "event" : turn.lane,
+                plan: planId,
+              })
             : undefined;
         const { hits, count, ...result } = await readFinding(read);
         const delivered = finish?.(

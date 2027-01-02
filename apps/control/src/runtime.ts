@@ -9947,6 +9947,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                 }),
               });
               if (result.kind === "accepted") {
+                exploration?.accepted();
                 if (goesOn) claimed.acceptedFollowups = [sentId];
                 if (returning?.cards) service.ownCardsTold(returning.cards);
                 news?.accepted(cued.commandId);

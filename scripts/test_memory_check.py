@@ -39,12 +39,28 @@ class MemoryCheck(unittest.TestCase):
             write(
                 1,
                 dict(read, request="first"),
+                dict(read, request="chat", kind="explorer", channel="chat"),
+                dict(read, request="event", kind="explorer", channel="event"),
+                dict(
+                    read,
+                    request="miss",
+                    kind="explorer",
+                    channel="chat",
+                    count=0,
+                    status="empty",
+                ),
                 dict(read, request="second", cache=True),
                 {"type": "explorers.context", "t": 200},
             )
             write(
                 2,
                 {"type": "memory.delivered", "request": "second", "delayMs": 490},
+                {
+                    "type": "memory.delivered",
+                    "request": "chat",
+                    "via": "initial",
+                    "delayMs": 355,
+                },
                 {
                     "type": "explorers.read",
                     "t": 300,
@@ -53,6 +69,10 @@ class MemoryCheck(unittest.TestCase):
                 },
             )
             result = check.diagnostics(directory, WINDOW)
+            self.assertEqual(
+                result["memory"]["explorer"]["byChannel"],
+                {"chat": {"initial": 1, "empty": 1}, "event": {"undelivered": 1}},
+            )
             self.assertEqual(result["firstRecord"], WINDOW[0])
             self.assertEqual(result["lastRecord"], "2027-01-02")
             self.assertEqual(result["explorers"]["finishedAfterContext"], 1)
