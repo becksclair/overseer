@@ -82,8 +82,8 @@ async function read(what: string, args: object): Promise<Data> {
   const result = await phoneReadings.bind(true).invoke(phoneTools.calendar.name, args, call);
   took[what] = `${Math.round(performance.now() - start)} ms`;
   console.log(`${what}: ${took[what]}`);
-  const data = result as Data;
-  return data.data?.readings[0] ?? data;
+  const { data } = result as Data;
+  return data ? { ...data, ...data.readings[0] } : (result as Data);
 }
 const titles = ({ events }: Data) =>
   (events as Data[] | undefined)?.map(({ title }) => title).join();
@@ -280,6 +280,8 @@ try {
   const shown = await read("the day of it", { from: day(20) });
   check("She finds what she saved", (shown.events as Data[])[0]?.event === event, shown);
   check("With where it is", (shown.events as Data[])[0]?.location === place, shown);
+  check("And that she added it", (shown.events as Data[])[0]?.madeByYou === true, shown);
+  check("The owner's own say nothing of that", !JSON.stringify(open).includes("madeByYou"), open);
 
   const lenses = { title: "New lenses", start: at(1, 9), end: at(1, 10) };
   const soon = await save("one for tomorrow", lenses);
@@ -735,7 +737,12 @@ try {
   };
   check("So is a change to it", (await save("move it, offline", changed)).isKept, waiting);
   const offline = await read("offline", { from: day(15) });
-  check("Unknown, not free", offline.reason?.includes("not free"), offline);
+  check("Unknown, not free", offline.aboutReadings?.includes("not free"), offline);
+  check(
+    "And what is still to be written",
+    offline.notWrittenYet?.length === 1 && offline.notWrittenYet[0].title === "Lens fitting",
+    offline,
+  );
   await phone.online(true);
   await wakes.catch(() => {});
   // Firebase brings the push once the phone is back.

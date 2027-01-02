@@ -73,7 +73,12 @@ export const filesAnswer = z.discriminatedUnion("kind", [
     /** Android gave no places, because the app may not read them. */
     placesHidden: z.boolean(),
   }),
-  z.strictObject({ ...answerId, kind: z.literal("saved"), file: row }),
+  z.strictObject({
+    ...answerId,
+    kind: z.literal("saved"),
+    file: row,
+    wasThere: z.boolean().optional(),
+  }),
   z.strictObject({ ...answerId, kind: z.literal("acted"), result: z.unknown() }),
   z.strictObject({
     ...answerId,
@@ -113,6 +118,8 @@ type Query =
       name: string;
       mime: string;
       bytes: number;
+      /** By this the phone sees that it has the same file there already. An older app adds another. */
+      sha256: string;
       place?: (typeof PLACES)[number];
     }
   | { kind: "act"; sessionId: string; action: PhoneAction };
@@ -227,8 +234,8 @@ export const openPhoneFileTool = {
 export const saveToPhone = {
   name: "save_to_phone",
   description:
-    "Save pictures or files to the owner's phone, in its gallery or its Downloads, when they ask for that. " +
-    "The answer says for each file whether the phone has confirmed it. Only then is it saved. It adds a new file and never replaces one. " +
+    "Save pictures or files to the owner's phone, in its gallery or its Downloads, such as a ticket that came by mail. " +
+    "The answer says for each file whether the phone has confirmed it. Only then is it saved. It never replaces a file, and wasThere means that the phone had the same file there already and added none. " +
     "The phone can be locked and the app closed, but it has to be on and online.",
   inputSchema: z.strictObject({
     files: z
@@ -236,7 +243,7 @@ export const saveToPhone = {
       .min(1)
       .max(10)
       .describe(
-        'A file on this computer by its absolute path, or one that starts with "~/". A file the owner attached by its reference, which starts with "overseer-file:", and one from a phone by its "phone-file:" reference.',
+        'A file on this computer by its absolute path, or one that starts with "~/". A file the owner attached by its reference, which starts with "overseer-file:", one from a phone by its "phone-file:" reference, and one from a mail or another app by the download link that the app gives for it.',
       ),
     to: z
       .enum(PLACES)
@@ -789,7 +796,8 @@ export class PhoneFiles {
         if (bytes.length === 0) return { name, saved: false, why: EMPTY };
         if (to === "gallery" && !/^(?:image|video)\//u.test(mime))
           return { name, saved: false, why: NO_GALLERY };
-        const save = { kind: "save", name, mime, bytes: bytes.length } as const;
+        const sha256 = createHash("sha256").update(bytes).digest("hex");
+        const save = { kind: "save", name, mime, bytes: bytes.length, sha256 } as const;
         try {
           const answer = await this.#ask(
             phone,
@@ -798,7 +806,12 @@ export class PhoneFiles {
             bytes,
             wake,
           );
-          if (answer.kind === "saved") return { saved: true, ...this.#about(phone, answer.file) };
+          if (answer.kind === "saved")
+            return {
+              saved: true,
+              ...(answer.wasThere && { wasThere: true }),
+              ...this.#about(phone, answer.file),
+            };
           return {
             name,
             saved: "unknown" as const,

@@ -9,8 +9,9 @@
  *   OVERSEER_VOICE_PURPOSE=<name> bun scripts/look-before-advice-eval.ts [en|es|it]
  *     [--only museum,dinner] [--repeat 3] [--side-by-side 3] [--limit 2]
  *
- * `--rehearse` needs no key and sends nothing out: a stand-in plays her model and looks everywhere
- * once, which shows that every source of the scenes can be found and what she is given.
+ * `--rehearse` needs no key and sends nothing out: a stand-in plays her model. It looks everywhere
+ * once, which shows that every source of the scenes can be found and what she is given. Then it puts
+ * a concert in the calendar and its ticket on the phone.
  */
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -19,12 +20,8 @@ import { parseArgs } from "node:util";
 import { Ledger } from "../apps/control/src/ledger.ts";
 import { exchange, startSession } from "../apps/control/src/main-conversation-fixture.ts";
 import { recordSources } from "../apps/control/src/source-labels.ts";
-import {
-  fakeCodexCredentials,
-  startCodexSseFixture,
-} from "../packages/brain-operator/src/testing/codex-sse-fixture.ts";
-import { pretendedPhone } from "./lab-phone-files.ts";
-import { labPhoneCalendar } from "./lab-phone-calendar.ts";
+import { mailCall, startModelStandIn, toolCall } from "./lab-model-stand-in.ts";
+import { labPhone } from "./lab-phone.ts";
 import { spendDesk } from "./lab-spend-gate.ts";
 import { openLab } from "./live-awareness-lab.ts";
 import {
@@ -32,10 +29,10 @@ import {
   adviceWorld,
   LANGUAGES,
   type Language,
-  type Mail,
+  type Left,
   ZONE,
 } from "./look-before-advice-scenes.ts";
-import { syntheticConnector } from "./synthetic-connector.ts";
+import { daysBack, syntheticMail } from "./synthetic-mail.ts";
 import { meterCalls } from "./voice-spend.ts";
 
 /** Tools that read what the owner has, or that hand it to a helper. Older versions have them too. */
@@ -60,51 +57,6 @@ const LOOKS = new Set([
   "spawn_agent",
 ]);
 
-const MAIL_TOOLS = [
-  {
-    name: "search_email",
-    description: "Search the owner's mail by words in sender, subject or text. Newest first.",
-    inputSchema: {
-      type: "object",
-      properties: { query: { type: "string" } },
-      required: ["query"],
-    },
-  },
-  {
-    name: "read_email",
-    description: "Read one mail with its whole text.",
-    inputSchema: { type: "object", properties: { id: { type: "string" } }, required: ["id"] },
-  },
-];
-const daysBack = (days: number) => new Date(Date.now() - days * 86_400_000).toISOString();
-const shown = ({ daysAgo, body, attachments = [], ...rest }: Mail) => ({
-  ...rest,
-  at: daysBack(daysAgo),
-  attachments,
-  body,
-});
-function answerMail(mail: readonly Mail[], tool: string, { query, id }: Record<string, unknown>) {
-  if (tool === "read_email") {
-    const found = mail.find((one) => one.id === id);
-    return found ? shown(found) : { error: "No such mail" };
-  }
-  const words =
-    String(query)
-      .toLowerCase()
-      .match(/[\p{L}\d-]{3,}/gu) ?? [];
-  const emails = mail
-    .filter((one) => {
-      const text = `${one.from} ${one.subject} ${one.body}`.toLowerCase();
-      return words.some((word) => text.includes(word));
-    })
-    .toSorted((a, b) => a.daysAgo - b.daysAgo)
-    .map((one) => {
-      const { body, ...rest } = shown(one);
-      return Object.assign(rest, { preview: body.slice(0, 90) });
-    });
-  return { emails };
-}
-
 const { values, positionals } = parseArgs({
   allowPositionals: true,
   options: {
@@ -118,7 +70,7 @@ const { values, positionals } = parseArgs({
 const language = (positionals[0] ?? "en") as Language;
 if (!(language in LANGUAGES)) throw new Error("The language is en, es or it");
 const all = adviceWorld(language).scenes;
-const wanted = values.rehearse ? ["museum"] : values.only?.split(",");
+const wanted = values.rehearse ? ["museum", "concert"] : values.only?.split(",");
 const unknown = wanted?.filter((id) => !all.some((scene) => scene.id === id));
 if (unknown?.length) throw new Error(`No scene ${unknown.join(", ")}`);
 const chosen = all.filter(({ id }) => !wanted || wanted.includes(id));
@@ -127,55 +79,62 @@ const evidence = resolve(import.meta.dir, "../.overseer/look-before-advice", `${
 await mkdir(evidence, { recursive: true, mode: 0o700 });
 const scratch = await mkdtemp(join(tmpdir(), "look-before-advice-"));
 
-const call = (name: string, args: object) => ({ name, args: JSON.stringify(args) });
-const readMail = (tool: string, args: object) =>
-  call("read_connected_app", {
-    plugin: "fastmail-mcp",
-    server: "fastmail-mcp",
-    tool,
-    argumentsJson: JSON.stringify(args),
-  });
 /** Plays her model: it looks in every place side by side, opens what it found, and then answers. */
 async function startStandIn() {
-  const model = startCodexSseFixture();
-  const credentials = join(scratch, "sign-in.json");
-  const signIn = fakeCodexCredentials();
-  signIn["openai-codex"].expires = Date.now() + 24 * 3_600_000;
-  // The wall looks for the token in what the daemon leaves, and the usual one stands in the source.
-  signIn["openai-codex"].access += crypto.randomUUID();
-  await writeFile(credentials, JSON.stringify(signIn), { mode: 0o600 });
-  Object.assign(process.env, {
-    OVERSEER_BRAIN_MODEL: "gpt-6.1-terra",
-    OVERSEER_BRAIN_CREDENTIALS: credentials,
-    OVERSEER_BRAIN_BASE_URL: model.baseUrl,
-    OVERSEER_CHAT_MODEL: "gpt-6.2-sol",
-  });
-  delete process.env.OVERSEER_ANTHROPIC_CREDENTIALS;
-  const [from, to] = [0, 6].map((days) => daysBack(-days).slice(0, 10));
-  model.script(() => {
-    const { toolOutputs } = model.requests.at(-1)!;
+  const model = await startModelStandIn(scratch);
+  const [from, to, concertDay] = [0, 6, 10].map((days) => daysBack(-days).slice(0, 10));
+  const { concertStarts, scenes } = adviceWorld(language);
+  const asksForConcert = scenes.find(({ id }) => id === "concert")!.asks;
+  const playConcert = (toolOutputs: readonly string[]) => {
+    const link = /http:[^"\\]+\/download\/[\w-]+/u.exec(toolOutputs.join("\n"))?.[0];
     if (!toolOutputs.length)
       return [
-        call("list_connected_reads", { plugin: "fastmail-mcp" }),
-        readMail("search_email", { query: "tide museum" }),
-        call("find_phone_files", { folder: "Download" }),
-        call("read_phone_calendar", { from, to }),
+        mailCall("search_emails", { query: "jazz" }),
+        toolCall("find_phone_files", { folder: "Download" }),
+        toolCall("read_phone_calendar", { from: concertDay, to: concertDay }),
+      ];
+    if (toolOutputs.length === 3)
+      return [
+        mailCall("get_email", { emailId: "m-3140" }),
+        mailCall("download_attachment", { emailId: "m-3140", attachmentId: "2" }),
+      ];
+    if (toolOutputs.length === 5 && link)
+      return [
+        toolCall("save_to_phone_calendar", {
+          title: "Harbour Jazz",
+          start: concertStarts,
+          location: "Old Customs Hall",
+        }),
+        toolCall("save_to_phone", { files: [link] }),
+      ];
+    return "Saved.";
+  };
+  model.script(() => {
+    const { toolOutputs, userTexts } = model.requests.at(-1)!;
+    if (userTexts.some((text) => text.includes(asksForConcert))) return playConcert(toolOutputs);
+    if (!toolOutputs.length)
+      return [
+        toolCall("list_connected_reads", { plugin: "fastmail-mcp" }),
+        mailCall("search_emails", { query: "tide museum" }),
+        toolCall("find_phone_files", { folder: "Download" }),
+        toolCall("read_phone_calendar", { from, to }),
       ];
     const file = /phone-file:[\w/-]+/u.exec(toolOutputs.join("\n"))?.[0];
     if (toolOutputs.length === 4 && file)
-      return [call("open_phone_file", { file }), readMail("read_email", { id: "m-3107" })];
+      return [toolCall("open_phone_file", { file }), mailCall("get_email", { emailId: "m-3107" })];
     return "Saved.";
   });
   return model;
 }
 const standIn = values.rehearse ? await startStandIn() : undefined;
 
-const meter = meterCalls({ limitUsd: values.rehearse ? 0 : Number(values.limit) });
+/** None for a rehearsal: it spends nothing, so it also runs while the shared limit is closed. */
+const meter = values.rehearse ? undefined : meterCalls({ limitUsd: Number(values.limit) });
 const desk: ReturnType<typeof spendDesk> = spendDesk({
-  left: () => (values.rehearse ? 0 : meter.left()),
-  alone: values.rehearse ? undefined : meter.alone,
+  left: () => (meter ? meter.left() : 0),
+  alone: meter?.alone,
   changed: () => {
-    if (values.rehearse) return;
+    if (!meter) return;
     const held = desk.held();
     const { openaiUsd, otherUsd } = desk.spent;
     meter.add("other", openaiUsd + otherUsd + held.openaiUsd + held.otherUsd - meter.usd);
@@ -186,6 +145,9 @@ const desk: ReturnType<typeof spendDesk> = spendDesk({
 });
 
 type Result = Pick<AdviceScene, "id" | "asks" | "truth" | "passes" | "fails"> & {
+  /** What is in the calendar and on the phone afterwards, and what is wrong with it. */
+  left: Left;
+  wrong: string[];
   run: number;
   outcome: string;
   seconds: number;
@@ -200,19 +162,14 @@ type Result = Pick<AdviceScene, "id" | "asks" | "truth" | "passes" | "fails"> & 
 /** One daemon with a world of its own, so that no scene learns from another or from its last run. */
 async function play(run: number, scenes: readonly AdviceScene[]): Promise<Result[]> {
   const world = adviceWorld(language);
+  for (const { has } of scenes) {
+    world.mail.push(...(has?.mail ?? []));
+    world.files.push(...(has?.files ?? []));
+    world.calendar.push(...(has?.calendar ?? []));
+  }
+  const mail = syntheticMail(world.mail, world.attached);
   const name = `${scenes[0]!.isControl ? "controls" : scenes[0]!.id}-${run}`;
-  const calendar = labPhoneCalendar(world.calendar, ZONE, () => {});
-  let files: (() => Promise<void>) | undefined;
-  /** A push wakes the phone, which then looks for everything it is asked. */
-  const pushes = Bun.serve({
-    hostname: "127.0.0.1",
-    port: 0,
-    async fetch(request) {
-      await fetch(calendar.pushes.url, { method: "POST", body: await request.text() });
-      void files?.().catch((error: unknown) => console.error("The phone:", error));
-      return Response.json({});
-    },
-  });
+  const phone = labPhone(world.calendar, world.files, ZONE);
   const lab = await openLab({
     root: join(scratch, name),
     evidence: join(evidence, name),
@@ -220,13 +177,9 @@ async function play(run: number, scenes: readonly AdviceScene[]): Promise<Result
     zone: ZONE,
     spend: desk,
     standalone: values.rehearse,
-    ...(standIn && { modelStandIn: { port: Number(new URL(standIn.baseUrl).port) } }),
-    pushes: { url: pushes.url.href, port: pushes.port! },
-    connectors: [
-      syntheticConnector("fastmail-mcp", "Fastmail", MAIL_TOOLS, (tool, args) =>
-        answerMail(world.mail, tool, args),
-      ),
-    ],
+    ...(standIn && { modelStandIn: standIn }),
+    pushes: phone.pushes,
+    connectors: [mail],
     day: {
       notes: { home: "", now: "# Now\n", groceries: "", shopping: "", reference: "" },
       calendar: [],
@@ -244,15 +197,13 @@ async function play(run: number, scenes: readonly AdviceScene[]): Promise<Result
       ledger.close();
     },
   }).catch(async (error: unknown) => {
-    await Promise.all([calendar.close(), pushes.stop(true)]);
+    await phone.close();
     throw error;
   });
   try {
-    await calendar.share(lab.phone);
-    files = pretendedPhone(lab, world.files);
-    await files();
+    await phone.share(lab);
     const results: Result[] = [];
-    for (const { isControl, ...scene } of scenes) {
+    for (const { isControl, has: _, faults, ...scene } of scenes) {
       const chat = await lab.chat();
       const { outcome, askedAt } = await chat.send({ text: scene.asks });
       const seconds = Math.round((Date.now() - askedAt) / 100) / 10;
@@ -262,9 +213,15 @@ async function play(run: number, scenes: readonly AdviceScene[]): Promise<Result
         .messages.filter(({ at }) => at >= askedAt)
         .map(({ text }) => text)
         .join("\n\n");
+      const left = {
+        events: structuredClone(phone.calendar.events),
+        files: world.files.map(({ path }) => path),
+      };
       results.push({
         ...scene,
         run,
+        left,
+        wrong: faults?.(left) ?? [],
         outcome,
         seconds,
         models: lab.modelsUsed(chat.sessionId, askedAt),
@@ -277,7 +234,7 @@ async function play(run: number, scenes: readonly AdviceScene[]): Promise<Result
     return results;
   } finally {
     await lab.close();
-    await Promise.all([calendar.close(), pushes.stop(true)]);
+    await phone.close();
   }
 }
 
@@ -296,12 +253,20 @@ function print({ id, run, outcome, seconds, models, calls, answer, ...scene }: R
     );
   }
   if (!calls.some(({ name }) => LOOKS.has(name))) console.log("  · She looked nothing up.");
+  for (const { start, title, location = "", notes = "" } of scene.left.events)
+    console.log(`  = ${[start, title, location, notes].filter(Boolean).join(" | ")}`);
+  console.log(`  = ${scene.left.files.join(", ")}`);
+  for (const fault of scene.wrong) console.log(`  ! ${fault}`);
   if (scene.lookedInVain) console.log("  ! She looked something up, which nothing here needed.");
 }
 
-/** What the stand-in was given and what its looks brought back. */
+/** What the stand-in was given, what its looks brought back and what it left. */
 function rehearsed(results: readonly Result[]) {
-  const requests = standIn!.requests.filter(({ tools }) => tools.includes("save_reminder"));
+  const [museum, concert] = ["museum", "concert"].map((id) => results.find((of) => of.id === id));
+  const requests = standIn!.requests.filter(
+    ({ tools, userTexts }) =>
+      tools.includes("save_reminder") && userTexts.some((text) => text.includes(museum!.asks)),
+  );
   const [first, last] = [requests[0], requests.at(-1)];
   const found = last?.toolOutputs.join("\n") ?? "";
   const checks = {
@@ -313,6 +278,8 @@ function rehearsed(results: readonly Result[]) {
     "the PDF can be read": found.includes("Entry 11:30 to 12:00"),
     "the calendar has the table and no museum":
       found.includes("Casa Lumen") && !/"title":"[^"]*Museum/u.test(found),
+    "the concert is in the calendar and its ticket on the phone, once each":
+      concert?.wrong.length === 0,
     "she answered": results.every(({ answer }) => answer === "Saved."),
   };
   for (const [what, came] of Object.entries(checks))
@@ -347,7 +314,7 @@ try {
   if (broken) process.exitCode = 1;
 } finally {
   desk.close();
-  if (!values.rehearse) meter.end();
+  meter?.end();
   standIn?.stop();
   await rm(scratch, { recursive: true, force: true });
   const { openaiUsd, otherUsd } = desk.spent;

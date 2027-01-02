@@ -87,7 +87,12 @@ export function pretendedPhone(
   async function save({ id, name, mime, place }: Asked & { kind: "save" }) {
     const bytes = await (await send(`/${id}`, "GET")).bytes();
     const isGallery = place ? place === "gallery" : mime.startsWith("image/");
-    const path = `${isGallery ? "Pictures/Overseer" : "Download"}/${name}`;
+    const folder = isGallery ? "Pictures/Overseer" : "Download";
+    const same = files.find(
+      (file) => dirname(file.path) === folder && Buffer.from(file.bytes).equals(bytes),
+    );
+    if (same) return answer({ id, kind: "saved", file: describe(same), wasThere: true });
+    const path = `${folder}/${name}`;
     const saved: Invented = { path, type: mime, minutesAgo: 0, bytes };
     files.push(saved);
     return answer({ id, kind: "saved", file: describe(saved) });

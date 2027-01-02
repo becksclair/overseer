@@ -35,6 +35,7 @@ import java.util.Arrays;
 import java.util.Base64;
 import java.util.Comparator;
 import java.util.HashSet;
+import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -618,6 +619,8 @@ final class PhoneMedia {
     private static JSONObject save(Context app, JSONObject ask, Computer computer) throws Exception {
         String key = SAVED + ask.getString("id");
         long saved = preferences(app).getLong(key, -1);
+        long same = saved < 0 ? same(app, ask) : -1;
+        if (same >= 0) saved = same;
         if (saved < 0) {
             saved = ContentUris.parseId(download(app, ask, computer));
             preferences(app).edit().putLong(key, saved).commit();
@@ -625,7 +628,49 @@ final class PhoneMedia {
         // Its own file is there for the app whatever the owner shares.
         try (Cursor row = query(app, FileColumns._ID + "=?", "" + saved)) {
             if (!row.moveToFirst()) throw new Failed("notSaved");
-            return new JSONObject().put("kind", "saved").put("file", describe(row));
+            JSONObject answer = new JSONObject().put("kind", "saved").put("file", describe(row));
+            return same < 0 ? answer : answer.put("wasThere", true);
+        }
+    }
+
+    /**
+     * The file with the same content that is where this one is to go, or -1. An older computer does not say
+     * what the content is. What the app may not see is not found, but all that it saved itself is.
+     */
+    private static long same(Context app, JSONObject ask) throws JSONException {
+        String sha256 = ask.optString("sha256");
+        String mime = ask.getString("mime");
+        String folder = PhoneFiles.folder(mime, place(ask, mime));
+        if (sha256.isEmpty() || folder == null) return -1;
+        try (Cursor rows = query(app, THERE + " AND " + FileColumns.RELATIVE_PATH + "=? AND " + FileColumns.SIZE + "=?",
+                folder + "/", "" + ask.getLong("bytes"))) {
+            while (rows.moveToNext()) {
+                try (InputStream file = app.getContentResolver().openInputStream(uri(rows.getLong(0)))) {
+                    if (file != null && sha256.equals(sha256(file))) return rows.getLong(0);
+                } catch (IOException | RuntimeException unreadable) {
+                    // It cannot be told whether this is the same, so it is not.
+                }
+            }
+        }
+        return -1;
+    }
+
+    private static PhoneFiles.Place place(JSONObject ask, String mime) {
+        return switch (ask.optString("place")) {
+            case "gallery" -> PhoneFiles.Place.GALLERY;
+            case "" -> PhoneFiles.usual(mime);
+            default -> PhoneFiles.Place.DOWNLOADS;
+        };
+    }
+
+    static String sha256(InputStream file) throws IOException {
+        try {
+            MessageDigest digest = MessageDigest.getInstance("SHA-256");
+            byte[] block = new byte[1 << 16];
+            for (int read = file.read(block); read >= 0; read = file.read(block)) digest.update(block, 0, read);
+            return HexFormat.of().formatHex(digest.digest());
+        } catch (NoSuchAlgorithmException impossible) {
+            throw new AssertionError(impossible);
         }
     }
 
@@ -659,13 +704,10 @@ final class PhoneMedia {
     private static Uri download(Context app, JSONObject ask, Computer computer) throws Exception {
         String mime = ask.getString("mime");
         String name = ChatMediaPlugin.fileName(ask.getString("name"), mime);
-        String place = ask.optString("place");
         try (Response response = computer.download("/files/" + ask.getString("id"))) {
             try {
                 InputStream bytes = new Exactly(ChatMediaPlugin.file(response), ask.getLong("bytes"));
-                return place.isEmpty() ? PhoneFiles.save(app, name, mime, bytes)
-                    : PhoneFiles.save(app, name, mime, bytes,
-                        "gallery".equals(place) ? PhoneFiles.Place.GALLERY : PhoneFiles.Place.DOWNLOADS);
+                return PhoneFiles.save(app, name, mime, bytes, place(ask, mime));
             } catch (IOException incomplete) {
                 throw new Failed("notSaved");
             }

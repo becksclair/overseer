@@ -37,7 +37,8 @@ const time = z.union([z.iso.datetime({ offset: true }), z.iso.date()]).optional(
 export const saveAppointment = {
   name: "save_to_phone_calendar",
   description:
-    "Add an event to the owner's calendar, or change any event in it, whoever made it. " +
+    "Add an event to the owner's calendar, or change any event in it that the owner wants changed, whoever made it. " +
+    "Those that you added say madeByYou in read_phone_calendar. " +
     "To change, move or rename one, pass its event and only what becomes different. With another calendar, it moves there. " +
     "It is in the calendar only if the answer says saved. Tell the owner what the answer says is there now, with the calendar. You invite nobody with it.",
   inputSchema: z.strictObject({
@@ -72,7 +73,7 @@ export const saveAppointment = {
 export const removeAppointment = {
   name: "remove_from_phone_calendar",
   description:
-    "Take any event out of the owner's calendar, whoever made it. It is gone only if the answer says removed. This does not call off what was agreed with a business or a person.",
+    "Take any event out of the owner's calendar that the owner wants out, whoever made it. It is gone only if the answer says removed. This does not call off what was agreed with a business or a person.",
   inputSchema: z.strictObject({ event, which }),
   validateRawArguments: true,
 } as const;

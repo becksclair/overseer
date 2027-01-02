@@ -62,15 +62,18 @@ function fixture(does: (ask: Ask) => Outcome | undefined = () => saved, app = "?
     if (phone.isOn) await upload();
     else patience.abort();
   };
+  const wait = () => (patience = new AbortController()).signal;
   const control = toolService((ledger) => {
-    const phoneReadings = new PhoneReadings(ledger.database, () => true, push);
+    const phoneReadings = new PhoneReadings(
+      ledger.database,
+      () => true,
+      push,
+      undefined,
+      wait,
+      wait,
+    );
     const start = () =>
-      new PhoneAppointments(
-        ledger.database,
-        phoneReadings.calendarPhones,
-        push,
-        () => (patience = new AbortController()).signal,
-      );
+      new PhoneAppointments(ledger.database, phoneReadings.calendarPhones, push, wait);
     readings = phoneReadings;
     appointments = start();
     appointments.tellOwner = (text) => told.push(text("en"), text("es-ES"), text("it-IT"));
@@ -504,6 +507,78 @@ test("a change of an event that is there waits too, is added to, and is told onc
     '"Choir" is now out of your calendar.',
     "«Choir» ya no está en tu calendario.",
     "«Choir» non è più nel tuo calendario.",
+  ]);
+});
+
+test("a second turn sees what the phone has still to write, also while the phone is off", async () => {
+  await using f = fixture();
+  await f.upload();
+  await f.control.connect("private", "android");
+  const chat = f.control.offered("private");
+  const read = async (args: object = {}) =>
+    (await chat.invoke("read_phone_calendar", args, { toolCallId: "read" })) as {
+      kind: string;
+      data: { readings: object[]; notWrittenYet?: object[]; aboutReadings?: string };
+    };
+  expect((await read()).data).not.toHaveProperty("notWrittenYet");
+
+  f.phone.isOn = false;
+  const on = (event: string) => eventOn(f.device, event);
+  const { event } = (await f.appointments.save(optician)) as { event: string };
+  const moved = { event: on("12@1773936000000"), which: "this", location: "Hall" } as const;
+  await f.appointments.save(moved);
+  await f.appointments.remove({ event: on("13@1773936000000") });
+  const waiting = [
+    { device: "Fixture", event, waitsFor: "adding", ...optician },
+    { device: "Fixture", waitsFor: "change", ...moved },
+    { device: "Fixture", event: on("13@1773936000000"), waitsFor: "removal" },
+  ];
+  for (const days of [{}, { from: "2026-03-19" }]) {
+    const { kind, data } = await read(days);
+    expect(kind).toBe("untrusted");
+    expect(data.notWrittenYet).toEqual(waiting);
+    // With a copy from before something is known of these days. Else they are unknown, not free.
+    if (days.from) expect(data.aboutReadings).toContain("not free");
+    else expect(data).not.toHaveProperty("aboutReadings");
+  }
+  // Each phone has its own to write.
+  const other = pairSecond(f);
+  const reading = { observedAt: "2026-03-05T10:00:00Z", timeZone: "Etc/UTC", events: [] };
+  f.readings.accept(other, { kind: "calendar", revision: 1, canRefresh: false, reading });
+  const there = { event: eventOn(other, "5@1773936000000"), location: "Gate 2" };
+  await f.appointments.save(there);
+  const { data: both } = await read();
+  expect(both.notWrittenYet).toHaveLength(4);
+  expect(both.notWrittenYet).toEqual(
+    expect.arrayContaining([...waiting, { device: "Second", waitsFor: "change", ...there }]),
+  );
+  // On a line with somebody else nothing more is said than before.
+  const line = await f.readings.bind().invoke("read_phone_calendar", {}, { toolCallId: "line" });
+  expect(JSON.stringify(line)).not.toContain("Optician");
+
+  await f.upload();
+  expect((await read()).data.notWrittenYet).toMatchObject([{ device: "Second" }]);
+});
+
+test("she can tell the events that she added from the owner's own", async () => {
+  await using f = fixture();
+  const own = {
+    title: "Choir",
+    start: "2026-03-19T17:00:00Z",
+    endExclusive: "2026-03-19T18:00:00Z",
+    allDay: false,
+    event: "12@1773936000000",
+  };
+  const hers = { ...own, title: "Optician", event: "13@1773936000000", madeByYou: true };
+  f.phone.has = [own, hers];
+  await f.upload();
+  const read = await f.readings
+    .bind(true)
+    .invoke("read_phone_calendar", { from: "2026-03-19" }, { toolCallId: "read" });
+  const { readings } = (read as { data: { readings: { events: object[] }[] } }).data;
+  expect(readings[0]!.events).toEqual([
+    { ...own, event: eventOn(f.device, own.event) },
+    { ...hers, event: eventOn(f.device, hers.event) },
   ]);
 });
 

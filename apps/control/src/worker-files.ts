@@ -18,6 +18,8 @@ import {
   type OpenedFile,
 } from "./closed-places.ts";
 import { note } from "./diagnostic-note.ts";
+import { mediaMime } from "./display-assets.ts";
+import { isHeic } from "./heic.ts";
 import { photoCopy, type PhotoCopy } from "./image-fit.ts";
 import { readPublicPdf } from "./public-web-pdf.ts";
 import type { UseOutcome } from "./worker-uses.ts";
@@ -397,6 +399,74 @@ export type ReadPhoneFile = (
   | Promise<{ name: string; location: string; mime: string; bytes: Buffer } | undefined>
   | undefined;
 
+/** The name that the answer gives its file, or else the last part of the link. */
+function nameOf(link: string, { headers }: Response) {
+  const given = headers.get("content-disposition") ?? "";
+  const encoded = /filename\*\s*=\s*[\w-]+'[^']*'([^;]+)/iu.exec(given)?.[1];
+  const plain = /filename\s*=\s*(?:"([^"]*)"|([^;]+))/iu.exec(given);
+  const name = encoded ?? plain?.[1] ?? plain?.[2] ?? new URL(link).pathname;
+  let decoded = name;
+  try {
+    decoded = decodeURIComponent(name);
+  } catch {
+    // It has a percent sign of its own.
+  }
+  return basename(decoded.trim()) || "file";
+}
+
+const WEB_PAGE = "text/html";
+const isPage = (bytes: Uint8Array) =>
+  /^\s*(?:<!--[\s\S]*?-->\s*)*<(?:!doctype\s+html|html|head|body)\b/iu.test(
+    decode(bytes.subarray(0, 1024)),
+  );
+/** Types that tell themselves by how a file starts. */
+const KNOWN_BY_START = /^(?:application\/pdf|image\/(?:gif|jpeg|png|webp))$/u;
+const isKnown = (bytes: Buffer, name: string) =>
+  mediaMime(bytes, name) !== undefined ||
+  isHeic(bytes) ||
+  // Some writers put something before it.
+  bytes.subarray(0, 1024).includes("%PDF-");
+
+/** Why this is not the file that the link was for, such as the page of a sign-in that is missing. */
+function notTheFile(name: string, mime: string, bytes: Buffer) {
+  const expected = Bun.file(name).type.split(";")[0]!;
+  if (expected === WEB_PAGE || isKnown(bytes, name)) return;
+  const gave = isPage(bytes) || mime === WEB_PAGE ? "a web page" : "something else";
+  if (gave !== "a web page" && ![expected, mime].some((type) => KNOWN_BY_START.test(type))) return;
+  return `The link gave ${gave} and not the file. Mostly a sign-in is missing or the link has run out. Get a new one from the app that gave it. If that gives the same, tell the owner that the app needs a sign-in.`;
+}
+
+/** Some links work only once, so it is asked for only once. */
+async function handLink(link: string, limit: number, signal: AbortSignal) {
+  const again = "One that an app gives out can run out or work only once, so get a new one there.";
+  const response = await fetch(link, { signal });
+  if (response.status !== 200) {
+    await response.body?.cancel();
+    throw new Refused(
+      response.status === 206
+        ? `The link gave only a part of the file. ${again}`
+        : `The link answered with ${response.status}. ${again}`,
+    );
+  }
+  const length = Number(response.headers.get("content-length"));
+  if (length > limit) await response.body?.cancel();
+  assertSize(length, limit);
+  const bytes = Buffer.from(
+    await response.arrayBuffer().catch((error: unknown) => {
+      if (signal.aborted) throw error;
+      throw new Refused(`The download broke off before the whole file was there. ${again}`);
+    }),
+  );
+  assertSize(bytes.length, limit);
+  const name = nameOf(link, response);
+  const mime =
+    response.headers.get("content-type")?.split(";")[0]!.trim().toLowerCase() ||
+    Bun.file(name).type;
+  const fault = notTheFile(name, mime, bytes);
+  if (fault) throw new Refused(fault);
+  return { name, location: `${name} (from ${new URL(link).host})`, mime, bytes };
+}
+
 async function handLocal(
   named: string,
   limit: number,
@@ -438,7 +508,11 @@ export async function handFiles(
       const { bytes, ...file } =
         onPhone ??
         (await withinLimit(READ_MS, signal, (stop) =>
-          upload ? handUpload(upload, left, readUpload) : handLocal(named, left, stop, closed),
+          upload
+            ? handUpload(upload, left, readUpload)
+            : /^https?:\/\//iu.test(named)
+              ? handLink(named, left, stop)
+              : handLocal(named, left, stop, closed),
         ));
       files.push({
         ref: upload ? named : `${SCHEME}${index + 1}`,

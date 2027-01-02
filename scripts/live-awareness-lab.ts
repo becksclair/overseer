@@ -1050,6 +1050,15 @@ export async function openLab(options: {
       await request("/v1/plugins/permission", "POST", { plugin, permissionTier });
     }
     await until("the WhatsApp subscription", 90_000, whatsapp.delivery);
+    // The owner asks her once for any other, and then it stays.
+    for (const { name, event } of connectors)
+      if (event)
+        await request("/v1/plugins/events/subscriptions", "POST", {
+          plugin: name,
+          server: name,
+          eventName: event,
+          arguments: {},
+        });
 
     for (const { title, ...due } of day.reminders ?? [])
       await request("/v1/reminders", "POST", {

@@ -2,8 +2,8 @@
  * Finds, opens and saves invented files on an emulator, through the app and the daemon's own
  * service: the newest screenshot, a PDF by name, a scan, a photo by its place, and one that is saved
  * and found again. The app is open, closed and asleep, the phone is offline, and Android allows all,
- * some or none of it. No file that was there may change, and a save that is interrupted leaves one
- * file. No time decides whether it passes.
+ * some or none of it. No file that was there may change, and a save that is interrupted or asked for
+ * again leaves one file. No time decides whether it passes.
  *
  *   bun scripts/android-files-acceptance.ts emulator-5580 <debug.apk> [<folder for what was seen>]
  *
@@ -131,9 +131,15 @@ try {
   // The bytes go to the phone as they are and come back the same.
   const door = files.find(({ path }) => path.endsWith("PXL_0001.jpg"))!;
   const paper = files.find(({ path }) => path.endsWith("ticket-harbour-museum.pdf"))!;
+  /** The ticket with something added, so that the phone does not have it yet. */
+  const other = (name: string, added = name) => ({
+    name,
+    mime: "application/pdf",
+    bytes: Buffer.concat([paper.bytes, Buffer.from(`%${added}\n`)]),
+  });
   const given = [
     { name: "Jardín de Kate.jpg", mime: "image/jpeg", bytes: door.bytes },
-    { name: "Plan.pdf", mime: "application/pdf", bytes: paper.bytes },
+    other("Plan.pdf"),
   ];
   const start = performance.now();
   const saved = (await phoneFiles.save(given, {})).files as Data[];
@@ -152,18 +158,25 @@ try {
   check("Found again", again.files[0]?.file === saved[0]!.file, again);
   const back = await phoneFiles.whole(again.files[0].file);
   check("The same bytes", Buffer.from(back.content.bytes).equals(door.bytes), back.content.file);
-  const second = (await phoneFiles.save([given[1]!], {})).files as Data[];
+  const second = (await phoneFiles.save([other("Plan.pdf", "Another")], {})).files as Data[];
   check(
     "Nothing is replaced",
-    second[0]!.saved === true && second[0]!.file !== saved[1]!.file,
+    second[0]!.saved === true && second[0]!.file !== saved[1]!.file && !second[0]!.wasThere,
     second,
+  );
+  const twice = (await phoneFiles.save([{ ...given[1]!, name: "Plan from the mail.pdf" }], {}))
+    .files as Data[];
+  check(
+    "The same is not saved twice",
+    twice[0]!.wasThere && twice[0]!.file === saved[1]!.file,
+    twice,
   );
 
   // The app can end after it saved a file and before the computer heard of it.
   const lost = Promise.withResolvers<void>();
   const { answer } = phoneFiles;
   phoneFiles.answer = () => lost.resolve();
-  const interrupted = phoneFiles.save([{ ...given[1]!, name: "Once.pdf" }], {});
+  const interrupted = phoneFiles.save([other("Once.pdf")], {});
   await lost.promise;
   await phone.interrupt();
   phoneFiles.answer = answer;
@@ -180,7 +193,7 @@ try {
   // A connection that cuts a file short, and says so nowhere.
   const { contentFor } = phoneFiles;
   phoneFiles.contentFor = (...asked) => contentFor.apply(phoneFiles, asked)?.slice(0, 100);
-  const cut = (await phoneFiles.save([{ ...given[1]!, name: "Cut.pdf" }], {})).files as Data[];
+  const cut = (await phoneFiles.save([other("Cut.pdf")], {})).files as Data[];
   phoneFiles.contentFor = contentFor;
   check("Half a file is not saved", cut[0]!.saved === false, cut);
   check("It left nothing", (await phone.everything()).size === after.size, cut);
@@ -238,9 +251,11 @@ try {
   await phone.wake();
   const none = await find("nothing allowed", {});
   check("Unknown, not missing", none.files === "unknown", none);
-  const kept = (await phoneFiles.save([{ ...given[0]!, name: "Still saved.jpg" }], {}))
-    .files as Data[];
-  check("Saving needs no permission", kept[0]!.saved === true, kept);
+  const another = { ...given[0]!, name: "Still saved.jpg", bytes: Buffer.from([...door.bytes, 0]) };
+  const kept = (await phoneFiles.save([another], {})).files as Data[];
+  check("Saving needs no permission", kept[0]!.saved === true && !kept[0]!.wasThere, kept);
+  const known = (await phoneFiles.save([another], {})).files as Data[];
+  check("Nor does knowing it again", known[0]!.wasThere, known);
 
   await wakes;
   await phone.allow("all", true);
