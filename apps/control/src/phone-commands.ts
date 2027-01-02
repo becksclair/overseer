@@ -75,8 +75,9 @@ const START_SECONDS = 8;
  */
 const startScript = (id: string, bytes: number) => `exec >/dev/null 2>&1
 jobs="$HOME/.overseer/jobs"; d="$jobs/${id}"
-mkdir -p "$jobs"; mkdir "$d" || exit 0
-echo $$ >"$d/keeper" && cat >"$d/script" || exit 0
+mkdir -p "$d"
+# The shell makes this file itself and only if it is not there. Not every mkdir is as strict.
+(set -C; echo $$ >"$d/keeper") && cat >"$d/script" || exit 0
 [ "$(stat -c %s "$d/script")" -ge ${bytes} ] || exit 0
 cd "$HOME"; set -m
 # Termux sets this only in its own terminal. Without it, #!/usr/bin/env finds nothing.
